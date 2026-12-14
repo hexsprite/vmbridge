@@ -31,7 +31,13 @@ test("owner tokens stay encrypted, override only that owner and can be checked, 
     seen.push(auth);
     if (auth === "Bearer rejected") return new Response("", { status: 401 });
     if (String(input).includes("/user/repos")) {
-      const names = auth === "Bearer personal" ? ["octo/app", "acme/hidden"] : ["ACME/repo", "octo/app"];
+      const url = new URL(String(input));
+      if (auth === "Bearer work-token" && (url.searchParams.get("page") ?? "1") === "1") {
+        const first = Array.from({ length: 100 }, (_, i) => ({ full_name: `other/repo-${i}` }));
+        return Response.json(first, { headers: { link: '<https://api.github.com/user/repos?per_page=100&sort=pushed&page=2>; rel="next"' } });
+      }
+      if (auth === "Bearer work-token") expect(url.searchParams.get("page")).toBe("2");
+      const names = auth === "Bearer personal" ? ["octo/app", "acme/hidden", "ACME/repo"] : ["ACME/repo", "octo/app"];
       return Response.json(names.map((full_name) => ({ full_name })));
     }
     return Response.json({ id: 1, login: "octo", name: null, avatar_url: "", html_url: "" });

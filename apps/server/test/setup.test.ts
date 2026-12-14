@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Box } from "../src/providers/index.ts";
@@ -272,6 +272,19 @@ describe("VM setup", () => {
     expect(run("GH_REPO=octo/app gh pr list")).toBe("personal");
     expect(run("gh api /repos/octo/app/pulls")).toBe("personal");
     expect(run("gh api repos/ACME/app/pulls")).toBe("work");
+    expect(run("gh api -X GET repos/octo/private/issues")).toBe("personal");
+    expect(run("gh api --paginate --jq 'repos/acme/ignore' /repos/octo/private/issues")).toBe("personal");
+    expect(run("gh api 'repos/{owner}/{repo}/issues'")).toBe("work");
+    expect(run("GH_REPO=octo/app gh api 'repos/{owner}/{repo}/issues'")).toBe("personal");
+    expect(run("GH_REPO=octo/app gh api 'repos/ACME/{repo}/issues'")).toBe("work");
+    expect(run("gh repo view octo/private")).toBe("personal");
+    expect(run("GH_REPO=octo/app gh repo view --branch feature/x acme/other")).toBe("work");
+    expect(run("gh repo clone octo/private some/dir")).toBe("personal");
+    expect(run("gh repo clone -u upstream octo/private")).toBe("personal");
+    expect(run("gh repo fork --remote octo/private")).toBe("personal");
+    expect(run("gh repo sync -s acme/source octo/private")).toBe("personal");
+    expect(run("gh repo edit --template octo/private")).toBe("personal");
+    expect(run("gh pr create --title octo/private")).toBe("work");
     expect(readFileSync(vmFile("env"), "utf8")).not.toContain("='work'");
     await writeCredentials(box, { githubOwners }, "second");
     expect(fill("https://github.com/acme/app")).toContain("password=work");
@@ -280,6 +293,22 @@ describe("VM setup", () => {
     expect(fill("https://github.com/acme/app")).toContain("password=personal");
     expect(run("gh pr list")).toBe("personal");
     expect(existsSync(vmFile("github-owners"))).toBe(false);
+  });
+
+  test("the gh wrapper is executable at rename time, while credentials stay private", async () => {
+    // Observe the temporary file immediately before publication, including on a live credential refresh.
+    writeFileSync(join(dir, "bin", "mv"), `#!/bin/bash
+case "$3" in
+  */github-bin/gh) [ -x "$2" ] || exit 1 ;;
+  */github-owners) [ ! -x "$2" ] || exit 1 ;;
+esac
+exec /bin/mv "$@"
+`, { mode: 0o755 });
+    const credentials = { githubOwners: [{ owner: "acme", login: "octo", token: "work" }] };
+    await prepareVm(box, "1.0.0", credentials, "first");
+    await writeCredentials(box, credentials, "second");
+    expect(statSync(vmFile("github-bin/gh")).mode & 0o777).toBe(0o700);
+    expect(statSync(vmFile("github-owners")).mode & 0o777).toBe(0o600);
   });
 
   test("switches OpenCode on in T3 with an OpenCode sign-in, keeping what the user set", async () => {

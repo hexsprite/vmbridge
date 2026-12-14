@@ -465,11 +465,16 @@ function ProviderForm({ provider, onSaved }: { provider: ProviderInfo; onSaved: 
 
 function GitHub({ overview }: { overview: Overview }) {
   const [target, setTarget] = useState(":default");
+  const action = useAction();
+  const select = (owner: string) => {
+    action.setError(null);
+    setTarget(owner);
+  };
   return (
     <Section title="GitHub">
       <Field>
         <FieldLabel htmlFor="github-target">Repository owner</FieldLabel>
-        <Select value={target} onValueChange={setTarget}>
+        <Select value={target} onValueChange={select} disabled={action.busy}>
           <SelectTrigger id="github-target"><SelectValue /></SelectTrigger>
           <SelectContent>
             <SelectItem value=":default">Default token</SelectItem>
@@ -481,12 +486,17 @@ function GitHub({ overview }: { overview: Overview }) {
           Git and gh use the owner’s token for its repositories and the default for other owners. Every VM receives all connected tokens.
         </FieldDescription>
       </Field>
-      <GitHubToken key={target} selection={target} overview={overview} onSelect={setTarget} />
+      <GitHubToken key={target} selection={target} overview={overview} action={action} onSelect={select} />
     </Section>
   );
 }
 
-function GitHubToken({ selection, overview, onSelect }: { selection: string; overview: Overview; onSelect: (target: string) => void }) {
+function GitHubToken({ selection, overview, action, onSelect }: {
+  selection: string;
+  overview: Overview;
+  action: ReturnType<typeof useAction>;
+  onSelect: (target: string) => void;
+}) {
   const [name, setName] = useState("");
   const adding = selection === ":new";
   const owner = adding ? name.trim().toLowerCase() : selection;
@@ -496,7 +506,6 @@ function GitHubToken({ selection, overview, onSelect }: { selection: string; ove
   const duplicate = adding && Boolean(selected);
   const query = isDefault ? "" : `?owner=${encodeURIComponent(owner)}`;
   const [token, setToken] = useState("");
-  const action = useAction();
   const now = Date.now();
   const expiresSoon = account?.expiresAt != null && account.expiresAt - now < 7 * 24 * 60 * 60_000;
   return (
@@ -564,7 +573,7 @@ function GitHubToken({ selection, overview, onSelect }: { selection: string; ove
         {adding && (
           <Field>
             <FieldLabel htmlFor="github-owner">Organization or username</FieldLabel>
-            <Input id="github-owner" placeholder="octo-org" required maxLength={39} value={name} onChange={(event) => setName(event.target.value)} />
+            <Input id="github-owner" disabled={action.busy} placeholder="octo-org" required maxLength={39} value={name} onChange={(event) => setName(event.target.value)} />
             {duplicate ? <FieldError>Select the existing owner above to replace its token.</FieldError> : (
               <FieldDescription>Use the owner in owner/repository. Select the same resource owner on GitHub.</FieldDescription>
             )}
@@ -572,7 +581,7 @@ function GitHubToken({ selection, overview, onSelect }: { selection: string; ove
         )}
         <Field data-invalid={Boolean(action.error)}>
           <FieldLabel htmlFor="github-token">{account ? "Replace token" : "Personal access token"}</FieldLabel>
-          <Input id="github-token" className="h-9" type="password" autoComplete="off" value={token} onChange={(event) => setToken(event.target.value)} placeholder="github_pat_..." />
+          <Input id="github-token" disabled={action.busy} className="h-9" type="password" autoComplete="off" value={token} onChange={(event) => setToken(event.target.value)} placeholder="github_pat_..." />
           <FieldDescription>{isDefault ? githubTokenHint : "Grant Contents access to the repositories you need. Private repositories may require organization approval."}</FieldDescription>
           {action.error && <FieldError>{action.error}</FieldError>}
         </Field>

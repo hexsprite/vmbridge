@@ -74,14 +74,19 @@ export async function fetchGitHubAccount(token: string): Promise<GitHubAccount> 
 
 /** `owner/name` of repositories the token can reach, most recently pushed first. */
 export async function fetchGitHubRepos(token: string): Promise<string[]> {
-  const response = await fetch("https://api.github.com/user/repos?per_page=100&sort=pushed", {
-    headers: githubHeaders(token),
-    signal: AbortSignal.timeout(10_000),
-  }).catch(() => {
-    throw new GitHubRejected("Could not reach GitHub.");
-  });
-  if (!response.ok) throw new GitHubRejected(`GitHub answered ${response.status}.`);
-  return ((await response.json()) as { full_name: string }[]).map((repo) => repo.full_name);
+  const url = new URL("https://api.github.com/user/repos?per_page=100&sort=pushed");
+  const headers = githubHeaders(token);
+  const signal = AbortSignal.timeout(10_000);
+  const repos: string[] = [];
+  for (let page = 1; ; page++) {
+    if (page > 1) url.searchParams.set("page", String(page));
+    const response = await fetch(url.href, { headers, signal, redirect: "error" }).catch(() => {
+      throw new GitHubRejected("Could not reach GitHub.");
+    });
+    if (!response.ok) throw new GitHubRejected(`GitHub answered ${response.status}.`);
+    for (const repo of (await response.json()) as { full_name: string }[]) repos.push(repo.full_name);
+    if (!response.headers.get("link")?.includes('rel="next"')) return repos;
+  }
 }
 
 /** Only suggest repositories visible to the token that would actually clone them. */

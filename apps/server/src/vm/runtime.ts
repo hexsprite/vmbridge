@@ -200,19 +200,49 @@ fi
 }
 
 // gh uses a process-wide token. Pick it per invocation, leaving the shared T3 environment alone.
+const ghWrapperPath = `${root}/github-bin/gh`;
 const ghWrapper = `#!/bin/bash
 . ${root}/github-owners gh || exit 1
 repo="\${GH_REPO:-}"
-args=("$@")
-for i in "\${!args[@]}"; do
-  case "\${args[i]}" in
-    -R|--repo) repo="\${args[i+1]}"; break ;;
-    --repo=*|-R=*) repo="\${args[i]#*=}"; break ;;
-    -R?*) repo="\${args[i]#-R}"; break ;;
-    --) break ;;
+# Parse a copy of the arguments. Only commands that take a repository or endpoint
+# accept positional targets; a PR title, branch or clone directory can look like owner/repo.
+target_repo() {
+  local target=
+  case "$1" in
+    api) target=api; shift ;;
+    repo)
+      case "$2" in
+        view|clone|fork|create|edit|archive|unarchive|delete|sync|set-default) target="$2"; shift 2 ;;
+      esac ;;
   esac
-done
-if [[ "$1" = api && "$2" =~ ^/?repos/([^/]+/[^/]+) ]]; then repo="\${BASH_REMATCH[1]}"; fi
+  while (( $# )); do
+    case "$1" in
+      -R|--repo) repo="$2"; return ;;
+      --repo=*|-R=*) repo="\${1#*=}"; return ;;
+      -R?*) repo="\${1#-R}"; return ;;
+      --) shift; break ;;
+      -*)
+        [ -n "$target" ] || { shift; continue; }
+        case "$1" in
+          -X|--method|-H|--header|-F|--field|-f|--raw-field|-p|--preview|--cache|--hostname|--input|-q|--jq|-t) shift ;;
+          -b|--branch|--json|-s|--source|-u|--upstream-remote-name|--org|--fork-name|--remote-name) shift ;;
+          -d|--description|-h|--homepage|--team|-r|-g|--gitignore|-l|--license|--hash-algorithm) shift ;;
+          --add-topic|--remove-topic|--default-branch|--squash-merge-commit-message|--visibility) shift ;;
+          --remote) if [ "$target" = create ]; then shift; fi ;;
+          --template) if [ "$target" != edit ]; then shift; fi ;;
+        esac ;;
+      *) if [ -n "$target" ]; then break; fi ;;
+    esac
+    shift
+  done
+  # gh expands {owner} from GH_REPO or the checkout. Only a literal owner overrides that context.
+  if [ "$target" = api ]; then
+    if [[ "$1" =~ ^/?repos/([a-zA-Z0-9-]+/[^/?]+) ]]; then repo="\${BASH_REMATCH[1]}"; fi
+  elif [[ -n "$target" && "$1" = */* ]]; then
+    repo="$1"
+  fi
+}
+target_repo "$@"
 if [ -z "$repo" ]; then repo=$(git remote get-url origin 2>/dev/null); fi
 case "$repo" in
   https://github.com/*|ssh://git@github.com/*|github.com/*) repo="\${repo#*github.com/}" ;;
@@ -443,7 +473,13 @@ const installOpenCode = `command -v opencode >/dev/null || npm install -g --pref
  * while Boat restores a VM's disk after resuming it on another machine, a file made under a name that the disk's last
  * snapshot recorded as deleted can vanish, which a name reused on every wake always is.
  */
-export const put = `put() { local temp; mkdir -p "\${1%/*}" && temp="$(mktemp "$1.vmbridge-XXXXXX")" && { base64 -d > "$temp" && mv -f "$temp" "$1" || { rm -f "$temp"; return 1; }; }; }`;
+export const put = `put() {
+  local temp
+  mkdir -p "\${1%/*}" && temp="$(mktemp "$1.vmbridge-XXXXXX")" || return 1
+  base64 -d > "$temp" &&
+    { [ "$1" != ${ghWrapperPath} ] || chmod 700 "$temp"; } &&
+    mv -f "$temp" "$1" || { rm -f "$temp"; return 1; }
+}`;
 
 /**
  * Shell lines writing each file with `put`. The content goes as base64 in a quoted heredoc, so it never reaches a
@@ -493,16 +529,14 @@ function signIns(credentials: VmCredentials, fingerprint: string) {
   const files: Record<string, string> = { [`${root}/env`]: envFile(credentials, fingerprint), [gitConfigPath]: gitConfig(credentials) };
   if (githubOwners?.length) {
     files[`${root}/github-owners`] = githubHelper(credentials);
-    files[`${root}/github-bin/gh`] = ghWrapper;
+    files[ghWrapperPath] = ghWrapper;
   } else if (github) files[gitCredentialsPath] = `https://${encodeURIComponent(github.login)}:${encodeURIComponent(github.token)}@github.com\n`;
   // Older versions kept the GitHub token in `github` too.
   const removed = [`${root}/github`];
   if (!files[gitCredentialsPath]) removed.push(gitCredentialsPath);
-  if (!githubOwners?.length) removed.push(`${root}/github-owners`, `${root}/github-bin/gh`);
+  if (!githubOwners?.length) removed.push(`${root}/github-owners`, ghWrapperPath);
   if (!codexAuthJson) removed.push(codexAuthPath);
-  const finish = [`rm -f ${removed.join(" ")}`];
-  if (githubOwners?.length) finish.push(`chmod 700 ${root}/github-bin/gh`);
-  return { files, finish };
+  return { files, cleanup: `rm -f ${removed.join(" ")}` };
 }
 
 /**
@@ -510,9 +544,9 @@ function signIns(credentials: VmCredentials, fingerprint: string) {
  * agents get them from T3's environment, so only once T3 restarts.
  */
 export async function writeCredentials(box: Box, credentials: VmCredentials, fingerprint: string) {
-  const { files, finish } = signIns(credentials, fingerprint);
+  const { files, cleanup } = signIns(credentials, fingerprint);
   if (credentials.codexAuthJson) files[codexAuthPath] = credentials.codexAuthJson;
-  await runProgram(box, ["umask 077", put, writes(files), ...finish].join("\n"), "Writing sign-ins");
+  await runProgram(box, ["umask 077", put, writes(files), cleanup].join("\n"), "Writing sign-ins");
 }
 
 /** What `startT3` needs to know about a T3 server, as found in the VM. */
@@ -537,7 +571,7 @@ export interface PreparedVm {
  * `fingerprint` is the credentials' `credentialsFingerprint`, which T3 records when it starts with them.
  */
 export async function prepareVm(box: Box, t3Version: string, credentials: VmCredentials, fingerprint: string): Promise<PreparedVm> {
-  const { files, finish } = signIns(credentials, fingerprint);
+  const { files, cleanup } = signIns(credentials, fingerprint);
   const stamp = setupStamp(t3Version);
   // A new name each time, as for `put`.
   const incoming = `${codexAuthPath}.incoming-${crypto.randomUUID()}`;
@@ -547,7 +581,7 @@ export async function prepareVm(box: Box, t3Version: string, credentials: VmCred
     `mkdir -p ${root} && chmod 700 ${root}`,
     put,
     writes({ ...files, ...(tools ? screenToolsFiles(tools) : {}), [`${root}/setup.sh`]: setupScript, [`${root}/start-t3.sh`]: startScript }),
-    ...finish,
+    cleanup,
     `. ${root}/env`,
     // Setup's output goes to stderr: stdout is the report below. A VM that lost T3 since its stamp runs setup again.
     `if [ "$(cat ${setupStampPath} 2>/dev/null)" != ${quote(stamp)} ] || ! command -v t3 >/dev/null; then bash ${root}/setup.sh ${quote(t3Version)} ${quote(stamp)} >&2; fi`,
