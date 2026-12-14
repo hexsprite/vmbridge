@@ -12,6 +12,7 @@ import { sleep, type OpenSocket } from "./runtime.ts";
 import type { Traffic } from "./traffic.ts";
 import { Backend, TokenRejected } from "./vm/backend.ts";
 import type { AgentAuth } from "./agent-auth/profiles.ts";
+import { githubOwners } from "./github.ts";
 import { githubName } from "./gateway/repos.ts";
 import { hasLiveWork, type Shell } from "./gateway/types.ts";
 import type { Skills } from "./skills.ts";
@@ -1713,11 +1714,13 @@ printf '%s' "$base"`,
     const token = this.secrets.get("github.token");
     const account = this.settings.get("github");
     const github = token && account ? { token, login: account.login, name: account.name ?? account.login, email: account.email } : undefined;
+    const owners = githubOwners(this.secrets).map(({ owner, account, token }) => ({ owner, login: account.login, token }));
     const env = envVars(this.secrets);
     const kubiKey = provider === "kubi" ? providerValues(this.settings, this.secrets, provider).agentKey : undefined;
     const credentials: VmCredentials = {
       ...(await this.agents.vmSecrets()),
       github,
+      ...(owners.length ? { githubOwners: owners } : {}),
       ...(Object.keys(env).length ? { env } : {}),
       ...(provider === "kubi" ? { screen: kubiKey ? { kubiKey } : {} } : {}),
     };

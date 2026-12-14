@@ -248,7 +248,7 @@ bun run compile        # dist/vmbridge
                     <strong>Providers.</strong> Add one or more providers and paste their keys. VM Bridge checks each key before saving it. The first one you add is the default.
                   </>,
                   <>
-                    <strong>GitHub.</strong> A personal access token so agents can clone, push and open pull requests.
+                    <strong>GitHub.</strong> Set a default token and optional tokens for specific repository owners so agents can clone, push and open pull requests.
                   </>,
                   <>
                     <strong>Agent sign-in.</strong> Sign in to Codex with ChatGPT and to Claude with your Claude account, or add a token or an OpenCode key.
@@ -434,11 +434,22 @@ bun run compile        # dist/vmbridge
                   ["Claude account", <Code key="c">CLAUDE_CODE_OAUTH_TOKEN</Code>],
                   ["Claude auth token", <Code key="a">ANTHROPIC_AUTH_TOKEN, ANTHROPIC_BASE_URL</Code>],
                   ["OpenCode API key", <Code key="o">OPENCODE_API_KEY</Code>],
-                  ["GitHub token", <Code key="g">GH_TOKEN, GITHUB_TOKEN</Code>],
+                  ["Default GitHub token", <Code key="g">GH_TOKEN, GITHUB_TOKEN</Code>],
                 ]}
               />
               <p>
-                Git on each VM signs in to GitHub with the token and commits as your GitHub account, using GitHub&apos;s private noreply email.
+                In Accounts → GitHub, keep a default token and choose <strong>Add organization or user</strong> for each repository owner
+                that needs its own token. Enter the owner from <Code>owner/repo</Code>, even when you created both tokens with the same login.
+                Select the matching resource owner on GitHub and grant Contents access. An organization may need to approve the token.
+              </p>
+              <p>
+                VM Bridge and Git match the owner without regard to case. The default applies only to owners without a rule.
+                Removing a rule restores that default. All tokens go to every VM, so only connect accounts you trust together.
+                For <Code>gh</Code>, use <Code>--repo owner/repo</Code> to override <Code>GH_REPO</Code> or the current origin.
+                Other tools reading <Code>GH_TOKEN</Code> directly get the default token.
+              </p>
+              <p>
+                Git commits use the default account&apos;s private noreply email when connected.
                 SSH remotes such as <Code>git@github.com:you/app.git</Code> go over HTTPS with the token. The GitHub CLI, <Code>gh</Code>, is
                 installed and signed in, so agents can open pull requests.
               </p>
@@ -619,7 +630,7 @@ bun run compile        # dist/vmbridge
               <List
                 items={[
                   <>
-                    <strong>Encrypted:</strong> provider keys, the GitHub token, environment variables for VMs, each VM&apos;s T3 token, installed
+                    <strong>Encrypted:</strong> provider keys, GitHub tokens, environment variables for VMs, each VM&apos;s T3 token, installed
                     skill files and agent sign-ins.
                   </>,
                   <>

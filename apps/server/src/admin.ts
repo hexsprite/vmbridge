@@ -20,7 +20,7 @@ import { analyticsReport } from "./analytics.ts";
 import { InvalidSignIn, type AgentAuth, type TokenInput } from "./agent-auth/profiles.ts";
 import { InvalidPassword, TooManyAttempts, type DashboardAuth } from "./auth/dashboard.ts";
 import { testAddress } from "./connection-test.ts";
-import { fetchGitHubAccount, fetchGitHubRepos, GitHubRejected, type PullRequests } from "./github.ts";
+import { connectedGitHubRepos, fetchGitHubAccount, githubOwner, githubOwners, GitHubRejected, saveGitHubOwner, type PullRequests } from "./github.ts";
 import type { Clients } from "./auth/clients.ts";
 import { message, providerValues, type Fleet, type Notice } from "./fleet.ts";
 import type { Hub } from "./gateway/hub.ts";
@@ -403,10 +403,7 @@ export class Admin {
       }
     }
 
-    if (path === "/github/repos" && method === "GET") {
-      const token = secrets.get("github.token");
-      return json(token ? await fetchGitHubRepos(token) : []);
-    }
+    if (path === "/github/repos" && method === "GET") return json(await connectedGitHubRepos(secrets));
     if (path === "/repo-rules" && method === "PUT") {
       const { rules } = await body(request);
       if (!Array.isArray(rules)) throw new BadRequest("Send the repository rules.");
@@ -425,34 +422,24 @@ export class Admin {
       return json(parsed);
     }
 
-    if (path === "/github" && method === "PUT") {
-      const token = text((await body(request)).token, "The token");
-      if (!token) throw new BadRequest("Paste a personal access token.");
-      const account = await fetchGitHubAccount(token);
-      secrets.set("github.token", token);
-      settings.set("github", account);
+    const checkGitHub = path === "/github/check" && method === "POST";
+    if (checkGitHub || (path === "/github" && (method === "PUT" || method === "DELETE"))) {
+      const target = new URL(request.url).searchParams.get("owner");
+      const owner = target === null ? null : githubOwner(target);
+      const current = () => owner ? githubOwners(secrets).find((item) => item.owner === owner)?.token : secrets.get("github.token");
+      const token = method === "DELETE" ? null : checkGitHub ? current() : text((await body(request)).token, "The token");
+      if (!token && method !== "DELETE") throw new BadRequest(checkGitHub ? "Connect GitHub first." : "Paste a personal access token.");
+      const account = token ? await fetchGitHubAccount(token) : null;
+      if (checkGitHub && current() !== token) throw new BadRequest("This token changed during the check. Check again.");
+      if (owner) saveGitHubOwner(secrets, owner, token && account ? { token, account } : null);
+      else {
+        secrets.set("github.token", token ?? null);
+        settings.set("github", account);
+      }
       fleet.emit("changed");
       void hub.credentialsChanged().catch(() => {});
       hub.emit("config");
-      return json(account);
-    }
-    if (path === "/github/check" && method === "POST") {
-      const token = secrets.get("github.token");
-      if (!token) throw new BadRequest("Connect GitHub first.");
-      const account = await fetchGitHubAccount(token);
-      settings.set("github", account);
-      fleet.emit("changed");
-      void hub.credentialsChanged().catch(() => {});
-      hub.emit("config");
-      return json(account);
-    }
-    if (path === "/github" && method === "DELETE") {
-      secrets.set("github.token", null);
-      settings.set("github", null);
-      fleet.emit("changed");
-      void hub.credentialsChanged().catch(() => {});
-      hub.emit("config");
-      return json({ ok: true });
+      return json(account ?? { ok: true });
     }
 
     // Several at once, as pasted: every one is checked before any is saved, so VMs get them in a single update.
@@ -874,13 +861,14 @@ export class Admin {
       bridge: { id: settings.get("bridgeId"), version: this.deps.version, startedAt: this.deps.startedAt, update: this.availableUpdate() },
       setup: {
         provider: Boolean(defaultProvider),
-        github: secrets.has("github.token"),
+        github: secrets.has("github.token") || secrets.has("github.owners"),
         agents: agents.some((profile) => profile.inUse),
       },
       providers: settings.get("providers").map((id) => this.providerInfo(id, problems)),
       defaultProvider,
       repoRules: settings.get("repoRules"),
       github: secrets.has("github.token") ? settings.get("github") : null,
+      githubOwners: githubOwners(secrets).map(({ owner, account }) => ({ owner, account })),
       agents,
       env: Object.keys(envVars(secrets)),
       settings: {

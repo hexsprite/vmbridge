@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Box } from "../src/providers/index.ts";
-import { prepareVm, setupStamp, t3Port, type VmCredentials } from "../src/vm/runtime.ts";
+import { prepareVm, setupStamp, t3Port, writeCredentials, type VmCredentials } from "../src/vm/runtime.ts";
 
 // A curl that logs every URL and answers only GitHub CLI release downloads, with a fake gh of the asked version,
 // and only when GH_DOWNLOADS is set. Everything else fails, as GitHub's API does for anonymous calls from boxd.
@@ -249,6 +249,37 @@ describe("VM setup", () => {
       skillsManifest: '{"fingerprint":"f1","skills":{}}',
       t3: { descriptor: '{"orchestrationProtocolVersion":2}', credentials: "fingerprint" },
     });
+  });
+
+  test("Git and gh select a token by owner on a shared VM and forget removed overrides", async () => {
+    const github = { login: "octo", name: "Octo", email: "octo@example.test", token: "personal" };
+    const githubOwners = [{ owner: "acme", login: "octo", token: "work" }];
+    env.GH_DOWNLOADS = "1";
+    await prepareVm(box, "1.0.0", { github, githubOwners }, "first");
+    const run = (command: string) => {
+      const result = Bun.spawnSync(["bash", "-c", `. "${vmFile("env")}"; ${command}`], { env, cwd: dir });
+      return result.stdout.toString().trim();
+    };
+    const fill = (url: string) => run(`printf 'url=%s\\n\\n' '${url}' | git credential fill`);
+    expect(fill("https://github.com/AcMe/app.git")).toContain("password=work");
+    expect(fill("https://github.com/acme-tools/app")).toContain("password=personal");
+    expect(fill("https://github.com.example/acme/app")).toBe("");
+    writeFileSync(vmFile("gh/bin/gh"), '#!/bin/sh\necho "$GH_TOKEN"\n');
+    run("git init -q && git remote add origin git@github.com:ACME/app.git");
+    expect(run("gh pr list")).toBe("work");
+    expect(run("gh pr list -R octo/app")).toBe("personal");
+    expect(run("gh pr list --repo=acme/other")).toBe("work");
+    expect(run("GH_REPO=octo/app gh pr list")).toBe("personal");
+    expect(run("gh api /repos/octo/app/pulls")).toBe("personal");
+    expect(run("gh api repos/ACME/app/pulls")).toBe("work");
+    expect(readFileSync(vmFile("env"), "utf8")).not.toContain("='work'");
+    await writeCredentials(box, { githubOwners }, "second");
+    expect(fill("https://github.com/acme/app")).toContain("password=work");
+    expect(fill("https://github.com/octo/app")).toBe("");
+    await writeCredentials(box, { github }, "third");
+    expect(fill("https://github.com/acme/app")).toContain("password=personal");
+    expect(run("gh pr list")).toBe("personal");
+    expect(existsSync(vmFile("github-owners"))).toBe(false);
   });
 
   test("switches OpenCode on in T3 with an OpenCode sign-in, keeping what the user set", async () => {

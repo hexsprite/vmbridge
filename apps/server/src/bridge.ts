@@ -7,7 +7,7 @@ import { DashboardAuth } from "./auth/dashboard.ts";
 import type { Passwords } from "./auth/password.ts";
 import { type Encryption, openEncryption, type KeySource } from "./encryption.ts";
 import { Fleet } from "./fleet.ts";
-import { PullRequests, fetchPullRequestStatus } from "./github.ts";
+import { PullRequests, fetchPullRequestStatus, githubTokenFor } from "./github.ts";
 import { Clones } from "./gateway/clones.ts";
 import { FileTrees } from "./gateway/files.ts";
 import { T3Gateway } from "./gateway/http.ts";
@@ -67,11 +67,12 @@ export function openBridge(runtime: BridgeRuntime) {
   });
   const stats = new Stats(fleet);
   const openCodeSessions = new OpenCodeSessions(fleet);
-  const pullRequests = new PullRequests(() => secrets.get("github.token"), () => fleet.emit("changed"));
+  const githubToken = (repository: string) => githubTokenFor(secrets, repository);
+  const pullRequests = new PullRequests(githubToken, () => fleet.emit("changed"));
   const usage = new Usage(store, () => fleet.connected(), (vmId) => fleet.waitingForMachine(vmId));
   for (const event of ["changed", "awake", "offline"] as const) fleet.on(event, () => usage.sync());
-  const branches = new RemoteBranches(() => secrets.get("github.token"), runtime.resolve);
-  const files = new FileTrees(db, () => secrets.get("github.token"), branches);
+  const branches = new RemoteBranches(githubToken, runtime.resolve);
+  const files = new FileTrees(db, githubToken, branches);
   const budget = new Budget(settings, usage);
   fleet.refusal = () => budget.refusal();
   const hub = new Hub(store, settings, fleet, traffic, stats, budget, files);
@@ -85,10 +86,10 @@ export function openBridge(runtime: BridgeRuntime) {
   fleet.on("offline", (vmId) => {
     if (store.vm(vmId)?.state === "sleeping") void files.refresh(store.projects().filter((project) => project.vms.some((entry) => entry.vmId === vmId)));
   });
-  const rpc = new Rpc(hub, clones, branches, traffic, () => secrets.has("github.token"), files);
+  const rpc = new Rpc(hub, clones, branches, traffic, () => secrets.has("github.token") || secrets.has("github.owners"), files);
   const hasOpenCodeKey = () => Boolean(settings.get("agentProfiles").opencode);
-  const gateway = new T3Gateway(hub, rpc, clients, openCodeLauncher({ store, hub, clones, traffic, hasKey: hasOpenCodeKey, githubToken: () => secrets.get("github.token") }));
-  const opencode = new OpenCodeGateway(store, fleet, traffic, hasOpenCodeKey, (repository, branch) => fetchPullRequestStatus(repository, branch, secrets.get("github.token")));
+  const gateway = new T3Gateway(hub, rpc, clients, openCodeLauncher({ store, hub, clones, traffic, hasKey: hasOpenCodeKey, githubToken }));
+  const opencode = new OpenCodeGateway(store, fleet, traffic, hasOpenCodeKey, (repository, branch) => fetchPullRequestStatus(repository, branch, githubToken(repository)));
   const auth = new DashboardAuth(db, secrets, runtime.passwords);
   const watch = new Watch({
     links: new WatchLinks(db, encryption),

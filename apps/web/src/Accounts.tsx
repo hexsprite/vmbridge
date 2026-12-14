@@ -3,7 +3,7 @@ import { parseAsStringLiteral, useQueryState } from "nuqs";
 import { toast } from "sonner";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { GithubIcon, LinkSquare02Icon, Plug01Icon, Robot01Icon } from "@hugeicons/core-free-icons";
-import { agentKinds, boatOutcomes, type AgentAuthMethod, type AgentKind, type AgentProfile, type ClaudeLogin, type CodexLogin, type GitHubAccount, type Overview, type ProviderField, type ProviderId, type ProviderInfo, type SelectOption } from "@vmbridge/contracts";
+import { agentKinds, boatOutcomes, type AgentAuthMethod, type AgentKind, type AgentProfile, type ClaudeLogin, type CodexLogin, type Overview, type ProviderField, type ProviderId, type ProviderInfo, type SelectOption } from "@vmbridge/contracts";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Field, FieldContent, FieldDescription, FieldError, FieldGroup, FieldLabel, FieldTitle } from "@/components/ui/field";
@@ -34,7 +34,7 @@ export function Accounts({ overview }: { overview: Overview }) {
   return (
     <Page title="Accounts" tabs={tabs} tab={tab} onTab={setTab}>
       {tab === "provider" && <Providers overview={overview} />}
-      {tab === "github" && <GitHub account={overview.github} />}
+      {tab === "github" && <GitHub overview={overview} />}
       {tab === "agents" && <Agents profiles={overview.agents} />}
     </Page>
   );
@@ -463,13 +463,44 @@ function ProviderForm({ provider, onSaved }: { provider: ProviderInfo; onSaved: 
   );
 }
 
-function GitHub({ account }: { account: GitHubAccount | null }) {
+function GitHub({ overview }: { overview: Overview }) {
+  const [target, setTarget] = useState(":default");
+  return (
+    <Section title="GitHub">
+      <Field>
+        <FieldLabel htmlFor="github-target">Repository owner</FieldLabel>
+        <Select value={target} onValueChange={setTarget}>
+          <SelectTrigger id="github-target"><SelectValue /></SelectTrigger>
+          <SelectContent>
+            <SelectItem value=":default">Default token</SelectItem>
+            {overview.githubOwners.map(({ owner }) => <SelectItem key={owner} value={owner}>{owner}</SelectItem>)}
+            <SelectItem value=":new">Add organization or user…</SelectItem>
+          </SelectContent>
+        </Select>
+        <FieldDescription>
+          Git and gh use the owner’s token for its repositories and the default for other owners. Every VM receives all connected tokens.
+        </FieldDescription>
+      </Field>
+      <GitHubToken key={target} selection={target} overview={overview} onSelect={setTarget} />
+    </Section>
+  );
+}
+
+function GitHubToken({ selection, overview, onSelect }: { selection: string; overview: Overview; onSelect: (target: string) => void }) {
+  const [name, setName] = useState("");
+  const adding = selection === ":new";
+  const owner = adding ? name.trim().toLowerCase() : selection;
+  const isDefault = selection === ":default";
+  const selected = overview.githubOwners.find((item) => item.owner === owner);
+  const account = isDefault ? overview.github : adding ? null : selected?.account;
+  const duplicate = adding && Boolean(selected);
+  const query = isDefault ? "" : `?owner=${encodeURIComponent(owner)}`;
   const [token, setToken] = useState("");
   const action = useAction();
   const now = Date.now();
   const expiresSoon = account?.expiresAt != null && account.expiresAt - now < 7 * 24 * 60 * 60_000;
   return (
-    <Section title="GitHub">
+    <>
       {account && (
         <>
           <Item variant="outline">
@@ -481,7 +512,7 @@ function GitHub({ account }: { account: GitHubAccount | null }) {
               <ItemDescription>@{account.login}</ItemDescription>
             </ItemContent>
             <ItemActions>
-              <Button variant="outline" size="sm" disabled={action.busy} onClick={() => void action.run(() => api("/github/check", { body: {} }))}>
+              <Button variant="outline" size="sm" disabled={action.busy} onClick={() => void action.run(() => api(`/github/check${query}`, { body: {} }))}>
                 Check again
               </Button>
               <Button
@@ -491,8 +522,12 @@ function GitHub({ account }: { account: GitHubAccount | null }) {
                 disabled={action.busy}
                 onClick={() =>
                   void action
-                    .run(() => api("/github", { method: "DELETE" }))
-                    .then((ok) => ok && toast.success("GitHub disconnected. Sleeping VMs drop the token when they wake. Revoke it on GitHub too."))
+                    .run(() => api(`/github${query}`, { method: "DELETE" }))
+                    .then((ok) => {
+                      if (!ok) return;
+                      onSelect(":default");
+                      toast.success("Token disconnected. Sleeping VMs drop it when they wake. Revoke it on GitHub too.");
+                    })
                 }
               >
                 Disconnect
@@ -500,7 +535,7 @@ function GitHub({ account }: { account: GitHubAccount | null }) {
             </ItemActions>
           </Item>
           <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-6 gap-y-2 text-sm">
-            <dt className="text-muted-foreground">Commits as</dt>
+            <dt className="text-muted-foreground">{isDefault ? "Commits as" : "Token holder"}</dt>
             <dd className="truncate font-mono text-xs leading-5">
               {account.name ?? account.login} &lt;<Private>{account.email}</Private>&gt;
             </dd>
@@ -517,32 +552,43 @@ function GitHub({ account }: { account: GitHubAccount | null }) {
         className="flex flex-col gap-6"
         onSubmit={(event) => {
           event.preventDefault();
-          void action.run(() => api("/github", { method: "PUT", body: { token } })).then((ok) => {
+          if (duplicate) return;
+          void action.run(() => api(`/github${query}`, { method: "PUT", body: { token } })).then((ok) => {
             if (!ok) return;
             setToken("");
+            if (adding) onSelect(owner);
             toast.success("GitHub connected. VMs get it as soon as nothing is running on them.");
           });
         }}
       >
+        {adding && (
+          <Field>
+            <FieldLabel htmlFor="github-owner">Organization or username</FieldLabel>
+            <Input id="github-owner" placeholder="octo-org" required maxLength={39} value={name} onChange={(event) => setName(event.target.value)} />
+            {duplicate ? <FieldError>Select the existing owner above to replace its token.</FieldError> : (
+              <FieldDescription>Use the owner in owner/repository. Select the same resource owner on GitHub.</FieldDescription>
+            )}
+          </Field>
+        )}
         <Field data-invalid={Boolean(action.error)}>
           <FieldLabel htmlFor="github-token">{account ? "Replace token" : "Personal access token"}</FieldLabel>
           <Input id="github-token" className="h-9" type="password" autoComplete="off" value={token} onChange={(event) => setToken(event.target.value)} placeholder="github_pat_..." />
-          <FieldDescription>{githubTokenHint}</FieldDescription>
+          <FieldDescription>{isDefault ? githubTokenHint : "Grant Contents access to the repositories you need. Private repositories may require organization approval."}</FieldDescription>
           {action.error && <FieldError>{action.error}</FieldError>}
         </Field>
         <div className="flex flex-wrap gap-2">
-          <Button type="submit" size="lg" className="h-9 px-4" disabled={action.busy || !token.trim()}>
+          <Button type="submit" size="lg" className="h-9 px-4" disabled={action.busy || !token.trim() || duplicate || (adding && !owner)}>
             {account ? "Replace" : "Connect"}
           </Button>
           <Button asChild variant="outline" size="lg" className="h-9 px-4">
-            <a href={githubTokenUrl} target="_blank" rel="noreferrer">
+            <a href={isDefault || !owner ? githubTokenUrl : `${githubTokenUrl}&target_name=${encodeURIComponent(owner)}`} target="_blank" rel="noreferrer">
               Create a token on GitHub
               <HugeiconsIcon icon={LinkSquare02Icon} data-icon="inline-end" strokeWidth={1.75} />
             </a>
           </Button>
         </div>
       </form>
-    </Section>
+    </>
   );
 }
 

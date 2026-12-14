@@ -594,6 +594,7 @@ export interface Overview {
   defaultProvider: ProviderId | null;
   repoRules: RepoRule[];
   github: GitHubAccount | null;
+  githubOwners: { owner: string; account: GitHubAccount }[];
   agents: AgentProfile[];
   /** Names of the environment variables every VM gets. Their values never leave VM Bridge's server. */
   env: string[];

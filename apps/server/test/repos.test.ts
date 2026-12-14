@@ -125,6 +125,22 @@ describe("reading branches over git's HTTP protocol", () => {
     expect(auth).toEqual([`Basic ${btoa("x-access-token:gh-token")}`, `Basic ${btoa("x-access-token:gh-token")}`, null, null]);
   });
 
+  test("branch lookups select credentials for the normalized repository and skip other hosts", async () => {
+    const seen = gitHost();
+    const inputs: string[] = [];
+    const remote = new RemoteBranches((repo) => {
+      inputs.push(repo);
+      return repo === "acme/private" ? "work" : "default";
+    });
+    await remote.check("https://github.com/acme/private.git");
+    await remote.check("https://github.com/octo/app.git");
+    await remote.check("https://gitlab.com/acme/private.git");
+    expect(inputs).toEqual(["acme/private", "octo/app"]);
+    expect(seen.filter((_, i) => i % 2 === 0).map((request) => request.headers.get("authorization"))).toEqual([
+      `Basic ${btoa("x-access-token:work")}`, `Basic ${btoa("x-access-token:default")}`, null,
+    ]);
+  });
+
   test("only HTTPS, without credentials in the URL", async () => {
     const seen = gitHost();
     for (const url of ["http://example.com/app.git", "file:///etc", "ext::sh -c touch% /tmp/x", "https://user:pass@example.com/app.git"]) {

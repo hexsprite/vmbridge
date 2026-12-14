@@ -1,10 +1,63 @@
 import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
 import type { PullRequest } from "@vmbridge/contracts";
-import { fetchGitHubAccount, fetchPullRequest, GitHubRejected, PullRequests } from "../src/github.ts";
+import { Admin, type AdminDeps } from "../src/admin.ts";
+import { openDatabase } from "../src/bun/sqlite.ts";
+import { fetchGitHubAccount, fetchPullRequest, githubTokenFor, GitHubRejected, PullRequests } from "../src/github.ts";
+import { Secrets, Settings } from "../src/settings.ts";
+import { testEncryption } from "./key.ts";
 
 const answer = (response: Response) => spyOn(globalThis, "fetch").mockResolvedValue(response);
 
 afterEach(() => mock.restore());
+
+test("owner tokens stay encrypted, override only that owner and can be checked, rotated and removed independently", async () => {
+  const db = openDatabase(":memory:");
+  const secrets = new Secrets(db, testEncryption);
+  const admin = new Admin({
+    secrets, settings: new Settings(db),
+    network: { allows: () => true }, auth: { authenticated: () => true },
+    fleet: { emit() {} }, hub: { emit() {}, credentialsChanged: async () => {} },
+  } as unknown as AdminDeps);
+  const request = (method: string, path: string, token?: string) => admin.fetch(
+    new Request(`https://bridge.test/admin/api/github${path}`, {
+      method, headers: { "content-type": "application/json", "sec-fetch-site": "same-origin" },
+      body: token ? JSON.stringify({ token }) : undefined,
+    }),
+    { address: "127.0.0.1", secure: true },
+  );
+  const seen: string[] = [];
+  spyOn(globalThis, "fetch").mockImplementation((async (input: string | URL | Request, init?: RequestInit) => {
+    const auth = new Headers(init?.headers).get("authorization")!;
+    seen.push(auth);
+    if (auth === "Bearer rejected") return new Response("", { status: 401 });
+    if (String(input).includes("/user/repos")) {
+      const names = auth === "Bearer personal" ? ["octo/app", "acme/hidden"] : ["ACME/repo", "octo/app"];
+      return Response.json(names.map((full_name) => ({ full_name })));
+    }
+    return Response.json({ id: 1, login: "octo", name: null, avatar_url: "", html_url: "" });
+  }) as typeof fetch);
+  try {
+    expect((await request("PUT", "", "personal")).ok).toBe(true);
+    expect((await request("PUT", "?owner=Acme", "work-token")).ok).toBe(true);
+    expect((await request("PUT", "?owner=acme%2Fapp", "bad")).status).toBe(400);
+    expect((await request("PUT", "?owner=", "bad")).status).toBe(400);
+    expect(githubTokenFor(secrets, "ACME/app")).toBe("work-token");
+    expect(githubTokenFor(secrets, "acme-tools/app")).toBe("personal");
+    expect(JSON.stringify(db.all("SELECT value FROM secrets"))).not.toContain("work-token");
+    expect(await (await request("POST", "/check?owner=acme")).text()).not.toContain("work-token");
+    expect(seen.at(-1)).toBe("Bearer work-token");
+    expect(await (await request("GET", "/repos")).json()).toEqual(["ACME/repo", "octo/app"]);
+    expect((await request("PUT", "?owner=acme", "rejected")).status).toBe(400);
+    expect(githubTokenFor(secrets, "acme/repo")).toBe("work-token");
+    expect((await request("PUT", "?owner=ACME", "rotated")).ok).toBe(true);
+    expect(githubTokenFor(secrets, "acme/repo")).toBe("rotated");
+    expect((await request("DELETE", "?owner=acme")).ok).toBe(true);
+    expect(githubTokenFor(secrets, "acme/repo")).toBe("personal");
+    expect(secrets.has("github.owners")).toBe(false);
+  } finally {
+    db.database.close();
+  }
+});
 
 describe("GitHub token check", () => {
   test("sends a User-Agent, which GitHub requires and Cloudflare Workers leave out", async () => {
