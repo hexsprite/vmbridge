@@ -1,6 +1,15 @@
+import { maxUploadBytes } from "../gateway/attachments.ts";
 import { quote, root, t3Port } from "./runtime.ts";
 
 export const bundleUpload = /^\/api\/attachments\/upload\/[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{43}$/;
+export const peerRequestBytes = 16 * 1024 * 1024;
+export const bundleChunkBytes = 1024 * 1024;
+export const bundleType = "application/x-git-bundle";
+
+export function isBundleUpload(method: string, path: string, headers: Headers) {
+  return method === "POST" && bundleUpload.test(path) && headers.get("content-type") === bundleType;
+}
+
 export const descriptor = "/.well-known/t3/environment";
 export const publicPosts = new Set(["/oauth/mcp/register", "/oauth/mcp/decision", "/oauth/mcp/token", "/oauth/mcp/revoke"]);
 export const reads = new Set(["/api/links/thread/stream", "/api/links/thread/item", "/api/links/thread/history"]);
@@ -18,9 +27,11 @@ const agent = String.raw`
 const fs = require("node:fs");
 const net = require("node:net");
 const http = require("node:http");
+const { once } = require("node:events");
 const { secret, proof, port, environmentId } = JSON.parse(fs.readFileSync(0, "utf8"));
 const host = "127.0.0.1";
-const limit = 16 * 1024 * 1024;
+const limit = ${peerRequestBytes};
+const isUpload = (method, path, type) => method === "POST" && ${bundleUpload}.test(path) && type === "${bundleType}";
 const pending = new Map();
 const exit = () => process.exit(0);
 const startup = setTimeout(exit, 30000);
@@ -36,38 +47,72 @@ const server = net.createServer(socket => {
   let buffer = "";
   function send(message) {
     if (socket.writableLength > 2 * limit) exit();
-    socket.write(JSON.stringify(message) + "\n");
+    return socket.write(JSON.stringify(message) + "\n");
   }
   async function receive(req, res) {
     if (pending.size >= 64 || req.headers.host !== host + ":" + port || req.headers.origin !== undefined ||
         !/^\/(?![\/\\])/.test(req.url) || !["GET", "POST"].includes(req.method)) return res.writeHead(403).end();
-    const chunks = [];
-    let size = 0;
-    for await (const chunk of req) {
-      size += chunk.length;
-      if (size > limit) return res.writeHead(413).end();
-      chunks.push(chunk);
-    }
+    const upload = isUpload(req.method, req.url, req.headers["content-type"]);
+    const max = upload ? ${maxUploadBytes} : limit;
+    if (Number(req.headers["content-length"]) > max) return res.writeHead(413).end();
     const id = ++next;
     pending.set(id, res);
     res.on("close", () => { if (pending.delete(id)) send({ id, cancel: true }); });
-    send({ id, path: req.url, method: req.method, headers: headers(req.headers, ${JSON.stringify(requestHeaders)}), body: Buffer.concat(chunks).toString("base64") });
+    const start = { id, path: req.url, method: req.method,
+      headers: headers(req.headers, upload ? ["content-type"] : ${JSON.stringify(requestHeaders)}) };
+    if (upload) send({ ...start, upload: true });
+    const chunks = [];
+    let size = 0;
+    for await (const chunk of req) {
+      if (!pending.has(id)) return;
+      size += chunk.length;
+      if (size > max) return res.writeHead(413).end();
+      if (!upload) chunks.push(chunk);
+      else if (!send({ id, chunk: chunk.toString("base64") })) await once(socket, "drain");
+    }
+    if (pending.has(id)) send(upload ? { id, end: true } : { ...start, body: Buffer.concat(chunks).toString("base64") });
   }
   async function forward(message) {
     const { id, method, path, body } = message;
     const controller = new AbortController();
-    pending.set(id, controller);
-    const signal = controller.signal;
+    const request = { abort: () => controller.abort() };
+    pending.set(id, request);
+    const { signal } = controller;
     try {
       const origin = "${targetOrigin}";
       const url = new URL(path, origin);
       const allowed = method === "GET" ? ${JSON.stringify([descriptor, ...reads])} : ${JSON.stringify([...publicPosts, ...posts])};
-      const upload = method === "POST" && ${bundleUpload}.test(path) && message.headers["content-type"] === "application/x-git-bundle";
+      const upload = isUpload(method, path, message.headers["content-type"]);
       if (url.origin !== origin || (!upload && !allowed.includes(url.pathname))) throw Error();
       const info = await fetch(origin + "${descriptor}", { redirect: "error", signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]) });
       if (!info.ok || (await info.json()).environmentId !== environmentId) return send({ id, status: 403, end: true });
-      const result = await fetch(url, { method, headers: headers(message.headers, ${JSON.stringify(requestHeaders)}),
-        body: method === "POST" ? Buffer.from(body, "base64") : undefined, redirect: "error", signal });
+      const outgoing = headers(message.headers, upload ? ["content-type"] : ${JSON.stringify(requestHeaders)});
+      let payload;
+      if (upload) {
+        let remaining = message.size;
+        if (!Number.isSafeInteger(remaining) || remaining < 0 || remaining > ${maxUploadBytes}) throw Error();
+        outgoing["content-length"] = String(remaining);
+        // Only pull a chunk when the single native POST can accept more bytes.
+        payload = new ReadableStream({
+          start(stream) { if (!remaining) stream.close(); },
+          pull(stream) {
+            request.chunk = data => {
+              request.chunk = undefined;
+              const bytes = Buffer.from(data, "base64");
+              if (!bytes.length || bytes.length > ${bundleChunkBytes} || bytes.length > remaining) throw Error();
+              remaining -= bytes.length;
+              stream.enqueue(bytes);
+              if (!remaining) stream.close();
+            };
+            send({ id, pull: true });
+          },
+          cancel() { request.chunk = undefined; },
+        }, { highWaterMark: 0 });
+      } else if (method === "POST") {
+        payload = Buffer.from(body, "base64");
+        if (payload.length > limit) throw Error();
+      }
+      const result = await fetch(url, { method, headers: outgoing, body: payload, duplex: "half", redirect: "error", signal });
       send({ id, status: result.status, headers: headers(Object.fromEntries(result.headers), ${JSON.stringify(responseHeaders)}) });
       if (result.body) for await (const data of result.body) send({ id, data: Buffer.from(data).toString("base64") });
       send({ id, end: true });
@@ -92,6 +137,7 @@ const server = net.createServer(socket => {
     const current = pending.get(message.id);
     if (!port) {
       if (message.cancel) current?.abort();
+      else if (message.chunk !== undefined) current?.chunk?.(message.chunk);
       else if (!current) void forward(message);
     } else if (current) {
       if (message.failed) return current.destroy();

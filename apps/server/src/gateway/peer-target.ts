@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 import { newToken } from "../auth/tokens.ts";
-import { targetOrigin } from "../vm/peer-agent.ts";
+import { isBundleUpload, peerRequestBytes, targetOrigin } from "../vm/peer-agent.ts";
 import { previewTarget } from "../vm/backend.ts";
+import { maxUploadBytes } from "./attachments.ts";
 import type { Hub } from "./hub.ts";
 import { str, type Wire } from "./types.ts";
 
@@ -45,7 +46,8 @@ export async function destination(hub: Hub, target: Target, signal: AbortSignal,
     if (typeof body === "string") requestHeaders.set("content-type", "application/json");
     if (channel) {
       if (body instanceof URLSearchParams) requestHeaders.set("content-type", "application/x-www-form-urlencoded");
-      if (body instanceof ArrayBuffer && body.byteLength > 16 * 1024 * 1024) throw new Error();
+      const limit = isBundleUpload("POST", path, requestHeaders) ? maxUploadBytes : peerRequestBytes;
+      if (body instanceof ArrayBuffer && body.byteLength > limit) throw new Error();
       return channel(path, body === undefined ? "GET" : "POST", requestHeaders, body instanceof URLSearchParams ? body.toString() : body, signal);
     }
     return fetch(previewTarget(preview, path), {

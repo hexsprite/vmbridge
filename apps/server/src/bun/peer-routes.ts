@@ -1,8 +1,9 @@
 import { hashToken } from "../auth/tokens.ts";
+import { maxUploadBytes } from "../gateway/attachments.ts";
 import type { Hub } from "../gateway/hub.ts";
 import type { PeerRoutes } from "../gateway/peer-links.ts";
 import type { Wire } from "../gateway/types.ts";
-import { bundleUpload, descriptor, publicPosts, reads, posts, requestHeaders, responseHeaders, targetOrigin } from "../vm/peer-agent.ts";
+import { descriptor, isBundleUpload, peerRequestBytes, publicPosts, reads, posts, requestHeaders, responseHeaders, targetOrigin } from "../vm/peer-agent.ts";
 import { peerChannel, type PeerFetch } from "./peer-channel.ts";
 
 interface Route {
@@ -234,7 +235,7 @@ export class PrivatePeers implements PeerRoutes {
       return;
     }
     const server = Bun.serve({
-      hostname: "127.0.0.1", port: 0, idleTimeout: 0, maxRequestBodySize: 50 * 1024 * 1024,
+      hostname: "127.0.0.1", port: 0, idleTimeout: 0, maxRequestBodySize: maxUploadBytes,
       fetch: receive,
     });
     source.signal.addEventListener("abort", () => void server.stop(true), { once: true });
@@ -287,14 +288,20 @@ export class PrivatePeers implements PeerRoutes {
     const post = request.method === "POST";
     const publicRoute = (get && path === descriptor) || (post && publicPosts.has(path));
     // T3 posts a signed Git bundle without a bearer after preparing the handoff over MCP.
-    const upload = post && bundleUpload.test(path) && !search && request.headers.get("content-type") === "application/x-git-bundle";
+    const upload = isBundleUpload(request.method, path + search, request.headers);
     if (upload && !pinned) return denied();
-    if (!upload && Number(request.headers.get("content-length")) > 16 * 1024 * 1024) return new Response(null, { status: 413 });
+    const limit = upload ? maxUploadBytes : peerRequestBytes;
+    if (Number(request.headers.get("content-length")) > limit) return new Response(null, { status: 413 });
     if (!publicRoute && !upload) {
       if (!bearer?.startsWith("Bearer ")) return denied();
       if (pinned ? hashToken(bearer) !== pinned : route.target !== "local") return denied();
       if (!(get && reads.has(path)) && !(post && posts.has(path))) return denied();
     }
+    if (path === "/oauth/mcp/register" && ![...this.tickets.values()].some((ticket) => ticket.port === route.port)) return denied();
+    // Finish validation before opening the one-use URL, including chunked requests.
+    const bytes = post ? await request.arrayBuffer() : undefined;
+    if (bytes && bytes.byteLength > limit) return new Response(null, { status: 413 });
+    signal.throwIfAborted();
     // Listing links should not start the target VM.
     if (route.target !== "local" && !this.hub.fleet.backend(route.target)) {
       if (path === descriptor) {
@@ -304,13 +311,12 @@ export class PrivatePeers implements PeerRoutes {
       // A stray request must never start a machine. Only a previously issued link token can.
       if (publicRoute || upload || !pinned) return denied();
     }
-    if (path === "/oauth/mcp/register" && ![...this.tickets.values()].some((ticket) => ticket.port === route.port)) return denied();
     const destination = await this.destination(route, signal);
     if (!destination || signal.aborted) return denied();
     const headers = selected(request.headers, upload ? ["content-type"] : requestHeaders);
-    let body: string | ArrayBuffer | undefined;
+    let body: string | ArrayBuffer | undefined = bytes;
     if (path === "/oauth/mcp/decision") {
-      const data = await request.json() as { authorization: Wire; decision: Wire };
+      const data = JSON.parse(new TextDecoder().decode(bytes)) as { authorization: Wire; decision: Wire };
       const ticket = String(data.decision.code);
       const grant = this.tickets.get(ticket);
       if (!grant || grant.port !== route.port || grant.access !== data.decision.access || data.decision._tag !== "pairing-code") return denied();
@@ -319,7 +325,7 @@ export class PrivatePeers implements PeerRoutes {
       data.authorization.resource = destination.origin + "/mcp";
       body = JSON.stringify(data);
     } else if (path === "/oauth/mcp/token") {
-      const form = new URLSearchParams(await request.text());
+      const form = new URLSearchParams(new TextDecoder().decode(bytes));
       const key = hashToken(form.get("code") ?? "");
       const expires = entry.exchanges.get(key);
       if (!expires || expires <= Date.now()) return denied();
@@ -327,11 +333,8 @@ export class PrivatePeers implements PeerRoutes {
       form.set("resource", destination.origin + "/mcp");
       body = form.toString();
     } else if (path === "/oauth/mcp/revoke") {
-      body = await request.text();
+      body = new TextDecoder().decode(bytes);
       if (hashToken("Bearer " + new URLSearchParams(body).get("token")) !== pinned) return denied();
-    } else if (post) body = await request.arrayBuffer();
-    if (body instanceof ArrayBuffer && body.byteLength > 16 * 1024 * 1024 && (!upload || destination.origin === targetOrigin)) {
-      return new Response(null, { status: 413 });
     }
     const result = await destination.send(path + (reads.has(path) ? search : ""), request.method, headers, body, signal);
     // Only a code returned for this route's one-time grant can replace its pinned bearer.

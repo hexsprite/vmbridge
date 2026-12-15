@@ -50,10 +50,15 @@ function preview() {
       if (!server.upgrade(request, { data: tcp })) tcp.destroy();
     },
     websocket: {
+      backpressureLimit: 1024 * 1024,
       open(socket) {
-        socket.data.on("data", (bytes) => socket.send(bytes));
+        // Match T3's tunnel pump. Continuing past backpressure drops frames on large bundles.
+        socket.data.on("data", (bytes) => {
+          if (socket.send(bytes) === -1) socket.data.pause();
+        });
         socket.data.on("close", () => socket.close());
       },
+      drain(socket) { socket.data.resume(); },
       message(socket, bytes) { socket.data.write(bytes); },
       close(socket) { socket.data.destroy(); },
     },
@@ -231,3 +236,94 @@ test("inbound calls through an Authorization preview send only the native peer b
   }
   expect(t.calls.filter((call) => call.path === "/api/preview/tunnel")).toHaveLength(1);
 });
+
+test("signed bundles cross both helpers in one POST up to 50 MiB, other requests stop at 16 MiB", async () => {
+  const MiB = 1024 * 1024;
+  const upload = "/api/attachments/upload/claims." + "a".repeat(43);
+  const bundle = new Headers({ "content-type": "application/x-git-bundle", authorization: "Bearer peer", cookie: "source" });
+  let environmentId = "superserve";
+  const capabilities = { mcpModeLimitHeader: true, linkFence: true, peerLinkPairingCodes: true, linkThreadStream: true };
+  const received: { path: string; headers: Headers; hash: string }[] = [];
+  const attempts: string[] = [];
+  using server = Bun.serve({
+    hostname: "127.0.0.1", port: 0, maxRequestBodySize: 60 * MiB,
+    async fetch(request) {
+      const path = new URL(request.url).pathname;
+      if (path === descriptor) return Response.json({ environmentId, capabilities });
+      attempts.push(path);
+      if (received.some((item) => item.path === path)) return new Response(null, { status: 404 });
+      const hash = new Bun.CryptoHasher("sha256");
+      for await (const chunk of request.body!) hash.update(chunk);
+      received.push({ path, headers: request.headers, hash: hash.digest("hex") });
+      return new Response(null, { status: 204 });
+    },
+  });
+  using t = setup(server.url.origin);
+  const { url } = await t.routes.prepare("daytona", "superserve", environmentId, "code", "approval-required");
+  const post = (path: string, body: Uint8Array | ReadableStream<Uint8Array>) => fetch(url + path, { method: "POST", body, headers: bundle });
+  expect((await post(upload, new Uint8Array(1))).status).toBe(403);
+  t.settings.set("peerRoutes", t.settings.get("peerRoutes").map((route) => ({ ...route, bearerHash: hashToken("Bearer peer") })));
+  const bytes = Buffer.alloc(50 * MiB + 1);
+  for (let i = 0; i + 4 <= bytes.length; i += 4096) bytes.writeUInt32LE(i, i);
+  const full = bytes.subarray(0, 50 * MiB);
+  expect((await post(upload, full)).status).toBe(204);
+  expect(attempts).toEqual([upload]);
+  expect(received[0]!.hash).toBe(new Bun.CryptoHasher("sha256").update(full).digest("hex"));
+  expect(received[0]!.headers.get("content-type")).toBe("application/x-git-bundle");
+  expect(received[0]!.headers.has("authorization")).toBeFalse();
+  expect(received[0]!.headers.has("cookie")).toBeFalse();
+  expect((await post(upload, full.subarray(0, 2 * MiB))).status).toBe(404);
+  expect((await post(upload, bytes)).status).toBe(413);
+  const chunked = new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (let i = 0; i < bytes.length; i += MiB) controller.enqueue(bytes.subarray(i, i + MiB));
+      controller.close();
+    },
+  });
+  expect((await post(upload, chunked)).status).toBe(413);
+  expect((await post("/mcp", bytes.subarray(0, 16 * MiB + 1))).status).toBe(413);
+  expect(attempts).toEqual([upload, upload]);
+  expect((await post("/mcp", bytes.subarray(0, 16 * MiB))).status).toBe(204);
+  const inbound = upload.replace("claims", "inbound");
+  const { send } = await destination(t.hub, { vmId: environmentId, environmentId, sealed: "" }, AbortSignal.timeout(15000));
+  const data = bytes.buffer.slice(0, 17 * MiB);
+  expect(() => send(inbound, bytes.buffer, bundle)).toThrow();
+  expect(() => send(inbound + "?extra", data, bundle)).toThrow();
+  expect(() => send(inbound, data, new Headers({ "content-type": "text/plain" }))).toThrow();
+  expect(() => send("/mcp", data, bundle)).toThrow();
+  expect((await send(inbound, data, bundle)).status).toBe(204);
+  expect(received.at(-1)!.hash).toBe(new Bun.CryptoHasher("sha256").update(data).digest("hex"));
+  expect(received.at(-1)!.headers.has("authorization")).toBeFalse();
+  environmentId = "replaced";
+  expect((await send(upload.replace("claims", "wrong"), data, bundle)).status).toBe(403);
+  expect(attempts).toEqual([upload, upload, "/mcp", inbound]);
+}, 30000);
+
+test("cancelling a bundle aborts its native POST without disconnecting other peer traffic", async () => {
+  const started = Promise.withResolvers<void>();
+  const cancelled = Promise.withResolvers<void>();
+  using server = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    async fetch(request) {
+      if (new URL(request.url).pathname === descriptor) return Response.json({ environmentId: "superserve" });
+      request.signal.addEventListener("abort", () => cancelled.resolve());
+      await request.body!.getReader().read();
+      started.resolve();
+      await cancelled.promise;
+      return new Response(null, { status: 204 });
+    },
+  });
+  using t = setup(server.url.origin);
+  const { url } = await t.routes.prepare("daytona", "superserve", "superserve", "code", "approval-required");
+  t.settings.set("peerRoutes", t.settings.get("peerRoutes").map((route) => ({ ...route, bearerHash: hashToken("Bearer peer") })));
+  const controller = new AbortController();
+  const pending = fetch(url + "/api/attachments/upload/claims." + "a".repeat(43), {
+    method: "POST", body: new Uint8Array(17 * 1024 * 1024), headers: { "content-type": "application/x-git-bundle" }, signal: controller.signal,
+  });
+  await started.promise;
+  controller.abort();
+  await expect(pending).rejects.toThrow();
+  await cancelled.promise;
+  expect((await fetch(url + descriptor)).status).toBe(200);
+  expect(t.calls.filter((call) => call.path === "/api/preview/tunnel")).toHaveLength(2);
+}, 15000);
