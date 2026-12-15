@@ -73,7 +73,7 @@ interface PullRequestList {
  * (every Kubi wake restarts it) and when a link is opened in T3 Code's browser. Neither wakes a sleeping VM.
  */
 const forwardable =
-  /^(orchestration\.|projects\.|vcs\.|sourceControl\.|git\.|review\.|filesystem\.|pullRequests\.|server\.(getProvider|refreshProvider)|preview\.(list|close|open|resize|adjust)$)/;
+  /^(orchestration\.|projects\.|vcs\.|sourceControl\.|git\.|review\.|filesystem\.|pullRequests\.|server\.(getProvider|refreshProvider)|preview\.(list|close|open|resize|adjust)$|threads\.moveWorkspace$|workspace\.(listFolders|scanFolders|taskFolder|addTaskFolderRepository|layoutCommands|approveLayoutCommands)$)/;
 /**
  * Reads for one pull request's page. Opening it is as deliberate as opening a thread, so these wake the project's
  * VM, which reads the host for them, instead of failing while it sleeps.
@@ -90,7 +90,8 @@ export const pullRequestPage = new Set([
 ]);
 /** Stands in for a T3 server's epoch in the empty tab list of a VM that is not awake. */
 const asleepEpoch = "vmbridge-asleep";
-const mutation = /\.(create|write|mutate|switch|remove|stop|forceStop|pull$|runStackedAction$|preparePullRequestThread$|publishRepository$)/i;
+const mutation =
+  /\.(create|write|mutate|switch|remove|stop|forceStop|pull$|runStackedAction$|preparePullRequestThread$|publishRepository$|ensureScratch$|moveWorkspace$|addTaskFolderRepository$|approveLayoutCommands$)/i;
 const scheduleMutations = new Set(["scheduledTasks.upsert", "scheduledTasks.setEnabled", "scheduledTasks.delete", "scheduledTasks.runNow"]);
 /**
  * Changes a user makes on purpose to what a VM already holds, such as a review on a pull request or a new repository
@@ -154,7 +155,7 @@ export class Rpc {
 
   constructor(
     private readonly hub: Hub,
-    clones: Clones,
+    private readonly clones: Clones,
     private readonly branches: RemoteBranches,
     private readonly traffic: Traffic,
     private readonly githubConnected: () => boolean,
@@ -212,6 +213,7 @@ export class Rpc {
       "projectClone.retry": (call) => this.reply(call, { applied: clones.retry(String(call.payload.projectId)) }),
       // A clone is one command on the VM with no handle to interrupt.
       "projectClone.cancel": (call) => this.reply(call, { applied: false }),
+      "projects.mutate": (call) => this.mutateProject(call),
       "orchestration.getArchivedShellSnapshot": (call) => {
         const shell = hub.shell();
         this.reply(call, { ...shell, threads: shell.archivedThreads });
@@ -1309,15 +1311,31 @@ export class Rpc {
     return checkout && this.files?.search(checkout.project, checkout.branch, checkout.folder, payload, worktree);
   }
 
+  /**
+   * T3's `projects.mutate`. A repository VM Bridge placed changes on its primary VM, which its other VMs follow (see
+   * `Hub.followPrimaries`), and is removed from all of them (see `Clones.remove`). Its folder is VM Bridge's to keep.
+   * Any other project is its VM's own.
+   */
+  private async mutateProject(call: Call) {
+    const { payload } = call;
+    const project = this.hub.store.project(str(payload.projectId) ?? "");
+    try {
+      if (project && payload.type === "project.delete") return this.reply(call, await this.clones.remove(project, payload));
+      if (project && payload.workspaceRoot !== undefined && payload.workspaceRoot !== projectRoot(project)) {
+        throw new Error("VM Bridge keeps this repository in a folder of its own on each VM, so the folder cannot change.");
+      }
+    } catch (error) {
+      return call.client.send(tagged(call.id, { _tag: "ProjectMutationError", commandId: str(payload.commandId) ?? "", message: message(error) }));
+    }
+    return this.forward(call);
+  }
+
   /** Routes a request to its VM, waking the VM only for requests that change something. */
   private async forward(call: Call) {
     const { tag, payload, client } = call;
     const scheduled = scheduleMutations.has(tag);
     if (!scheduled && !forwardable.test(tag) && tag !== "worktreeSetup.cancel" && tag !== "sourceControl.appAccess" && tag !== "sourceControl.lookupRepository") {
       throw new Error(`VM Bridge does not support '${tag}'.`);
-    }
-    if (["projects.createNew", "projects.ensureScratch"].includes(tag)) {
-      throw new Error("Add a repository with Clone, so VM Bridge can put it on a VM.");
     }
     if (scheduled && (payload.schedule as Wire | undefined)?.type === "webhook") {
       throw new Error("Webhook automations need a directly reachable T3 server.");

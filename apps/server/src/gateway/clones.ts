@@ -95,6 +95,15 @@ export class Clones {
     return true;
   }
 
+  /** T3 `project.delete` for a project VM Bridge placed: removes it everywhere (see `Hub.removeProject`), clone and all. */
+  async remove(project: ProjectRow, mutation: Wire): Promise<Wire> {
+    if (this.running.has(project.id)) throw new Error("This repository is still being added. Remove it once that ends.");
+    const removed = await this.hub.removeProject(project, mutation);
+    this.snapshots.delete(project.id);
+    this.hub.emit("clones");
+    return removed;
+  }
+
   private run(project: ProjectRow) {
     const previous = this.snapshots.get(project.id);
     let snapshot: Wire = {

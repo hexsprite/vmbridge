@@ -56,7 +56,7 @@ interface Seen {
 }
 
 const pullRequestDiffPath = "/api/pull-requests/diff";
-const knownPaths = new Set(["/ws", "/oauth/token", "/.well-known/t3/environment", "/api/auth/session", "/api/orchestration/shell", "/api/projects", pullRequestDiffPath, previewStreamPath]);
+const knownPaths = new Set(["/ws", "/oauth/token", "/.well-known/t3/environment", "/api/auth/session", "/api/orchestration/shell", "/api/projects", "/api/projects/mutate", pullRequestDiffPath, previewStreamPath]);
 
 /**
  * A path as the log shows it. Ids are folded, and an upload or asset URL's token, which is what lets anyone send or
@@ -260,6 +260,7 @@ export class T3Gateway {
       const projects = (this.hub.shell().projects ?? []).map((project) => ({ ...project, deletedAt: null }));
       return json({ projects, updatedAt: new Date().toISOString() });
     }
+    if (path === "/api/projects/mutate" && request.method === "POST") return this.mutateProject(request, client.id);
     const thread = /^\/api\/orchestration\/threads\/([^/]+)(?:\/(bounded|history|transcript))?$/.exec(path);
     if (thread && request.method === "GET") return this.thread(client.id, decodeURIComponent(thread[1]!), thread[2], url);
     if (path === pullRequestDiffPath && request.method === "POST") return this.pullRequestDiff(request);
@@ -393,6 +394,34 @@ export class T3Gateway {
       expires_in: clientSessionMs / 1000,
       scope: bridgeScopes.join(" "),
     });
+  }
+
+  /**
+   * T3's `POST /api/projects/mutate`, which the T3 CLI's `project` commands use: answered as the socket's
+   * `projects.mutate` is, with T3's HTTP errors.
+   */
+  private async mutateProject(request: Request, clientId: string) {
+    const traceId = crypto.randomUUID();
+    const invalid = (reason: string) => json({ _tag: "EnvironmentRequestInvalidError", code: "invalid_request", reason, traceId }, 400);
+    const mutation = (await request.json().catch(() => null)) as Wire | null;
+    if (!mutation || typeof mutation.type !== "string") return invalid("invalid_command");
+    const exit = await new Promise<Wire>((resolve) => {
+      const client: RpcClient = {
+        clientId,
+        cancels: new Map(),
+        open: () => true,
+        send: (frame) => frame._tag === "Exit" && resolve(frame.exit as Wire),
+      };
+      void this.rpc.handle(client, { _tag: "Request", id: traceId, tag: "projects.mutate", payload: mutation });
+    });
+    if (exit._tag === "Success") return json(exit.value);
+    const cause = (Array.isArray(exit.cause) ? exit.cause[0] : undefined) as Wire | undefined;
+    const error = cause?.error as Wire | undefined;
+    const detail = String(error?.message ?? cause?.defect ?? "");
+    if (/ is not empty\b/.test(detail)) return invalid("project_not_empty");
+    // T3 names what was wrong with the command, as VM Bridge does when it refuses one. Anything else failed.
+    if (error?._tag === "ProjectMutationError" && detail !== "Failed to mutate project.") return invalid("invalid_command");
+    return json({ _tag: "EnvironmentInternalError", code: "internal_error", reason: "project_mutation_failed", detail, traceId }, 500);
   }
 
   /**

@@ -106,6 +106,12 @@ const attachmentThreadSegment = (threadId: string) =>
     .slice(0, 80)
     .replace(/[-_]+$/g, "");
 
+/** T3 requests that make a project with no remote, which VM Bridge sends to the home VM (see `Hub.homeVm`). */
+const homeMethods = new Set(["projects.ensureScratch", "projects.createNew"]);
+
+/** Project settings T3 acts on in each VM, which every VM holding a repository takes from its primary VM. */
+const sharedProjectSettings = ["title", "defaultModelSelection", "defaultThreadEnvMode", "autoPull", "scripts", "trackedFolders"];
+
 /** The local branch a launch starts its worktree from. One taken from origin is on every VM. */
 function launchBranch(strategy: unknown): string | undefined {
   const value = (strategy ?? {}) as Wire;
@@ -212,6 +218,28 @@ export class Hub extends EventEmitter<HubEvents> {
 
   projects(): readonly ProjectRow[] {
     return this.store.projects();
+  }
+
+  /**
+   * The VM for threads without a project and new projects: the oldest VM with a T3 config. They have no remote to
+   * clone on another VM, so they stay on this one, and `config` gives clients its folders for them. Undefined until a
+   * VM has reported a config.
+   */
+  homeVm(): string | undefined {
+    return this.workspaceHosts()[0]?.id;
+  }
+
+  private workspaceHosts() {
+    return this.store.vms().filter((vm) => vm.state !== "gone" && this.configs.has(vm.id));
+  }
+
+  /** Only the home VM creates projects from scratch threads. Any VM can own a workspace being moved. */
+  private workspaceCapabilities() {
+    const support = this.workspaceHosts().map((vm) => this.configs.get(vm.id)?.environment?.capabilities as Wire | undefined);
+    return {
+      threadProjectFromScratch: support[0]?.threadProjectFromScratch === true,
+      threadWorkspaceMoves: support.length > 0 && support.every((caps) => caps?.threadWorkspaceMoves === true),
+    };
   }
 
   out(value: unknown, vmId: string) {
@@ -325,6 +353,7 @@ export class Hub extends EventEmitter<HubEvents> {
     if (backend && ((item.kind === "snapshot" && !enrichment) || item.kind === "project.updated")) {
       const only = item.kind === "project.updated" ? item.project?.id : undefined;
       this.refreshIcons(vmId, backend, only);
+      this.followPrimaries(vmId, only);
     }
     const working = hasLiveWork(shell);
     if (working) this.fleet.touch(vmId);
@@ -346,6 +375,77 @@ export class Hub extends EventEmitter<HubEvents> {
       if (!registered || primaryVm(registered)?.vmId !== vmId) continue;
       void this.icons.refresh(project.id, cwd, backend);
     }
+  }
+
+  /**
+   * Keeps each repository's settings one across its VMs: its primary VM's, where project changes go (see `route`).
+   * When the primary reports them, VM Bridge's title follows and the other awake VMs holding it get what changed. A
+   * VM that was asleep gets it as it connects and reports its own.
+   */
+  private followPrimaries(vmId: string, only?: string) {
+    for (const project of this.projects()) {
+      if ((only && project.id !== only) || !project.vms.some((entry) => entry.vmId === vmId && entry.checkoutPath)) continue;
+      const primary = primaryVm(project)!.vmId;
+      const source = this.reported.get(primary)?.projects?.find((row) => row.id === project.id);
+      if (!source) continue;
+      if (vmId !== primary) {
+        this.sendSettings(project.id, vmId, this.out(source, primary) as Row);
+        continue;
+      }
+      const title = str(source.title);
+      if (title && title !== project.title) {
+        this.store.updateProject(project.id, { title });
+        this.fleet.emit("changed");
+      }
+      for (const entry of project.vms) if (entry.vmId !== primary && entry.checkoutPath) this.sendSettings(project.id, entry.vmId, this.out(source, primary) as Row);
+    }
+  }
+
+  /** Sends an awake VM holding a project the settings it does not have yet from `wanted`, the primary VM's row. */
+  private sendSettings(projectId: string, vmId: string, wanted: Row) {
+    const backend = this.fleet.backend(vmId);
+    const current = this.reported.get(vmId)?.projects?.find((row) => row.id === projectId);
+    if (!backend || !current) return;
+    const have = this.out(current, vmId) as Row;
+    const changed = sharedProjectSettings.filter((key) => key in wanted && JSON.stringify(wanted[key]) !== JSON.stringify(have[key]));
+    if (!changed.length) return;
+    const update = { type: "project.update", commandId: crypto.randomUUID(), projectId, ...Object.fromEntries(changed.map((key) => [key, wanted[key]])) };
+    backend.call("projects.mutate", this.into(update, vmId)).catch((error: unknown) => {
+      console.warn(`[hub] could not give VM ${vmId} the settings of project ${projectId}: ${message(error)}`);
+    });
+  }
+
+  /**
+   * Removes a repository, as T3's `project.delete`: from T3 on each VM holding it, waking those asleep, then from VM
+   * Bridge. A VM left holding it would list it again as a project of its own. Each checkout stays on its VM's disk,
+   * work and all, and adding the repository again reuses it (see `cloneProgram`).
+   */
+  async removeProject(project: ProjectRow, mutation: Wire): Promise<Wire> {
+    const shell = this.shell();
+    const threads = [...(shell.threads ?? []), ...(shell.archivedThreads ?? [])].filter((thread) => thread.projectId === project.id);
+    // Refused for every VM up front, as T3 refuses it for one, so no VM removes it while another keeps it.
+    if (threads.length && mutation.force !== true) throw new Error(`Project ${project.id} is not empty.`);
+    let removed: Wire | undefined;
+    for (const { vmId, checkoutPath } of project.vms) {
+      const reported = this.reported.get(vmId);
+      // A VM that reported its projects without this one never got it, or removed it on an earlier try.
+      if (!checkoutPath || this.store.vm(vmId)?.state === "gone" || (reported && !reported.projects?.some((row) => row.id === project.id))) continue;
+      const release = this.fleet.lease(vmId);
+      try {
+        const backend = await this.fleet.ensure(vmId);
+        const value = await backend.call<Wire>("projects.mutate", this.into(mutation, vmId));
+        removed ??= this.out(value, vmId) as Wire;
+        // Dropped now, as T3 will report it: once VM Bridge forgets the project, a row left here would list it as the VM's own.
+        this.applyShell(vmId, { kind: "project.removed", projectId: project.id });
+      } finally {
+        release();
+      }
+    }
+    this.store.deleteProject(project.id);
+    this.fleet.emit("changed");
+    this.bump();
+    this.emit("shell");
+    return removed ?? { ...this.catalogProject(project), deletedAt: new Date().toISOString() };
   }
 
   /** The icon picked for a project in T3, from the shell a VM holding it last reported. */
@@ -572,29 +672,40 @@ export class Hub extends EventEmitter<HubEvents> {
   shell(): Shell {
     const registered = this.projects();
     const projects: Row[] = registered.map((project) => this.catalogProject(project));
+    // Each registered project's rows from the VMs holding it, its primary VM's last: project changes go to the
+    // primary (see `route`), so its settings win over a VM that has not caught up.
+    const held = new Map<string, Row[]>();
     const threads: Row[] = [];
     const archivedThreads: Row[] = [];
+    const merge = (into: Row, project: Row) => ({
+      ...into,
+      ...project,
+      workspaceRoot: into.workspaceRoot,
+      repositoryIdentity: { ...(into.repositoryIdentity as Wire), ...(project.repositoryIdentity as Wire) },
+    });
     for (const [vmId, shell] of this.shells) {
       if (this.store.vm(vmId)?.state === "gone") continue;
       for (const project of (this.out(shell.projects ?? [], vmId) as Row[])) {
-        // Only a VM holding a registered project may add to its row.
         const known = registered.find((entry) => entry.id === project.id);
-        if (known && !known.vms.some((entry) => entry.vmId === vmId)) continue;
+        if (known) {
+          // Only a VM holding a registered project may add to its row.
+          if (!known.vms.some((entry) => entry.vmId === vmId)) continue;
+          const rows = held.get(known.id) ?? [];
+          held.set(known.id, primaryVm(known)?.vmId === vmId ? [...rows, project] : [project, ...rows]);
+          continue;
+        }
         const index = projects.findIndex((existing) => existing.id === project.id);
         if (index < 0) projects.push(project);
-        else {
-          const registered = projects[index]!;
-          projects[index] = {
-            ...registered,
-            ...project,
-            workspaceRoot: registered.workspaceRoot,
-            repositoryIdentity: { ...(registered.repositoryIdentity as Wire), ...(project.repositoryIdentity as Wire) },
-          };
-        }
+        else projects[index] = merge(projects[index]!, project);
       }
       threads.push(...(this.out(shell.threads ?? [], vmId) as Row[]));
       archivedThreads.push(...(this.out(shell.archivedThreads ?? [], vmId) as Row[]));
     }
+    registered.forEach((project, index) => {
+      // The title is VM Bridge's, which follows the primary VM's (see `followPrimaries`).
+      const merged = (held.get(project.id) ?? []).reduce(merge, projects[index]!);
+      projects[index] = { ...merged, title: project.title };
+    });
     return { schemaVersion: 1, snapshotSequence: this.sequence, projects, threads, archivedThreads };
   }
 
@@ -637,6 +748,7 @@ export class Hub extends EventEmitter<HubEvents> {
       capabilities: {
         repositoryIdentity: true,
         connectionProbe: true,
+        ...this.workspaceCapabilities(),
         inlineMessageContext: true,
         vcsBranchStatus: true,
         // Agents' browser tabs run on the VMs' T3 servers, which VM Bridge relays.
@@ -673,6 +785,16 @@ export class Hub extends EventEmitter<HubEvents> {
     const configs = this.activeConfigs();
     base.environment = this.descriptor(configs);
     base.auth = bridgeAuth;
+    // Scratch threads and new projects go to the home VM, so clients get its folders for them. A project counts as
+    // scratch to clients when its root is `scratchWorkspaceRoot`.
+    const home = this.homeVm();
+    if (home && home !== vmId) {
+      const local = this.out(this.configs.get(home), home) as ServerConfig;
+      for (const key of ["scratchWorkspaceRoot", "newProjectsRoot"]) {
+        if (local[key] === undefined) delete base[key];
+        else base[key] = local[key];
+      }
+    }
     const agents = this.agents();
     base.providers = agents;
     base.keybindings = resolveKeybindings(this.defaultKeybindings(base), this.settings.get("keybindings"));
@@ -1053,6 +1175,25 @@ export class Hub extends EventEmitter<HubEvents> {
   }
 
   /**
+   * Refuses a `threads.moveWorkspace` to a project or folder on another VM before T3 starts it. T3 moves a workspace
+   * on the thread's own VM, and a thread cannot change VMs: its transcript and files are there.
+   */
+  private checkMove(payload: Wire) {
+    const threadId = str(payload.threadId);
+    const vmId = threadId && this.store.threadVm(threadId);
+    if (!vmId) return;
+    const target = (payload.target ?? {}) as Wire;
+    const home = this.homeVm();
+    if (target.type === "scratch" && home && home !== vmId) {
+      throw new Error("Threads without a project are on another VM, and VM Bridge cannot move a thread between VMs. Start a new thread without a project instead.");
+    }
+    const { vms, projects } = this.targets(target);
+    if ([...vms].some((id) => id !== vmId) || projects.some((project) => !project.vms.some((entry) => entry.vmId === vmId && entry.checkoutPath))) {
+      throw new Error("That is on another VM, and VM Bridge cannot move a thread between VMs. Start a new thread there instead.");
+    }
+  }
+
+  /**
    * Routes a request, waiting briefly when it names a thread no VM has reported yet. A child thread a VM starts
    * itself (T3's delegate_task) reaches its parent's stream a moment before that VM's shell lists it, so a
    * client can open the child before VM Bridge knows which VM it is on.
@@ -1122,20 +1263,29 @@ export class Hub extends EventEmitter<HubEvents> {
     const commandId = str(payload.commandId);
     const previous = commandId ? this.store.command(commandId) : null;
     if (previous && previous.fingerprint !== fingerprint) throw new Error("This commandId was already used for another request.");
+    if (tag === "threads.moveWorkspace") this.checkMove(payload);
     const { vms, projects } = this.targets(payload);
     if (projects.length > 1 || vms.size > 1) throw new Error("This request mixes projects from different VMs.");
     const [project] = projects;
     const launching = tag === "orchestration.launchThread";
     // Known before placement, so placement can count it toward its VM's load.
     let threadId = launching ? (previous?.threadId ?? str(payload.threadId) ?? crypto.randomUUID()) : undefined;
+    // A thread asking for the checkout itself rather than a worktree of its own.
+    const inCheckout = (payload.workspaceStrategy as Wire | undefined)?.type === "root";
     let vmId: string;
     if (previous || vms.size) vmId = this.route(payload, previous?.vmId);
+    else if (homeMethods.has(tag)) vmId = this.homeVm() ?? (await this.fleet.any());
     else if (project && allocate) {
       const listener = (projectId: string, detail: string) => projectId === project.id && progress?.(detail);
       const report = (detail: string) => this.emit("placement", project.id, detail);
       this.on("placement", listener);
       try {
-        if (threadId) {
+        if (threadId && inCheckout) {
+          // Clients see one folder for the project, which requests without a thread take to its primary VM's checkout.
+          // A thread working in the checkout goes there too, so they show the files it changes.
+          vmId = await this.fleet.place(project.id, report);
+          this.launches.set(threadId, { vmId, at: Date.now() });
+        } else if (threadId) {
           const placed = await this.fleet.placeThread(project.id, {
             only: await this.branchHolders(project.id, launchBranch(payload.workspaceStrategy)),
             placed: (id) => this.launches.set(threadId!, { vmId: id, at: Date.now() }),
@@ -1173,12 +1323,10 @@ export class Hub extends EventEmitter<HubEvents> {
     if (threadId) outgoing.threadId = threadId;
     if (launching) {
       this.store.setThreadVm(outgoing.threadId as string, vmId);
-      const strategy = outgoing.workspaceStrategy as Wire | undefined;
       const placed = project && this.store.project(project.id);
-      // A project is a fresh clone, so threads start in their own worktree by default.
-      if (placed && (!strategy || strategy.type === "root")) {
-        outgoing.workspaceStrategy = { type: "worktree", baseRef: str(strategy?.branch) ?? placed.branch ?? "HEAD" };
-      }
+      // A project is a fresh clone, so threads start in their own worktree unless they ask for the checkout. A project
+      // with no remote is not VM Bridge's, so T3 there decides (T3 runs a scratch thread in its own folder).
+      if (placed && !outgoing.workspaceStrategy) outgoing.workspaceStrategy = { type: "worktree", baseRef: placed.branch ?? "HEAD" };
     }
     // A fork, such as a side chat, is made on its source thread's VM.
     const created = payload.type === "thread.create" ? str(payload.threadId) : payload.type === "thread.fork" ? str(payload.targetThreadId) : undefined;

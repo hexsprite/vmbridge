@@ -6,7 +6,8 @@ import type { ProjectRow } from "../store.ts";
  * Only fields that hold paths are rewritten; IDs pass through unchanged.
  */
 
-const pathKeys = new Set(["cwd", "path", "paths", "directory", "root", "baseDir"]);
+// `anchor` and `codeWorkspaceFile` are paths in T3's workspace folder answers.
+const pathKeys = new Set(["cwd", "path", "paths", "directory", "root", "baseDir", "anchor", "codeWorkspaceFile"]);
 export const isPathKey = (key: string) =>
   pathKeys.has(key) || /(?:Path|Paths|Root|Roots|Directory|Directories|Dir)$/.test(key);
 
