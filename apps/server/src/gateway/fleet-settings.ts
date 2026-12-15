@@ -33,6 +33,9 @@ export const fleetSettingKeys = new Set([
   "workflowsEnabled",
   "workflowSkippedRunsKept",
   "enableAgentBrowserAccess",
+  "mcpGatewayEnabled",
+  "disabledAgentMcpServers",
+  "dismissedMcpSignIns",
   // Source control.
   "worktreeSubmodules",
   "defaultAutoPull",
@@ -80,6 +83,10 @@ const kind = (value: unknown) => (value === null ? "null" : Array.isArray(value)
 export function refusedSettings(patch: Wire, current: Wire): string[] {
   return Object.entries(patch).flatMap(([key, value]) => {
     if (value === undefined) return [];
+    if (key === "mcpGatewayEnabled") return typeof value === "boolean" ? [] : [key];
+    if (key === "disabledAgentMcpServers" || key === "dismissedMcpSignIns") {
+      return Array.isArray(value) && value.every((name) => typeof name === "string") ? [] : [key];
+    }
     const held = current[key];
     const fits = held === undefined || held === null || value === null || kind(held) === kind(value);
     return fleetSettingKeys.has(key) && fits ? [] : [key];

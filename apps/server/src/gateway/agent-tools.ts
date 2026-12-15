@@ -40,9 +40,6 @@ export class AgentTools {
       "mcpApps.updateModelContext": (call) => this.app(call),
       "tools.list": (call) => this.toolsList(call),
       "tools.agentMcpServers": (call) => this.agentMcpServers(call),
-      // VM Bridge runs no MCP gateway and signs in to no MCP server: each VM's agents keep their own sign-ins.
-      "mcpGateway.servers": (call) => answer(call, { enabled: false, servers: [] }),
-      "mcpGateway.serverIcons": (call) => answer(call, { icons: {} }),
       "assets.persistChatAttachments": (call) => this.persist(call),
     };
   }
@@ -102,7 +99,7 @@ export class AgentTools {
     const threadId = str(call.payload.threadId);
     const projectId = str(call.payload.projectId);
     const fail = (text: string) => refuse(call, { _tag: "AgentToolsListError", message: text });
-    const vmId = threadId ? this.hub.store.threadVm(threadId) : projectId ? this.hub.routeOrNull({ projectId }) : null;
+    const vmId = threadId ? this.hub.store.threadVm(threadId) : projectId ? this.hub.routeOrNull({ projectId }) : this.hub.homeVm();
     if (!vmId) return fail(threadId ? `Couldn't read thread ${threadId}.` : "VM Bridge cannot tell which VM this is for. Use a project or an existing thread.");
     const backend = this.hub.fleet.backend(vmId);
     if (!backend) return fail("This VM is asleep. Sending a message wakes it.");

@@ -4,6 +4,7 @@ import { primaryVm } from "../store.ts";
 import type { Frame } from "../vm/backend.ts";
 import { ThreadHandoffs } from "./handoff.ts";
 import { PeerLinks, type PeerRoutes } from "./peer-links.ts";
+import { McpGateway } from "./mcp-gateway.ts";
 import { AgentTools } from "./agent-tools.ts";
 import { heldAssetUrl, relayedAssetUrl } from "./attachments.ts";
 import { refusal } from "./capabilities.ts";
@@ -198,6 +199,7 @@ export class Rpc {
   ) {
     this.savedSearch = new SavedThreadSearch((threadId, vmId) => hub.store.projection<Projection>(threadId, vmId));
     const handoffs = new ThreadHandoffs(hub);
+    const mcp = new McpGateway(hub);
     this.local = {
       "server.probe": (call) => this.reply(call, {}),
       // A void answer is `null` in Effect's JSON; `undefined` would drop the `value` key the client requires.
@@ -208,6 +210,9 @@ export class Rpc {
       "server.updateSettings": (call) => {
         try {
           const { providerInstanceMutation, patch } = call.payload;
+          if (!providerInstanceMutation && patch && typeof patch === "object" && ("mcpServers" in patch || "removeProjectMcpServer" in patch)) {
+            return mcp.change(call);
+          }
           this.reply(call, providerInstanceMutation ? hub.updateAgentPreferences(call.payload) : hub.updateFleetSettings((patch ?? {}) as Wire));
         } catch (error) {
           call.client.send(
@@ -343,6 +348,7 @@ export class Rpc {
         return destination ? handoffs.handle(call, destination) : this.forward(call);
       },
       // MCP apps, the tools agents load, and images sent inline. See `AgentTools`.
+      ...mcp.handlers(),
       ...new AgentTools(hub, traffic).handlers(),
     };
     for (const [tag, card] of Object.entries(cards)) this.local[tag] = (call) => this.answerCard(call, card);

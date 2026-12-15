@@ -5,6 +5,7 @@ import type { Frame } from "../vm/backend.ts";
 import type { WatchUpgrade } from "../watch/watch.ts";
 import { assetPrefix, bridgeAssetUrl, heldOwner, relayedAsset, uploadPrefix } from "./attachments.ts";
 import { bridgeAuth, bridgeScopes, type Hub } from "./hub.ts";
+import { mcpUpPrefix, mcpUpstream } from "./mcp-upstream.ts";
 import { iconOwner, keptIconHeaders } from "./icons.ts";
 import { keptOwner } from "./kept-images.ts";
 import { prepareRunRequest } from "./peer-runs.ts";
@@ -88,7 +89,7 @@ const connectTroubleReads = 5;
 const connectTroubleWindowMs = 10 * 60_000;
 
 /** Paths a T3 client uses. Everything else belongs to the dashboard. */
-export const isT3Path = (path: string) => path === "/ws" || path === "/oauth/token" || path.startsWith("/api/") || path.startsWith("/.well-known/t3/");
+export const isT3Path = (path: string) => path.startsWith(mcpUpPrefix) || path === "/ws" || path === "/oauth/token" || path.startsWith("/api/") || path.startsWith("/.well-known/t3/");
 
 /**
  * The T3 server surface VM Bridge exposes: pairing, bearer sessions, the RPC WebSocket, and the
@@ -161,6 +162,7 @@ export class T3Gateway {
     const origin = request.headers.get("origin");
     const started = performance.now();
     const path = new URL(request.url).pathname;
+    if (path.startsWith(mcpUpPrefix)) return mcpUpstream(this.hub, request, path.slice(mcpUpPrefix.length));
     const seen: Seen = {};
     const response = await this.route(request, upgrade, relay, seen).catch((error) => {
       seen.failure = message(error);

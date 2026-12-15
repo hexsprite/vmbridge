@@ -24,6 +24,7 @@ import { localKey } from "./bun/key.ts";
 import { bridgeJobs } from "./jobs.ts";
 import { fetchGitHubAccount } from "./github.ts";
 import { maxUploadBytes, uploadPrefix } from "./gateway/attachments.ts";
+import { mcpUpPrefix } from "./gateway/mcp-upstream.ts";
 import { isT3Path, type SocketData } from "./gateway/http.ts";
 import { isOpenCodeRequest } from "./gateway/opencode.ts";
 import { Listeners } from "./bun/listeners.ts";
@@ -198,7 +199,7 @@ export async function start(options: StartOptions = {}) {
     Bun.serve<Socket>({
       hostname,
       port,
-      // Attachment uploads are the one large body: T3 takes files of up to 50 MB. Every other body is held to 2 MB below.
+      // T3 takes files of up to 50 MB. Smaller limits for other requests are enforced below.
       maxRequestBodySize: maxUploadBytes + 1024 * 1024,
       // Long enough for the dashboard's event stream between heartbeats.
       idleTimeout: 60,
@@ -214,6 +215,13 @@ export async function start(options: StartOptions = {}) {
         // arrive, and its prompts can carry files.
         const length = request.headers.get("content-length");
         const opencodeRequest = isOpenCodeRequest(request);
+        if (path.startsWith(mcpUpPrefix)) {
+          // MCP limits its own requests and can answer with a long-lived event stream.
+          return gateway.fetch(request, () => null, () => null).then((response) => {
+            if (response?.headers.get("content-type")?.startsWith("text/event-stream")) server.timeout(request, 0);
+            return response;
+          });
+        }
         if (request.body && !path.startsWith(uploadPrefix) && !opencodeRequest && (length === null || !(Number(length) <= 2 * 1024 * 1024))) {
           return new Response("Request body too large", { status: 413 });
         }

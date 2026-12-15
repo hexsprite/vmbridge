@@ -21,6 +21,7 @@ import { applyHeldCommand, nextTurnCommandTypes } from "./held.ts";
 import { ProjectIcons } from "./icons.ts";
 import { KeptImages } from "./kept-images.ts";
 import { resolveKeybindings, type KeybindingRule, type ResolvedKeybinding } from "./keybindings.ts";
+import { mcpServers } from "./mcp-gateway.ts";
 import { tunnelScope } from "./preview.ts";
 import { isPathKey, projectForPath, projectRoot, translate, vmForPath, within, type Environments } from "./paths.ts";
 import { repositoryIdentity } from "./repos.ts";
@@ -845,6 +846,7 @@ export class Hub extends EventEmitter<HubEvents> {
         ...this.workspaceCapabilities(),
         // Clients can link out from a VM. The bridge itself is not an incoming MCP peer.
         peerLinks: configs.some(offersHandoff),
+        agentMcpServerUpdates: true,
         inlineMessageContext: true,
         vcsBranchStatus: true,
         // Agents' browser tabs run on the VMs' T3 servers, which VM Bridge relays.
@@ -917,6 +919,7 @@ export class Hub extends EventEmitter<HubEvents> {
       base.settings.providerInstances = Object.fromEntries(
         agents.map((agent) => [agent.instanceId, { driver: agent.driver, displayName: agent.displayName, enabled: agent.enabled }]),
       );
+      base.settings.mcpServers = mcpServers(this);
       // These belong to each VM's server and can describe its credentials.
       base.settings.secretProviders = {};
       base.settings.usageLimitSources = {};
@@ -971,6 +974,19 @@ export class Hub extends EventEmitter<HubEvents> {
     // Checked against a VM's own settings, which T3 checked, not ones VM Bridge saved: a saved null takes any kind.
     const [entry] = this.configs;
     if (!entry) throw new Error("VM Bridge is starting its first VM. Try again in a minute.");
+    // The nightly client changes one agent server at a time. Save the resulting list so a second
+    // change cannot undo the first while a VM is asleep or still applying the previous settings.
+    if ("setAgentMcpServerOff" in patch) {
+      const { setAgentMcpServerOff, ...rest } = patch;
+      const change = setAgentMcpServerOff as Wire | null;
+      if (typeof change?.name !== "string" || typeof change.off !== "boolean") throw new Error("setAgentMcpServerOff");
+      const disabled = rest.disabledAgentMcpServers ?? this.settings.get("t3Settings").disabledAgentMcpServers ?? entry[1].settings?.disabledAgentMcpServers ?? [];
+      if (!Array.isArray(disabled)) throw new Error("disabledAgentMcpServers");
+      const names = new Set(disabled);
+      if (change.off) names.add(change.name);
+      else names.delete(change.name);
+      patch = { ...rest, disabledAgentMcpServers: [...names] };
+    }
     const refused = refusedSettings(patch, (entry[1].settings ?? {}) as Wire);
     if (refused.length > 0) throw new Error(refused.join(", "));
     this.settings.set("t3Settings", mergeSettings(this.settings.get("t3Settings"), patch));
