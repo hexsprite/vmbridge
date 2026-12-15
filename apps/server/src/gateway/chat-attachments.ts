@@ -160,7 +160,7 @@ export class ChatAttachments {
    * Gives the VM the images among `ids` that were held for `threadId`, and answers with the ID the VM has each under.
    * An image held for another thread is left alone, for the VM to refuse as any attachment it does not have.
    */
-  async handOver(threadId: string, ids: Iterable<string>, vmId: string, backend: Backend) {
+  async handOver(threadId: string, ids: Iterable<string>, vmId: string, backend: Backend, signal?: AbortSignal) {
     const given = new Map<string, string>();
     const batches = new Set<string>();
     for (const id of ids) {
@@ -171,12 +171,13 @@ export class ChatAttachments {
       else throw new Error(`Attachment '${image.name}' went to another VM. Attach it again.`);
     }
     for (const batchId of batches) {
-      for (const [id, vmAttachmentId] of await this.send(batchId, vmId, backend)) given.set(id, vmAttachmentId);
+      signal?.throwIfAborted();
+      for (const [id, vmAttachmentId] of await this.send(batchId, vmId, backend, signal)) given.set(id, vmAttachmentId);
     }
     return given;
   }
 
-  private async send(batchId: string, vmId: string, backend: Backend) {
+  private async send(batchId: string, vmId: string, backend: Backend, signal?: AbortSignal) {
     const images = this.db.all<Held>(`SELECT ${columns} FROM chat_attachments WHERE batch_id = ? ORDER BY position`, batchId);
     // Another message with them, such as a retry, got there first.
     if (images.every((image) => image.vmId === vmId && image.vmAttachmentId)) return images.map((image) => [image.id, image.vmAttachmentId!] as const);
@@ -193,10 +194,11 @@ export class ChatAttachments {
     });
     const { threadId, messageId } = images[0]!;
     // As long as the upload of a held file may take.
-    const answer = await backend.call<Wire>("assets.persistChatAttachments", { threadId, messageId, attachments }, 5 * 60_000);
+    const answer = await backend.call<Wire>("assets.persistChatAttachments", { threadId, messageId, attachments }, 5 * 60_000, signal);
     const stored = Array.isArray(answer?.attachments) ? (answer.attachments as Wire[]) : [];
     const vmIds = images.map((_, index) => str(stored[index]?.id));
     if (vmIds.some((id) => !id)) throw new Error(`The T3 server on VM ${vmId} did not store this message's images.`);
+    signal?.throwIfAborted();
     this.db.transaction(() => {
       for (const [index, image] of images.entries()) {
         this.db.run("UPDATE chat_attachments SET vm_id = ?, vm_attachment_id = ? WHERE id = ?", vmId, vmIds[index]!, image.id);

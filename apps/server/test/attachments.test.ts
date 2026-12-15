@@ -145,6 +145,27 @@ describe("attachments through VM Bridge", () => {
     close();
   });
 
+  test("an interrupt while getting an upload URL stops the upload and preserves the file for retry", async () => {
+    const vm = fakeVm();
+    const { rpc, client, call, fetch, close } = setup({ vm1: vm.backend });
+    const minted = value(await call("attachments.createUploadUrl", { name: "a.png", mimeType: "image/png", sizeBytes: 3 }));
+    await fetch(String(minted.relativeUrl), { method: "POST", body: bytes(3) });
+    const payload = { type: "message.dispatch", commandId: "cmd1", threadId: threadUuid, message: { attachments: [{ id: minted.attachmentId }] } };
+    const mint = vm.backend.call.bind(vm.backend);
+    vm.backend.call = async <T>(tag: string, input: unknown) => {
+      const result = await mint<T>(tag, input);
+      await rpc.handle(client, { _tag: "Interrupt", requestId: 99 });
+      return result;
+    };
+    await rpc.handle(client, { _tag: "Request", id: 99, tag: "orchestration.dispatchCommand", payload });
+    expect(vm.uploads).toHaveLength(0);
+    expect(vm.requests.map((entry) => entry.tag)).toEqual(["attachments.createUploadUrl"]);
+    vm.backend.call = mint;
+    expect((await call("orchestration.dispatchCommand", payload))._tag).toBe("Success");
+    expect(vm.uploads).toHaveLength(1);
+    close();
+  });
+
   test("a device that leaves while its files are handed over gets nothing run", async () => {
     const vm1 = fakeVm();
     const { rpc, client, call, fetch, close, leave } = setup({ vm1: vm1.backend });

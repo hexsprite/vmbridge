@@ -178,6 +178,8 @@ export class Rpc {
    * By session, not socket: the gateway gives every frame its own `RpcClient`.
    */
   private readonly visitedThreads = new Map<string, string>();
+  /** Launches waiting for placement or startup. Once sent, only T3 can cancel setup safely. */
+  private readonly pendingSetups = new Map<string, Set<() => void>>();
   /** Message search and find in threads saved from VMs that are not connected. */
   private readonly savedSearch: SavedThreadSearch;
   private readonly savedFind = new SavedThreadFind();
@@ -242,8 +244,7 @@ export class Rpc {
         }
       },
       "projectClone.retry": (call) => this.reply(call, { applied: clones.retry(String(call.payload.projectId)) }),
-      // A clone is one command on the VM with no handle to interrupt.
-      "projectClone.cancel": (call) => this.reply(call, { applied: false }),
+      "projectClone.cancel": (call) => this.reply(call, { applied: clones.cancel(String(call.payload.projectId)) }),
       "projects.mutate": (call) => this.mutateProject(call),
       "orchestration.getArchivedShellSnapshot": (call) => {
         const shell = hub.shell();
@@ -297,7 +298,13 @@ export class Rpc {
       "sourceControl.lookupRepository": (call) => this.lookupRepository(call),
       subscribeWorktreeSetup: (call) => this.worktreeSetup(call),
       "worktreeSetup.cancel": (call) => {
-        const vmId = this.hub.store.threadVm(String(call.payload.threadId));
+        const threadId = String(call.payload.threadId);
+        const waiting = this.pendingSetups.get(threadId);
+        if (waiting) {
+          for (const cancel of waiting) cancel();
+          return this.reply(call, { cancelled: true });
+        }
+        const vmId = this.hub.store.threadVm(threadId);
         return vmId && this.hub.fleet.backend(vmId) ? this.forward(call) : this.reply(call, { cancelled: false });
       },
       ...terminals?.handlers,
@@ -370,6 +377,9 @@ export class Rpc {
         reason: message(error),
         durationMs: Math.round(performance.now() - started),
       });
+      if (call.tag === "orchestration.launchThread" && typeof call.payload.threadId === "string") {
+        this.hub.reportSetup(call.payload.threadId, message(error), "failed");
+      }
       this.fail(call, error);
     }
   }
@@ -381,7 +391,6 @@ export class Rpc {
   private fail(call: Call, error: unknown) {
     const text = message(error);
     const { payload, tag, id, client } = call;
-    if (tag === "orchestration.launchThread" && typeof payload.threadId === "string") this.hub.reportSetup(payload.threadId, text, "failed");
     if (tag === "orchestration.launchThread" && typeof payload.commandId === "string" && typeof payload.projectId === "string") {
       client.send(tagged(id, { _tag: "OrchestrationV2ThreadLaunchError", commandId: payload.commandId, projectId: payload.projectId, message: text }));
     } else if (tag === "orchestration.dispatchCommand" && typeof payload.commandId === "string" && typeof payload.type === "string") {
@@ -1471,42 +1480,60 @@ export class Rpc {
       if (visited && payload.opened === true) this.hub.prewakeThread(visited, "thread opened");
       return;
     }
-    // Placement, a wake and handing files over can each take minutes. An interrupt in that time stops the request
-    // before it reaches the VM. Sending it replaces this with the VM request's own interrupt.
     const requestId = String(call.id);
-    let interrupted = false;
-    const pending = () => {
-      interrupted = true;
+    const launching = tag === "orchestration.launchThread" ? str(payload.threadId) : undefined;
+    const controller = new AbortController();
+    const waiting = launching ? this.pendingSetups.get(launching) ?? new Set<() => void>() : undefined;
+    const detach = () => {
+      if (client.cancels.get(requestId) === interrupt) client.cancels.delete(requestId);
+      if (launching && waiting?.delete(cancel) && !waiting.size) this.pendingSetups.delete(launching);
     };
-    client.cancels.set(requestId, pending);
+    const interrupt = () => {
+      detach();
+      controller.abort();
+      if (launching && !waiting?.size) this.hub.reportSetup(launching, "Setup cancelled.", "cancelled");
+    };
+    // An explicit setup cancellation also owes the launch caller a terminal response.
+    // A transport Interrupt (or disconnect) needs no reply.
+    const cancel = () => {
+      interrupt();
+      if (client.open()) this.fail(call, new Error("Worktree setup cancelled."));
+    };
+    if (launching && waiting) {
+      waiting.add(cancel);
+      this.pendingSetups.set(launching, waiting);
+    }
+    client.cancels.set(requestId, interrupt);
     try {
-      await this.sendToVm(call, () => interrupted || !client.open());
+      await this.sendToVm(call, controller.signal, detach);
     } catch (error) {
-      if (!interrupted && client.open()) throw error;
-      if (tag === "orchestration.launchThread") this.hub.reportSetup(String(payload.threadId), "The launch was interrupted.", "failed");
+      if (controller.signal.aborted) return;
+      if (!client.open()) return interrupt();
+      throw error;
     } finally {
-      if (client.cancels.get(requestId) === pending) client.cancels.delete(requestId);
+      detach();
     }
   }
 
-  /** Sends a request to its VM, unless `stopped` says the client no longer wants it by the time the VM is ready. */
-  private async sendToVm(call: Call, stopped: () => boolean) {
+  private async sendToVm(call: Call, signal: AbortSignal, detach: () => void) {
     const { tag, payload, client } = call;
+    const check = () => {
+      signal.throwIfAborted();
+      if (!client.open()) throw new Error("Client disconnected.");
+    };
     const scheduled = scheduleMutations.has(tag);
     const intentional = intentionalWrites.has(tag);
     const mutating = scheduled || tag === "orchestration.launchThread" || tag === "orchestration.dispatchCommand" || mutation.test(tag) || intentional;
     const launching = tag === "orchestration.launchThread" ? str(payload.threadId) : undefined;
-    const progress = (detail: string) => launching && this.hub.reportSetup(launching, detail);
+    const progress = (detail: string) => launching && !signal.aborted && this.hub.reportSetup(launching, detail);
+    check();
     progress("Finding a VM for this project");
 
     const routed = scheduled
-      ? await this.hub.scheduleTarget(tag, payload).then((vmId) => ({ vmId, payload: this.hub.into(payload, vmId) }))
-      : await this.hub.prepare(tag, payload, mutating && !intentional, progress);
+      ? await this.hub.scheduleTarget(tag, payload, signal).then((vmId) => ({ vmId, payload: this.hub.into(payload, vmId), claim: undefined }))
+      : await this.hub.prepare(tag, payload, mutating && !intentional, progress, signal);
     const { vmId } = routed;
-    if (stopped()) {
-      if (launching) this.hub.reportSetup(launching, "The launch was interrupted.", "failed");
-      return;
-    }
+    check();
 
     const awake = Boolean(this.hub.fleet.backend(vmId));
     if (!mutating && !awake) {
@@ -1515,55 +1542,36 @@ export class Rpc {
       const cached = tag === "orchestration.getThreadProjection" ? this.hub.store.projection(String(payload.threadId), vmId) : null;
       if (cached) return this.reply(call, this.hub.out(cached, vmId));
       const found = tag === "projects.searchEntries" ? await this.searchAsleep(payload, vmId) : undefined;
-      if (stopped()) return;
+      check();
       if (found) return this.reply(call, found);
       if (!pullRequestPage.has(tag)) throw new Error("This VM is asleep. Sending a message wakes it.");
     }
 
     const release = mutating ? this.hub.fleet.lease(vmId) : () => {};
-    progress(awake ? "Preparing the workspace" : "Starting the VM");
-    let backend;
-    try {
-      backend = await this.hub.fleet.ensure(vmId);
-    } catch (error) {
-      release();
-      throw error;
-    }
-    // Placement and waking can take minutes. A device that left, was removed or interrupted meanwhile gets nothing run for it.
-    if (stopped()) {
-      release();
-      if (launching) this.hub.reportSetup(launching, "The launch was interrupted.", "failed");
-      return;
-    }
-    // As the VM's T3 reported itself when it connected, which a wake may just have done.
-    const refused = refusal(tag, payload, this.hub.nativeConfig(vmId));
-    if (refused) {
-      release();
-      throw new Error(refused);
-    }
-    progress("Preparing the workspace");
-    let outgoing = routed.payload;
-    if (mutating) {
-      try {
-        outgoing = await this.hub.attachments.handOver(routed.payload, vmId, backend);
-        await this.hub.afterHeld(vmId, payload);
-      } catch (error) {
-        release();
-        throw error;
-      }
-      // Handing files over can take minutes too.
-      if (stopped()) {
-        release();
-        if (launching) this.hub.reportSetup(launching, "The launch was interrupted.", "failed");
-        return;
-      }
-    }
-
-    const started = performance.now();
+    signal.addEventListener("abort", release, { once: true });
     let done = false;
     let stop: () => void;
     try {
+      progress(awake ? "Preparing the workspace" : "Starting the VM");
+      check();
+      // Other requests can share this wake. Only the caller's lease and subsequent work are cancelled.
+      const backend = await this.hub.fleet.ensure(vmId);
+      check();
+      const refused = refusal(tag, payload, this.hub.nativeConfig(vmId));
+      if (refused) throw new Error(refused);
+      progress("Preparing the workspace");
+      let outgoing = routed.payload;
+      if (mutating) {
+        outgoing = await this.hub.attachments.handOver(routed.payload, vmId, backend, signal);
+        check();
+        await this.hub.afterHeld(vmId, payload, signal);
+        check();
+      }
+      routed.claim?.();
+      detach();
+      const started = performance.now();
       stop = backend.request(tag, outgoing, (frame) => {
+        if (done) return;
         client.send({ ...(this.hub.out(frame, vmId) as Wire), requestId: call.id });
         if (frame._tag !== "Exit") return;
         done = true;
@@ -1574,16 +1582,21 @@ export class Rpc {
         if (launching) this.hub.reportSetup(launching, ok ? "Workspace handed to T3" : "T3 could not start the thread.", ok ? "done" : "failed");
       });
     } catch (error) {
-      release();
+      if (!signal.aborted) release();
       throw error;
+    } finally {
+      signal.removeEventListener("abort", release);
     }
     call.forwarded = true;
     if (!done) {
       client.cancels.set(String(call.id), () => {
+        done = true;
         release();
         stop();
-        if (launching) this.hub.reportSetup(launching, "The launch was interrupted.", "failed");
+        if (launching) this.hub.reportSetup(launching, "Setup cancelled.", "cancelled");
       });
+      // A subscription opened during placement can now attach to the owning VM.
+      if (launching) this.hub.emit("setup", launching);
     }
   }
 }

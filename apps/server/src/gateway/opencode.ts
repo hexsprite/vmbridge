@@ -708,7 +708,7 @@ export class OpenCodeGateway {
 
   /** Wakes the project's VM, making it one if it has none, and starts OpenCode there. */
   private async wake(projectId: string) {
-    return this.wakeVm(await this.fleet.place(projectId, undefined, true));
+    return this.wakeVm(await this.fleet.place(projectId, undefined, { forOpenCode: true }));
   }
 
   /** OpenCode needs the VM prepared, not T3, so this never waits for T3 to start. */

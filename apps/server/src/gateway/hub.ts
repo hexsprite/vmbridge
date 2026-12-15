@@ -647,8 +647,9 @@ export class Hub extends EventEmitter<HubEvents> {
    * refused, in this replay or an earlier one: T3 clients send those settings just before a message and stop when one
    * fails, so the message would otherwise run with the setting the user moved away from. Only that message fails.
    */
-  async afterHeld(vmId: string, payload: Wire) {
+  async afterHeld(vmId: string, payload: Wire, signal?: AbortSignal) {
     await this.replayHeld(vmId);
+    signal?.throwIfAborted();
     const threadId = str(payload.threadId);
     if (payload.type !== "message.dispatch" || !threadId || !this.refusedSettings.delete(threadId)) return;
     throw new Error("This thread's VM refused the change to its settings, so the message was not sent. Check them and send it again.");
@@ -1218,7 +1219,7 @@ export class Hub extends EventEmitter<HubEvents> {
   }
 
   /** The VM owning a scheduled task request. A new task goes with its thread or project. */
-  async scheduleTarget(tag: string, payload: Wire): Promise<string> {
+  async scheduleTarget(tag: string, payload: Wire, signal?: AbortSignal): Promise<string> {
     const taskId = str(payload.id);
     if (taskId) {
       const owners = [...this.schedules].filter(([, value]) => value.tasks.some((task) => task.id === taskId));
@@ -1227,7 +1228,7 @@ export class Hub extends EventEmitter<HubEvents> {
     }
     if (tag !== "scheduledTasks.upsert") throw new Error("An automation ID is required.");
     const projectId = str(payload.projectId);
-    if (!payload.threadId && projectId && this.store.project(projectId)) return this.fleet.place(projectId);
+    if (!payload.threadId && projectId && this.store.project(projectId)) return this.fleet.place(projectId, undefined, { signal });
     return this.route(payload);
   }
 
@@ -1385,7 +1386,8 @@ export class Hub extends EventEmitter<HubEvents> {
    * Routes a request, placing its project on a VM first when `allocate` is set. Command routing is
    * saved before the request is forwarded, so a retried command reaches the same VM.
    */
-  async prepare(tag: string, payload: Wire, allocate: boolean, progress?: (detail: string) => void) {
+  async prepare(tag: string, payload: Wire, allocate: boolean, progress?: (detail: string) => void, signal?: AbortSignal) {
+    signal?.throwIfAborted();
     // A read naming only a thread has no paths to translate or other targets to reconcile.
     // An unseen thread still needs routeSoon to wait for its first shell update.
     if (!allocate && tag !== "orchestration.launchThread" && typeof payload.threadId === "string" && Object.keys(payload).length === 1) {
@@ -1403,6 +1405,16 @@ export class Hub extends EventEmitter<HubEvents> {
     const launching = tag === "orchestration.launchThread";
     // Known before placement, so placement can count it toward its VM's load.
     let threadId = launching ? (previous?.threadId ?? str(payload.threadId) ?? crypto.randomUUID()) : undefined;
+    const reserve = (id: string, vmId: string) => {
+      signal?.throwIfAborted();
+      const launch = { vmId, at: Date.now() };
+      this.launches.set(id, launch);
+      signal?.addEventListener("abort", () => {
+        if (this.launches.get(id) !== launch) return;
+        this.launches.delete(id);
+        this.busyNotices.delete(id);
+      }, { once: true });
+    };
     // A thread asking for the checkout itself rather than a worktree of its own.
     const inCheckout = (payload.workspaceStrategy as Wire | undefined)?.type === "root";
     let vmId: string;
@@ -1410,29 +1422,37 @@ export class Hub extends EventEmitter<HubEvents> {
     else if (homeMethods.has(tag)) vmId = this.homeVm() ?? (await this.fleet.any());
     else if (project && allocate) {
       const listener = (projectId: string, detail: string) => projectId === project.id && progress?.(detail);
-      const report = (detail: string) => this.emit("placement", project.id, detail);
+      const report = (detail: string) => !signal?.aborted && this.emit("placement", project.id, detail);
+      const stop = () => this.off("placement", listener);
       this.on("placement", listener);
+      signal?.addEventListener("abort", stop, { once: true });
       try {
         if (threadId && inCheckout) {
           // Clients see one folder for the project, which requests without a thread take to its primary VM's checkout.
           // A thread working in the checkout goes there too, so they show the files it changes.
-          vmId = await this.fleet.place(project.id, report);
-          this.launches.set(threadId, { vmId, at: Date.now() });
+          vmId = await this.fleet.place(project.id, report, { signal });
+          reserve(threadId, vmId);
         } else if (threadId) {
+          const only = await this.branchHolders(project.id, launchBranch(payload.workspaceStrategy));
+          signal?.throwIfAborted();
           const placed = await this.fleet.placeThread(project.id, {
-            only: await this.branchHolders(project.id, launchBranch(payload.workspaceStrategy)),
-            placed: (id) => this.launches.set(threadId!, { vmId: id, at: Date.now() }),
+            only,
+            signal,
+            placed: (id) => reserve(threadId!, id),
             progress: report,
           });
+          signal?.throwIfAborted();
           vmId = placed.vmId;
           const notice = placed.notice ?? this.budget?.notice();
           if (notice) this.busyNotices.set(threadId, notice);
-        } else vmId = await this.fleet.place(project.id, report);
+        } else vmId = await this.fleet.place(project.id, report, { signal });
       } finally {
-        this.off("placement", listener);
+        signal?.removeEventListener("abort", stop);
+        stop();
       }
     } else vmId = await this.routeSoon(payload);
 
+    signal?.throwIfAborted();
     if (commandId && !previous) {
       // Claimed in one insert: a retry racing this one through placement adopts whatever VM and thread won,
       // and gives back the reservation it made for its own.
@@ -1447,7 +1467,7 @@ export class Hub extends EventEmitter<HubEvents> {
         }
         threadId = winner;
       } else if (threadId && claimed.vmId !== vmId) {
-        this.launches.set(threadId, { vmId: claimed.vmId, at: Date.now() });
+        reserve(threadId, claimed.vmId);
         this.busyNotices.delete(threadId);
       }
       vmId = claimed.vmId;
@@ -1455,7 +1475,6 @@ export class Hub extends EventEmitter<HubEvents> {
     const outgoing = this.into({ ...payload }, vmId);
     if (threadId) outgoing.threadId = threadId;
     if (launching) {
-      this.store.setThreadVm(outgoing.threadId as string, vmId);
       const placed = project && this.store.project(project.id);
       // A project is a fresh clone, so threads start in their own worktree unless they ask for the checkout. A project
       // with no remote is not VM Bridge's, so T3 there decides (T3 runs a scratch thread in its own folder).
@@ -1463,8 +1482,12 @@ export class Hub extends EventEmitter<HubEvents> {
     }
     // A fork, such as a side chat, is made on its source thread's VM.
     const created = payload.type === "thread.create" ? str(payload.threadId) : payload.type === "thread.fork" ? str(payload.targetThreadId) : undefined;
-    if (created) this.store.setThreadVm(created, vmId);
-    return { vmId, payload: outgoing };
+    // A cancellable RPC only owns a new thread once it is ready to send. Keep the command claim
+    // above so concurrent retries still agree on a VM and generated thread ID.
+    const owned = threadId ?? created;
+    const claim = owned ? () => this.store.setThreadVm(owned, vmId) : undefined;
+    if (!signal) claim?.();
+    return { vmId, payload: outgoing, claim };
   }
 
   /**
@@ -1565,11 +1588,11 @@ export class Hub extends EventEmitter<HubEvents> {
     return { ...snapshot, stages };
   }
 
-  reportSetup(threadId: string, detail: string, phase: "running" | "done" | "failed" = "running") {
+  reportSetup(threadId: string, detail: string, phase: "running" | "done" | "failed" | "cancelled" = "running") {
     const previous = this.setupProgress.get(threadId);
     const now = new Date().toISOString();
     // A busy VM's notice stays on the stage through the rest of the setup. Failures show their own text.
-    const notice = phase === "failed" ? undefined : this.busyNotices.get(threadId);
+    const notice = phase === "failed" || phase === "cancelled" ? undefined : this.busyNotices.get(threadId);
     const startedAt = previous?.phase === "running" ? previous.startedAt : now;
     const stage = (previous?.stages as Wire[] | undefined)?.[0];
     this.setupProgress.delete(threadId);
@@ -1585,7 +1608,7 @@ export class Hub extends EventEmitter<HubEvents> {
       stages: [
         {
           id: "checkout",
-          status: notice ? "warning" : phase,
+          status: phase === "cancelled" ? "skipped" : notice ? "warning" : phase,
           startedAt: stage?.startedAt ?? now,
           endedAt: phase === "running" ? null : now,
           percent: null,

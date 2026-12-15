@@ -19,10 +19,10 @@ On the released 1.1.33 baseline against nightly 6120, 51 of 274 RPC methods were
 <!-- t3-compat:totals:start -->
 | Surface | Compatible | Partial | Unsupported | Total |
 | --- | --- | --- | --- | --- |
-| RPC methods | 79 | 76 | 120 | 275 |
+| RPC methods | 80 | 76 | 119 | 275 |
 | HTTP and media routes | 13 | 5 | 82 | 100 |
 
-- RPC methods: 79 of 275 compatible (29%), 155 of 275 at least partly (56%).
+- RPC methods: 80 of 275 compatible (29%), 156 of 275 at least partly (57%).
 - HTTP and media routes: 13 of 100 compatible (13%), 18 of 100 at least partly (18%).
 <!-- t3-compat:totals:end -->
 
@@ -177,7 +177,7 @@ Forwarding a prefix is not support. VM Bridge forwards whole prefixes such as `o
 | `projects.ensureScratch` | Compatible | Creates or finds the scratch project on the oldest configured VM, waking it if needed. |
 | `projectClone.start` | Partial | VM Bridge's own clone flow. `destinationPath`, `subdirectory` and `protocol` are not used; projects live at `/projects/<id>/<name>`. |
 | `projectClone.retry` | Compatible | |
-| `projectClone.cancel` | Unsupported | Always answers `{ applied: false }`. |
+| `projectClone.cancel` | Partial | Cancels placement and Git before registration. Retry is available. A provider may finish an in-flight command, and completed checkouts are kept. |
 
 ### Version control and review
 
@@ -192,7 +192,7 @@ Forwarding a prefix is not support. VM Bridge forwards whole prefixes such as `o
 | `vcs.refreshStatus` | Partial | Asleep: the same stand-in as `subscribeVcsStatus`. |
 | `vcs.listRefs` | Partial | Merges branches from every VM with the project. Asleep: branches come from the remote, so local-only branches are missing. |
 | `vcs.init` | Compatible | Wakes the VM for the target path. |
-| `worktreeSetup.cancel` | Partial | Cancels setup on an awake VM. VM Bridge's own placement and VM start cannot be cancelled and answer `{ cancelled: false }`. |
+| `worktreeSetup.cancel` | Compatible | Cancels a pending launch during placement, VM startup or file transfer. Shared wakes continue. After handoff the VM decides whether setup can still be cancelled. |
 | `git.preparePullRequestThread` | Compatible | Wakes. |
 | `git.runStackedAction` | Compatible | Wakes. |
 | `git.resolvePullRequest` | Partial | Awake only. |
