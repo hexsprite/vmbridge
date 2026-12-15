@@ -140,6 +140,7 @@ export async function start(options: StartOptions = {}) {
   const dashboard = await openDashboard(development);
   // Set before the bridge calls it, once listening.
   let network: BunNetwork;
+  let peers: PrivatePeers | undefined;
   const bridge = openBridge({
     db,
     key: (create) => localKey(dir, create),
@@ -147,10 +148,13 @@ export async function start(options: StartOptions = {}) {
     openSocket,
     resolve: async (hostname) => (await Bun.dns.lookup(hostname)).map((entry) => entry.address),
     machine: bunMachine(dir),
-    peers: (hub) => new PrivatePeers(hub, async () => {
-      const file = Bun.file(join(homedir(), ".t3", "userdata", "server-runtime.json"));
-      return ((await file.json()) as { port: number }).port;
-    }),
+    peers(hub) {
+      peers = new PrivatePeers(hub, async () => {
+        const file = Bun.file(join(homedir(), ".t3", "userdata", "server-runtime.json"));
+        return ((await file.json()) as { port: number }).port;
+      });
+      return peers;
+    },
     addresses: async () => (await network.info()).addresses,
     watchPage: dashboard.watchPage,
     prepare: ({ encryption, migrated, markMigrated, secrets, store, skills }) => {
@@ -336,6 +340,7 @@ export async function start(options: StartOptions = {}) {
       stopping = true;
       stopJobs();
       gateway.close(restarting);
+      peers?.close();
       await Promise.all([tunnel.stop(), listeners.stop(), dashboard.stop()]);
       // Some providers have no idle timeout of their own: a VM left awake here would run until VM Bridge starts again.
       // On a restart that is moments away, and the next one's idle sweep puts them to sleep as usual.

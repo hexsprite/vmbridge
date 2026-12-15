@@ -542,7 +542,7 @@ export async function writeCodexAuth(box: Box, authJson: string) {
 
 export interface T3Server {
   /** The server's `/.well-known/t3/environment` descriptor. */
-  descriptor: { orchestrationProtocolVersion?: number; serverVersion?: string };
+  descriptor: { environmentId?: string; orchestrationProtocolVersion?: number; serverVersion?: string };
   token: string;
   /**
    * Fingerprint of the sign-ins the running server started with, as it recorded them, or null for a server

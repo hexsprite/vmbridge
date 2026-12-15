@@ -1,4 +1,5 @@
 import type { Preview } from "@opencoredev/sandbox-sdk";
+import { hashToken } from "../auth/tokens.ts";
 import type { OpenSocket } from "../runtime.ts";
 
 /** One Effect RPC frame. VM Bridge forwards T3's payloads without modelling them. */
@@ -45,15 +46,22 @@ export class Backend {
     private readonly preview: Preview,
     private readonly token: string,
     private readonly openSocket: OpenSocket,
+    private readonly environmentId?: string,
   ) {}
 
   get open() {
     return !this.closing && this.socket?.readyState === WebSocket.OPEN;
   }
 
-  /** Provider routing only. Peer calls must authenticate with their own T3 link. */
+  /** Provider routing only. MCP provider sessions supply their own bearer. */
   peerPreview() {
     return this.preview;
+  }
+
+  /** Only a private SSH forward needs no provider credentials. */
+  peerLoopback() {
+    const url = new URL(this.preview.url);
+    if (url.protocol === "http:" && url.hostname === "127.0.0.1" && !url.search && !this.preview.headers) return url.origin;
   }
 
   private url(path: string) {
@@ -63,7 +71,15 @@ export class Backend {
   private headers(extra?: RequestInit["headers"]) {
     const headers = new Headers(extra);
     for (const [name, value] of Object.entries(this.preview.headers ?? {})) headers.set(name, value);
-    headers.set("authorization", `Bearer ${this.token}`);
+    if (new Headers(this.preview.headers).has("authorization")) {
+      // Remote web servers scope their session cookie to the environment and read it before
+      // Authorization. Leave that header to the provider, even if its proxy passes it through.
+      if (!this.environmentId) throw new Error("Missing T3 environment ID.");
+      const cookie = `t3_session_${hashToken(this.environmentId).slice(0, 12)}=${this.token}`;
+      headers.set("cookie", [headers.get("cookie"), cookie].filter(Boolean).join("; "));
+    } else {
+      headers.set("authorization", `Bearer ${this.token}`);
+    }
     headers.set("x-t3-orchestration-protocol", "2");
     return headers;
   }

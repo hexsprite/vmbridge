@@ -608,9 +608,10 @@ export class Fleet extends EventEmitter<FleetEvents> {
       if (wasAsleep && !providers[vm.provider].features.keepsMemory) this.restarted.add(box);
       const woken = box;
       // A T3 server still running from before VM Bridge restarted may be in the middle of a turn: then the idle sweep restarts it later.
-      const backend = await this.connect(vm, box, await version, async (preview) => {
+      const backend = await this.connect(vm, box, await version, async (preview, descriptor) => {
         if (wasAsleep || !vm.t3Token) return true;
-        const shell = await new Backend(vmId, preview, vm.t3Token, this.openSocket).json<Shell>("/api/orchestration/shell").catch(() => null);
+        const environmentId = descriptor ? (JSON.parse(descriptor) as { environmentId?: string }).environmentId : undefined;
+        const shell = await new Backend(vmId, preview, vm.t3Token, this.openSocket, environmentId).json<Shell>("/api/orchestration/shell").catch(() => null);
         return Boolean(shell && !hasLiveWork(shell)) && !(await openCodeBusy(woken).catch(() => true));
       }, watch, prepared);
       watch.done();
@@ -660,7 +661,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
     vm: VmRow,
     box: Box,
     version: string,
-    idle: (preview: Preview) => Promise<boolean>,
+    idle: (preview: Preview, descriptor: string | null) => Promise<boolean>,
     watch = stopwatch("connect", vm.id),
     prepared: (box: Box) => void = () => {},
   ): Promise<Backend> {
@@ -692,7 +693,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
     }
     // Before T3 starts or VM Bridge sends it anything, so no agent on a woken VM runs with old skills.
     if (await this.syncSkills(vm.id, box, setup.skillsManifest)) watch.lap("sync skills");
-    let restart = vm.t3Credentials !== fingerprint && (await idle(preview));
+    let restart = vm.t3Credentials !== fingerprint && (await idle(preview, setup.t3.descriptor));
     // OpenCode reads the env file only as it starts. The next request for it starts it again. One that cannot be stopped
     // would keep the old sign-ins, so T3 keeps them too: the VM still counts as behind, and a later sweep tries again.
     if (restart && vm.opencodePassword) {
@@ -716,7 +717,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       throw new Error(`T3 ${version} speaks orchestration protocol ${server.descriptor.orchestrationProtocolVersion}. VM Bridge supports 2.`);
     }
     if (restart && server.credentials !== fingerprint) this.unrestartable.set(vm.id, fingerprint);
-    let backend = new Backend(vm.id, preview, server.token, this.openSocket);
+    let backend = new Backend(vm.id, preview, server.token, this.openSocket, server.descriptor.environmentId);
     this.emit("wakeDetail", vm.id, "Waiting for T3 to answer");
     try {
       try {
@@ -724,7 +725,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       } catch (error) {
         if (!(error instanceof TokenRejected)) throw error;
         server = await startT3(box, null);
-        backend = new Backend(vm.id, preview, server.token, this.openSocket);
+        backend = new Backend(vm.id, preview, server.token, this.openSocket, server.descriptor.environmentId);
         await backend.connect();
       }
       watch.lap("open T3 socket");
