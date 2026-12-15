@@ -518,3 +518,67 @@ test("initial pairing ignores unavailable VMs and keeps a sleeping pin through a
   expect((await value(await call("t3_thread_launch", { projectId: "shared", clientRequestId: "concurrent" }))).vm).toBe("two");
   expect(t.wakes).toEqual(["one", "two"]);
 });
+
+test("agent reservations bind overlapping launches to the sender and survive retries without falling back", async () => {
+  const t = setup();
+  const { call } = await t.link();
+  const path = "/api/vmbridge/links/prepare";
+  const prepare = async (runId: string) => {
+    const response = await t.send(path, {
+      provider: "aws", projectId: "https://example.com/repo", senderEnvironmentId: "mac", threadId: "parent", runId, launch: true,
+    }, t.manager);
+    expect(response.status).toBe(200);
+    return (await response.json() as { projectId: string }).projectId;
+  };
+  const a = await prepare("first");
+  const b = await prepare("second");
+  expect(a).not.toBe(b);
+  expect(await prepare("first")).toBe(a);
+  const launch = (projectId: string, clientRequestId: string, from = sender) =>
+    call("t3_thread_launch", { projectId, clientRequestId }, { "t3-sender-thread": from });
+  expect((await launch(a, "one", "mac/another/title")).ok).toBeFalse();
+  expect((await value(await launch("shared", "ordinary"))).vm).toBe("one");
+  expect((await value(await launch(b, "two"))).vm).toBe("two");
+  t.restart();
+  expect((await value(await launch(a, "one"))).vm).toBe("two");
+  expect((await value(await launch(a, "one"))).vm).toBe("two");
+  expect((await launch(a, "unrelated")).ok).toBeFalse();
+  expect((await launch(b, "one")).ok).toBeFalse();
+  expect(t.calls.filter((r) => r.body.includes('"t3_thread_launch"')).every((r) => r.body.includes('"projectId":"shared"'))).toBeTrue();
+  const expired = await prepare("expired");
+  t.settings.set("incomingRuns", t.settings.get("incomingRuns").map((row) => ({ ...row, expiresAt: 1 })));
+  expect((await launch(expired, "expired")).ok).toBeFalse();
+  const denied = await prepare("denied");
+  t.clients.setManageLinks(t.clients.authenticate(t.manager)!.id, false);
+  expect((await launch(denied, "denied")).ok).toBeFalse();
+});
+
+test("a prepared VM needs explicit approval for the exact link that tried to use it", async () => {
+  const t = setup();
+  t.awake.delete("two");
+  const { call, id } = await t.link();
+  const other = await t.link();
+  t.awake.add("two");
+  const prepare = async () => {
+    const response = await t.send("/api/vmbridge/links/prepare", {
+      provider: "aws", projectId: "shared", senderEnvironmentId: "mac", threadId: "parent", runId: "build", launch: true,
+    }, t.manager);
+    return await response.json() as { projectId: string; extension?: { id: string } };
+  };
+  const { projectId, extension } = await prepare();
+  expect(extension).toBeUndefined();
+  const add = (extra: Wire = {}) => t.send("/api/vmbridge/peer-links/pin", {
+    id, access, vmId: "two", environmentId: "env-two", launchProjectId: projectId, ...extra,
+  }, t.manager);
+  expect((await add()).status).toBe(400);
+  const launch = () => call("t3_thread_launch", { projectId, clientRequestId: "build" });
+  expect(await (await launch()).json()).toMatchObject({ result: { isError: true } });
+  expect((await prepare()).extension).toMatchObject({ id, access, environmentId: "env-two" });
+  expect((await add({ id: other.id })).status).toBe(400);
+  expect((await add({ access: "full-access" })).status).toBe(400);
+  expect((await add({ environmentId: "replacement" })).status).toBe(400);
+  expect((await add()).status).toBe(200);
+  expect((await prepare()).extension).toBeUndefined();
+  expect((await value(await call("t3_thread_launch", { projectId: "shared", clientRequestId: "ordinary" }))).vm).toBe("one");
+  expect((await value(await launch())).vm).toBe("two");
+});

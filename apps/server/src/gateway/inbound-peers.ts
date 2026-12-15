@@ -178,6 +178,20 @@ export class InboundPeers {
     if (path === "/api/vmbridge/peer-links/pin") {
       const grant = this.grants().find((row) => row.id === input.id && row.state === "active");
       if (!grant || (input.access !== undefined && input.access !== grant.access)) return invalid();
+      if (input.launchProjectId !== undefined) {
+        // Extend only the grant that actually attempted this launch. A normal pin
+        // would redirect an unrelated launch from the same source thread.
+        const run = this.hub.settings.get("incomingRuns").find((row) => row.launchProjectId === input.launchProjectId &&
+          row.requestedGrant === grant.id && row.manager === manager && row.expiresAt > Date.now());
+        if (!run || run.vmId !== input.vmId || run.environmentId !== input.environmentId ||
+            input.access !== grant.access || grant.access === "read-only" || grant.targets.some((row) => row.vmId === run.vmId)) return invalid();
+        const vm = this.hub.store.vm(run.vmId);
+        const target = vm && candidate(this.hub, vm, manager);
+        if (!target || target.environmentId !== run.environmentId ||
+            !this.hub.store.project(run.projectId)?.vms.some((row) => row.vmId === run.vmId && row.checkoutPath)) return invalid();
+        this.save({ ...grant, targets: [...grant.targets, target] });
+        return Response.json({ added: true });
+      }
       const pin = pinFor(this.hub, input);
       const vm = this.hub.store.vm(pin.vmId);
       const target = vm && candidate(this.hub, vm, manager);

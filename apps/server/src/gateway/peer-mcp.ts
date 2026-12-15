@@ -2,6 +2,7 @@ import { bundleUpload } from "../vm/peer-agent.ts";
 import { hashToken } from "../auth/tokens.ts";
 import type { Hub } from "./hub.ts";
 import type { Grant, Pin } from "./inbound-peers.ts";
+import { launchPrefix } from "./peer-runs.ts";
 import { destination, type Target } from "./peer-target.ts";
 import { str, type Wire } from "./types.ts";
 
@@ -114,6 +115,11 @@ export class PeerMcp {
     }
 
     const target = this.route(grant, name, args, request.headers);
+    if (target === "approval") {
+      const failure = { _tag: "OrchestratorMcpFailure", code: "invalid_request",
+        message: "This link does not cover the prepared VM. Call vmbridge_prepare_run again with the same runId for approval, then retry this launch." };
+      return message({ id, result: { isError: true, content: [{ type: "text", text: JSON.stringify(failure) }] } });
+    }
     if (!target) return missing();
     if (name === "t3_thread_import" && args.bundle) {
       const bundle = args.bundle as Wire;
@@ -168,8 +174,30 @@ export class PeerMcp {
     const current = grants.find((row) => row.id === grant.id && row.expiresAt > Date.now());
     if (!current) return;
     const pending = this.hub.settings.get("incomingRuns");
+    if (project?.startsWith(launchPrefix)) {
+      if (name !== "t3_thread_launch" || !key || current.access === "read-only" || thread || run || args.scratch) return;
+      const choice = pending.find((row) => row.launchProjectId === project && matchesSender(row, headers));
+      if (!choice || choice.expiresAt <= Date.now() || !this.hub.managesLinks(choice.manager)) return;
+      const spent = store.command(project);
+      if (spent && (spent.fingerprint !== key || spent.vmId !== choice.vmId)) return;
+      if (previous && previous.vmId !== choice.vmId) return;
+      if (!store.project(choice.projectId)?.vms.some((row) => row.vmId === choice.vmId && row.checkoutPath)) return;
+      const target = current.targets.find((row) => row.vmId === choice.vmId);
+      if (!target) {
+        choice.requestedGrant = current.id;
+        this.hub.settings.set("incomingRuns", pending);
+        return "approval" as const;
+      }
+      if (target.environmentId !== choice.environmentId) return;
+      store.db.transaction(() => {
+        if (!spent) store.saveCommand(project, choice.vmId, key, null);
+        if (!previous) store.saveCommand(key, choice.vmId, project, null);
+      });
+      args.projectId = choice.projectId;
+      return target;
+    }
     const incoming = !previous && launch && project ? pending.find((row) =>
-      row.expiresAt > Date.now() && row.projectId === project && matchesSender(row, headers)) : undefined;
+      !row.launchProjectId && row.expiresAt > Date.now() && row.projectId === project && matchesSender(row, headers)) : undefined;
     if (incoming && (!this.hub.managesLinks(incoming.manager) ||
         !current.targets.some((row) => row.vmId === incoming.vmId && row.environmentId === incoming.environmentId))) return;
     const prepared = incoming ?? (current.pin && matchesSender(current.pin, headers) ? current.pin : undefined);

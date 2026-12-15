@@ -1,6 +1,23 @@
 import { providerIds, type ProviderId } from "@vmbridge/contracts";
 import type { Hub } from "./hub.ts";
-import { str } from "./types.ts";
+import { githubName } from "./repos.ts";
+import { str, type Wire } from "./types.ts";
+
+class CreationRequired extends Error {}
+
+export const launchPrefix = "vmbridge-run-";
+
+function registeredProject(hub: Hub, reference: string) {
+  if (!reference || reference.length > 512 || /\p{Cc}/u.test(reference)) return;
+  if (hub.store.project(reference)) return reference;
+  const url = URL.parse(reference);
+  if (url && (url.protocol !== "https:" || url.username || url.password || url.search || url.hash || url.port)) return;
+  if (!url && !/^[\w.-]+\/[\w.-]+$/.test(reference)) return;
+  const github = githubName(reference)?.toLowerCase();
+  const matches = hub.store.projects().filter((project) =>
+    project.url === reference || (github && githubName(project.url)?.toLowerCase() === github));
+  return matches.length === 1 ? matches[0]!.id : undefined;
+}
 
 interface PeerRun {
   source: string;
@@ -44,10 +61,10 @@ export async function preparePeerRun(
     candidates.sort((a, b) => ranked(b.id) - ranked(a.id) || a.id.localeCompare(b.id));
     target = candidates[0]?.id;
     if (!target && run.vmId) throw new Error("The selected VM is unavailable.");
-    if (!target && !create) throw new Error("No available machine. Creating one requires confirmation and may incur charges.");
+    if (!target && !create) throw new CreationRequired("No available machine. Creating one requires confirmation and may incur charges.");
     settings.set("provisionedLinks", { ...reservations, [key]: "pending" });
     try {
-      target ??= (await fleet.create({ provider, discardOnError: true })).id;
+      target ??= (await fleet.create({ provider, discardOnError: true, signal })).id;
     } finally {
       const next = settings.get("provisionedLinks");
       if (target) next[key] = target;
@@ -78,18 +95,18 @@ export async function prepareRunRequest(hub: Hub, clientId: string, request: Req
       .map(({ id, name, provider, state }) => ({ id, name, provider, state }));
     return Response.json({ providers: hub.settings.get("providers"), machines });
   }
-  const input = await request.json().catch(() => null) as { provider?: unknown; vmId?: unknown; threadId?: unknown; create?: unknown; senderEnvironmentId?: unknown; projectId?: unknown; runId?: unknown } | null;
+  const input = await request.json().catch(() => null) as Wire | null;
   const provider = providerIds.find((id) => id === input?.provider);
   const threadId = str(input?.threadId);
   const vmId = str(input?.vmId);
   if (!provider || !threadId || (input?.vmId !== undefined && !vmId) || (input?.create !== undefined && typeof input.create !== "boolean")) {
     return Response.json({ error: "Choose a provider and an active thread." }, { status: 400 });
   }
-  if (input?.senderEnvironmentId !== undefined || input?.projectId !== undefined || input?.runId !== undefined) {
+  if (input?.launch === true || input?.senderEnvironmentId !== undefined || input?.projectId !== undefined || input?.runId !== undefined) {
     const source = str(input.senderEnvironmentId);
-    const projectId = str(input.projectId);
+    const projectId = registeredProject(hub, str(input.projectId) ?? "");
     const runId = str(input.runId);
-    if (!source || !projectId || !runId || !hub.store.project(projectId)) {
+    if (!source || !projectId || !runId || [source, runId, threadId].some((id) => id.length > 512 || /\p{Cc}/u.test(id))) {
       return Response.json({ error: "Specify --from, --project and --run for an outside thread. Use a registered project." }, { status: 400 });
     }
     try {
@@ -99,14 +116,32 @@ export async function prepareRunRequest(hub: Hub, clientId: string, request: Req
       if (!environmentId || !authorized()) throw new Error();
       // This selects a destination only. A launch still needs an independent grant covering
       // this exact VM. The sender header alone cannot authorize or extend a link.
-      const pending = hub.settings.get("incomingRuns").filter((row) => row.expiresAt > Date.now() &&
-        !(row.senderEnvironmentId === source && row.senderThreadId === threadId && row.projectId === projectId));
+      // The agent supplies the returned ID directly to t3_thread_launch. Concurrent
+      // launches in one conversation cannot spend one another's reservations.
+      const launchProjectId = input.launch === true
+        ? launchPrefix + hub.store.encryption.fingerprint(JSON.stringify([clientId, source, threadId, projectId, runId]))
+        : undefined;
+      const runs = hub.settings.get("incomingRuns");
+      const prior = launchProjectId && runs.find((row) => row.launchProjectId === launchProjectId &&
+        row.expiresAt > Date.now() && row.vmId === vm.id && row.environmentId === environmentId);
+      const grant = prior && prior.requestedGrant ? hub.settings.get("inboundPeers").find((row) =>
+        row.id === prior.requestedGrant && row.state === "active" && row.expiresAt > Date.now() &&
+        row.access !== "read-only" && !row.targets.some((target) => target.vmId === vm.id)) : undefined;
+      const pending = runs.filter((row) => row.expiresAt > Date.now() &&
+        (row.launchProjectId !== launchProjectId || row.senderEnvironmentId !== source ||
+          row.senderThreadId !== threadId || row.projectId !== projectId));
       const expiresAt = Date.now() + 15 * 60_000;
       hub.settings.set("incomingRuns", [...pending, {
-        manager: clientId, vmId: vm.id, environmentId, projectId, senderEnvironmentId: source, senderThreadId: threadId, expiresAt,
+        manager: clientId, vmId: vm.id, environmentId, projectId, launchProjectId, requestedGrant: grant?.id,
+        senderEnvironmentId: source, senderThreadId: threadId, expiresAt,
       }]);
-      return Response.json({ vmId: vm.id, provider, environmentId: hub.settings.get("bridgeId"), expiresAt: new Date(expiresAt).toISOString() });
-    } catch {
+      return Response.json({ vmId: vm.id, provider, environmentId: hub.settings.get("bridgeId"),
+        projectId: launchProjectId, expiresAt: new Date(expiresAt).toISOString(),
+        extension: grant && { id: grant.id, access: grant.access, label: grant.label, environmentId } });
+    } catch (error) {
+      if (error instanceof CreationRequired && hub.settings.get("providers").includes(provider)) {
+        return Response.json({ reason: "creation_required", error: error.message }, { status: 409 });
+      }
       return Response.json({ error: "Could not prepare the incoming run. Check the project, provider and budget." }, { status: 409 });
     }
   }

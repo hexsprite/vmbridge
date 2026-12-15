@@ -75,7 +75,7 @@ interface SettingValues {
   peerOwners: { source: string; environmentId: string; label: string; linkId?: string }[];
   previewClears: { vmId: string; profileId: string }[];
   inboundPeers: InboundPeer[];
-  incomingRuns: (Pin & { manager: string; expiresAt: number; environmentId: string })[];
+  incomingRuns: (Pin & { launchProjectId?: string; requestedGrant?: string; manager: string; expiresAt: number; environmentId: string })[];
   peerRoutes: { source: string; target: string; environmentId: string; port: number; bearerHash?: string }[];
   provisionedLinks: Record<string, string>;
 }
