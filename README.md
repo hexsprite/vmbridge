@@ -71,6 +71,7 @@ VM Bridge starts with `--enable-aws-provider` (on `run` or `service install`) or
   more
 - [docs/PROVIDERS.md](docs/PROVIDERS.md): sizes and notes for each provider
 - [docs/cloudflare.md](docs/cloudflare.md): running on Cloudflare Workers
+- [docs/T3-COMPATIBILITY.md](docs/T3-COMPATIBILITY.md): which T3 Code methods and routes VM Bridge supports
 
 ## License
 

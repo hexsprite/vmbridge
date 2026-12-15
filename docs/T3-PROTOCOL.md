@@ -4,6 +4,8 @@ T3's protocol assumes one client talks to one long-lived server on one machine, 
 
 Checked against the T3 Code source at commit `a4eadbcdce` (2026-11-21). VMs run the npm `t3` release VM Bridge pins or resolves, which can differ from that commit. T3 paths below are relative to the T3 Code repository; VM Bridge paths are relative to this one.
 
+For which T3 methods and routes VM Bridge serves, one by one, see [T3-COMPATIBILITY.md](T3-COMPATIBILITY.md).
+
 ## Findings
 
 ### 1. The shell stream sends a "snapshot" that is not a snapshot
