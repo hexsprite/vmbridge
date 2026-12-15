@@ -2,6 +2,7 @@ import { message } from "../fleet.ts";
 import type { Traffic } from "../traffic.ts";
 import type { Backend } from "../vm/backend.ts";
 import type { Hub } from "./hub.ts";
+import { discoverMcp } from "./mcp-routing.ts";
 import type { RpcClient } from "./rpc.ts";
 import { str, type Wire } from "./types.ts";
 
@@ -27,6 +28,8 @@ const running = new Set(["ready", "busy", "starting"]);
  * sent with its messages. Each goes to the one VM its thread is on, as the client sent it.
  */
 export class AgentTools {
+  private readonly agentServers = new Map<string, { environmentId: unknown; servers: Wire[] }>();
+
   constructor(
     private readonly hub: Hub,
     private readonly traffic: Traffic,
@@ -65,7 +68,15 @@ export class AgentTools {
     const conversationVm = saves ? this.hub.store.threadVm(String(call.payload.conversationThreadId)) : null;
     if (conversationVm && conversationVm !== vmId) return fail("not-an-app");
     if (!saves && !this.hub.fleet.backend(vmId) && !running.has(state)) return fail("session-stopped");
-    const release = saves || call.tag === "mcpApps.callTool" ? this.hub.fleet.lease(vmId) : () => {};
+    const current = () =>
+      this.hub.store.threadVm(threadId) === vmId && (!saves || this.hub.store.threadVm(String(call.payload.conversationThreadId)) === conversationVm);
+    return this.onOwner(call, vmId, current, () => fail("session-stopped"), saves || call.tag === "mcpApps.callTool");
+  }
+
+  /** Interrupting a shared wake drops only this request. Recheck placement before forwarding it. */
+  private async onOwner(call: ToolCall, vmId: string, current: () => boolean, fail: () => void, lease = true) {
+    if (!call.client.open()) return;
+    const release = lease ? this.hub.fleet.lease(vmId) : () => {};
     const id = String(call.id);
     let interrupted = false;
     const interrupt = () => {
@@ -75,12 +86,11 @@ export class AgentTools {
     call.client.cancels.set(id, interrupt);
     let backend: Backend;
     try {
-      backend = await this.hub.fleet.ensure(vmId);
-    } catch (error) {
+      backend = this.hub.fleet.backend(vmId) ?? (await this.hub.fleet.ensure(vmId));
+    } catch {
       release();
-      // An interrupted request gets no answer, not even this failure.
-      if (interrupted) return;
-      throw error;
+      if (!interrupted && call.client.open()) fail();
+      return;
     } finally {
       if (call.client.cancels.get(id) === interrupt) call.client.cancels.delete(id);
     }
@@ -88,50 +98,54 @@ export class AgentTools {
       release();
       return;
     }
+    if (!backend || this.hub.fleet.backend(vmId) !== backend || !current()) {
+      release();
+      return fail();
+    }
     this.send(call, vmId, backend, release);
   }
 
-  /**
-   * What a thread's agents, or a new thread's in a project, load, from the VM that runs them. A read: a VM that is not
-   * awake is not woken for it.
-   */
+  /** Only the owner can resolve a thread's overrides, skills and project settings. */
   private toolsList(call: ToolCall) {
     const threadId = str(call.payload.threadId);
     const projectId = str(call.payload.projectId);
     const fail = (text: string) => refuse(call, { _tag: "AgentToolsListError", message: text });
-    const vmId = threadId ? this.hub.store.threadVm(threadId) : projectId ? this.hub.routeOrNull({ projectId }) : this.hub.homeVm();
-    if (!vmId) return fail(threadId ? `Couldn't read thread ${threadId}.` : "VM Bridge cannot tell which VM this is for. Use a project or an existing thread.");
-    const backend = this.hub.fleet.backend(vmId);
-    if (!backend) return fail("This VM is asleep. Sending a message wakes it.");
-    this.send(call, vmId, backend);
+    const owner = () => (threadId ? this.hub.store.threadVm(threadId) : projectId ? this.hub.routeOrNull({ projectId }) : this.hub.homeVm());
+    const vmId = owner();
+    const state = vmId && this.hub.store.vmState(vmId);
+    if (!vmId || !state || state === "gone") {
+      return fail(threadId ? `Couldn't read thread ${threadId}.` : "VM Bridge cannot tell which VM this is for. Use a project or an existing thread.");
+    }
+    return this.onOwner(
+      call,
+      vmId,
+      () => owner() === vmId,
+      () => fail("Couldn't read tools from this VM."),
+    );
   }
 
-  /**
-   * The MCP servers agents load from their own configs on every awake VM, merged: one several VMs' agents load is
-   * listed once, with every place it came from. A read: sleeping VMs are not woken, so theirs are missing.
-   */
+  /** Agent configs are already redacted by T3. Reuse the last discovery while its VM sleeps. */
   private async agentMcpServers(call: ToolCall) {
-    const vmIds = this.hub.fleet.connected();
-    const controller = new AbortController();
-    const id = String(call.id);
-    const interrupt = () => controller.abort();
-    call.client.cancels.set(id, interrupt);
-    const answers = await Promise.all(
-      vmIds.map((vmId) =>
-        this.hub.fleet
-          .backend(vmId)
-          ?.call<{ servers?: Wire[] }>(call.tag, {}, undefined, controller.signal)
-          .catch(() => undefined),
-      ),
-    );
-    if (call.client.cancels.get(id) === interrupt) call.client.cancels.delete(id);
-    if (controller.signal.aborted || !call.client.open()) return;
+    const answers = await discoverMcp<{ servers: Wire[] }>(this.hub, call);
+    if (!answers) return;
     const servers = new Map<string, Wire & { sources: Wire[] }>();
-    for (const [index, found] of answers.entries()) {
-      for (const server of found?.servers ?? []) {
+    const active = new Set(
+      this.hub.store
+        .vms()
+        .filter((vm) => vm.state !== "gone")
+        .map((vm) => vm.id),
+    );
+    for (const id of this.agentServers.keys()) if (!active.has(id)) this.agentServers.delete(id);
+    for (const vmId of active) {
+      const environmentId = this.hub.nativeConfig(vmId)?.environment?.environmentId;
+      const result = answers.get(vmId);
+      if (result) this.agentServers.set(vmId, { environmentId, servers: result.servers });
+      const found = this.agentServers.get(vmId);
+      if (!found || found.environmentId !== environmentId) continue;
+      for (const server of found.servers) {
         // A project's folder, as clients name it.
         const sources = ((server.sources ?? []) as Wire[]).map((source) =>
-          typeof source.project === "string" ? { ...source, project: (this.hub.out({ cwd: source.project }, vmIds[index]!) as Wire).cwd } : source,
+          typeof source.project === "string" ? { ...source, project: (this.hub.out({ cwd: source.project }, vmId) as Wire).cwd } : source,
         );
         const key = JSON.stringify([server.name, server.transport ?? null, server.unsupported ?? null]);
         const seen = servers.get(key);
@@ -175,13 +189,21 @@ export class AgentTools {
     let stop: () => void;
     try {
       stop = backend.request(call.tag, call.payload, (frame) => {
-        client.send({ ...frame, requestId: call.id });
+        if (done) return;
+        if (client.open()) client.send({ ...frame, requestId: call.id });
         if (frame._tag !== "Exit") return;
         done = true;
         release();
         client.cancels.delete(String(call.id));
         const ok = (frame.exit as Wire | undefined)?._tag === "Success";
-        this.traffic.record({ kind: "rpc", operation: call.tag, clientId: client.clientId, vmId, status: ok ? "ok" : "error", durationMs: Math.round(performance.now() - started) });
+        this.traffic.record({
+          kind: "rpc",
+          operation: call.tag,
+          clientId: client.clientId,
+          vmId,
+          status: ok ? "ok" : "error",
+          durationMs: Math.round(performance.now() - started),
+        });
       });
     } catch (error) {
       release();
@@ -190,6 +212,7 @@ export class AgentTools {
     call.forwarded = true;
     if (!done) {
       client.cancels.set(String(call.id), () => {
+        done = true;
         release();
         stop();
       });

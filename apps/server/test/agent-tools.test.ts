@@ -1,5 +1,6 @@
 import { EventEmitter } from "node:events";
 import { describe, expect, test } from "bun:test";
+import { hashToken } from "../src/auth/tokens.ts";
 import { Clients } from "../src/auth/clients.ts";
 import { openDatabase } from "../src/bun/sqlite.ts";
 import type { Fleet } from "../src/fleet.ts";
@@ -87,6 +88,7 @@ function setup(backends: Record<string, Backend | undefined>, settings: Record<s
   };
   return {
     store,
+    hub,
     clients,
     client,
     sent,
@@ -221,15 +223,32 @@ describe("MCP apps and agent tools through VM Bridge", () => {
     close();
   });
 
-  test("tools.list asks the thread's VM and wakes none", async () => {
+  test("tools.list wakes only its thread owner and handles a cancelled wake", async () => {
     const list = { mcpServers: [{ name: "docs", summary: "npx docs", definedBy: "settings", settingsEnabled: true, enabled: true }], skills: [] };
     const vm1 = fakeVm(() => list);
-    const { call, close, woken } = setup({ vm1: vm1.backend });
+    const vm2 = fakeVm(() => list);
+    const backends: Record<string, Backend | undefined> = { vm1: vm1.backend };
+    const { call, close, woken, store, leases, holdWake, request, interrupt, sent } = setup(backends);
+    store.updateVm("vm2", { state: "sleeping" });
     expect(value(await call("tools.list", { threadId: "thread-a" }))).toEqual(list);
     expect(vm1.requests).toEqual([{ tag: "tools.list", payload: { threadId: "thread-a" } }]);
-    expect(error(await call("tools.list", { threadId: "Thread One" }))).toEqual({ _tag: "AgentToolsListError", message: "This VM is asleep. Sending a message wakes it." });
     expect(error(await call("tools.list", { threadId: "nowhere" }))).toEqual({ _tag: "AgentToolsListError", message: "Couldn't read thread nowhere." });
     expect(woken).toEqual([]);
+    const resume = holdWake();
+    const input = { threadId: "Thread One" };
+    const cancelled = request("tools.list", input);
+    const pending = call("tools.list", input);
+    expect(leases()).toBe(2);
+    await interrupt(cancelled.requestId);
+    expect(leases()).toBe(1);
+    backends.vm2 = vm2.backend;
+    resume();
+    await cancelled.handled;
+    expect(value(await pending)).toEqual(list);
+    expect(sent.some((frame) => frame.requestId === cancelled.requestId)).toBeFalse();
+    expect(woken).toEqual(["vm2", "vm2"]);
+    expect(vm2.requests).toEqual([{ tag: "tools.list", payload: input }]);
+    expect(leases()).toBe(0);
     close();
   });
 
@@ -246,7 +265,8 @@ describe("MCP apps and agent tools through VM Bridge", () => {
     });
     const vm1 = fakeVm(() => ({ servers: [server("/workspace/one")] }));
     const vm2 = fakeVm(() => ({ servers: [server("/workspace/two"), { ...server("/workspace/two"), name: "other" }] }));
-    const { call, close, woken } = setup({ vm1: vm1.backend, vm2: vm2.backend });
+    const backends: Record<string, Backend | undefined> = { vm1: vm1.backend, vm2: vm2.backend };
+    const { call, close, woken, store } = setup(backends);
     const { servers } = value(await call("tools.agentMcpServers", {})) as { servers: { name: string; sources: Wire[] }[] };
     expect(servers.map((entry) => entry.name)).toEqual(["docs", "other"]);
     expect(servers[0]!.sources).toEqual([
@@ -254,8 +274,12 @@ describe("MCP apps and agent tools through VM Bridge", () => {
       { agent: "Codex", driver: "codex", file: ".codex/config.toml", project: "/vms/vm1/workspace/one" },
       { agent: "Codex", driver: "codex", file: ".codex/config.toml", project: "/vms/vm2/workspace/two" },
     ]);
+    backends.vm1 = backends.vm2 = undefined;
+    store.updateVm("vm2", { state: "sleeping" });
+    expect(value(await call("tools.agentMcpServers", {})).servers).toEqual(servers);
+    store.updateVm("vm2", { state: "gone" });
+    expect(value(await call("tools.agentMcpServers", {})).servers).toHaveLength(1);
     expect(woken).toEqual([]);
-
     expect([...vm1.requests, ...vm2.requests].map((entry) => entry.tag)).toEqual(["tools.agentMcpServers", "tools.agentMcpServers"]);
     close();
   });
@@ -347,28 +371,132 @@ const gatewaySettings = (...names: string[]) => ({
 describe("T3 MCP gateway", () => {
   test("settings, status, icons and sign-out agree on the owner, including a sleeping namesake", async () => {
     const docs = { name: "docs", summary: "https://docs.example", signIn: "signed-in" };
-    const shared = { ...docs, name: "shared" };
+    const shared = { ...docs, name: "shared", summary: "https://shared.example" };
     const vm1 = fakeVm((tag) => {
       if (tag === "mcpGateway.servers") return { enabled: true, servers: [shared, docs] };
-      if (tag === "mcpGateway.serverIcons") return { icons: { shared: "wrong", docs: "icon" } };
+      if (tag === "mcpGateway.serverIcons") return { icons: { shared: "shared-icon", docs: "icon" } };
       if (tag === "tools.list") return { mcpServers: [docs], skills: [] };
       return null;
     });
     const vm2 = fakeVm((tag) => tag === "mcpGateway.servers" ? { enabled: true, servers: [] } : { icons: {} });
-    const { call, woken, close } = setup({ vm1: vm1.backend, vm2: vm2.backend }, {
+    const backends: Record<string, Backend | undefined> = { vm1: vm1.backend, vm2: vm2.backend };
+    const { call, woken, close, store } = setup(backends, {
       vm1: gatewaySettings("docs", "shared"), vm2: gatewaySettings(), vm3: gatewaySettings("shared", "offline"),
     });
-    expect(value(await call("server.getSettings", {})).mcpServers).toEqual(gatewaySettings("docs", "offline").mcpServers);
-    expect(value(await call("mcpGateway.servers", {}))).toEqual({ enabled: true, servers: [docs] });
-    expect(value(await call("mcpGateway.serverIcons", {}))).toEqual({ icons: { docs: "icon" } });
+    store.updateVm("vm3", { state: "sleeping" });
+    const config = gatewaySettings("shared").mcpServers.shared;
+    expect(value(await call("server.getSettings", {})).mcpServers).toEqual({
+      ...gatewaySettings("docs", "offline").mcpServers, "shared--vm1": config, "shared--vm3": config,
+    });
+    const discovery = { enabled: true, servers: [
+      docs, { name: "offline", summary: "https://offline.example", signIn: "unreachable" },
+      { ...shared, name: "shared--vm1" }, { ...shared, name: "shared--vm3", signIn: "unreachable" },
+    ] };
+    const icons = { icons: { docs: "icon", "shared--vm1": "shared-icon" } };
+    expect(value(await call("mcpGateway.servers", {}))).toEqual(discovery);
+    expect(value(await call("mcpGateway.serverIcons", {}))).toEqual(icons);
     expect(value(await call("tools.list", {})).mcpServers).toEqual([docs]);
-    for (const server of ["shared", "offline", "unknown"]) {
+    for (const server of ["shared", "unknown"]) {
       expect(error(await call("mcpGateway.signOut", { server }))._tag).toBe("ProviderMcpSignInError");
     }
-    expect(value(await call("mcpGateway.signOut", { server: "docs", removingFrom: null }))).toBeNull();
-    expect(vm1.requests.filter((req) => req.tag === "mcpGateway.signOut")).toEqual([{ tag: "mcpGateway.signOut", payload: { server: "docs", removingFrom: null } }]);
-    expect(vm2.requests.map((req) => req.tag)).toEqual(["mcpGateway.servers", "mcpGateway.serverIcons"]);
+    backends.vm1 = backends.vm2 = undefined;
+    expect(value(await call("mcpGateway.servers", {}))).toEqual(discovery);
+    expect(value(await call("mcpGateway.serverIcons", {}))).toEqual(icons);
     expect(woken).toEqual([]);
+    const signOut = call("mcpGateway.signOut", { server: "shared--vm1", removingFrom: null });
+    backends.vm1 = vm1.backend;
+    expect(value(await signOut)).toBeNull();
+    expect(vm1.requests.at(-1)).toEqual({ tag: "mcpGateway.signOut", payload: { server: "shared", removingFrom: null } });
+    expect(vm2.requests.map((req) => req.tag)).toEqual(["mcpGateway.servers", "mcpGateway.serverIcons"]);
+    expect(woken).toEqual(["vm1"]);
+    close();
+  });
+
+  test("qualified names fit T3's limit and cannot shadow an existing server", async () => {
+    const long = "x".repeat(48);
+    const { call, close } = setup({}, {
+      vm1: gatewaySettings("docs", long), vm2: gatewaySettings("docs", long), vm3: gatewaySettings("docs--vm1"),
+    });
+    const configs = value(await call("server.getSettings", {})).mcpServers as Record<string, Wire>;
+    const names = Object.keys(configs);
+    expect(names).toHaveLength(5);
+    expect(names.every((name) => /^[a-z][a-z0-9_-]{0,47}$/.test(name))).toBeTrue();
+    expect(configs["docs--vm1"]).toEqual(gatewaySettings("docs--vm1").mcpServers["docs--vm1"]);
+    const servers = value(await call("mcpGateway.servers", {})).servers as { name: string }[];
+    expect(servers.map(({ name }) => name).sort()).toEqual(names.sort());
+    close();
+  });
+
+  test("two sign-ins with the same native name never exchange callbacks or wake to finish", async () => {
+    const login = (state: string) => fakeVm((tag) => tag.endsWith(".start")
+      ? { authorizationUrl: "https://auth.example/login?state=" + state }
+      : { signedInAt: "2026-12-13T00:00:00.000Z" });
+    const vm1 = login("first");
+    const vm2 = login("second");
+    const backends: Record<string, Backend | undefined> = { vm1: vm1.backend };
+    const { call, woken, close, store, leases } = setup(backends, { vm1: gatewaySettings("docs"), vm2: gatewaySettings("docs") });
+    store.updateVm("vm2", { state: "sleeping" });
+    const start = (server: string) => call("mcpGateway.signIn.start", { server });
+    const complete = (server: string, state: string) => call("mcpGateway.signIn.complete", { server, callbackUrl: "http://localhost/cb?state=" + state });
+    expect(error(await start("docs"))._tag).toBe("ProviderMcpSignInError");
+    await start("docs--vm1");
+    const waking = start("docs--vm2");
+    backends.vm2 = vm2.backend;
+    expect(value(await waking).authorizationUrl).toContain("second");
+    expect(error(await complete("docs--vm2", "first"))._tag).toBe("ProviderMcpSignInError");
+    expect(value(await complete("docs--vm2", "second")).signedInAt).toBeDefined();
+    expect(vm2.requests).toEqual([
+      { tag: "mcpGateway.signIn.start", payload: { server: "docs" } },
+      { tag: "mcpGateway.signIn.complete", payload: { server: "docs", callbackUrl: "http://localhost/cb?state=second" } },
+    ]);
+    backends.vm1 = undefined;
+    expect(error(await complete("docs--vm1", "first"))._tag).toBe("ProviderMcpSignInError");
+    expect(vm1.requests).toHaveLength(1);
+    expect(leases()).toBe(0);
+    expect(woken).toEqual(["vm2"]);
+    close();
+  });
+
+  test("a cancelled sign-in and a changed owner never receive the pending request after wake", async () => {
+    const vm1 = fakeVm();
+    const backends: Record<string, Backend | undefined> = {};
+    const { call, request, sent, holdWake, leases, interrupt, hub, close, woken } = setup(backends, { vm1: gatewaySettings("docs"), vm2: gatewaySettings() });
+    const resume = holdWake();
+    const cancelled = request("provider.mcpSignIn.start", { server: "docs", threadId: "thread-a", providerThreadId: "p" });
+    expect(leases()).toBe(1);
+    await interrupt(cancelled.requestId);
+    expect(leases()).toBe(0);
+    const pending = call("mcpGateway.signIn.start", { server: "docs" });
+    hub.nativeConfig("vm2")!.settings = gatewaySettings("docs");
+    backends.vm1 = vm1.backend;
+    resume();
+    await cancelled.handled;
+    expect(error(await pending)._tag).toBe("ProviderMcpSignInError");
+    expect(sent.some((frame) => frame.requestId === cancelled.requestId)).toBeFalse();
+    expect(vm1.requests).toEqual([]);
+    expect(leases()).toBe(0);
+    expect(woken).toEqual(["vm1", "vm1"]);
+    close();
+  });
+
+  test("a duplicate rename translates its secret references only for the selected VM", async () => {
+    const vm1 = fakeVm();
+    const vm2 = fakeVm(() => gatewaySettings("new"));
+    const backends: Record<string, Backend | undefined> = { vm1: vm1.backend };
+    const { call, woken, close } = setup(backends, { vm1: gatewaySettings("docs"), vm2: gatewaySettings("docs") });
+    const patch = (server: string) => ({ mcpServers: { "docs--vm2": null, new: { enabled: true, transport: {
+      type: "http", url: "https://docs.example", headers: [{ name: "key", value: "", sensitive: true, valueRedacted: true, storedAs: { server, variable: "old" } }],
+      oauth: { clientId: "test", clientSecret: { value: "", sensitive: true, valueRedacted: true, storedAs: { server } } },
+    } } } });
+    expect(error(await call("server.updateSettings", { patch: patch("docs--vm1") }))._tag).toBe("ServerSettingsError");
+    expect(error(await call("server.updateSettings", { patch: { mcpServers: { docs: null } } }))._tag).toBe("ServerSettingsError");
+    expect(woken).toEqual([]);
+    const result = call("server.updateSettings", { patch: patch("docs--vm2") });
+    backends.vm2 = vm2.backend;
+    expect(value(await result).mcpServers).toEqual(gatewaySettings("docs", "new").mcpServers);
+    expect(vm2.requests).toEqual([{ tag: "server.updateSettings", payload: { patch: { mcpServers: { docs: null, new: patch("docs").mcpServers.new } } } }]);
+    expect(woken).toEqual(["vm2"]);
+    expect(vm1.requests).toEqual([]);
     close();
   });
 
@@ -402,9 +530,13 @@ describe("T3 MCP gateway", () => {
   test("an agent sign-in follows its thread, even when an environment server has the same name", async () => {
     const vm1 = fakeVm();
     const vm2 = fakeVm((tag) => tag.endsWith(".start") ? { authorizationUrl: "https://auth.example/login", signedInAt: null } : { signedInAt: "2026-12-13T00:00:00.000Z" });
-    const { call, close } = setup({ vm1: vm1.backend, vm2: vm2.backend }, { vm1: gatewaySettings("docs") });
+    const backends: Record<string, Backend | undefined> = { vm1: vm1.backend };
+    const { call, close, woken } = setup(backends, { vm1: gatewaySettings("docs"), vm2: gatewaySettings("docs") });
     const input = { threadId: "Thread One", providerThreadId: "p", server: "docs" };
-    await call("provider.mcpSignIn.start", input);
+    const pending = call("provider.mcpSignIn.start", input);
+    backends.vm2 = vm2.backend;
+    await pending;
+    expect(woken).toEqual(["vm2"]);
     const callback = { ...input, callbackUrl: "http://127.0.0.1/callback?code=example" };
     expect(error(await call("provider.mcpSignIn.complete", { ...callback, providerThreadId: "another" }))._tag).toBe("ProviderMcpSignInError");
     expect(value(await call("provider.mcpSignIn.complete", callback)).signedInAt).toBe("2026-12-13T00:00:00.000Z");
@@ -485,12 +617,17 @@ describe("T3 MCP gateway", () => {
       return new Response("data: hello\n\n", { headers: { "content-type": "text/event-stream", "mcp-session-id": "session", "set-cookie": "private", "x-private": "secret" } });
     } });
     const backend = new Backend("vm1", { url: vm.url.origin + "/?preview=private", headers: { "x-preview": "private" } }, "vm-admin", async () => { throw new Error(); });
-    const { clients, fetch, close, woken } = setup({ vm1: backend }, { vm1: gatewaySettings("docs", "shared"), vm2: gatewaySettings("shared") });
+    const { clients, fetch, close, woken, store, hub } = setup({ vm1: backend }, { vm1: gatewaySettings("docs", "shared"), vm2: gatewaySettings("shared") });
     try {
       const path = "/mcp/up/docs";
       const authorization = "Bearer " + "x".repeat(43);
       const bridge = clients.exchange(clients.createLink("device").token);
       expect(isT3Path(path)).toBe(true);
+      store.updateVm("vm2", { t3Token: "t".repeat(43) });
+      hub.settings.set("peerRoutes", [{ source: "vm1", target: "vm2", environmentId: "two", port: 1234, bearerHash: hashToken("Bearer " + "p".repeat(43)) }]);
+      for (const token of ["t".repeat(43), "p".repeat(43)]) {
+        expect((await fetch(path, { headers: { authorization: "Bearer " + token } })).status).toBe(401);
+      }
       expect((await fetch(path, { headers: { authorization: "Bearer " + bridge } })).status).toBe(401);
       expect((await fetch(path, { headers: { origin: "https://example.com", authorization } })).status).toBe(403);
       expect((await fetch(path, { method: "OPTIONS" })).status).toBe(405);

@@ -83,10 +83,15 @@ const server = net.createServer(socket => {
       const url = new URL(path, origin);
       const allowed = method === "GET" ? ${JSON.stringify([descriptor, ...reads])} : ${JSON.stringify([...publicPosts, ...posts])};
       const upload = isUpload(method, path, message.headers["content-type"]);
-      if (url.origin !== origin || (!upload && !allowed.includes(url.pathname))) throw Error();
+      // Destination only. The source listener's peer paths and headers stay unchanged.
+      const upstream = ["GET", "POST", "DELETE"].includes(method) && /^\/mcp\/up\/[a-z][a-z0-9_-]{0,47}$/.test(path) &&
+        /^Bearer [A-Za-z0-9_-]{43}$/.test(message.headers.authorization);
+      if (url.origin !== origin || (!upstream && !upload && !allowed.includes(url.pathname))) throw Error();
       const info = await fetch(origin + "${descriptor}", { redirect: "error", signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]) });
       if (!info.ok || (await info.json()).environmentId !== environmentId) return send({ id, status: 403, end: true });
-      const outgoing = headers(message.headers, upload ? ["content-type"] : ${JSON.stringify(requestHeaders)});
+      const allowedHeaders = upstream ? ["accept", "content-type", "authorization", "last-event-id",
+        ...Object.keys(message.headers).filter(name => name.startsWith("mcp-"))] : upload ? ["content-type"] : ${JSON.stringify(requestHeaders)};
+      const outgoing = headers(message.headers, allowedHeaders);
       let payload;
       if (upload) {
         let remaining = message.size;
@@ -113,7 +118,9 @@ const server = net.createServer(socket => {
         if (payload.length > limit) throw Error();
       }
       const result = await fetch(url, { method, headers: outgoing, body: payload, duplex: "half", redirect: "error", signal });
-      send({ id, status: result.status, headers: headers(Object.fromEntries(result.headers), ${JSON.stringify(responseHeaders)}) });
+      const incoming = upstream ? ["content-type", "www-authenticate",
+        ...Array.from(result.headers.keys()).filter(name => name.startsWith("mcp-"))] : ${JSON.stringify(responseHeaders)};
+      send({ id, status: result.status, headers: headers(Object.fromEntries(result.headers), incoming) });
       if (result.body) for await (const data of result.body) send({ id, data: Buffer.from(data).toString("base64") });
       send({ id, end: true });
     } catch {

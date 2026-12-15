@@ -7,6 +7,7 @@ import { PrivatePeers } from "../src/bun/peer-routes.ts";
 import { openDatabase } from "../src/bun/sqlite.ts";
 import { openSocket } from "../src/bun/socket.ts";
 import type { Fleet } from "../src/fleet.ts";
+import { mcpUpstream } from "../src/gateway/mcp-upstream.ts";
 import { destination } from "../src/gateway/peer-target.ts";
 import { Hub } from "../src/gateway/hub.ts";
 import type { Box } from "../src/providers/types.ts";
@@ -327,3 +328,58 @@ test("cancelling a bundle aborts its native POST without disconnecting other pee
   expect((await fetch(url + descriptor)).status).toBe(200);
   expect(t.calls.filter((call) => call.path === "/api/preview/tunnel")).toHaveLength(2);
 }, 15000);
+
+test("provider sessions cross an Authorization preview only inside the verified loopback channel", async () => {
+  let environmentId = "superserve";
+  const requests: { method: string; url: string; headers: Record<string, string>; body: string }[] = [];
+  const cancelled = Promise.withResolvers<void>();
+  using server = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    async fetch(request) {
+      const { pathname, search } = new URL(request.url);
+      if (pathname === descriptor) return Response.json({ environmentId });
+      requests.push({ method: request.method, url: pathname + search, headers: Object.fromEntries(request.headers), body: await request.text() });
+      if (request.headers.get("mcp-session-id") === "stream") {
+        request.signal.addEventListener("abort", () => cancelled.resolve());
+        return new Response(new ReadableStream({ start(controller) { controller.enqueue(Buffer.from("first")); } }));
+      }
+      return new Response("data: hello\n\n", {
+        headers: { "content-type": "text/event-stream", "mcp-session-id": "session", "mcp-extra": "ok", "set-cookie": "private" },
+      });
+    },
+  });
+  using t = setup(server.url.origin);
+  const settings = { mcpGatewayEnabled: true, mcpServers: { docs: { enabled: true, transport: { type: "http", url: "https://docs.example" } } } };
+  t.hub.nativeConfig("superserve")!.settings = settings;
+  t.hub.nativeConfig("daytona")!.settings = settings;
+  const authorization = "Bearer " + "a".repeat(43);
+  const request = (method: string) => new Request("http://bridge/mcp/up/docs--superserve?ignored", {
+    method, headers: { authorization, "last-event-id": "42", "mcp-protocol-version": "2025-11-25", "mcp-extra": "keep", cookie: "customer", "t3-mode-limit": "auto" },
+    body: method === "POST" ? "body" : undefined,
+  });
+  expect((await mcpUpstream(t.hub, request("POST"), "docs")).status).toBe(401);
+  for (const method of ["POST", "GET", "DELETE"]) {
+    const result = await mcpUpstream(t.hub, request(method), "docs--superserve");
+    expect(await result.text()).toBe("data: hello\n\n");
+    expect(result.headers.get("mcp-session-id")).toBe("session");
+    expect(result.headers.get("mcp-extra")).toBe("ok");
+    expect(result.headers.has("set-cookie")).toBeFalse();
+    expect(requests.at(-1)).toMatchObject({
+      method, url: "/mcp/up/docs", body: method === "POST" ? "body" : "",
+      headers: { authorization, "last-event-id": "42", "mcp-protocol-version": "2025-11-25", "mcp-extra": "keep" },
+    });
+  }
+  expect(JSON.stringify(requests)).not.toMatch(/admin|provider|customer|t3-mode-limit|cookie/);
+  expect(JSON.stringify(t.calls)).not.toContain(authorization);
+  expect(t.calls.filter((call) => call.path === "/api/preview/tunnel")).toHaveLength(1);
+  const stream = request("GET");
+  stream.headers.set("mcp-session-id", "stream");
+  const response = await mcpUpstream(t.hub, stream, "docs--superserve");
+  const reader = response.body!.getReader();
+  expect(new TextDecoder().decode((await reader.read()).value)).toBe("first");
+  await reader.cancel();
+  await cancelled.promise;
+  environmentId = "replacement";
+  expect((await mcpUpstream(t.hub, request("POST"), "docs--superserve")).status).toBe(403);
+  expect(requests).toHaveLength(4);
+});
