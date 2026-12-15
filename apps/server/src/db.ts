@@ -387,6 +387,31 @@ export const migrations = [
     PRIMARY KEY (image_id, seq)
   );
   `,
+  // Images a client sent inline for a thread whose VM was not connected (see gateway/chat-attachments.ts), under the
+  // IDs T3 gives them. `batch_id` is the request that sent them and `position` each one's place in it. The bytes are in
+  // 1 MB chunks and are dropped once the thread's VM has them (`vm_id`).
+  `
+  CREATE TABLE chat_attachments (
+    id TEXT PRIMARY KEY,
+    batch_id TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    thread_id TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    mime_type TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    vm_id TEXT,
+    vm_attachment_id TEXT,
+    expires_at INTEGER NOT NULL
+  );
+  CREATE INDEX chat_attachments_batch ON chat_attachments (batch_id, position);
+  CREATE TABLE chat_attachment_chunks (
+    attachment_id TEXT NOT NULL REFERENCES chat_attachments(id) ON DELETE CASCADE,
+    seq INTEGER NOT NULL,
+    data BLOB NOT NULL,
+    PRIMARY KEY (attachment_id, seq)
+  );
+  `,
 ];
 
 /**

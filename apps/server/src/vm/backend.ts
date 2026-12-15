@@ -167,24 +167,32 @@ export class Backend {
   }
 
   /** A request with a single result. Rejects with `T3Rejected` only when T3 itself answered with a failure. */
-  call<T>(tag: string, payload: unknown, timeoutMs = 60_000): Promise<T> {
+  call<T>(tag: string, payload: unknown, timeoutMs = 60_000, signal?: AbortSignal): Promise<T> {
     return new Promise((resolve, reject) => {
+      if (signal?.aborted) return reject(signal.reason);
       let cancel = () => {};
-      const timer = setTimeout(() => {
+      const finish = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", abort);
+      };
+      const abort = () => {
+        finish();
         cancel();
-        reject(new Error(`T3 ${tag} timed out on VM ${this.vmId}.`));
-      }, timeoutMs);
+        reject(signal?.reason ?? new Error(`T3 ${tag} timed out on VM ${this.vmId}.`));
+      };
+      const timer = setTimeout(abort, timeoutMs);
+      signal?.addEventListener("abort", abort);
       try {
         cancel = this.request(tag, payload, (frame) => {
           if (frame._tag !== "Exit") return;
-          clearTimeout(timer);
+          finish();
           const { exit } = frame as Exit;
           if (exit._tag === "Success") resolve(exit.value as T);
           // A closed socket fails its open requests too; that is not T3's answer.
           else reject(this.open ? new T3Rejected(tag, this.vmId) : new Error(`VM ${this.vmId} disconnected during T3 ${tag}.`));
         });
       } catch (error) {
-        clearTimeout(timer);
+        finish();
         reject(error);
       }
     });
