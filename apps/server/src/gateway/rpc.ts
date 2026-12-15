@@ -16,7 +16,9 @@ import type { Hub } from "./hub.ts";
 import { iconAssetUrl } from "./icons.ts";
 import { KeptImages } from "./kept-images.ts";
 import { KeybindingError, removeKeybinding, upsertKeybinding, type KeybindingRule, type ResolvedKeybinding } from "./keybindings.ts";
+import { LocalServers, loopbackPort, withPort } from "./local-servers.ts";
 import { projectForPath, projectRoot, vmForPath } from "./paths.ts";
+import { tunnelScope } from "./preview.ts";
 import { githubName, githubRepository, type RemoteBranches } from "./repos.ts";
 import { str, threadsOf, type Projection, type Row, type Wire } from "./types.ts";
 
@@ -70,7 +72,8 @@ interface PullRequestList {
 /**
  * Requests T3 clients may forward to a VM. Anything else is refused rather than guessed at. Of the preview methods,
  * the ones on a thread's own tabs: the client opens a tab with `preview.open` when it reopens tabs a restarted T3 lost
- * (every Kubi wake restarts it) and when a link is opened in T3 Code's browser. Neither wakes a sleeping VM.
+ * (every Kubi wake restarts it) and when a link is opened in T3 Code's browser, and reports the state of a tab it
+ * hosts itself with `preview.reportStatus`. None wakes a sleeping VM.
  */
 const forwardable =
   /^(orchestration\.|projects\.|vcs\.|sourceControl\.|git\.|review\.|filesystem\.|pullRequests\.|server\.(getProvider|refreshProvider)|preview\.(list|close|open|resize|adjust)$|threads\.moveWorkspace$|workspace\.(listFolders|scanFolders|taskFolder|addTaskFolderRepository|layoutCommands|approveLayoutCommands)$)/;
@@ -144,6 +147,8 @@ const cards: Record<string, Card> = {
  */
 export class Rpc {
   private readonly local: Record<string, (call: Call) => unknown>;
+  /** Servers listening on awake VMs, which preview tabs and the desktop app's loopback tunnel reach. */
+  readonly localServers: LocalServers;
   /**
    * The thread each device session (`clientId`) last sent a `thread.visit` for, which its uploads most likely go to.
    * By session, not socket: the gateway gives every frame its own `RpcClient`.
@@ -245,10 +250,10 @@ export class Rpc {
         const target = this.unreachableProject(call);
         return target ? this.reply(call, { cwd: target.cwd, generatedAt: new Date().toISOString(), sources: [] }) : this.forward(call);
       },
-      // Servers listening on this machine, which T3 Code would offer to open. VM Bridge's own ports are no use to it.
+      // Servers listening on awake VMs, which T3 Code offers to open, on ports that tell them apart (see `LocalServers`).
       subscribeDiscoveredLocalServers: (call) => {
-        call.client.cancels.set(String(call.id), () => {});
-        this.chunk(call, { servers: [], scannedAt: new Date().toISOString() });
+        const stop = this.localServers.follow(call.payload.configuredUrls, (list) => this.chunk(call, list));
+        call.client.cancels.set(String(call.id), stop);
       },
       "orchestration.getThreadTitles": (call) => {
         const ids = new Set(Array.isArray(call.payload.threadIds) ? call.payload.threadIds : []);
@@ -283,6 +288,9 @@ export class Rpc {
       subscribePreviewEvents: (call) => this.previewEvents(call),
       "preview.list": (call) => this.previewTabs(call),
       "preview.close": (call) => this.previewTabs(call),
+      "preview.reportStatus": (call) => this.previewTabs(call),
+      "preview.open": (call) => this.openPreview(call),
+      "preview.stopLocalServer": (call) => this.stopLocalServer(call),
       // The client's own browser profiles, for tabs it hosts. Tabs on a VM use the VM's browser, so this is dropped.
       "preview.reportProfiles": (call) => this.reply(call, null),
       // T3 asks for an upload URL without naming a thread, so VM Bridge takes the upload. See `Attachments`.
@@ -301,6 +309,7 @@ export class Rpc {
       ...new AgentTools(hub, traffic).handlers(),
     };
     for (const [tag, card] of Object.entries(cards)) this.local[tag] = (call) => this.answerCard(call, card);
+    this.localServers = new LocalServers(hub);
   }
 
   async handle(client: RpcClient, frame: Frame) {
@@ -1038,6 +1047,68 @@ export class Rpc {
     this.reply(call, call.tag === "preview.list" ? { sessions: [], serverEpoch: asleepEpoch, revision: 0 } : null);
   }
 
+  /**
+   * A tab the VM's browser renders loads the VM's own ports, so a server's port as clients see it becomes the port it
+   * listens on, when that server is on the thread's VM. Any other URL goes as it came: a tab T3 reopens names the VM's
+   * own port, which clients learn from the tab's events. A tab the client hosts loads through the tunnel instead.
+   */
+  private openPreview(call: Call) {
+    const url = str(call.payload.url);
+    const port = url && call.payload.runtime === "server" ? loopbackPort(url) : null;
+    const bound = port === null ? undefined : this.localServers.binding(port);
+    if (url && bound && bound.vmId === this.hub.store.threadVm(String(call.payload.threadId))) {
+      call.payload = { ...call.payload, url: withPort(url, bound.vmPort) };
+    }
+    return this.forward(call);
+  }
+
+  /**
+   * Stops a server a VM lists, named by the port clients see it on. Only with the scope T3 asks for, and only while
+   * that process runs that server: the stop goes to the server's VM alone, with the VM's own port.
+   */
+  private async stopLocalServer(call: Call) {
+    const { client } = call;
+    if (!this.hub.canOperateLocalServers()) {
+      return client.send(
+        tagged(call.id, {
+          _tag: "EnvironmentAuthorizationError",
+          message: `The authenticated token is missing required scope: ${tunnelScope}.`,
+          requiredScope: tunnelScope,
+          requiredPermission: tunnelScope,
+        }),
+      );
+    }
+    const { pid, port } = call.payload;
+    // Discovery can take seconds. Never stop a process for a client that interrupted or disconnected meanwhile.
+    const id = String(call.id);
+    let interrupted = false;
+    const pending = () => {
+      interrupted = true;
+    };
+    client.cancels.set(id, pending);
+    let target;
+    try {
+      target = typeof port === "number" && typeof pid === "number" ? await this.localServers.target(port, pid) : null;
+    } finally {
+      if (client.cancels.get(id) === pending) client.cancels.delete(id);
+    }
+    if (interrupted || !client.open()) return;
+    if (!target) return client.send(tagged(call.id, { _tag: "PreviewStopLocalServerError", reason: "not-found" }));
+    const { vmId, backend } = target;
+    const started = performance.now();
+    let done = false;
+    const stop = backend.request(call.tag, { pid, port: target.vmPort }, (frame) => {
+      client.send({ ...(this.hub.out(frame, vmId) as Wire), requestId: call.id });
+      if (frame._tag !== "Exit") return;
+      done = true;
+      client.cancels.delete(String(call.id));
+      const ok = (frame.exit as Wire | undefined)?._tag === "Success";
+      this.traffic.record({ kind: "rpc", operation: call.tag, clientId: client.clientId, vmId, status: ok ? "ok" : "error", durationMs: Math.round(performance.now() - started) });
+    });
+    call.forwarded = true;
+    if (!done) client.cancels.set(String(call.id), stop);
+  }
+
   /** Each awake VM's answer to the same read, `null` for a VM that failed it. Sleeping VMs are not woken for it. */
   private awakeAnswers<T>(tag: string, payloadFor: (vmId: string) => Wire | null) {
     return Promise.all(
@@ -1334,7 +1405,14 @@ export class Rpc {
   private async forward(call: Call) {
     const { tag, payload, client } = call;
     const scheduled = scheduleMutations.has(tag);
-    if (!scheduled && !forwardable.test(tag) && tag !== "worktreeSetup.cancel" && tag !== "sourceControl.appAccess" && tag !== "sourceControl.lookupRepository") {
+    if (
+      !scheduled &&
+      !forwardable.test(tag) &&
+      tag !== "preview.reportStatus" &&
+      tag !== "worktreeSetup.cancel" &&
+      tag !== "sourceControl.appAccess" &&
+      tag !== "sourceControl.lookupRepository"
+    ) {
       throw new Error(`VM Bridge does not support '${tag}'.`);
     }
     if (scheduled && (payload.schedule as Wire | undefined)?.type === "webhook") {

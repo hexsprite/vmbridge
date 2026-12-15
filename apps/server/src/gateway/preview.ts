@@ -2,6 +2,10 @@ import type { Viewer, ViewerSocket } from "../watch/watch.ts";
 
 /** Where T3 clients open a preview tab's stream, on VM Bridge and on each VM's T3 server alike. */
 export const previewStreamPath = "/api/preview-stream/ws";
+/** Where T3's desktop app opens one TCP connection to a loopback port, as raw bytes, on VM Bridge and on each VM alike. */
+export const previewTunnelPath = "/api/preview/tunnel";
+/** What T3 asks of a session to tunnel to, or stop, a server on its machine. */
+export const tunnelScope = "terminal:operate";
 
 /** The query parameters T3 clients send for a preview stream, and the only ones passed on to the VM. */
 const passed = ["threadId", "tabId", "maxWidth", "maxHeight", "quality", "interactive"];
@@ -27,14 +31,14 @@ const payload = (data: unknown) =>
 const sendable = (code: number) => code === 1000 || (code >= 3000 && code <= 4999);
 
 /**
- * Relays one T3 client's preview stream to the T3 server on the tab's VM, as T3 sends it: JPEG frames and JSON
- * messages, both ways, with the VM's close codes kept so the client still tells a closed tab from a dropped link.
- * `open` opens the VM's side, or gives null when the VM is not awake, which means its tabs are gone.
+ * Relays one T3 client's socket to a T3 server's on a VM, both ways and as it was sent, with the VM's close codes kept
+ * so the client still tells a closed tab from a dropped link. What the client sends before `attach` gives the VM's side
+ * is held. Nothing the VM sends can come before the client's socket opens: Bun and Workers open it during the upgrade.
  */
-export function previewRelay(open: () => Promise<WebSocket | null>, ended: () => void) {
+function relay(ended: () => void) {
   let client: ViewerSocket | undefined;
   let vm: WebSocket | undefined;
-  /** What the client sent before the VM's stream opened. */
+  /** What the client sent before the VM's side was attached. */
   const early: (string | Uint8Array)[] = [];
   let earlyBytes = 0;
   let done = false;
@@ -46,26 +50,22 @@ export function previewRelay(open: () => Promise<WebSocket | null>, ended: () =>
     client?.close(code, reason);
   };
 
+  const attach = (socket: WebSocket) => {
+    if (done) return socket.close();
+    vm = socket;
+    // Listeners, not onmessage and onclose, which Workers' WebSocket lacks.
+    socket.addEventListener("message", (event: MessageEvent<unknown>) => {
+      const data = payload(event.data);
+      if (data !== null) client?.send(data);
+    });
+    socket.addEventListener("close", (event: CloseEvent) => end(sendable(event.code) ? event.code : 1011, event.reason));
+    socket.addEventListener("error", () => end(1011, "Ended"));
+    for (const data of early.splice(0)) socket.send(data);
+  };
+
   const viewer: Viewer = {
     opened: (socket) => {
       client = socket;
-      open().then(
-        (opened) => {
-          if (!opened) return end(goneCode, "tab closed");
-          if (done) return opened.close();
-          vm = opened;
-          // Listeners, not onmessage and onclose, which Workers' WebSocket lacks.
-          opened.addEventListener("message", (event: MessageEvent<unknown>) => {
-            const data = payload(event.data);
-            if (data !== null) client?.send(data);
-          });
-          opened.addEventListener("close", (event: CloseEvent) => end(sendable(event.code) ? event.code : 1011, event.reason));
-          opened.addEventListener("error", () => end(1011, "Ended"));
-          for (const data of early.splice(0)) opened.send(data);
-        },
-        // The reason could name the VM's address.
-        () => end(1011, "Unavailable"),
-      );
     },
     received: (data) => {
       const chunk = payload(data);
@@ -80,5 +80,32 @@ export function previewRelay(open: () => Promise<WebSocket | null>, ended: () =>
       end(1000, "");
     },
   };
+  return { viewer, end, attach };
+}
+
+/**
+ * A preview tab's stream: JPEG frames and JSON messages from the T3 server on the tab's VM. `open` opens the VM's
+ * side once the client's is open, or gives null when the VM is not awake, which means its tabs are gone.
+ */
+export function previewRelay(open: () => Promise<WebSocket | null>, ended: () => void) {
+  const { viewer, end, attach } = relay(ended);
+  const opened: Viewer["opened"] = (socket) => {
+    viewer.opened(socket);
+    open().then(
+      (vm) => (vm ? attach(vm) : end(goneCode, "tab closed")),
+      // The reason could name the VM's address.
+      () => end(1011, "Unavailable"),
+    );
+  };
+  return { viewer: { ...viewer, opened }, end };
+}
+
+/**
+ * One loopback tunnel connection: raw TCP bytes to and from a server on a VM, through that VM's own tunnel, which is
+ * already open so a port nothing listens on fails the client's handshake instead of an open socket.
+ */
+export function tunnelRelay(vm: WebSocket, ended: () => void) {
+  const { viewer, end, attach } = relay(ended);
+  attach(vm);
   return { viewer, end };
 }

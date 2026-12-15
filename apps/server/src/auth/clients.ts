@@ -147,13 +147,14 @@ export class Clients {
 
   /**
    * Single use: a ticket is consumed whether or not it is still valid, and opens only what it was issued for. A used
-   * ticket is gone, so it cannot be tied to its device.
+   * ticket is gone, so it cannot be tied to its device. With `reusable`, a ticket for `use` is kept until it expires:
+   * T3's desktop app opens a burst of loopback tunnels with one media ticket, as T3's own media tickets allow.
    */
-  redeemTicket(ticket: string, use: TicketUse = "rpc"): { clientId: string } | { refused: Refusal } {
+  redeemTicket(ticket: string, use: TicketUse = "rpc", reusable = false): { clientId: string } | { refused: Refusal } {
     if (!ticket) return { refused: { reason: "no ticket" } };
     const key = hashToken(ticket);
     const entry = this.tickets.get(key);
-    this.tickets.delete(key);
+    if (!reusable || entry?.use !== use) this.tickets.delete(key);
     if (!entry) return { refused: { reason: "unknown or used ticket" } };
     const { clientId } = entry;
     if (entry.use !== use) return { refused: { reason: `${entry.use} ticket used for ${use}`, clientId } };

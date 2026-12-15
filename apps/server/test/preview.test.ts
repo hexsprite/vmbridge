@@ -12,7 +12,7 @@ import type { Wire } from "../src/gateway/types.ts";
 import { Settings } from "../src/settings.ts";
 import { Store } from "../src/store.ts";
 import type { Traffic } from "../src/traffic.ts";
-import { Backend } from "../src/vm/backend.ts";
+import { Backend, type Frame } from "../src/vm/backend.ts";
 import type { Viewer } from "../src/watch/watch.ts";
 import { testEncryption } from "./key.ts";
 
@@ -41,23 +41,58 @@ function client() {
   return { sent, rpcClient };
 }
 
-/** A VM's T3 server as the RPC socket sees it: records requests, and lets the test push stream chunks. */
-function fakeVm() {
+/**
+ * A VM's T3 server as the RPC socket sees it: records requests, lets the test push stream chunks, and lists `servers`
+ * to each discovery request at once and again on `list`.
+ */
+function fakeVm(servers: Wire[] = []) {
   const requests: { tag: string; payload: unknown }[] = [];
   const streams = new Map<string, (values: unknown[]) => void>();
+  const discoveries = new Set<() => void>();
   let interrupted = 0;
-  const backend = {
-    request: (tag: string, payload: unknown, handler: (frame: Wire) => void) => {
-      requests.push({ tag, payload });
-      if (tag === "subscribePreviewEvents") streams.set(tag, (values) => handler({ _tag: "Chunk", values }));
-      else queueMicrotask(() => handler({ _tag: "Exit", exit: { _tag: "Success", value: { from: tag } } }));
-      return () => interrupted++;
-    },
-  } as unknown as Backend;
-  return { backend, requests, push: (values: unknown[]) => streams.get("subscribePreviewEvents")?.(values), interrupted: () => interrupted };
+  let listed = servers;
+  const request = (tag: string, payload: unknown, handler: (frame: Frame) => void) => {
+    requests.push({ tag, payload });
+    if (tag === "subscribePreviewEvents") streams.set(tag, (values) => handler({ _tag: "Chunk", values }));
+    else if (tag === "subscribeDiscoveredLocalServers") {
+      const send = () => handler({ _tag: "Chunk", values: [{ servers: listed, scannedAt: "2026-12-13T10:00:00.000Z", configuredUrlProbing: true }] });
+      discoveries.add(send);
+      queueMicrotask(send);
+      return () => {
+        interrupted++;
+        discoveries.delete(send);
+      };
+    } else queueMicrotask(() => handler({ _tag: "Exit", exit: { _tag: "Success", value: { from: tag } } }));
+    return () => interrupted++;
+  };
+  const backend = { request } as unknown as Backend;
+  const list = (next: Wire[]) => {
+    listed = next;
+    for (const send of discoveries) send();
+  };
+  return { backend, request, requests, list, push: (values: unknown[]) => streams.get("subscribePreviewEvents")?.(values), interrupted: () => interrupted };
 }
 
 const event = (threadId: string, type = "opened") => ({ type, threadId, tabId: "tab1", serverEpoch: "e1", revision: 1, createdAt: "now" });
+
+/** A server as a VM's T3 lists it. */
+const localServer = (port: number, extra: Wire = {}): Wire => ({ host: "127.0.0.1", port, url: `http://localhost:${port}`, processName: "node", pid: port + 1, terminal: null, ...extra });
+
+/** Runs `run` with VM Bridge granting T3's tunnel scope or not, and puts back what it granted before. */
+async function withTunnelScope<T>(granted: boolean, run: () => Promise<T>) {
+  const grant = (on: boolean) => {
+    const index = bridgeScopes.indexOf("terminal:operate");
+    if (on && index < 0) bridgeScopes.push("terminal:operate");
+    if (!on && index >= 0) bridgeScopes.splice(index, 1);
+  };
+  const had = bridgeScopes.includes("terminal:operate");
+  grant(granted);
+  try {
+    return await run();
+  } finally {
+    grant(had);
+  }
+}
 
 describe("preview RPC", () => {
   test("events come from every awake VM, each only for its own threads, and from a VM that wakes later", async () => {
@@ -121,7 +156,7 @@ describe("preview RPC", () => {
     const vm1 = fakeVm();
     const { hub, rpc } = setup({ vm1: vm1.backend });
     const { sent, rpcClient } = client();
-    const refused = ["preview.reportStatus", "preview.clearProfile", "preview.stopLocalServer", "preview.listX"];
+    const refused = ["preview.clearProfile", "preview.listX"];
     for (const [index, tag] of refused.entries()) {
       await rpc.handle(rpcClient, { _tag: "Request", id: index, tag, payload: { threadId: "t1", tabId: "tab1", pid: 1, port: 3000 } });
     }
@@ -152,9 +187,13 @@ describe("preview RPC", () => {
   });
 });
 
-/** A VM's T3 server: hands out media tickets to VM Bridge's token and serves preview streams that echo. */
-function fakeT3Server() {
+/**
+ * A VM's T3 server: hands out media tickets to VM Bridge's token, serves preview streams that echo, and tunnels to the
+ * `listening` ports, where a server greets with its port and echoes.
+ */
+function fakeT3Server(listening: number[] = []) {
   const opened: URL[] = [];
+  const tunnels: number[] = [];
   const server = Bun.serve<{ url: URL }>({
     port: 0,
     fetch(request, bun) {
@@ -163,6 +202,10 @@ function fakeT3Server() {
         if (request.headers.get("authorization") !== "Bearer vm-token") return new Response(null, { status: 401 });
         return Response.json({ ticket: "vm-media-ticket" });
       }
+      if (url.pathname === "/api/preview/tunnel" && url.searchParams.get("wsTicket") === "vm-media-ticket") {
+        if (!listening.includes(Number(url.searchParams.get("port")))) return new Response(null, { status: 404, headers: { "x-t3-tunnel-port-refused": "1" } });
+        return bun.upgrade(request, { data: { url } }) ? undefined : new Response(null, { status: 400 });
+      }
       if (url.pathname === "/api/preview-stream/ws" && url.searchParams.get("wsTicket") === "vm-media-ticket") {
         return bun.upgrade(request, { data: { url } }) ? undefined : new Response(null, { status: 400 });
       }
@@ -170,6 +213,11 @@ function fakeT3Server() {
     },
     websocket: {
       open(socket: ServerWebSocket<{ url: URL }>) {
+        if (socket.data.url.pathname === "/api/preview/tunnel") {
+          const port = Number(socket.data.url.searchParams.get("port"));
+          tunnels.push(port);
+          return void socket.send(new TextEncoder().encode(`port ${port}`));
+        }
         opened.push(socket.data.url);
         if (socket.data.url.searchParams.get("tabId") === "gone") return socket.close(4404, "tab closed");
         socket.send(new Uint8Array([0xff, 0xd8, 1, 2]));
@@ -180,7 +228,14 @@ function fakeT3Server() {
       },
     },
   });
-  return { server, opened };
+  return { server, opened, tunnels };
+}
+
+/** A VM reached over HTTP like a real one, whose RPC socket lists `servers`. */
+function tunnelVm(vmId: string, origin: string, servers: Wire[]) {
+  const backend = new Backend(vmId, { url: origin }, "vm-token", openSocket);
+  backend.request = fakeVm(servers).request;
+  return backend;
 }
 
 /** VM Bridge's T3 surface on a real listener, as index.ts serves it, with one paired device. */
@@ -206,12 +261,12 @@ function bridge(backends: Record<string, Backend | undefined>) {
     return ((await response.json()) as { ticket: string }).ticket;
   };
   const deviceId = clients.authenticate(bearer)!.id;
-  return { server, gateway, hub, ticket, deviceId, stop: () => (gateway.close(), hub.close(), server.stop(true)) };
+  return { server, gateway, hub, ticket, deviceId, backends, stop: () => (gateway.close(), hub.close(), server.stop(true)) };
 }
 
-/** Opens a preview stream as T3 clients do, and records what arrives and how it ends. */
-function watchTab(origin: string, query: string) {
-  const socket = new WebSocket(`${origin.replace(/^http/, "ws")}/api/preview-stream/ws?${query}`);
+/** Opens a preview stream, or a tunnel with `path`, as T3 clients do, and records what arrives and how it ends. */
+function watchTab(origin: string, query: string, path = "/api/preview-stream/ws") {
+  const socket = new WebSocket(`${origin.replace(/^http/, "ws")}${path}?${query}`);
   socket.binaryType = "arraybuffer";
   const received: (string | number[])[] = [];
   const closed = new Promise<{ code: number; reason: string }>((resolve) =>
@@ -286,6 +341,209 @@ describe("preview stream relay", () => {
       await until(() => tab.received.length === 2);
       gateway.disconnect(deviceId);
       expect(await tab.closed).toEqual({ code: 1008, reason: "Device removed" });
+    } finally {
+      stop();
+    }
+  });
+});
+
+describe("local servers", () => {
+  const listed = (sent: Wire[]) => sent.filter((frame) => frame._tag === "Chunk").map((frame) => (frame.values as Wire[])[0]!);
+
+  test("are listed from every awake VM, on ports kept apart that stay across restarts", async () => {
+    const vm1 = fakeVm([localServer(3000, { terminal: { threadId: "t1", terminalId: "term-1" } }), localServer(5173, { agent: { threadId: "t2" } })]);
+    const vm2 = fakeVm([localServer(3000, { terminal: { threadId: "t1", terminalId: "term-1" }, agent: { threadId: "t2" } })]);
+    const backends: Record<string, Backend | undefined> = {};
+    const { hub, rpc, fleet } = setup(backends);
+    const { sent, rpcClient } = client();
+    const subscribe = { _tag: "Request", id: 1, tag: "subscribeDiscoveredLocalServers", payload: { configuredUrls: ["http://localhost:3000/app"] } };
+    await rpc.handle(rpcClient, subscribe);
+    expect(listed(sent)).toMatchObject([{ servers: [] }]);
+
+    backends.vm1 = vm1.backend;
+    fleet.emit("awake", "vm1");
+    backends.vm2 = vm2.backend;
+    fleet.emit("awake", "vm2");
+    await Bun.sleep(0);
+    expect(vm2.requests).toEqual([{ tag: "subscribeDiscoveredLocalServers", payload: { configuredUrls: ["http://localhost:3000/app"] } }]);
+    // vm2's 3000 came second, and a VM's server is tied only to its own VM's threads.
+    expect(listed(sent).at(-1)).toEqual({
+      servers: [
+        localServer(3000, { terminal: { threadId: "t1", terminalId: "term-1" } }),
+        localServer(5173, { agent: null }),
+        localServer(3000, { port: 20000, url: "http://localhost:20000", agent: { threadId: "t2" } }),
+      ],
+      scannedAt: "2026-12-13T10:00:00.000Z",
+      configuredUrlProbing: true,
+    });
+
+    vm1.list([localServer(5173)]);
+    delete backends.vm2;
+    fleet.emit("offline", "vm2");
+    expect(listed(sent).at(-1)!.servers).toEqual([localServer(5173)]);
+    await rpc.handle(rpcClient, { _tag: "Interrupt", requestId: 1 });
+    expect([vm1.interrupted(), vm2.interrupted()]).toEqual([1, 1]);
+
+    // After a restart, with only vm2 awake, its server keeps the port it was given.
+    delete backends.vm1;
+    backends.vm2 = vm2.backend;
+    const restarted = client();
+    await new Rpc(hub, {} as never, {} as never, traffic, () => false).handle(restarted.rpcClient, subscribe);
+    await Bun.sleep(0);
+    expect((listed(restarted.sent).at(-1)!.servers as Wire[]).map((server) => [server.port, server.url])).toEqual([[20000, "http://localhost:20000"]]);
+    hub.close();
+  });
+
+  test("a tab the VM renders opens its own server on the port it listens on", async () => {
+    const vm1 = fakeVm([localServer(3000)]);
+    const vm2 = fakeVm([localServer(3000)]);
+    const { hub, rpc } = setup({ vm1: vm1.backend, vm2: vm2.backend });
+    const { rpcClient } = client();
+    // Gives the ports out, as a listing does: vm2's 3000 is 20000.
+    expect(await rpc.localServers.target(20000)).toMatchObject({ vmId: "vm2", vmPort: 3000 });
+    const open = (id: number, threadId: string, url: string, runtime?: string) =>
+      rpc.handle(rpcClient, { _tag: "Request", id, tag: "preview.open", payload: { threadId, url, ...(runtime ? { runtime } : {}) } });
+    await open(1, "t2", "http://localhost:20000/app?x=1", "server");
+    await open(2, "t2", "localhost:20000/app", "server");
+    // A tab the client hosts reaches 20000 through the tunnel.
+    await open(3, "t2", "http://localhost:20000/", undefined);
+    // vm1's browser cannot reach vm2's server, so its URL is left alone.
+    await open(4, "t1", "http://localhost:20000/", "server");
+    const opened = (vm: ReturnType<typeof fakeVm>) => vm.requests.filter((request) => request.tag === "preview.open").map((request) => (request.payload as Wire).url);
+    expect(opened(vm2)).toEqual(["http://localhost:3000/app?x=1", "localhost:3000/app", "http://localhost:20000/"]);
+    expect(opened(vm1)).toEqual(["http://localhost:20000/"]);
+    hub.close();
+  });
+
+  test("a server is stopped only with the tunnel's scope, and only on its own VM while that process runs it", async () => {
+    const vm1 = fakeVm([localServer(3000)]);
+    const vm2 = fakeVm([localServer(3000)]);
+    const { hub, rpc } = setup({ vm1: vm1.backend, vm2: vm2.backend });
+    const { sent, rpcClient } = client();
+    const stop = (id: number, port: number, pid: number) => rpc.handle(rpcClient, { _tag: "Request", id, tag: "preview.stopLocalServer", payload: { port, pid } });
+    const error = (id: number) => (sent.find((frame) => frame.requestId === id)!.exit as { cause: { error: Wire }[] }).cause[0]!.error;
+
+    await withTunnelScope(false, () => stop(1, 3000, 3001));
+    expect(error(1)).toEqual({
+      _tag: "EnvironmentAuthorizationError",
+      message: "The authenticated token is missing required scope: terminal:operate.",
+      requiredScope: "terminal:operate",
+      requiredPermission: "terminal:operate",
+    });
+    await withTunnelScope(true, async () => {
+      await stop(2, 20000, 3001);
+      await stop(3, 20000, 999);
+      await stop(4, 4000, 4001);
+      await Bun.sleep(0);
+    });
+    const stops = (vm: ReturnType<typeof fakeVm>) => vm.requests.filter((request) => request.tag === "preview.stopLocalServer").map((request) => request.payload);
+    expect(stops(vm2)).toEqual([{ pid: 3001, port: 3000 }]);
+    expect(stops(vm1)).toEqual([]);
+    expect(sent.find((frame) => frame.requestId === 2)).toMatchObject({ exit: { _tag: "Success", value: { from: "preview.stopLocalServer" } } });
+    expect([error(3), error(4)]).toEqual([
+      { _tag: "PreviewStopLocalServerError", reason: "not-found" },
+      { _tag: "PreviewStopLocalServerError", reason: "not-found" },
+    ]);
+    hub.close();
+  });
+
+  test("interrupting a stop during discovery leaves the server running", async () => {
+    const vm = fakeVm([localServer(3000)]);
+    const { hub, rpc } = setup({ vm1: vm.backend });
+    const { sent, rpcClient } = client();
+    await withTunnelScope(true, async () => {
+      const pending = rpc.handle(rpcClient, { _tag: "Request", id: 1, tag: "preview.stopLocalServer", payload: { port: 3000, pid: 3001 } });
+      await rpc.handle(rpcClient, { _tag: "Interrupt", requestId: 1 });
+      await pending;
+    });
+    expect(vm.requests.map((request) => request.tag)).toEqual(["subscribeDiscoveredLocalServers"]);
+    expect(sent).toEqual([]);
+    hub.close();
+  });
+
+  test("clients use the tunnel only while VM Bridge grants its scope", async () => {
+    const { store, fleet, hub } = setup({});
+    hub.close();
+    store.saveSnapshot("vm1", "config", {
+      environment: { orchestrationProtocolVersion: 2, capabilities: { localServerStop: true } },
+      providers: [],
+      settings: { enablePreviewTunnel: true },
+    });
+    const configured = new Hub(store, new Settings(store.db), fleet, traffic, unmeasured);
+    expect(await withTunnelScope(false, async () => configured.config().settings)).toMatchObject({ enablePreviewTunnel: false });
+    expect(await withTunnelScope(true, async () => configured.config().settings)).toMatchObject({ enablePreviewTunnel: true });
+    expect(await withTunnelScope(false, async () => configured.descriptor().capabilities)).toMatchObject({ localServerStop: false });
+    expect(await withTunnelScope(true, async () => configured.descriptor().capabilities)).toMatchObject({ localServerStop: true });
+    configured.close();
+  });
+});
+
+describe("loopback tunnel", () => {
+  const text = (bytes: string | number[] | undefined) => new TextDecoder().decode(new Uint8Array(bytes as number[]));
+
+  test("reaches the listed server on its own VM and port, opens a burst with one ticket, and ends with the VM or device", async () => {
+    const vmA = fakeT3Server([3000]);
+    const vmB = fakeT3Server([3000]);
+    using _a = vmA.server;
+    using _b = vmB.server;
+    await withTunnelScope(true, async () => {
+      const { server, ticket, gateway, hub, deviceId, stop } = bridge({
+        vm1: tunnelVm("vm1", vmA.server.url.origin, [localServer(3000)]),
+        vm2: tunnelVm("vm2", vmB.server.url.origin, [localServer(3000)]),
+      });
+      try {
+        const media = await ticket("media");
+        const onB = watchTab(server.url.origin, `port=20000&wsTicket=${media}`, "/api/preview/tunnel");
+        // The VM's server speaks first.
+        await until(() => onB.received.length === 1);
+        expect(text(onB.received[0])).toBe("port 3000");
+        onB.socket.send(new Uint8Array([1, 2, 3]));
+        await until(() => onB.received.length === 2);
+        expect(onB.received[1]).toEqual([1, 2, 3]);
+        expect([vmA.tunnels, vmB.tunnels]).toEqual([[], [3000]]);
+
+        const onA = watchTab(server.url.origin, `port=3000&wsTicket=${media}`, "/api/preview/tunnel");
+        const another = watchTab(server.url.origin, `port=3000&wsTicket=${media}`, "/api/preview/tunnel");
+        await until(() => onA.received.length === 1 && another.received.length === 1);
+        expect([vmA.tunnels, vmB.tunnels]).toEqual([[3000, 3000], [3000]]);
+
+        hub.fleet.emit("offline", "vm2");
+        expect(await onB.closed).toEqual({ code: 1001, reason: "The VM went to sleep" });
+        gateway.disconnect(deviceId);
+        expect(await onA.closed).toEqual({ code: 1008, reason: "Device removed" });
+        expect(await another.closed).toEqual({ code: 1008, reason: "Device removed" });
+      } finally {
+        stop();
+      }
+    });
+  });
+
+  test("is refused without the scope, a media ticket, an upgrade or a server an awake VM lists", async () => {
+    const vm = fakeT3Server([3000, 4000]);
+    using _vm = vm.server;
+    const { ticket, gateway, hub, backends, stop } = bridge({ vm1: tunnelVm("vm1", vm.server.url.origin, [localServer(3000)]) });
+    const ask = async (query: string, headers: Record<string, string> = { upgrade: "websocket" }) =>
+      (await gateway.fetch(new Request(`http://bridge/api/preview/tunnel?${query}`, { headers }), () => null, () => null))!;
+    try {
+      const media = await ticket("media");
+      const unscoped = await withTunnelScope(false, () => ask(`port=3000&wsTicket=${media}`));
+      expect(unscoped.status).toBe(403);
+      expect(await unscoped.json()).toMatchObject({ code: "insufficient_scope", requiredScope: "terminal:operate" });
+
+      await withTunnelScope(true, async () => {
+        expect((await ask(`port=3000&wsTicket=${await ticket("rpc")}`)).status).toBe(401);
+        expect((await ask(`port=3000&wsTicket=${media}`, {})).status).toBe(400);
+        expect((await ask(`port=0&wsTicket=${media}`)).status).toBe(400);
+        // 4000 listens on the VM, but the VM does not list it.
+        const unlisted = await ask(`port=4000&wsTicket=${media}`);
+        expect([unlisted.status, unlisted.headers.get("x-t3-tunnel-port-refused")]).toEqual([404, "1"]);
+
+        delete backends.vm1;
+        hub.fleet.emit("offline", "vm1");
+        const asleep = await ask(`port=3000&wsTicket=${media}`);
+        expect([asleep.status, asleep.headers.get("x-t3-tunnel-port-refused")]).toEqual([404, "1"]);
+      });
+      expect(vm.tunnels).toEqual([]);
     } finally {
       stop();
     }

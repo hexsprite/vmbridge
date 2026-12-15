@@ -21,6 +21,7 @@ import { applyHeldCommand, nextTurnCommandTypes } from "./held.ts";
 import { ProjectIcons } from "./icons.ts";
 import { KeptImages } from "./kept-images.ts";
 import { resolveKeybindings, type KeybindingRule, type ResolvedKeybinding } from "./keybindings.ts";
+import { tunnelScope } from "./preview.ts";
 import { isPathKey, projectForPath, projectRoot, translate, vmForPath, within, type Environments } from "./paths.ts";
 import { repositoryIdentity } from "./repos.ts";
 import { threadStamp } from "./saved.ts";
@@ -753,6 +754,7 @@ export class Hub extends EventEmitter<HubEvents> {
         vcsBranchStatus: true,
         // Agents' browser tabs run on the VMs' T3 servers, which VM Bridge relays.
         serverBrowser: nativeCapabilities.serverBrowser === true,
+        localServerStop: this.canOperateLocalServers() && this.supportsServerStop(),
         // Uploads go to VM Bridge, which hands them to the thread's VM. See `Attachments`.
         attachmentUploads: nativeCapabilities.attachmentUploads === true,
         ...(nativeCapabilities.questionAttachments === true ? { questionAttachments: true } : {}),
@@ -765,6 +767,15 @@ export class Hub extends EventEmitter<HubEvents> {
         linkedThreadRefreshes: true,
       },
     };
+  }
+
+  private supportsServerStop() {
+    const hosts = this.store.vms().filter((vm) => vm.state !== "gone" && this.configs.has(vm.id));
+    return hosts.length > 0 && hosts.every((vm) => (this.configs.get(vm.id)?.environment?.capabilities as Wire | undefined)?.localServerStop === true);
+  }
+
+  canOperateLocalServers() {
+    return bridgeScopes.includes(tunnelScope);
   }
 
   hasConfig() {
@@ -808,6 +819,8 @@ export class Hub extends EventEmitter<HubEvents> {
       base.settings.secretProviders = {};
       base.settings.usageLimitSources = {};
       base.settings.textGenerators = {};
+      // T3's desktop app hosts a remote environment's tabs itself only while it can tunnel to the environment's ports.
+      base.settings.enablePreviewTunnel = base.settings.enablePreviewTunnel === true && this.canOperateLocalServers();
     }
     // These settings belong to one server. The gateway cannot save a provider or resolve its references.
     delete base.secretProviderSettings;

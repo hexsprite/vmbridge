@@ -2,6 +2,7 @@ import type { Sql } from "./sql.ts";
 import { machineNameMaxLength, type AgentFeedbackMode, type AgentKind, type GitHubAccount, type ProviderId, type RepoRule, type VmSize } from "@vmbridge/contracts";
 import { Encryption } from "./encryption.ts";
 import type { KeybindingRule } from "./gateway/keybindings.ts";
+import type { PortBinding } from "./gateway/local-servers.ts";
 import type { ServerConfig, Wire } from "./gateway/types.ts";
 
 export interface ProviderPreference {
@@ -66,6 +67,8 @@ interface SettingValues {
   latestRelease: { version: string; checkedAt: number } | null;
   /** When the database file was last checked for space to give back (see bun/sqlite.ts `compactDatabase`). */
   compactedAt: number | null;
+  /** The port T3 clients see for each server found listening on a VM (see gateway/local-servers.ts). */
+  previewPorts: PortBinding[];
 }
 
 /** The dashboard password's hash. Older versions kept it unencrypted, as the `dashboardKeyHash` setting. */
@@ -108,6 +111,7 @@ const defaults: { [K in keyof SettingValues]: () => SettingValues[K] } = {
   budgetNoticeMonth: () => null,
   latestRelease: () => null,
   compactedAt: () => null,
+  previewPorts: () => [],
 };
 
 export class Settings {
