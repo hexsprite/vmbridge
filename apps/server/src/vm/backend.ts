@@ -50,6 +50,11 @@ export class Backend {
     return this.socket?.readyState === WebSocket.OPEN;
   }
 
+  /** Provider routing only. Peer calls must authenticate with their own T3 link. */
+  peerPreview() {
+    return this.preview;
+  }
+
   private url(path: string) {
     return previewTarget(this.preview, path);
   }

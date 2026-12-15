@@ -575,7 +575,9 @@ export class Admin {
       if (!id && method === "POST") {
         let link;
         try {
-          link = clients.createLink(text((await body(request)).name, "The name"));
+          const input = await body(request);
+          if (input.manageLinks !== undefined && typeof input.manageLinks !== "boolean") throw new BadRequest("Choose whether this device can manage links.");
+          link = clients.createLink(text(input.name, "The name"), input.manageLinks);
         } catch (error) {
           throw new BadRequest(message(error));
         }
@@ -591,7 +593,14 @@ export class Admin {
         return json({ ok: true });
       }
     }
-    if (section === "clients" && id && method === "DELETE") {
+    if (section === "clients" && id && !action && method === "PUT") {
+      const { manageLinks } = await body(request);
+      if (typeof manageLinks !== "boolean") throw new BadRequest("Choose whether this device can manage links.");
+      if (!clients.setManageLinks(id, manageLinks)) return json({ error: "This device is no longer paired." }, 404);
+      fleet.emit("changed");
+      return json({ ok: true });
+    }
+    if (section === "clients" && id && !action && method === "DELETE") {
       clients.revoke(id);
       gateway.disconnect(id);
       fleet.emit("changed");

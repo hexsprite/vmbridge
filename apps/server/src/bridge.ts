@@ -16,6 +16,7 @@ import { OpenCodeGateway } from "./gateway/opencode.ts";
 import { BoatSignIn } from "./providers/boat-sign-in.ts";
 import { Hub } from "./gateway/hub.ts";
 import { RemoteBranches } from "./gateway/repos.ts";
+import type { PeerRoutes } from "./gateway/peer-links.ts";
 import { Rpc } from "./gateway/rpc.ts";
 import { Terminals } from "./gateway/terminals.ts";
 import type { OpenSocket } from "./runtime.ts";
@@ -39,6 +40,7 @@ export interface BridgeRuntime {
   resolve?: (hostname: string) => Promise<string[]>;
   /** Skills and instructions files on the machine VM Bridge runs on. Absent where there is none, such as on Workers. */
   machine?: Machine;
+  peers?: (hub: Hub) => PeerRoutes;
   /** Where VM Bridge can be reached now, for the watch links it gives out. Called only once the bridge is open. */
   addresses: () => Promise<Address[]>;
   /** The watch page (see watch/). */
@@ -86,7 +88,7 @@ export function openBridge(runtime: BridgeRuntime) {
   fleet.on("offline", (vmId) => {
     if (store.vm(vmId)?.state === "sleeping") void files.refresh(store.projects().filter((project) => project.vms.some((entry) => entry.vmId === vmId)));
   });
-  const rpc = new Rpc(hub, clones, branches, traffic, () => secrets.has("github.token"), files, new Terminals(hub));
+  const rpc = new Rpc(hub, clones, branches, traffic, () => secrets.has("github.token"), files, new Terminals(hub), runtime.peers?.(hub));
   const hasOpenCodeKey = () => Boolean(settings.get("agentProfiles").opencode);
   const gateway = new T3Gateway(hub, rpc, clients, openCodeLauncher({ store, hub, clones, traffic, hasKey: hasOpenCodeKey, githubToken: () => secrets.get("github.token") }));
   const opencode = new OpenCodeGateway(store, fleet, traffic, hasOpenCodeKey, (repository, branch) => fetchPullRequestStatus(repository, branch, secrets.get("github.token")));

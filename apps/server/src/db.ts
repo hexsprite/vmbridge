@@ -412,6 +412,12 @@ export const migrations = [
     PRIMARY KEY (attachment_id, seq)
   );
   `,
+  // All existing devices and unused links start enabled. Only an explicit opt-out changes a pairing.
+  `
+  ALTER TABLE pairing_links ADD COLUMN manage_links INTEGER NOT NULL DEFAULT 1;
+  ALTER TABLE clients ADD COLUMN manage_links INTEGER NOT NULL DEFAULT 1;
+  DELETE FROM settings WHERE key = 'linkManagers';
+  `,
 ];
 
 /**

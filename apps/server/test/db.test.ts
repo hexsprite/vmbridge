@@ -3,7 +3,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { compactDatabase, compactEveryMs, openDatabase } from "../src/bun/sqlite.ts";
-import { migrations } from "../src/db.ts";
+import { Clients } from "../src/auth/clients.ts";
+import { migrate, migrations } from "../src/db.ts";
 import { Settings } from "../src/settings.ts";
 
 // placement.test.ts covers a database from before some migrations, which then run.
@@ -56,4 +57,23 @@ test("the database file gives back the space deleted rows left, at most every 3 
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("the upgrade enables existing devices and pending links once, then preserves opt-outs", () => {
+  const db = openDatabase(":memory:");
+  const clients = new Clients(db);
+  const device = clients.exchange(clients.createLink("Laptop").token)!;
+  const pending = clients.createLink("Phone");
+  db.exec("ALTER TABLE clients DROP COLUMN manage_links; ALTER TABLE pairing_links DROP COLUMN manage_links;");
+  db.run("DELETE FROM migrations WHERE version = ?", migrations.length);
+  db.run("INSERT INTO settings (key, value) VALUES ('linkManagers', '[]')");
+  migrate(db);
+  const id = clients.authenticate(device)!.id;
+  expect(clients.links().find((link) => link.id === pending.link.id)?.manageLinks).toBe(true);
+  expect(clients.exchange(pending.token)).toBeString();
+  expect(clients.list(new Set()).map((entry) => entry.manageLinks)).toEqual([true, true]);
+  clients.setManageLinks(id, false);
+  migrate(db);
+  expect(clients.list(new Set()).find((entry) => entry.id === id)?.manageLinks).toBe(false);
+  db.close();
 });

@@ -162,6 +162,7 @@ const defaultTiming = {
 export type VastProvider = Provider<Record<string, never>, "pause" | "size"> & {
   /** Throws a readable error when the key is refused, or this computer cannot run SSH. */
   verify(): Promise<void>;
+  reverse?: Transport["reverse"];
 };
 
 const fail = (message: string, code: ErrorCode, sandboxId?: string) => new SandboxError(message, { code, provider: "vast", sandboxId });
@@ -459,6 +460,7 @@ export function vast(options: VastOptions): VastProvider {
 
   return {
     name: "vast",
+    reverse: transport.reverse,
     keyMode: "best-effort",
     capabilities: new Set(["pause", "size"] as const),
 
@@ -534,6 +536,6 @@ export const vastProvider: ProviderDefinition = {
 
   open(config) {
     const provider = vast({ apiKey: required(config, "apiKey", "Vast.ai API key"), gpu: config.values.gpu, maxPrice: config.values.maxPrice });
-    return { ...sdkDriver({ id: "vast", provider, sleep: "pause" }), verify: provider.verify };
+    return { ...sdkDriver({ id: "vast", provider, sleep: "pause" }), reverse: provider.reverse, verify: provider.verify };
   },
 };

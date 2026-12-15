@@ -95,7 +95,8 @@ export const isT3Path = (path: string) => path === "/ws" || path === "/oauth/tok
  * origin may call them; the hosted and desktop T3 apps come from origins VM Bridge cannot list.
  */
 export class T3Gateway {
-  private readonly sockets = new Set<ClientSocket>();
+  /** T3 reads its permissions when a transport connects. Keep the grant it opened with. */
+  private readonly sockets = new Map<ClientSocket, boolean>();
   /** Open preview streams and loopback tunnels, which end with their device's access like its RPC sockets. */
   private readonly streams = new Set<{ clientId: string; end: (code: number, reason: string) => void }>();
   private readonly expiry: ReturnType<typeof setInterval>;
@@ -115,7 +116,13 @@ export class T3Gateway {
     private readonly openCodeWorktrees?: (request: Request) => Promise<Response>,
   ) {
     this.expiry = setInterval(() => {
-      for (const socket of this.sockets) if (!clients.valid(socket.data.clientId)) socket.close(1008, "Session expired");
+      for (const [socket, managedLinks] of this.sockets) {
+        const { clientId } = socket.data;
+        if (!clients.valid(clientId)) socket.close(1008, "Session expired");
+        // The CLI writes grants in a separate process. Reconnect only the affected device so
+        // its permission checks refresh even if it keeps the same thread open indefinitely.
+        else if (managedLinks !== hub.managesLinks(clientId)) socket.close(1012, "Link permissions changed");
+      }
       for (const stream of this.streams) if (!clients.valid(stream.clientId)) stream.end(1008, "Session expired");
     }, 30_000);
   }
@@ -139,12 +146,12 @@ export class T3Gateway {
   }
 
   connected(): Set<string> {
-    return new Set([...this.sockets].map((socket) => socket.data.clientId));
+    return new Set([...this.sockets.keys()].map((socket) => socket.data.clientId));
   }
 
   /** Ends a revoked device's open connections. */
   disconnect(clientId: string) {
-    for (const socket of this.sockets) if (socket.data.clientId === clientId) socket.close(1008, "Device removed");
+    for (const socket of this.sockets.keys()) if (socket.data.clientId === clientId) socket.close(1008, "Device removed");
     for (const stream of this.streams) if (stream.clientId === clientId) stream.end(1008, "Device removed");
   }
 
@@ -232,13 +239,14 @@ export class T3Gateway {
     const client = bearer ? this.clients.authenticate(bearer) : null;
     if (bearer && !client) seen.refusal = this.clients.refusal(bearer);
     if (path === "/api/auth/session") {
+      const scopes = client ? this.scopes(client.id) : [];
       return json({
         authenticated: Boolean(client),
         auth: bridgeAuth,
         ...(client
           ? {
-              scopes: bridgeScopes,
-              permissions: bridgeScopes,
+              scopes,
+              permissions: scopes,
               sessionMethod: "bearer-access-token",
               expiresAt: new Date(client.expiresAt).toISOString(),
             }
@@ -427,6 +435,10 @@ export class T3Gateway {
     return new Response(upstream.body, { status: upstream.status, headers: { "content-type": upstream.headers.get("content-type") ?? "application/json" } });
   }
 
+  private scopes(clientId: string) {
+    return this.hub.managesLinks(clientId) ? [...bridgeScopes, "access:write"] : bridgeScopes;
+  }
+
   private async exchange(request: Request, seen: Seen) {
     const body = new URLSearchParams(await request.text());
     if (
@@ -438,7 +450,8 @@ export class T3Gateway {
       return json({ error: "unsupported_grant_type" }, 400);
     }
     const access = this.clients.exchange(body.get("subject_token") ?? "");
-    if (!access) {
+    const client = access && this.clients.authenticate(access);
+    if (!client) {
       seen.refusal = { reason: "unknown, used or expired pairing link" };
       return json({ error: "invalid_grant" }, 400);
     }
@@ -450,7 +463,7 @@ export class T3Gateway {
       issued_token_type: tokenExchange.requested,
       token_type: "Bearer",
       expires_in: clientSessionMs / 1000,
-      scope: bridgeScopes.join(" "),
+      scope: this.scopes(client.id).join(" "),
     });
   }
 
@@ -517,7 +530,7 @@ export class T3Gateway {
   }
 
   opened(socket: ClientSocket) {
-    this.sockets.add(socket);
+    this.sockets.set(socket, this.hub.managesLinks(socket.data.clientId));
     this.unfollowedReads = [];
     this.clients.markConnected(socket.data.clientId, true);
     this.hub.traffic.record({ kind: "system", operation: "Device connected", clientId: socket.data.clientId });
@@ -564,7 +577,7 @@ export class T3Gateway {
     clearTimeout(this.troubleCheck);
     const [code, reason] = restarting ? [1012, "VM Bridge is restarting"] : [1001, "VM Bridge stopped"];
     // Written now: the sockets' close events may not run before the process ends.
-    for (const socket of this.sockets) {
+    for (const socket of this.sockets.keys()) {
       this.clients.markConnected(socket.data.clientId, true);
       socket.close(code, reason);
     }

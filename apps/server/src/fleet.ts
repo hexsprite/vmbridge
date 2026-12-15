@@ -1337,6 +1337,13 @@ export class Fleet extends EventEmitter<FleetEvents> {
     return vmId;
   }
 
+  async prepareLinkedProject(vmId: string, projectId: string) {
+    await this.exclusive(`project:${projectId}`, async () => {
+      if (!this.project(projectId).vms.some((entry) => entry.vmId === vmId)) this.store.addProjectVm(projectId, vmId);
+      await this.setUp(vmId, projectId, () => {});
+    });
+  }
+
   /**
    * Wakes one of a project's VMs and makes sure it holds the checkout and T3 knows the project. For OpenCode it waits
    * only until the VM is prepared, and T3 learns of a new checkout once it answers.

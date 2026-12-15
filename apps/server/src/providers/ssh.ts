@@ -41,6 +41,7 @@ export interface Transport {
   run(id: string, command: string, options?: RunOptions): Promise<RunResult>;
   /** A port on 127.0.0.1 that reaches `port` in the instance. It stays the same, reconnecting as needed, until `close(id)`. */
   forward(id: string, port: number): Promise<number>;
+  reverse?(id: string, remote: number, local: number): Promise<() => void>;
   /** Ends the instance's tunnels, as when it sleeps or is deleted. */
   close(id: string): void;
 }
@@ -174,8 +175,8 @@ export function sshTransport(target: (id: string) => Promise<SshTarget>, key: ()
     }
   }
 
-  function tunnel(id: string, remote: number) {
-    const local = freePort();
+  function tunnel(id: string, remote: number, destination?: number) {
+    const local = destination ?? freePort();
     let stopped = false;
     let child: ReturnType<typeof Bun.spawn> | undefined;
     const handle = { kill: () => child?.kill() };
@@ -193,17 +194,29 @@ export function sshTransport(target: (id: string) => Promise<SshTarget>, key: ()
       while (!stopped) {
         const started = Date.now();
         try {
-          const command = await args(id, ["-N", "-o", "ExitOnForwardFailure=yes", "-o", "ControlMaster=no", "-o", "ControlPath=none", "-L", `127.0.0.1:${local}:127.0.0.1:${remote}`]);
+          const flags = ["-o", "ExitOnForwardFailure=yes", "-o", "ControlMaster=no", "-o", "ControlPath=none"];
+          const command = destination
+            ? [...(await args(id, [...flags, "-R", `127.0.0.1:${remote}:127.0.0.1:${local}`])), "printf ready; cat >/dev/null"]
+            : await args(id, [...flags, "-N", "-L", `127.0.0.1:${local}:127.0.0.1:${remote}`]);
           if (stopped) break;
-          child = Bun.spawn(command, { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
-          // Ready once `ssh` listens, which it does only after it has connected and signed in.
-          void (async () => {
-            const until = Date.now() + 60_000;
-            while (!stopped && Date.now() < until && child?.exitCode === null) {
-              if (await listening(local)) return resolveReady();
-              await sleep(200);
-            }
-          })();
+          if (destination) {
+            // SSH starts the command only after the remote listener was bound. Never probe a port
+            // someone else could own, or send a pairing code to a failed forward.
+            const ssh = Bun.spawn(command, { stdin: "pipe", stdout: "pipe", stderr: "ignore" });
+            child = ssh;
+            const chunk = await ssh.stdout.getReader().read();
+            if (!chunk.done && chunk.value.length) resolveReady();
+          } else {
+            child = Bun.spawn(command, { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+            // Ready once `ssh` listens, which it does only after it has connected and signed in.
+            void (async () => {
+              const until = Date.now() + 60_000;
+              while (!stopped && Date.now() < until && child?.exitCode === null) {
+                if (await listening(local)) return resolveReady();
+                await sleep(200);
+              }
+            })();
+          }
           await child.exited;
         } catch {
           // The instance's address could not be read. Try again below.
@@ -228,6 +241,23 @@ export function sshTransport(target: (id: string) => Promise<SshTarget>, key: ()
 
   return {
     run,
+
+    async reverse(id, remote, local) {
+      let entries = open.get(id);
+      if (!entries) open.set(id, (entries = new Map()));
+      entries.get(-remote)?.stop();
+      const entry = tunnel(id, remote, local);
+      entries.set(-remote, entry);
+      const stop = () => {
+        entry.stop();
+        if (entries.get(-remote) === entry) entries.delete(-remote);
+      };
+      if (!(await Promise.race([entry.ready.then(() => true), sleep(25_000).then(() => false)])) || open.get(id)?.get(-remote) !== entry) {
+        stop();
+        throw new Error("Could not open the private peer port.");
+      }
+      return stop;
+    },
 
     async forward(id, port) {
       let forId = open.get(id);

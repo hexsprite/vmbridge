@@ -2,7 +2,7 @@
 
 This reference covers the methods and routes an unmodified T3 Code client can use through VM Bridge.
 
-Checked against T3 Code `v0.1.17-nightly.20261213.6158`, commit `96c6ba208955`. Its orchestration protocol is version 2, the one VM Bridge's `/ws` accepts. The scores describe [VM Bridge 1.1.33](https://github.com/vkpdeveloper/vmbridge/tree/17093a8) with the following six changes applied together. These results describe the tested combination, ahead of a release.
+Checked against T3 Code `v0.1.17-nightly.20261213.6171`, commit `39f58555b65f`. Its orchestration protocol is version 2, the one VM Bridge's `/ws` accepts. The scores describe [VM Bridge 1.1.33](https://github.com/vkpdeveloper/vmbridge/tree/17093a8) with the following changes applied together. These results describe the tested combination, ahead of a release.
 
 - [#190](https://github.com/vkpdeveloper/vmbridge/pull/190) searches saved conversations.
 - [#192](https://github.com/vkpdeveloper/vmbridge/pull/192) provides terminals and the permission required by preview tunnels.
@@ -10,6 +10,7 @@ Checked against T3 Code `v0.1.17-nightly.20261213.6158`, commit `96c6ba208955`. 
 - [#194](https://github.com/vkpdeveloper/vmbridge/pull/194) routes MCP apps, tool discovery and inline images.
 - [#195](https://github.com/vkpdeveloper/vmbridge/pull/195) supports no-project threads, scratch projects and workspace management.
 - [#196](https://github.com/vkpdeveloper/vmbridge/pull/196) discovers local servers and relays preview tunnels.
+- [Linked environments](LINKED-ENVIRONMENTS.md) adds outgoing links, approval cards and private routes from SSH-backed VMs.
 
 On the released 1.1.33 baseline against nightly 6120, 51 of 274 RPC methods were compatible, 65 partial and 158 unsupported. Of 100 HTTP and media routes, 13 were compatible, 3 partial and 84 unsupported.
 
@@ -18,10 +19,10 @@ On the released 1.1.33 baseline against nightly 6120, 51 of 274 RPC methods were
 <!-- t3-compat:totals:start -->
 | Surface | Compatible | Partial | Unsupported | Total |
 | --- | --- | --- | --- | --- |
-| RPC methods | 79 | 66 | 130 | 275 |
+| RPC methods | 79 | 76 | 120 | 275 |
 | HTTP and media routes | 13 | 5 | 82 | 100 |
 
-- RPC methods: 79 of 275 compatible (29%), 145 of 275 at least partly (53%).
+- RPC methods: 79 of 275 compatible (29%), 155 of 275 at least partly (56%).
 - HTTP and media routes: 13 of 100 compatible (13%), 18 of 100 at least partly (18%).
 <!-- t3-compat:totals:end -->
 
@@ -325,9 +326,24 @@ Forwarding a prefix is not support. VM Bridge forwards whole prefixes such as `o
 | `mcpGateway.servers` | Unsupported | Returns a disabled or empty response. VM Bridge has no shared MCP gateway. |
 | `mcpGateway.serverIcons` | Unsupported | Returns a disabled or empty response. VM Bridge has no shared MCP gateway. |
 
+### Linked environments
+
+| Method | Status | Notes |
+| --- | --- | --- |
+| `peerLinks.list` | Partial | Lists reachable, expired and unreachable links reported by connected source VMs. |
+| `peerLinks.names` | Partial | Includes the last names saved from sleeping sources. Duplicate environment IDs appear once. |
+| `peerLinks.link` | Partial | Direct links use the home VM. Private targets require an SSH source and a trusted device. |
+| `peerLinks.unlink` | Partial | Revokes through a unique source VM and retires its private route. |
+| `peerLinks.answerRequest` | Partial | Goes to the requesting thread’s VM. A trusted device can approve, reuse or decline. Private destinations need an SSH source. |
+| `peerLinks.subscribeThread` | Partial | Streams from the unique source of the link. Interrupts reach that source. |
+| `peerLinks.threadHistoryPage` | Partial | Uses the link’s source, even when a local thread ID matches. |
+| `peerLinks.threadItem` | Partial | Uses the link’s source. Ambiguous sources are refused. |
+| `peerLinks.pairClient` | Partial | A trusted device can request native pairing. A private tunnel address is local to the source VM. |
+| `peerLinks.pairLink` | Partial | Native access and pairing rules apply. The new source must be able to reach the target. |
+
 ### Refused
 
-The gateway refuses the methods below, including linked environments, device management and workflow automation.
+The gateway refuses the methods below, including device management and workflow automation.
 
 | Method | Status | Notes |
 | --- | --- | --- |
@@ -364,16 +380,6 @@ The gateway refuses the methods below, including linked environments, device man
 | `mcpGateway.signIn.start` | Unsupported | Refused. |
 | `mcpGateway.signIn.complete` | Unsupported | Refused. |
 | `mcpGateway.signOut` | Unsupported | Refused. |
-| `peerLinks.list` | Unsupported | Refused. |
-| `peerLinks.names` | Unsupported | Refused. |
-| `peerLinks.link` | Unsupported | Refused. |
-| `peerLinks.unlink` | Unsupported | Refused. |
-| `peerLinks.answerRequest` | Unsupported | Refused. |
-| `peerLinks.subscribeThread` | Unsupported | Refused. |
-| `peerLinks.threadHistoryPage` | Unsupported | Refused. |
-| `peerLinks.threadItem` | Unsupported | Refused. |
-| `peerLinks.pairClient` | Unsupported | Refused. |
-| `peerLinks.pairLink` | Unsupported | Refused. |
 | `provider.consumeResetCredit` | Unsupported | Refused. |
 | `provider.auth.start` | Unsupported | Refused. |
 | `provider.auth.complete` | Unsupported | Refused. |

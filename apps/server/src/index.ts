@@ -8,6 +8,7 @@ import { Admin } from "./admin.ts";
 import { Clients } from "./auth/clients.ts";
 import { DashboardAuth } from "./auth/dashboard.ts";
 import { importAuthFiles } from "./bun/auth-files.ts";
+import { PrivatePeers } from "./bun/peer-routes.ts";
 import { bunMachine } from "./bun/machine.ts";
 import { openDashboard } from "./bun/dashboard.ts";
 import { withSecurityHeaders } from "./security-headers.ts";
@@ -79,6 +80,27 @@ export function pairThisMachine(name: string, dir = dataDir()) {
   }
 }
 
+/** The local CLI and dashboard change the same per-pairing permission. */
+export function linkManager(action?: string, name?: string) {
+  const db = openDatabase(databasePath());
+  try {
+    const paired = new Clients(db);
+    const devices = paired.list(new Set());
+    if (action) {
+      const matches = devices.filter((client) => client.name === name || client.id === name);
+      if (!["allow", "remove"].includes(action) || matches.length !== 1) throw new Error("Use vmbridge links allow/remove with one paired device name or ID.");
+      const device = matches[0]!;
+      device.manageLinks = action === "allow";
+      if (!paired.setManageLinks(device.id, device.manageLinks)) throw new Error("This device is no longer paired.");
+    }
+    const clients = devices.map(({ id, name, manageLinks }) => [name, id, manageLinks ? "can manage links" : "read only"].join("\t"));
+    const machines = db.all<{ name: string; id: string }>("SELECT name, id FROM vms WHERE state != 'gone'");
+    return [...clients, ...machines.map(({ name, id }) => name + "\thttps://" + id + ".vmbridge.invalid")].join("\n");
+  } finally {
+    db.close();
+  }
+}
+
 /** Dashboard password setup, for the CLI to run before the server starts. */
 export function dashboardKey(dir = dataDir()) {
   const db = openDatabase(databasePath(dir));
@@ -123,6 +145,10 @@ export async function start(options: StartOptions = {}) {
     openSocket,
     resolve: async (hostname) => (await Bun.dns.lookup(hostname)).map((entry) => entry.address),
     machine: bunMachine(dir),
+    peers: (hub) => new PrivatePeers(hub, async () => {
+      const file = Bun.file(join(homedir(), ".t3", "userdata", "server-runtime.json"));
+      return ((await file.json()) as { port: number }).port;
+    }),
     addresses: async () => (await network.info()).addresses,
     watchPage: dashboard.watchPage,
     prepare: ({ encryption, migrated, markMigrated, secrets, store, skills }) => {

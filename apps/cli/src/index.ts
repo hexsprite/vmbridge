@@ -2,7 +2,7 @@
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
-import { compiled, dashboardKey, dataDir, defaultPort, start, version } from "@vmbridge/server";
+import { compiled, linkManager, dashboardKey, dataDir, defaultPort, start, version } from "@vmbridge/server";
 import { pidFile, restartSignal, runningPid, stopProcess } from "./process.ts";
 import { protectLog, service, serviceAddresses } from "./service.ts";
 import { login, openCode, resumeOpenCode } from "./opencode.ts";
@@ -16,6 +16,7 @@ Usage:
   vmbridge update [--check]                            Install the latest release and restart VM Bridge
   vmbridge service install [--host] [--port]           Run VM Bridge in the background at login
   vmbridge service uninstall                           Remove the background service
+  vmbridge links [allow|remove <device>]                List or change who can approve T3 environment links
   vmbridge password                                    Set a new dashboard password
   vmbridge opencode [--branch <name>]                  Open OpenCode on a VM, in a new worktree of this repository
   vmbridge opencode resume [<id>]                      Open a worktree again, picked from a list
@@ -219,6 +220,8 @@ async function main() {
       return stop();
     case "update":
       return update({ check: values.check === true });
+    case "links":
+      return console.log(linkManager(subcommand, positionals[2]));
     case "password":
       return ensureKey({ force: true });
     case "opencode":

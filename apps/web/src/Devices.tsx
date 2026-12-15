@@ -16,8 +16,9 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
-import { Field, FieldDescription, FieldError, FieldLabel } from "@/components/ui/field";
+import { Field, FieldContent, FieldDescription, FieldError, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
+import { Switch } from "@/components/ui/switch";
 import { Item, ItemActions, ItemContent, ItemDescription, ItemGroup, ItemMedia, ItemTitle } from "@/components/ui/item";
 import { useAction } from "@/hooks/use-action";
 import { failingReason, sinceText } from "@/lib/devices";
@@ -53,7 +54,15 @@ export function Devices({ overview, traffic }: { overview: Overview; traffic: Tr
         ) : (
           <ItemGroup className="gap-2">
             {overview.clients.map((client) => (
-              <Device key={client.id} client={client} failing={failingReason(client.id, traffic, now)} now={now} busy={manage.busy} onRemove={() => void manage.run(() => api(`/clients/${client.id}`, { method: "DELETE" }))} />
+              <Device
+                key={client.id}
+                client={client}
+                failing={failingReason(client.id, traffic, now)}
+                now={now}
+                busy={manage.busy}
+                onManageLinks={(manageLinks) => void manage.run(() => api(`/clients/${client.id}`, { method: "PUT", body: { manageLinks } }))}
+                onRemove={() => void manage.run(() => api(`/clients/${client.id}`, { method: "DELETE" }))}
+              />
             ))}
           </ItemGroup>
         )}
@@ -70,7 +79,7 @@ export function Devices({ overview, traffic }: { overview: Overview; traffic: Tr
                 </ItemMedia>
                 <ItemContent>
                   <ItemTitle>{link.name}</ItemTitle>
-                  <ItemDescription>Expires in {Math.max(1, Math.round((link.expiresAt - now) / 60_000))} min</ItemDescription>
+                  <ItemDescription>Expires in {Math.max(1, Math.round((link.expiresAt - now) / 60_000))} min{!link.manageLinks && " · Link management off"}</ItemDescription>
                 </ItemContent>
                 <ItemActions>
                   <Button variant="ghost" disabled={manage.busy} onClick={() => void manage.run(() => api(`/pairing/${link.id}`, { method: "DELETE" }).then(refresh))}>
@@ -88,6 +97,7 @@ export function Devices({ overview, traffic }: { overview: Overview; traffic: Tr
 
 function Pair({ onCreated }: { onCreated: () => Promise<void> }) {
   const [name, setName] = useState("");
+  const [manageLinks, setManageLinks] = useState(true);
   const [created, setCreated] = useState<CreatedPairing | null>(null);
   const create = useAction();
   return (
@@ -97,8 +107,9 @@ function Pair({ onCreated }: { onCreated: () => Promise<void> }) {
         onSubmit={(event) => {
           event.preventDefault();
           void create.run(async () => {
-            setCreated(await api<CreatedPairing>("/pairing", { body: { name } }));
+            setCreated(await api<CreatedPairing>("/pairing", { body: { name, manageLinks } }));
             setName("");
+            setManageLinks(true);
             await onCreated();
           });
         }}
@@ -107,6 +118,13 @@ function Pair({ onCreated }: { onCreated: () => Promise<void> }) {
           <FieldLabel htmlFor="device-name">Device name</FieldLabel>
           <Input id="device-name" className="h-9" value={name} maxLength={60} onChange={(event) => setName(event.target.value)} placeholder="Work laptop" />
           {create.error && <FieldError>{create.error}</FieldError>}
+        </Field>
+        <Field orientation="horizontal">
+          <Switch id="pair-manage-links" checked={manageLinks} disabled={create.busy} onCheckedChange={setManageLinks} />
+          <FieldContent>
+            <FieldLabel htmlFor="pair-manage-links">Manage linked environments</FieldLabel>
+            <FieldDescription>Allow this device to approve or remove links and confirm VM creation, which may incur charges.</FieldDescription>
+          </FieldContent>
         </Field>
         <div>
           <Button type="submit" size="lg" className="px-4" disabled={create.busy || !name.trim()}>
@@ -141,7 +159,14 @@ function Pair({ onCreated }: { onCreated: () => Promise<void> }) {
   );
 }
 
-function Device({ client, failing, now, busy, onRemove }: { client: ClientInfo; failing: string | null; now: number; busy: boolean; onRemove: () => void }) {
+function Device({ client, failing, now, busy, onManageLinks, onRemove }: {
+  client: ClientInfo;
+  failing: string | null;
+  now: number;
+  busy: boolean;
+  onManageLinks: (enabled: boolean) => void;
+  onRemove: () => void;
+}) {
   return (
     <Item variant="outline">
       <ItemMedia variant="icon">
@@ -164,7 +189,17 @@ function Device({ client, failing, now, busy, onRemove }: { client: ClientInfo; 
         </ItemDescription>
         {failing && <ItemDescription className="text-destructive">Its requests are failing: {failing}</ItemDescription>}
       </ItemContent>
-      <ItemActions>
+      <ItemActions className="w-full justify-between sm:w-auto sm:gap-5">
+        <label className="flex items-center gap-2 text-sm">
+          <Switch
+            aria-label={`Manage linked environments for ${client.name}`}
+            checked={client.manageLinks}
+            disabled={busy}
+            onCheckedChange={onManageLinks}
+          />
+          <span className="sm:hidden">Manage links</span>
+          <span className="hidden sm:inline">Manage linked environments</span>
+        </label>
         <AlertDialog>
           <AlertDialogTrigger asChild>
             <Button variant="ghost" className="text-destructive" disabled={busy}>

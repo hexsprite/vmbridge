@@ -160,7 +160,7 @@ export class LocalServers {
       this.save();
     }
     const binding = this.binding(port);
-    if (!binding) return null;
+    if (!binding || this.hub.settings.get("peerRoutes").some((route) => route.source === binding.vmId && route.port === binding.vmPort)) return null;
     const backend = this.hub.fleet.backend(binding.vmId);
     const running = this.fresh(binding.vmId)?.some((server) => server.port === binding.vmPort && (pid === undefined || server.pid === pid));
     return backend && running ? { vmId: binding.vmId, vmPort: binding.vmPort, backend } : null;
@@ -226,8 +226,9 @@ export class LocalServers {
   /** Keeps what an awake VM listed, leaving out servers with no valid port or URL. */
   private record(vmId: string, value: unknown): ServerList {
     const list = (value && typeof value === "object" ? value : {}) as Wire;
+    const reserved = new Set(this.hub.settings.get("peerRoutes").filter((route) => route.source === vmId).map((route) => route.port));
     const servers = (Array.isArray(list.servers) ? (list.servers as unknown[]) : []).filter(
-      (server): server is LocalServer => isPort((server as Wire | null)?.port) && typeof (server as Wire).url === "string",
+      (server): server is LocalServer => isPort((server as Wire | null)?.port) && !reserved.has((server as LocalServer).port) && typeof (server as Wire).url === "string",
     );
     if (this.hub.fleet.backend(vmId)) this.listed.set(vmId, { servers, at: Date.now() });
     return { servers, scannedAt: str(list.scannedAt) ?? new Date().toISOString(), ...(list.configuredUrlProbing === true ? { configuredUrlProbing: true } : {}) };

@@ -237,6 +237,7 @@ export interface AddressTest {
 }
 
 export interface PairingLink {
+  manageLinks: boolean;
   id: string;
   name: string;
   createdAt: number;
@@ -246,6 +247,7 @@ export interface PairingLink {
 
 /** A device paired with VM Bridge through a pairing link. */
 export interface ClientInfo {
+  manageLinks: boolean;
   id: string;
   name: string;
   createdAt: number;

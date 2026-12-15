@@ -69,6 +69,8 @@ export interface MachineInfo {
 }
 
 export interface Driver {
+  /** Expose a bridge-side peer relay on the VM's loopback interface over SSH. */
+  reverse?(id: string, remote: number, local: number): Promise<() => void>;
   readonly id: ProviderId;
   /** Throws a readable error when the credentials are missing or rejected. */
   verify(): Promise<void>;

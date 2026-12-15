@@ -24,6 +24,7 @@ interface ClientRow {
   expires_at: number;
   last_seen_at: number | null;
   last_connected_at: number | null;
+  manage_links: number;
 }
 
 /**
@@ -38,24 +39,24 @@ export class Clients {
 
   constructor(private readonly db: Sql) {}
 
-  createLink(name: string): { link: PairingLink; token: string } {
+  createLink(name: string, manageLinks = true): { link: PairingLink; token: string } {
     const trimmed = name.trim();
     if (!trimmed || trimmed.length > 60) throw new Error("Name the device in 1 to 60 characters.");
     const token = newToken();
     const now = Date.now();
-    const link: PairingLink = { id: crypto.randomUUID(), name: trimmed, createdAt: now, expiresAt: now + pairingLinkMs, redeemedAt: null };
+    const link: PairingLink = { id: crypto.randomUUID(), name: trimmed, manageLinks, createdAt: now, expiresAt: now + pairingLinkMs, redeemedAt: null };
     this.db.run(
-      "INSERT INTO pairing_links (id, name, token_hash, created_at, expires_at) VALUES (?, ?, ?, ?, ?)",
-      link.id, link.name, hashToken(token), link.createdAt, link.expiresAt,
+      "INSERT INTO pairing_links (id, name, token_hash, created_at, expires_at, manage_links) VALUES (?, ?, ?, ?, ?, ?)",
+      link.id, link.name, hashToken(token), link.createdAt, link.expiresAt, Number(manageLinks),
     );
     return { link, token };
   }
 
   links(): PairingLink[] {
-    return this.db.all<{ id: string; name: string; created_at: number; expires_at: number; redeemed_at: number | null }>(
-      "SELECT id, name, created_at, expires_at, redeemed_at FROM pairing_links ORDER BY created_at DESC LIMIT 50",
+    return this.db.all<{ id: string; name: string; created_at: number; expires_at: number; redeemed_at: number | null; manage_links: number }>(
+      "SELECT id, name, created_at, expires_at, redeemed_at, manage_links FROM pairing_links ORDER BY created_at DESC LIMIT 50",
     )
-      .map((row) => ({ id: row.id, name: row.name, createdAt: row.created_at, expiresAt: row.expires_at, redeemedAt: row.redeemed_at }));
+      .map((row) => ({ id: row.id, name: row.name, createdAt: row.created_at, expiresAt: row.expires_at, redeemedAt: row.redeemed_at, manageLinks: row.manage_links === 1 }));
   }
 
   deleteLink(id: string): void {
@@ -66,16 +67,16 @@ export class Clients {
   exchange(pairingToken: string): string | null {
     const now = Date.now();
     return this.db.transaction(() => {
-      const link = this.db.one<{ id: string; name: string }>(
-        "SELECT id, name FROM pairing_links WHERE token_hash = ? AND redeemed_at IS NULL AND expires_at > ?",
+      const link = this.db.one<{ id: string; name: string; manage_links: number }>(
+        "SELECT id, name, manage_links FROM pairing_links WHERE token_hash = ? AND redeemed_at IS NULL AND expires_at > ?",
         hashToken(pairingToken), now,
       );
       if (!link) return null;
       this.db.run("UPDATE pairing_links SET redeemed_at = ? WHERE id = ?", now, link.id);
       const access = newToken();
       this.db.run(
-        "INSERT INTO clients (id, name, token_hash, created_at, expires_at) VALUES (?, ?, ?, ?, ?)",
-        crypto.randomUUID(), link.name, hashToken(access), now, now + clientSessionMs,
+        "INSERT INTO clients (id, name, token_hash, created_at, expires_at, manage_links) VALUES (?, ?, ?, ?, ?, ?)",
+        crypto.randomUUID(), link.name, hashToken(access), now, now + clientSessionMs, link.manage_links,
       );
       return access;
     });
@@ -84,7 +85,7 @@ export class Clients {
   /** The client behind a bearer token, if the session is live. Each use keeps the session alive for another 30 days. */
   authenticate(bearer: string): { id: string; name: string; expiresAt: number } | null {
     const row = this.db.one<ClientRow>(
-      "SELECT id, name, created_at, expires_at, last_seen_at, last_connected_at FROM clients WHERE token_hash = ? AND revoked_at IS NULL AND expires_at > ?",
+      "SELECT id, name, created_at, expires_at, last_seen_at, last_connected_at, manage_links FROM clients WHERE token_hash = ? AND revoked_at IS NULL AND expires_at > ?",
       hashToken(bearer), Date.now(),
     );
     return row ? { id: row.id, name: row.name, expiresAt: this.touch(row) } : null;
@@ -118,7 +119,7 @@ export class Clients {
 
   list(connected: ReadonlySet<string>): ClientInfo[] {
     return this.db.all<ClientRow>(
-      "SELECT id, name, created_at, expires_at, last_seen_at, last_connected_at FROM clients WHERE revoked_at IS NULL AND expires_at > ? ORDER BY created_at",
+      "SELECT id, name, created_at, expires_at, last_seen_at, last_connected_at, manage_links FROM clients WHERE revoked_at IS NULL AND expires_at > ? ORDER BY created_at",
       Date.now(),
     )
       .map((row) => ({
@@ -129,7 +130,15 @@ export class Clients {
         lastSeenAt: row.last_seen_at,
         lastConnectedAt: row.last_connected_at,
         connected: connected.has(row.id),
+        manageLinks: row.manage_links === 1,
       }));
+  }
+
+  setManageLinks(clientId: string, enabled: boolean): boolean {
+    return this.db.run(
+      "UPDATE clients SET manage_links = ? WHERE id = ? AND revoked_at IS NULL AND expires_at > ?",
+      Number(enabled), clientId, Date.now(),
+    ) === 1;
   }
 
   revoke(clientId: string): void {

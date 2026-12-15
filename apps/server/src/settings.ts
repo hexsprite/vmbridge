@@ -69,6 +69,9 @@ interface SettingValues {
   compactedAt: number | null;
   /** The port T3 clients see for each server found listening on a VM (see gateway/local-servers.ts). */
   previewPorts: PortBinding[];
+  peerOwners: { source: string; environmentId: string; label: string }[];
+  peerRoutes: { source: string; target: string; environmentId: string; port: number; bearerHash?: string }[];
+  provisionedLinks: Record<string, string>;
 }
 
 /** The dashboard password's hash. Older versions kept it unencrypted, as the `dashboardKeyHash` setting. */
@@ -112,6 +115,9 @@ const defaults: { [K in keyof SettingValues]: () => SettingValues[K] } = {
   latestRelease: () => null,
   compactedAt: () => null,
   previewPorts: () => [],
+  peerOwners: () => [],
+  peerRoutes: () => [],
+  provisionedLinks: () => ({}),
 };
 
 export class Settings {

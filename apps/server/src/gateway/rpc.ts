@@ -2,6 +2,7 @@ import type { Traffic } from "../traffic.ts";
 import { message, NoProvider } from "../fleet.ts";
 import { primaryVm } from "../store.ts";
 import type { Frame } from "../vm/backend.ts";
+import { PeerLinks, type PeerRoutes } from "./peer-links.ts";
 import { AgentTools } from "./agent-tools.ts";
 import { heldAssetUrl, relayedAssetUrl } from "./attachments.ts";
 import { refusal } from "./capabilities.ts";
@@ -190,6 +191,7 @@ export class Rpc {
     private readonly files?: FileTrees,
     /** T3's terminals on the VMs. Without it, terminal requests are refused as any request VM Bridge does not support. */
     terminals?: Terminals,
+    peers?: PeerRoutes,
   ) {
     this.savedSearch = new SavedThreadSearch((threadId, vmId) => hub.store.projection<Projection>(threadId, vmId));
     this.local = {
@@ -326,6 +328,7 @@ export class Rpc {
       },
       "assets.createUrl": (call) => this.assetUrl(call),
       // MCP apps, the tools agents load, and images sent inline. See `AgentTools`.
+      ...new PeerLinks(hub, peers).handlers(),
       ...new AgentTools(hub, traffic).handlers(),
     };
     for (const [tag, card] of Object.entries(cards)) this.local[tag] = (call) => this.answerCard(call, card);

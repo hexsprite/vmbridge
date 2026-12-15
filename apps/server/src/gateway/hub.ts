@@ -831,6 +831,8 @@ export class Hub extends EventEmitter<HubEvents> {
         repositoryIdentity: true,
         connectionProbe: true,
         ...this.workspaceCapabilities(),
+        // Clients can link out from a VM. The bridge itself is not an incoming MCP peer.
+        peerLinks: configs.some((config) => (config.environment?.capabilities as Wire | undefined)?.peerLinks === true),
         inlineMessageContext: true,
         vcsBranchStatus: true,
         // Agents' browser tabs run on the VMs' T3 servers, which VM Bridge relays.
@@ -853,6 +855,13 @@ export class Hub extends EventEmitter<HubEvents> {
   private supportsServerStop() {
     const hosts = this.store.vms().filter((vm) => vm.state !== "gone" && this.configs.has(vm.id));
     return hosts.length > 0 && hosts.every((vm) => (this.configs.get(vm.id)?.environment?.capabilities as Wire | undefined)?.localServerStop === true);
+  }
+
+  managesLinks(clientId: string) {
+    return this.store.db.one(
+      "SELECT 1 FROM clients WHERE id = ? AND revoked_at IS NULL AND expires_at > ? AND manage_links = 1",
+      clientId, Date.now(),
+    ) !== undefined;
   }
 
   canOperateLocalServers() {
