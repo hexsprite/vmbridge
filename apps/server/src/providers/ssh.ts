@@ -150,7 +150,9 @@ export function sshTransport(target: (id: string) => Promise<SshTarget>, key: ()
 
   async function run(id: string, command: string, options: RunOptions = {}): Promise<RunResult> {
     if (options.signal?.aborted) return { exitCode: null, stdout: new Uint8Array(), stderr: "" };
-    const child = Bun.spawn([...(await args(id, multiplex)), command], {
+    const commandArgs = await args(id, multiplex);
+    if (options.signal?.aborted) return { exitCode: null, stdout: new Uint8Array(), stderr: "" };
+    const child = Bun.spawn([...commandArgs, command], {
       stdin: options.stdin ? "pipe" : "ignore",
       stdout: "pipe",
       stderr: "pipe",

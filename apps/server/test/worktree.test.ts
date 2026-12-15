@@ -131,13 +131,17 @@ describe("cloning a repository onto a VM", () => {
       // Another repository's checkout, named as the old fixed staging folder was.
       mkdirSync(join(dir, "app.cloning"));
       writeFileSync(join(dir, "app.cloning", "work.txt"), "unpushed");
-      const program = cloneProgram(url, `${dir}/app`, null, `${dir}/temp`);
+      const program = cloneProgram(url, `${dir}/app`, null, `${dir}/temp/attempt`);
       sh(program);
       sh(program);
       expect(sh(`git -C ${dir}/app remote get-url origin`).trim()).toBe(url);
       expect(readFileSync(join(dir, "app.cloning", "work.txt"), "utf8")).toBe("unpushed");
       expect(readdirSync(join(dir, "temp"))).toEqual([]);
-      expect(() => sh(cloneProgram("file:///elsewhere", `${dir}/app`, null, `${dir}/temp`))).toThrow("holds another repository");
+      // A late clone must not put its repository inside another checkout or a user's folder.
+      expect(() => sh(cloneProgram(url, `${dir}/app.cloning`, null, `${dir}/temp/attempt`))).toThrow();
+      expect(readdirSync(join(dir, "app.cloning"))).toEqual(["work.txt"]);
+      expect(readdirSync(join(dir, "temp"))).toEqual([]);
+      expect(() => sh(cloneProgram("file:///elsewhere", `${dir}/app`, null, `${dir}/temp/attempt`))).toThrow("holds another repository");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

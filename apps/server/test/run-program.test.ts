@@ -31,6 +31,28 @@ test("on Daytona a program goes up as a private file, never in a command line, a
   expect(existsSync(written[0]!)).toBe(false);
 });
 
+test("cancelling a Daytona upload removes the private program without executing it", async () => {
+  const controller = new AbortController();
+  const commands: string[] = [];
+  let uploaded = "";
+  const box = {
+    provider: "daytona",
+    files: {
+      write: async (path: string) => {
+        uploaded = path;
+        controller.abort();
+      },
+    },
+    run: async (command: string) => {
+      commands.push(command);
+      return { ok: true };
+    },
+  } as unknown as Box;
+  await expect(runProgram(box, "echo private", "Test", 10_000, controller.signal)).rejects.toBe(controller.signal.reason);
+  expect(uploaded).toStartWith("/tmp/.vmbridge-program-");
+  expect(commands).toEqual([`rm -f ${uploaded}`]);
+});
+
 // Boat restoring a VM's disk after a resume on another machine can lose a file made under a name its last snapshot
 // recorded as deleted, which a temporary name reused on every wake always is.
 test("put writes through a temporary file with a new name every time, and leaves none behind", () => {

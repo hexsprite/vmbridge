@@ -148,6 +148,20 @@ describe("Kubi commands", () => {
     expect(follow!.query.get("stderr_from")).toBe("0");
   });
 
+  test("aborting while staging stdin skips the command and cleans up its private file", async () => {
+    const controller = new AbortController();
+    const { calls, provider } = fakeKubi((call) => {
+      if (call.method === "PUT") controller.abort();
+      return { json: exited() };
+    });
+    const result = await provider.exec("scr_1", {
+      command: "cat", cwd: "/workspace", env: {}, stdin: "private", timeoutMs: 10_000, signal: controller.signal, onChunk: () => {},
+    });
+    expect(result).toEqual({ exitCode: null, timedOut: true });
+    expect(calls).toHaveLength(2);
+    expect(JSON.parse(calls[1]!.body).command).toBe(`rm -f -- '${calls[0]!.query.get("path")}'`);
+  });
+
   test("a command line over Kubi's 10000 characters runs from a private script that removes itself", async () => {
     const { calls, provider } = fakeKubi((call) => (call.method === "PUT" ? { json: {} } : { json: exited("ok") }));
     const command = `echo ${"x".repeat(12_000)}`;

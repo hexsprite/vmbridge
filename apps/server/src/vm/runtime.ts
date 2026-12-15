@@ -14,17 +14,18 @@ export const checkoutRoot = "/workspace";
 export const quote = (value: string) => `'${value.replaceAll("'", `'\\''`)}'`;
 
 /**
- * Clones `url` into `path`, unless `path` holds it already, through a folder of its own under `temp` that no other
- * checkout can be, so nothing but `path` is ever touched. Exits 3 when `path` holds another repository.
+ * Each attempt has its own staging folder. Rename instead of moving into a directory a late attempt
+ * may have created meanwhile. Exits 3 when `path` holds another repository.
  */
-export function cloneProgram(url: string, path: string, branch: string | null, temp = root) {
+export function cloneProgram(url: string, path: string, branch: string | null, staging: string) {
   return `if [ -d ${quote(`${path}/.git`)} ]; then
   [ "$(git -C ${quote(path)} remote get-url origin)" = ${quote(url)} ] || { echo ${quote(`${path} holds another repository`)} >&2; exit 3; }
 else
-  staging="$(mktemp -d ${quote(temp)}/clone.XXXXXX)"
+  staging=${quote(staging)}
+  mkdir -m 700 -- "$staging"
   trap 'rm -rf "$staging"' EXIT
   GIT_TERMINAL_PROMPT=0 git clone ${branch ? `--branch ${quote(branch)} ` : ""}-- ${quote(url)} "$staging/repository"
-  mv "$staging/repository" ${quote(path)}
+  node -e 'require("node:fs").renameSync(process.argv[1], process.argv[2])' "$staging/repository" ${quote(path)}
 fi`;
 }
 
@@ -409,11 +410,15 @@ const programFileProviders = new Set(["daytona"]);
  * The program goes up as a file only the VM's user can read, which becomes the command's stdin and is removed before
  * anything in it runs. A file left by a command that never started is removed here.
  */
-async function runFromFile(box: Box, program: string, timeoutMs: number) {
+async function runFromFile(box: Box, program: string, timeoutMs: number, signal?: AbortSignal) {
   const path = `/tmp/.vmbridge-program-${crypto.randomUUID()}`;
-  await box.files.write(path, program, { mode: 0o600 });
   try {
-    return await box.run(`(rm -f ${path}; exec bash -s) < ${path}`, { timeoutMs });
+    await box.files.write(path, program, { mode: 0o600 });
+    signal?.throwIfAborted();
+    const result = await box.run(`(rm -f ${path}; exec bash -s) < ${path}`, { timeoutMs, signal });
+    // The SDK can report an abort as a result even when the shell never started.
+    signal?.throwIfAborted();
+    return result;
   } catch (error) {
     await box.run(`rm -f ${path}`).catch(() => {});
     throw error;
@@ -424,9 +429,13 @@ async function runFromFile(box: Box, program: string, timeoutMs: number) {
  * Runs a bash program in the VM in one exec. It goes on stdin, so the files it writes never reach a command line. Bash
  * reads `main` whole before running it, and it runs without stdin, so nothing it starts can read the rest of the program.
  */
-export async function runProgram(box: Box, body: string, what: string, timeoutMs = 120_000) {
+export async function runProgram(box: Box, body: string, what: string, timeoutMs = 120_000, signal?: AbortSignal) {
+  signal?.throwIfAborted();
   const program = `set -euo pipefail\nmain() {\n${body}\n}\nmain </dev/null\n`;
-  const result = programFileProviders.has(box.provider) ? await runFromFile(box, program, timeoutMs) : await box.run("bash -s", { stdin: program, timeoutMs });
+  const result = programFileProviders.has(box.provider)
+    ? await runFromFile(box, program, timeoutMs, signal)
+    : await box.run("bash -s", { stdin: program, timeoutMs, signal });
+  signal?.throwIfAborted();
   // Only stderr's tail: setup output is install noise, and stdout can hold the VM's Codex sign-in.
   if (!result.ok) throw new Error(`${what} failed (exit ${result.exitCode}): ${result.stderr.slice(-600)}`);
   return result.stdout;
@@ -473,7 +482,7 @@ export interface PreparedVm {
  * VM's stamp says it already did for this T3 version, and reports what the connect needs next (see `PreparedVm`).
  * `fingerprint` is the credentials' `credentialsFingerprint`, which T3 records when it starts with them.
  */
-export async function prepareVm(box: Box, t3Version: string, credentials: VmCredentials, fingerprint: string): Promise<PreparedVm> {
+export async function prepareVm(box: Box, t3Version: string, credentials: VmCredentials, fingerprint: string, signal?: AbortSignal): Promise<PreparedVm> {
   const { files, removed } = signIns(credentials, fingerprint);
   const stamp = setupStamp(t3Version);
   // A new name each time, as for `put`.
@@ -509,7 +518,7 @@ export async function prepareVm(box: Box, t3Version: string, credentials: VmCred
     `if answer="$(node -e ${quote(probeScript)})"; then echo "t3 $(printf '%s' "$answer" | base64 | tr -d '\\n')"; fi`,
     `[ ! -f ${startedCredentialsPath} ] || echo "started $(cat ${startedCredentialsPath})"`,
   );
-  const stdout = await runProgram(box, lines.join("\n"), "VM setup", 10 * 60_000);
+  const stdout = await runProgram(box, lines.join("\n"), "VM setup", 10 * 60_000, signal);
   const report = new Map<string, string>();
   for (const line of stdout.split("\n")) {
     const space = line.indexOf(" ");

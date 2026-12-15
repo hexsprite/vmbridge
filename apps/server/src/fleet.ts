@@ -19,7 +19,7 @@ import { Bases } from "./vm/bases.ts";
 import { newToken } from "./auth/tokens.ts";
 import { findWorktreeProgram, fixWorktreeLinks, listWorktreesProgram, NoOpenCodeKey, openCodeBusy, OpenCodeServer, opencodePort, devRelayHeaders, devRelayPort, devRelayProgram, readWorktreeState, removeWorktreeProgram, startOpenCode, stopOpenCode, worktreeName, worktreePath, worktreeStateProgram, type WorktreeState } from "./vm/opencode.ts";
 import { syncSkills } from "./vm/skills.ts";
-import { checkoutRoot, cloneProgram, credentialsFingerprint, prepareVm, quote, readCodexAuth, runProgram, resolveT3Version, startT3, t3Port, writeCodexAuth, writeCredentials, type VmCredentials } from "./vm/runtime.ts";
+import { checkoutRoot, cloneProgram, credentialsFingerprint, prepareVm, quote, readCodexAuth, root, runProgram, resolveT3Version, startT3, t3Port, writeCodexAuth, writeCredentials, type VmCredentials } from "./vm/runtime.ts";
 
 type FleetEvents = {
   /** A VM's T3 server is connected and subscribed. */
@@ -123,10 +123,19 @@ export interface ThreadPlacement {
   notice: string | null;
 }
 
+interface Wake {
+  promise: Promise<Backend>;
+  /** OpenCode can use the VM before T3 starts. */
+  prepared: PromiseWithResolvers<Box>;
+  waiters: number;
+  /** Only a cold wake still preparing the VM can be stopped. */
+  controller?: AbortController;
+}
+
 interface PlacementOptions {
   signal?: AbortSignal;
-  /** A clone cannot be rolled back once its registration has been sent to T3. */
-  onRegister?: () => void;
+  /** T3 already knows the project, or registration is about to be sent. */
+  onCommit?: () => void;
   /** What the current step is doing now, while a VM wakes. */
   detail?: (text: string) => void;
   /** OpenCode needs the VM prepared but does not wait for T3. */
@@ -146,9 +155,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
    * this, so it never waits for T3 (see `machine`).
    */
   private readonly prepared = new Set<string>();
-  private readonly connecting = new Map<string, Promise<Backend>>();
-  /** Each running wake's point where the VM is prepared, before T3 starts. */
-  private readonly preparing = new Map<string, PromiseWithResolvers<Box>>();
+  private readonly connecting = new Map<string, Wake>();
   /** T3 knowing each project on each VM, by `vmId:projectId`, checked once while VM Bridge runs (see `registered`). */
   private readonly registrations = new Map<string, Promise<void>>();
   /** OpenCode on awake VMs, from its first use until the VM goes offline. */
@@ -364,7 +371,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       let box: Box;
       let based: boolean;
       try {
-        ({ box, based } = await this.createBox(provider, driver, { key: id, size, labels: this.labels(), ports: vmPorts }, choice.signal));
+        ({ box, based } = await this.createBox(provider, driver, { key: id, size, labels: this.labels(), ports: vmPorts, signal: choice.signal }));
         watch.lap(based ? "provider create from base snapshot" : "provider create");
       } catch (error) {
         this.traffic.record({ kind: "provider", operation: "create VM", vmId: id, status: "error" });
@@ -409,11 +416,14 @@ export class Fleet extends EventEmitter<FleetEvents> {
    * Creates a VM at the provider from the current base snapshot, or the plain way when there is none yet. Then starts
    * building a new snapshot when one is due.
    */
-  private async createBox(provider: ProviderId, driver: Driver, input: CreateVm, signal?: AbortSignal): Promise<{ box: Box; based: boolean }> {
+  private async createBox(provider: ProviderId, driver: Driver, input: CreateVm): Promise<{ box: Box; based: boolean }> {
+    const { signal } = input;
     // Leftover VMs can hold the last VM the provider allows.
     signal?.throwIfAborted();
     await this.bases.reap(provider);
+    signal?.throwIfAborted();
     if (Date.now() - (this.reconciledAt.get(provider) ?? -Infinity) >= reconcileEveryMs) await this.reconcile(provider);
+    signal?.throwIfAborted();
     // Without the t3 version there is no telling which snapshot is current. Opening the VM will report the failure.
     const version = await resolveT3Version(this.settings.get("t3Version")).catch(() => null);
     signal?.throwIfAborted();
@@ -425,6 +435,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       try {
         created = { box: await driver.create(input, choice.from), based: true };
       } catch (error) {
+        signal?.throwIfAborted();
         this.traffic.record({ kind: "provider", operation: `create VM from base snapshot: ${message(error)}`, vmId: input.key, status: "error" });
         // A full plan would refuse a plain create too. Only a snapshot the provider no longer has is replaced: other
         // errors leave a working one alone and fall back to a plain create.
@@ -467,24 +478,36 @@ export class Fleet extends EventEmitter<FleetEvents> {
     for (const provider of this.settings.get("providers")) this.prepareBase(provider, retry);
   }
 
-  /** Wakes and connects a VM. Concurrent callers share one attempt. */
-  ensure(vmId: string): Promise<Backend> {
+  /** Concurrent callers share a wake. Only the last one leaving can stop preparation. */
+  ensure(vmId: string, signal?: AbortSignal): Promise<Backend> {
+    if (signal?.aborted) return Promise.reject(signal.reason);
     const ready = this.backend(vmId);
     if (ready) return Promise.resolve(ready);
-    let flight = this.connecting.get(vmId);
-    if (!flight) {
+    let wake = this.connecting.get(vmId);
+    if (!wake || wake.controller?.signal.aborted) {
+      // A new arrival during cancellation waits for cleanup under the VM lock, then starts fresh.
       const prepared = Promise.withResolvers<Box>();
       prepared.promise.catch(() => {});
-      this.preparing.set(vmId, prepared);
-      flight = this.exclusive(vmId, () => this.open(vmId, prepared.resolve)).finally(() => {
-        this.connecting.delete(vmId);
-        if (this.preparing.get(vmId) === prepared) this.preparing.delete(vmId);
-      });
-      // Once prepared, this settles nothing: a T3 failure after that is the wake's to report.
-      flight.catch(prepared.reject);
-      this.connecting.set(vmId, flight);
+      const starting: Wake = {
+        prepared,
+        waiters: 0,
+        controller: signal ? new AbortController() : undefined,
+        promise: this.exclusive(vmId, () => this.open(vmId, starting)).finally(() => {
+          if (this.connecting.get(vmId) === starting) this.connecting.delete(vmId);
+        }),
+      };
+      starting.promise.catch(prepared.reject);
+      this.connecting.set(vmId, starting);
+      wake = starting;
     }
-    return flight;
+    wake.waiters++;
+    if (!signal || !wake.controller) return wake.promise;
+    const leave = () => {
+      wake.waiters--;
+      if (!wake.waiters && !this.leased(vmId)) wake.controller?.abort();
+    };
+    signal.addEventListener("abort", leave, { once: true });
+    return wake.promise.finally(() => signal.removeEventListener("abort", leave));
   }
 
   /**
@@ -503,7 +526,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
     try {
       const wake = this.ensure(vmId);
       wake.catch(() => {});
-      const preparing = this.preparing.get(vmId);
+      const preparing = this.connecting.get(vmId)?.prepared;
       if (preparing) return await preparing.promise;
       await wake;
       const box = this.boxes.get(vmId);
@@ -521,14 +544,14 @@ export class Fleet extends EventEmitter<FleetEvents> {
   }
 
   /** `ensure`, passing on what the wake is doing to `detail` while it runs, even when another caller started it. */
-  private async ensureTelling(vmId: string, detail?: (text: string) => void) {
-    if (!detail) return this.ensure(vmId);
+  private async ensureTelling(vmId: string, detail?: (text: string) => void, signal?: AbortSignal) {
+    if (!detail) return this.ensure(vmId, signal);
     const forward = (id: string, text: string) => {
       if (id === vmId) detail(text);
     };
     this.on("wakeDetail", forward);
     try {
-      return await this.ensure(vmId);
+      return await this.ensure(vmId, signal);
     } finally {
       this.off("wakeDetail", forward);
     }
@@ -551,12 +574,12 @@ export class Fleet extends EventEmitter<FleetEvents> {
       .catch((error: unknown) => this.failed("read VM prices", error, { vmId, provider: driver.id }));
   }
 
-  private async open(vmId: string, prepared: (box: Box) => void = () => {}): Promise<Backend> {
+  private async open(vmId: string, wake: Wake): Promise<Backend> {
     if (this.closed) throw new Error("VM Bridge is stopping.");
     const ready = this.backend(vmId);
     if (ready) {
       const box = this.boxes.get(vmId);
-      if (box) prepared(box);
+      if (box) wake.prepared.resolve(box);
       return ready;
     }
     const vm = this.store.vm(vmId);
@@ -565,7 +588,11 @@ export class Fleet extends EventEmitter<FleetEvents> {
     if (!vm.sandboxId) throw new Error(`VM ${vmId} was never created at the provider.`);
     // Asleep (or never started) until now, so nothing runs there that restarting T3, or putting it back to sleep, could interrupt.
     const wasAsleep = (vm.lastSleptAt ?? 0) >= (vm.lastConnectedAt ?? 0);
-    // Only a wake is refused: a VM that may still run, such as one reconnecting mid-turn, always gets its connection back.
+    // A reconnect or a previously queued capacity retry has its own reason to finish.
+    if (!wasAsleep || this.waiting.has(vmId) || this.reclaimed.has(vmId)) wake.controller = undefined;
+    const signal = wake.controller?.signal;
+    // A just-created VM is already running. Even a queued cancellation must put it to sleep.
+    if (vm.state !== "provisioning") signal?.throwIfAborted();
     if (wasAsleep) this.refuse();
     this.setState(vmId, "starting");
     this.emit("waking", vmId, wasAsleep);
@@ -582,6 +609,10 @@ export class Fleet extends EventEmitter<FleetEvents> {
     try {
       const driver = this.driver(vm.provider);
       this.emit("wakeDetail", vmId, `Waiting for ${providers[vm.provider].label}`);
+      if (signal?.aborted) {
+        box = this.boxes.get(vmId);
+        signal.throwIfAborted();
+      }
       box = await driver.wake({
         key: vm.id,
         size: vm.size,
@@ -603,6 +634,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
           });
         }
       }
+      signal?.throwIfAborted();
       this.boxes.set(vmId, box);
       this.saveMachine(vmId, driver, box.id);
       if (wasAsleep && !providers[vm.provider].features.keepsMemory) this.restarted.add(box);
@@ -613,7 +645,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
         const environmentId = descriptor ? (JSON.parse(descriptor) as { environmentId?: string }).environmentId : undefined;
         const shell = await new Backend(vmId, preview, vm.t3Token, this.openSocket, environmentId).json<Shell>("/api/orchestration/shell").catch(() => null);
         return Boolean(shell && !hasLiveWork(shell)) && !(await openCodeBusy(woken).catch(() => true));
-      }, watch, prepared);
+      }, watch, wake);
       watch.done();
       this.touch(vmId);
       const durationMs = Math.round(performance.now() - started);
@@ -627,6 +659,20 @@ export class Fleet extends EventEmitter<FleetEvents> {
       }
       return backend;
     } catch (error) {
+      if (signal?.aborted && (box || isNoCapacity(error))) {
+        // A provider wake can still return a replacement sandbox. Its ID is already on record.
+        try {
+          if (box) await this.sleepBox(vmId, this.driver(vm.provider), box);
+          else this.boxes.delete(vmId);
+          this.setState(vmId, "sleeping");
+          this.emit("wakeFailed", vmId, "Wake cancelled.");
+        } catch (sleepError) {
+          this.setState(vmId, "error", message(sleepError));
+          this.failed("sleep VM", sleepError, { vmId, provider: vm.provider });
+          this.emit("wakeFailed", vmId, message(sleepError));
+        }
+        throw signal.reason;
+      }
       this.failed("wake VM", error, { vmId, provider: vm.provider });
       const reason = isNoCapacity(error) ? `${error.message} ${error.hint}` : message(error);
       // For how likely the provider is to take the VM back (see spot-risk.ts): each time it took the machine back, once,
@@ -663,8 +709,10 @@ export class Fleet extends EventEmitter<FleetEvents> {
     version: string,
     idle: (preview: Preview, descriptor: string | null) => Promise<boolean>,
     watch = stopwatch("connect", vm.id),
-    prepared: (box: Box) => void = () => {},
+    wake?: Wake,
   ): Promise<Backend> {
+    const signal = wake?.controller?.signal;
+    signal?.throwIfAborted();
     // Codex on this VM may have refreshed its own tokens while VM Bridge could not reach it. Refreshing here with the
     // refresh token that retired would fail, so take the VM's first. Otherwise `prepareVm` keeps the newer file.
     if (this.agents.codexDue()) {
@@ -675,6 +723,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
     const credentials = await this.credentials(vm.provider);
     const fingerprint = credentialsFingerprint(credentials, this.store.encryption);
     this.emit("wakeDetail", vm.id, "Preparing the VM");
+    signal?.throwIfAborted();
     if (this.openCodeWakes.has(vm.id)) {
       const preview = this.openCodePreview(vm.provider, box);
       preview.catch(() => {});
@@ -682,7 +731,14 @@ export class Fleet extends EventEmitter<FleetEvents> {
     }
     // Woken for OpenCode on a VM it ran on before, so its files and sign-ins are there: it starts beside the preparing.
     const early = this.openCodeWakes.has(vm.id) && vm.opencodePassword && !this.opencodes.has(vm.id) ? this.openCodeFlight(vm.id, () => {}, box) : undefined;
-    const [setup, preview] = await Promise.all([prepareVm(box, version, credentials, fingerprint), box.preview(t3Port)]);
+    // A preview failure must not let cleanup race a command still writing to the VM.
+    const preparing = prepareVm(box, version, credentials, fingerprint, signal);
+    const previewing = box.preview(t3Port);
+    previewing.catch(() => {});
+    const setup = await preparing;
+    signal?.throwIfAborted();
+    const preview = await previewing;
+    signal?.throwIfAborted();
     watch.lap("prepare VM, preview URL");
     if (setup.codexAuth) {
       await this.agents.adoptCodex(setup.codexAuth, vm.id);
@@ -691,8 +747,11 @@ export class Fleet extends EventEmitter<FleetEvents> {
       if (ours && ours !== setup.codexAuth) await writeCodexAuth(box, ours);
       watch.lap("adopt Codex sign-in");
     }
+    signal?.throwIfAborted();
     // Before T3 starts or VM Bridge sends it anything, so no agent on a woken VM runs with old skills.
     if (await this.syncSkills(vm.id, box, setup.skillsManifest)) watch.lap("sync skills");
+    // The skills installer updates files in place. Let it finish, then stop before restarting anything.
+    signal?.throwIfAborted();
     let restart = vm.t3Credentials !== fingerprint && (await idle(preview, setup.t3.descriptor));
     // OpenCode reads the env file only as it starts. The next request for it starts it again. One that cannot be stopped
     // would keep the old sign-ins, so T3 keeps them too: the VM still counts as behind, and a later sweep tries again.
@@ -707,9 +766,14 @@ export class Fleet extends EventEmitter<FleetEvents> {
         },
       );
     }
+    signal?.throwIfAborted();
     // Ready for OpenCode, which starts while T3 does. After stopping OpenCode above, so that never stops one started now.
     this.prepared.add(vm.id);
-    prepared(box);
+    if (wake) {
+      // From here OpenCode can already be using the VM, and T3 startup must finish.
+      wake.controller = undefined;
+      wake.prepared.resolve(box);
+    }
     this.emit("wakeDetail", vm.id, "Starting T3");
     let server = await startT3(box, vm.t3Token, restart, setup.t3);
     watch.lap("start T3, session");
@@ -1322,7 +1386,10 @@ export class Fleet extends EventEmitter<FleetEvents> {
     signal?.throwIfAborted();
     const project = this.project(projectId);
     const primary = primaryVm(project);
-    if (primary?.checkoutPath) return primary.vmId;
+    if (primary?.checkoutPath) {
+      options.onCommit?.();
+      return primary.vmId;
+    }
     const vmId = primary?.vmId ?? (await this.addVm(project, progress, this.placement(project.url), signal));
     await this.setUp(vmId, projectId, progress, options);
     return vmId;
@@ -1400,9 +1467,11 @@ export class Fleet extends EventEmitter<FleetEvents> {
       if (!this.machineReady(vmId)) progress(this.wakeStep(vmId));
       await this.machine(vmId, detail);
     } else {
-      if (!this.backend(vmId)) progress(this.wakeStep(vmId));
-      signal?.throwIfAborted();
-      backend = await this.ensureTelling(vmId, detail);
+      const step = this.backend(vmId) ? undefined : this.wakeStep(vmId);
+      // Register our interest before publishing progress, which can synchronously cancel this wake.
+      const waking = this.ensureTelling(vmId, detail, signal);
+      if (step) progress(step);
+      backend = await waking;
       signal?.throwIfAborted();
     }
     const existing = project.vms.find((entry) => entry.vmId === vmId)?.checkoutPath;
@@ -1421,20 +1490,27 @@ export class Fleet extends EventEmitter<FleetEvents> {
       signal?.throwIfAborted();
       if (backend) {
         progress("Registering the project with T3");
-        await this.registered(vmId, project, checkoutPath, backend, options);
+        await this.registered(vmId, project, checkoutPath, backend, {
+          signal,
+          onCommit: () => {
+            // Even if the launch goes away, hold the VM through the POST and record its checkout.
+            signal?.removeEventListener("abort", release);
+            options.onCommit?.();
+          },
+        });
       } else {
         void this.ensure(vmId)
           .then((started) => this.registered(vmId, project, checkoutPath, started))
           .catch((error: unknown) => this.failed("register project", error, { vmId, provider: this.store.vm(vmId)?.provider }));
       }
-      signal?.throwIfAborted();
       if (signal && !project.vms.some((entry) => entry.vmId === vmId)) this.store.addProjectVm(projectId, vmId);
       this.store.setCheckout(projectId, vmId, checkoutPath);
       this.emit("changed");
+      signal?.throwIfAborted();
     } finally {
       this.checkoutsInFlight.delete(`${vmId}:${checkoutPath}`);
       signal?.removeEventListener("abort", release);
-      if (!signal?.aborted) release();
+      release();
     }
   }
 
@@ -1464,7 +1540,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
   private registered(vmId: string, project: ProjectRow, checkoutPath: string, backend: Backend, options: PlacementOptions = {}): Promise<void> {
     const key = `${vmId}:${project.id}`;
     let done = this.registrations.get(key);
-    if (!done) {
+    if (done) options.onCommit?.();
+    else {
       done = this.register(backend, project, checkoutPath, options);
       done.catch(() => this.registrations.delete(key));
       this.registrations.set(key, done);
@@ -1657,22 +1734,31 @@ printf '%s' "$base"`,
   private async clone(vmId: string, project: ProjectRow, path: string, signal?: AbortSignal) {
     const box = this.boxes.get(vmId);
     if (!box) throw new Error(`VM ${vmId} is not connected.`);
-    const result = await box.run(`set -eu\n. /workspace/.vmbridge/env\n${cloneProgram(project.url, path, project.branch)}`, { timeoutMs: 10 * 60_000, signal });
-    if (!result.ok) {
+    const staging = `${root}/clone-${crypto.randomUUID()}`;
+    const command = `set -eu\n. ${root}/env\n${cloneProgram(project.url, path, project.branch, staging)}`;
+    try {
+      const result = await box.run(command, { timeoutMs: 10 * 60_000, signal });
+      signal?.throwIfAborted();
+      if (result.ok) return;
       const output = result.stderr.slice(-400);
       if (/not found|could not read|authentication|403|404/i.test(output)) {
         throw new Error("The VM could not read this repository. Check GitHub access in the VM Bridge dashboard.");
       }
       throw new Error(`Cloning failed: ${output}`);
+    } finally {
+      // A provider kill can bypass the shell's EXIT trap. Never remove a published checkout.
+      if (signal?.aborted) await box.run(`rm -rf -- ${quote(staging)}`, { timeoutMs: 30_000 }).catch(() => {});
     }
   }
 
-  private async register(backend: Backend, project: ProjectRow, checkoutPath: string, { signal, onRegister }: PlacementOptions) {
+  private async register(backend: Backend, project: ProjectRow, checkoutPath: string, { signal, onCommit }: PlacementOptions) {
     signal?.throwIfAborted();
-    const { projects } = await backend.json<{ projects: { id: string; workspaceRoot: string }[] }>("/api/projects");
+    const { projects } = await backend.json<{ projects: { id: string }[] }>("/api/projects", {
+      signal: signal && AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
+    });
     signal?.throwIfAborted();
+    onCommit?.();
     if (projects.some((p) => p.id === project.id)) return;
-    onRegister?.();
     const response = await backend.http("/api/projects/mutate", {
       method: "POST",
       headers: { "content-type": "application/json" },

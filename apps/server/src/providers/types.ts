@@ -29,6 +29,8 @@ export const isNoCapacity = (error: unknown): error is SandboxError =>
 export const isTakenBack = (error: unknown) => error instanceof SandboxError && error.hint === takenBackHint;
 
 export interface CreateVm {
+  /** Stop before starting another attempt. A submitted create must return its handle for cleanup. */
+  signal?: AbortSignal;
   /** VM Bridge's own VM ID, used as the provider key so a retried create finds the same sandbox. */
   key: string;
   size: VmSize;

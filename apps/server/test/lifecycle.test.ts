@@ -283,17 +283,110 @@ describe("cancelling project setup", () => {
     hub.close();
   });
 
+  for (const shared of [false, true]) {
+    test(`cancelling a clone during VM preparation ${shared ? "preserves a shared wake" : "stops the command and sleeps the VM"}`, async () => {
+      const { request, clones, fleet, store, box, events, server, hub } = gateway();
+      const preparing = gate();
+      const finish = gate();
+      const run = box.run.bind(box);
+      let signal: AbortSignal | undefined;
+      box.run = (async (command: string, options?: { stdin?: string; signal?: AbortSignal }) => {
+        if (options?.stdin?.includes("setup.sh")) {
+          signal = options.signal;
+          preparing.release();
+          await finish.promise;
+        }
+        return run(command, options);
+      }) as typeof box.run;
+      await request(1, "projectClone.start", project);
+      await preparing.promise;
+      const vmId = store.vms()[0]!.id;
+      const other = shared ? fleet.ensure(vmId) : undefined;
+      expect(await request(2, "projectClone.cancel", project)).toEqual({ applied: true });
+      finish.release();
+      await Promise.all([clones.settle(), other]);
+      expect(signal?.aborted).toBe(!shared);
+      expect(server.starts).toBe(shared ? 1 : 0);
+      expect(events).toEqual(shared ? ["create", "wake"] : ["create", "wake", "sleep"]);
+      expect(store.vm(vmId)?.state).toBe(shared ? "ready" : "sleeping");
+      expect(store.project("p1")?.vms).toEqual([]);
+      expect(clones.list()[0]?.phase).toBe("cancelled");
+      expect(await request(3, "projectClone.retry", project)).toEqual({ applied: true });
+      await clones.settle();
+      expect(clones.list()[0]?.phase).toBe("done");
+      expect(store.project("p1")?.vms[0]?.vmId).toBe(vmId);
+      hub.close();
+    });
+  }
+
+  test("a new wake during cancellation waits for the replacement checkpoint", async () => {
+    const { request, clones, fleet, driver, box, store, events, hub } = gateway();
+    const waking = gate();
+    const sleeping = gate();
+    driver.wake = async () => {
+      events.push("wake");
+      await waking.promise;
+      return box;
+    };
+    driver.sleep = async () => {
+      events.push("sleep");
+      await sleeping.promise;
+      return { checkpoint: "saved" };
+    };
+    await request(1, "projectClone.start", project);
+    await until(() => events.includes("wake"));
+    const vmId = store.vms()[0]!.id;
+    await request(2, "projectClone.cancel", project);
+    waking.release();
+    await until(() => events.includes("sleep"));
+    driver.wake = async () => {
+      events.push("wake");
+      expect(store.vm(vmId)?.checkpoint).toBe("saved");
+      return { ...box, id: "restored" };
+    };
+    const next = fleet.ensure(vmId);
+    sleeping.release();
+    await Promise.all([next, clones.settle()]);
+    expect(events).toEqual(["create", "wake", "sleep", "wake", "delete checkpoint saved"]);
+    expect(store.vm(vmId)).toMatchObject({ state: "ready", checkpoint: null, sandboxId: "restored" });
+    expect(clones.list()[0]?.phase).toBe("cancelled");
+    expect(store.project("p1")?.vms).toEqual([]);
+    hub.close();
+  });
+
+  test("a cancelled wake that finds no capacity does not queue a provider retry", async () => {
+    const { driver, fleet, store, clones, request, hub } = gateway();
+    const waking = gate();
+    const finish = gate();
+    driver.wake = async () => {
+      waking.release();
+      await finish.promise;
+      throw noCapacity("Unavailable", "boxd", "sb1");
+    };
+    await request(1, "projectClone.start", project);
+    await waking.promise;
+    expect(await request(2, "projectClone.cancel", project)).toEqual({ applied: true });
+    finish.release();
+    await clones.settle();
+    const vm = store.vms()[0]!;
+    expect(fleet.waitingForMachine(vm.id)).toBe(false);
+    expect(vm.state).toBe("sleeping");
+    hub.close();
+  });
+
   test("a cancelled Git command cannot register a late checkout or affect another project on its VM", async () => {
-    const { request, clones, box, store, fleet, hub, events } = gateway();
+    const { request, clones, box, store, fleet, hub, events, calls } = gateway();
     clones.add("https://github.com/acme/other.git", { id: "other" });
     const vmId = await fleet.place("other");
     const before = store.project("other");
     const run = box.run.bind(box);
     const cloning = gate();
     let signal: AbortSignal | undefined;
+    let staging: string | undefined;
     box.run = (async (command: string, options?: { signal?: AbortSignal }) => {
       if (!command.includes("git clone")) return run(command, options);
       signal = options?.signal;
+      staging = /^  staging='(.+)'$/m.exec(command)?.[1];
       await cloning.promise;
       return ok();
     }) as typeof box.run;
@@ -313,10 +406,83 @@ describe("cancelling project setup", () => {
     cloning.release();
     await clones.settle();
     expect(requests).toEqual([]);
+    expect(staging).toStartWith("/workspace/.vmbridge/clone-");
+    expect(calls.at(-1)).toBe(`rm -rf -- '${staging}'`);
     expect(store.project("p1")?.vms).toEqual([]);
     expect(store.project("other")).toEqual(before);
     expect(clones.list()[0]?.phase).toBe("cancelled");
     expect(events).toEqual(["create", "wake"]);
+    hub.close();
+  });
+
+  test("cancelling the registration lookup aborts the read and a retry registers exactly once", async () => {
+    const { fleet, store, request, clones, hub } = gateway();
+    const vmId = await fleet.any();
+    const backend = fleet.backend(vmId)!;
+    const reading = gate();
+    const finish = gate();
+    const http = backend.http.bind(backend);
+    let readSignal: AbortSignal | null | undefined;
+    let posts = 0;
+    backend.http = async (path, init) => {
+      if (path === "/api/projects") {
+        readSignal = init?.signal;
+        reading.release();
+        await finish.promise;
+        return Response.json({ projects: [] });
+      }
+      if (path === "/api/projects/mutate") posts++;
+      return http(path, init);
+    };
+    await request(1, "projectClone.start", project);
+    await reading.promise;
+    expect(await request(2, "projectClone.cancel", project)).toEqual({ applied: true });
+    finish.release();
+    await clones.settle();
+    expect(readSignal?.aborted).toBe(true);
+    expect(posts).toBe(0);
+    expect(store.project("p1")?.vms).toEqual([]);
+    expect(await request(3, "projectClone.retry", project)).toEqual({ applied: true });
+    await clones.settle();
+    expect(posts).toBe(1);
+    expect(clones.list()[0]?.phase).toBe("done");
+    hub.close();
+  });
+
+  test("cancelling a launch during registration keeps the accepted checkout without launching", async () => {
+    const { fleet, store, request, clones, launch, hub, sent, calls } = gateway();
+    clones.add(project.remoteUrl, { id: "p1" });
+    const vmId = await fleet.any();
+    const backend = fleet.backend(vmId)!;
+    const submitted = gate();
+    const finish = gate();
+    const http = backend.http.bind(backend);
+    let posts = 0;
+    backend.http = async (path, init) => {
+      if (path === "/api/projects/mutate") {
+        posts++;
+        submitted.release();
+        await finish.promise;
+      }
+      return http(path, init);
+    };
+    const pending = launch(1, "late");
+    await submitted.promise;
+    expect(await request(2, "worktreeSetup.cancel", { threadId: "late" })).toEqual({ cancelled: true });
+    const held = fleet.leased(vmId);
+    finish.release();
+    await pending;
+    expect(held).toBe(true);
+    expect(fleet.leased(vmId)).toBe(false);
+    expect(store.project("p1")?.vms[0]?.checkoutPath).toBe("/workspace/app");
+    expect(store.threadVm("late")).toBeNull();
+    expect(store.command("launch-1")).toBeUndefined();
+    expect(sent.get(1)?._tag).toBe("Failure");
+    expect(hub.setupSnapshot("late")?.phase).toBe("cancelled");
+    await launch(3, "again");
+    await until(() => sent.has(3));
+    expect(posts).toBe(1);
+    expect(calls.filter((command) => command.includes("git clone"))).toHaveLength(1);
     hub.close();
   });
 
@@ -344,18 +510,46 @@ describe("cancelling project setup", () => {
     hub.close();
   });
 
-  test("a launch interrupted in the project queue cannot place or send after the lock opens", async () => {
-    const { request, clones, driver, box, events, launch, interrupt, hub, sent, store } = gateway();
+  test("a launch or thread command cannot retry an unfinished clone", async () => {
+    const { request, clones, driver, box, events, launch, hub, sent, store } = gateway();
     const creating = gate();
     driver.create = async () => (events.push("create"), await creating.promise, box);
     await request(1, "projectClone.start", project);
+    await until(() => events.includes("create"));
+    const queued = launch(2, "queued", "root");
+    await request(3, "projectClone.cancel", project);
+    creating.release();
+    await Promise.all([queued, clones.settle()]);
+    await launch(4, "late");
+    await request(5, "orchestration.dispatchCommand", { type: "thread.create", threadId: "created", projectId: "p1", commandId: "create" });
+    await request(6, "orchestration.dispatchCommand", { type: "thread.turn.start", bootstrap: { createThread: { projectId: "p1" } }, commandId: "turn" });
+    expect(JSON.stringify(sent.get(2))).toContain("still being cloned");
+    for (const id of [4, 5, 6]) expect(JSON.stringify(sent.get(id))).toContain("Retry the clone first");
+    expect(events).toEqual(["create", "destroy sb1"]);
+    expect(store.vms()).toEqual([]);
+    expect(store.command("launch-2")).toBeUndefined();
+    expect(store.command("create")).toBeUndefined();
+    expect(await request(7, "projectClone.retry", project)).toEqual({ applied: true });
+    await clones.settle();
+    await launch(8, "again");
+    await until(() => sent.has(8));
+    expect(sent.get(8)?._tag).toBe("Success");
+    hub.close();
+  });
+
+  test("a launch interrupted in the project queue cannot place or send after the lock opens", async () => {
+    const { fleet, clones, driver, box, events, launch, interrupt, hub, sent, store } = gateway();
+    const creating = gate();
+    driver.create = async () => (events.push("create"), await creating.promise, box);
+    clones.add(project.remoteUrl, { id: "p1" });
+    const placing = fleet.place("p1");
     await until(() => events.includes("create"));
     const pending = launch(2, "queued", "root");
     await interrupt(2);
     expect(hub.listenerCount("placement")).toBe(0);
     creating.release();
-    await Promise.all([pending, clones.settle()]);
-    expect(clones.list()[0]?.phase).toBe("done");
+    await Promise.all([pending, placing]);
+    expect(store.project("p1")?.vms[0]?.checkoutPath).toBeTruthy();
     expect(sent.has(2)).toBe(false);
     expect(store.threadVm("queued")).toBeNull();
     expect(store.command("launch-2")).toBeUndefined();
@@ -437,6 +631,7 @@ describe("cancelling project setup", () => {
     expect(forwarded).toContain("worktreeSetup.cancel");
     expect(hub.setupSnapshot("new")?.phase).toBe("running");
     await interrupt(2);
+    expect(hub.setupSnapshot("new")?.phase).not.toBe("cancelled");
     await interrupt(1);
     expect(fleet.leased(store.threadVm("new")!)).toBe(false);
     hub.close();

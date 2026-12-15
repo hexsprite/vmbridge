@@ -184,6 +184,21 @@ describe("commands over gRPC-web", () => {
     expect(existsSync(path)).toBe(false);
   });
 
+  test("aborting during upload removes stdin without starting the command", async () => {
+    const { provider, client, calls, commands } = await localBox();
+    const controller = new AbortController();
+    const upload = client.machines.files.upload;
+    client.machines.files.upload = async (...args) => {
+      const size = await upload(...args);
+      controller.abort();
+      return size;
+    };
+    const { input } = exec({ command: "cat", stdin: "private", signal: controller.signal });
+    expect(await provider.exec("vm-1", input)).toEqual({ exitCode: null, timedOut: true });
+    expect(commands.some((command) => command.includes("vmbridge-exec-"))).toBe(false);
+    expect(existsSync(String(calls.find((call) => call.method === "upload")?.args[1]))).toBe(false);
+  });
+
   test("a command without stdin reads nothing", async () => {
     const { provider, calls } = await localBox();
     const { input, chunks } = exec({ command: "cat; echo done" });

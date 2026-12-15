@@ -1490,6 +1490,14 @@ export class Rpc {
     if (scheduled && (payload.schedule as Wire | undefined)?.type === "webhook") {
       throw new Error("Webhook automations need a directly reachable T3 server.");
     }
+    if (tag === "orchestration.launchThread" || (tag === "orchestration.dispatchCommand" && payload.type === "thread.create")) {
+      const projectId = str(payload.projectId);
+      if (projectId) this.clones.requireReady(projectId);
+    } else if (tag === "orchestration.dispatchCommand" && payload.type === "thread.turn.start") {
+      const bootstrap = payload.bootstrap as { createThread?: Wire } | undefined;
+      const projectId = str(bootstrap?.createThread?.projectId);
+      if (projectId) this.clones.requireReady(projectId);
+    }
     if (tag === "orchestration.dispatchCommand" && (isHeldCommand(payload) || this.detachesAway(payload) || this.holdsMessage(payload))) {
       this.reply(call, { sequence: this.hub.holdCommand(payload) });
       // T3 only sends visits while the user is looking at the thread. Only the open (`opened`, sent once per thread
@@ -1573,8 +1581,7 @@ export class Rpc {
     try {
       progress(awake ? "Preparing the workspace" : "Starting the VM");
       check();
-      // Other requests can share this wake. Only the caller's lease and subsequent work are cancelled.
-      const backend = await this.hub.fleet.ensure(vmId);
+      const backend = await this.hub.fleet.ensure(vmId, launching ? signal : undefined);
       check();
       const refused = refusal(tag, payload, this.hub.nativeConfig(vmId));
       if (refused) throw new Error(refused);
@@ -1611,8 +1618,9 @@ export class Rpc {
       client.cancels.set(String(call.id), () => {
         done = true;
         release();
+        // Interrupting the RPC after handoff does not confirm that T3 cancelled the worktree.
         stop();
-        if (launching) this.hub.reportSetup(launching, "Setup cancelled.", "cancelled");
+        if (launching) this.hub.reportSetup(launching, "Workspace handed to T3", "done");
       });
       // A subscription opened during placement can now attach to the owning VM.
       if (launching) this.hub.emit("setup", launching);

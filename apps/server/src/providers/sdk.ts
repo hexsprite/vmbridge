@@ -35,11 +35,16 @@ export const notFound = (error: unknown) => error instanceof SandboxError && err
  * to the SDK's first command on a machine it has only just created; the SDK then deletes that machine and fails,
  * so another attempt under the same key starts clean. Any other failure is final.
  */
-export async function retryNotFound<T>(create: () => Promise<T>, tries = 3, delayMs = 2_000): Promise<T> {
+export async function retryNotFound<T>(
+  create: () => Promise<T>,
+  { tries = 3, delayMs = 2_000, signal }: { tries?: number; delayMs?: number; signal?: AbortSignal } = {},
+): Promise<T> {
   for (let attempt = 1; ; attempt++) {
+    signal?.throwIfAborted();
     try {
       return await create();
     } catch (error) {
+      signal?.throwIfAborted();
       if (attempt >= tries || !notFound(error)) throw error;
       await sleep(delayMs * attempt);
     }
@@ -55,6 +60,7 @@ export function sdkDriver(options: SdkDriverOptions): Driver {
 
   const create = async (input: CreateVm, from?: string): Promise<Box> => {
     const sized = await options.sized?.(input.size);
+    input.signal?.throwIfAborted();
     return createSandbox(sized ?? provider, {
       ...options.create,
       // A checkpoint restore is a new sandbox, so it needs a new key.

@@ -142,7 +142,7 @@ const boxdProvider: ProviderDefinition = {
   open(config) {
     const apiKey = required(config, "apiKey", "boxd API key");
     const driver = useBoxdWeb() ? boxdWebDriver(apiKey) : boxdGrpcDriver(apiKey);
-    return { ...driver, create: (input, from) => retryNotFound(() => driver.create(input, from)) };
+    return { ...driver, create: (input, from) => retryNotFound(() => driver.create(input, from), { signal: input.signal }) };
   },
 };
 

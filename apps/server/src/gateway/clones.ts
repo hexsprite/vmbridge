@@ -16,7 +16,7 @@ const canonical = (url: string) => {
  */
 export class Clones {
   private readonly snapshots = new Map<string, Wire>();
-  private readonly running = new Map<string, { controller: AbortController; registering: boolean }>();
+  private readonly running = new Map<string, { controller: AbortController; committed: boolean }>();
   private readonly jobs = new Set<Promise<void>>();
 
   constructor(private readonly hub: Hub) {
@@ -39,6 +39,14 @@ export class Clones {
 
   list() {
     return [...this.snapshots.values()];
+  }
+
+  /** A new thread must not queue another placement behind a clone that may be cancelled. */
+  requireReady(projectId: string) {
+    const snapshot = this.snapshots.get(projectId);
+    if (!snapshot || snapshot.phase === "done") return;
+    if (snapshot.phase === "running") throw new Error("The repository is still being cloned.");
+    throw new Error("The repository was not cloned. Retry the clone first.");
   }
 
   /** The project for a remote, if there is one. */
@@ -90,7 +98,7 @@ export class Clones {
 
   cancel(projectId: string) {
     const attempt = this.running.get(projectId);
-    if (!attempt || attempt.registering) return false;
+    if (!attempt || attempt.committed) return false;
     attempt.controller.abort();
     return true;
   }
@@ -126,7 +134,7 @@ export class Clones {
       endedAt: null,
       sequence: Number(previous?.sequence ?? -1) + 1,
     };
-    const attempt = { controller: new AbortController(), registering: false };
+    const attempt = { controller: new AbortController(), committed: false };
     const { signal } = attempt.controller;
     this.running.set(project.id, attempt);
     const publish = (next?: Wire) => {
@@ -143,8 +151,8 @@ export class Clones {
     const job = this.hub.fleet
       .place(project.id, (detail) => publish({ detail }), {
         signal,
-        onRegister: () => {
-          attempt.registering = true;
+        onCommit: () => {
+          attempt.committed = true;
         },
       })
       .then(

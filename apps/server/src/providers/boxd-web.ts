@@ -234,6 +234,7 @@ export function boxdWeb(client: BoxdWebClient, options: BoxdWebOptions): BoxdWeb
     let onAbort = () => {};
     try {
       if (stdinPath) await writeFile(id, stdinPath, new TextEncoder().encode(input.stdin), `umask 077 && mkdir -p -m 700 -- ${stdinDir}`);
+      if (input.signal?.aborted) return { exitCode: null, timedOut: true };
       const started = Date.now();
       const running = client.machines.exec(id, {
         command: execLine(input, stdinPath, tag),
@@ -243,7 +244,8 @@ export function boxdWeb(client: BoxdWebClient, options: BoxdWebOptions): BoxdWeb
       running.catch(() => {});
       const aborted = new Promise<"aborted">((resolve) => {
         onAbort = () => resolve("aborted");
-        input.signal?.addEventListener("abort", onAbort, { once: true });
+        if (input.signal?.aborted) onAbort();
+        else input.signal?.addEventListener("abort", onAbort, { once: true });
       });
       const outcome = await Promise.race([running, aborted]);
       if (outcome === "aborted") {
