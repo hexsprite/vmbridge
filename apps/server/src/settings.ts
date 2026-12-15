@@ -4,6 +4,7 @@ import { Encryption } from "./encryption.ts";
 import type { Grant as InboundPeer, Pin } from "./gateway/inbound-peers.ts";
 import type { KeybindingRule } from "./gateway/keybindings.ts";
 import type { PortBinding } from "./gateway/local-servers.ts";
+import type { DraftOwner } from "./gateway/terminals.ts";
 import type { ServerConfig, Wire } from "./gateway/types.ts";
 
 export interface ProviderPreference {
@@ -70,6 +71,7 @@ interface SettingValues {
   compactedAt: number | null;
   /** The port T3 clients see for each server found listening on a VM (see gateway/local-servers.ts). */
   previewPorts: PortBinding[];
+  terminalOwners: DraftOwner[];
   peerOwners: { source: string; environmentId: string; label: string; linkId?: string }[];
   previewClears: { vmId: string; profileId: string }[];
   inboundPeers: InboundPeer[];
@@ -119,6 +121,7 @@ const defaults: { [K in keyof SettingValues]: () => SettingValues[K] } = {
   latestRelease: () => null,
   compactedAt: () => null,
   previewPorts: () => [],
+  terminalOwners: () => [],
   previewClears: () => [],
   inboundPeers: () => [],
   incomingRuns: () => [],

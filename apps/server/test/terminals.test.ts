@@ -29,6 +29,10 @@ function setup(backends: Record<string, Backend | undefined>) {
   store.setCheckout("p1", "vm2", "/workspace/app-2");
   store.setThreadVm("t1", "vm1");
   store.setThreadVm("t2", "vm2");
+  return start(store, backends);
+}
+
+function start(store: Store, backends: Record<string, Backend | undefined>) {
   const wakes: string[] = [];
   let wake = Promise.withResolvers<void>();
   const leases = new Map<string, number>();
@@ -208,9 +212,110 @@ describe("terminal RPC", () => {
     expect(vm1.sent("terminal.write")).toHaveLength(1);
     expect(vm1.sent("terminal.close")).toHaveLength(1);
     vm1.exit("terminal.close", { _tag: "Success", value: null });
+    expect(hub.settings.get("terminalOwners")).toEqual([]);
     await rpc.handle(rpcClient, request(4, "terminal.open", { ...draft, cwd: "/vms/vm2/workspace/tmp" }));
     expect(vm2.sent("terminal.open")).toHaveLength(1);
     hub.close();
+  });
+
+  test("a restored draft waits for its sleeping host and never replays input or sends it to the placed VM", async () => {
+    const original = fakeVm();
+    const first = setup({ vm1: original.backend });
+    const draft = { threadId: "draft", terminalId: "term-1" };
+    await first.rpc.handle(client().rpcClient, request(1, "terminal.attach", { ...draft, cwd: "/projects/p1/app" }));
+    original.chunk("terminal.attach", { type: "snapshot", snapshot: { sequence: 3, sessionGeneration: "a" } });
+    first.store.setThreadVm("draft", "vm2");
+    first.store.updateVm("vm1", { state: "sleeping" });
+    first.hub.close();
+
+    const placed = fakeVm();
+    const backends: Record<string, Backend | undefined> = { vm2: placed.backend };
+    const { hub, rpc, fleet, wakes, finishWake } = start(first.store, backends);
+    const { sent, rpcClient } = client();
+    const resume = { ...draft, resume: true, afterSequence: 3, sessionGeneration: "a" };
+    await rpc.handle(rpcClient, request(1, "terminal.attach", resume));
+    await rpc.handle(rpcClient, request(2, "terminal.observe", draft));
+    expect(wakes).toEqual([]);
+    await rpc.handle(rpcClient, request(3, "terminal.write", { ...draft, data: "lost" }));
+    expect(defects(sent)).toEqual([expect.stringContaining("nothing was sent")]);
+    expect(wakes).toEqual(["vm1"]);
+
+    const back = fakeVm();
+    backends.vm1 = back.backend;
+    finishWake();
+    fleet.emit("awake", "vm1");
+    back.chunk("subscribeTerminalMetadata", { type: "snapshot", terminals: [], managerId: "new" });
+    await Bun.sleep(0);
+    expect(back.sent("terminal.attach")[0]?.payload).toEqual(resume);
+    expect(back.sent("terminal.observe")).toHaveLength(1);
+    expect(back.sent("terminal.write")).toHaveLength(0);
+    await rpc.handle(rpcClient, request(4, "terminal.write", { ...draft, data: "fresh" }));
+    expect(back.sent("terminal.write")).toMatchObject([{ socket: 1, payload: { data: "fresh" } }]);
+    expect(placed.requests.map(({ tag }) => tag)).toEqual(["subscribeTerminalMetadata"]);
+    back.chunk("terminal.attach", { ...draft, type: "closed" });
+    hub.close();
+
+    const next = start(first.store, { vm2: placed.backend });
+    await next.rpc.handle(client().rpcClient, request(1, "terminal.open", { ...draft, cwd: "/projects/p1/app" }));
+    expect(placed.sent("terminal.open")).toHaveLength(1);
+    next.hub.close();
+  });
+
+  test("metadata confirms a draft independently of its launch and only its host can remove it after restart", async () => {
+    const vm1 = fakeVm();
+    const vm2 = fakeVm();
+    const backends = { vm1: vm1.backend, vm2: vm2.backend };
+    const first = setup(backends);
+    const { rpcClient } = client();
+    const draft = { threadId: "draft", terminalId: "term-1" };
+    const launch = { ...draft, cwd: "/vms/vm1/workspace/app" };
+    await first.rpc.handle(rpcClient, request(1, "terminal.open", launch));
+    vm1.chunk("subscribeTerminalMetadata", { type: "snapshot", managerId: "old", terminals: [summary("draft", "/workspace/app")] });
+    await first.rpc.handle(rpcClient, { _tag: "Interrupt", requestId: 1 });
+    await first.rpc.handle(rpcClient, request(2, "terminal.open", { ...launch, terminalId: "pending" }));
+    await first.rpc.handle(rpcClient, request(3, "terminal.open", { ...launch, terminalId: "failed" }));
+    vm1.exit("terminal.open", { _tag: "Failure", cause: [] });
+    first.store.setThreadVm("draft", "vm2");
+    first.hub.close();
+
+    const second = start(first.store, backends);
+    const viewer = client();
+    await second.rpc.handle(viewer.rpcClient, request(1, "subscribeTerminalMetadata", {}));
+    vm2.chunk("subscribeTerminalMetadata", { type: "snapshot", managerId: "other", terminals: [summary("draft", "/workspace/app-2")] });
+    vm2.chunk("subscribeTerminalMetadata", { type: "remove", ...draft });
+    expect(values(viewer.sent).at(-1)?.terminals).toEqual([]);
+    vm1.chunk("subscribeTerminalMetadata", { type: "snapshot", managerId: "new", terminals: [] });
+    for (const [index, terminalId] of ["term-1", "pending", "failed"].entries()) {
+      await second.rpc.handle(viewer.rpcClient, request(index + 2, "terminal.clear", { ...draft, terminalId }));
+    }
+    expect(vm1.sent("terminal.clear").map(({ payload }) => payload.terminalId)).toEqual(["term-1"]);
+    expect(vm2.sent("terminal.clear").map(({ payload }) => payload.terminalId)).toEqual(["pending", "failed"]);
+    vm1.chunk("subscribeTerminalMetadata", { type: "remove", ...draft });
+    second.hub.close();
+
+    const third = start(first.store, backends);
+    await third.rpc.handle(client().rpcClient, request(1, "terminal.clear", draft));
+    expect(vm2.sent("terminal.clear").at(-1)?.payload).toEqual(draft);
+    third.hub.close();
+  });
+
+  test("startup drops missing and gone VMs, and the same manager can report a close missed during restart", async () => {
+    const { hub, store } = setup({});
+    const draft = { threadId: "draft", terminalId: "term-1", vmId: "vm1", managerId: "m1" };
+    hub.settings.set("terminalOwners", [
+      draft,
+      { ...draft, terminalId: "gone", vmId: "vm2" },
+      { ...draft, terminalId: "deleted", vmId: "missing" },
+    ]);
+    store.updateVm("vm2", { state: "gone" });
+    hub.close();
+
+    const vm1 = fakeVm();
+    const next = start(store, { vm1: vm1.backend });
+    expect(next.hub.settings.get("terminalOwners")).toEqual([draft]);
+    vm1.chunk("subscribeTerminalMetadata", { type: "snapshot", managerId: "m1", terminals: [] });
+    expect(next.hub.settings.get("terminalOwners")).toEqual([]);
+    next.hub.close();
   });
 
   test("one viewer per socket and VM owns its resizes, query replies and split writes across overlapping attaches", async () => {
@@ -279,25 +384,31 @@ describe("terminal RPC", () => {
     hub.close();
   });
 
-  test("close all waits for each distinct draft and placed host, preserves failures and releases only successful placements", async () => {
+  test("after restart close all waits for each distinct host and only forgets successful closes", async () => {
     const vm1 = fakeVm();
     const vm2 = fakeVm();
-    const { hub, store, rpc, leases } = setup({ vm1: vm1.backend, vm2: vm2.backend });
-    const { sent, rpcClient } = client();
+    const backends = { vm1: vm1.backend, vm2: vm2.backend };
+    const first = setup(backends);
+    const opener = client();
     const draft = { threadId: "draft", terminalId: "term-1" };
-    for (const terminalId of ["term-1", "term-2"]) {
-      await rpc.handle(rpcClient, request(1, "terminal.open", { ...draft, terminalId, cwd: "/vms/vm1/workspace/tmp" }));
-      vm1.exit("terminal.open", { _tag: "Success", value: draft });
+    for (const [terminalId, vmId, vm] of [["term-1", "vm1", vm1], ["term-2", "vm1", vm1], ["term-3", "vm2", vm2]] as const) {
+      await first.rpc.handle(opener.rpcClient, request(1, "terminal.open", { ...draft, terminalId, cwd: `/vms/${vmId}/workspace/tmp` }));
+      vm.exit("terminal.open", { _tag: "Success", value: { ...draft, terminalId } });
     }
-    store.setThreadVm("draft", "vm2");
+    first.store.setThreadVm("draft", "vm2");
+    first.hub.close();
+
+    const { hub, rpc, leases } = start(first.store, backends);
+    const { sent, rpcClient } = client();
     const close = { threadId: "draft", deleteHistory: true };
     await rpc.handle(rpcClient, request(2, "terminal.close", close));
     for (const vm of [vm1, vm2]) expect(vm.sent("terminal.close").map((entry) => entry.payload)).toEqual([close]);
     const failure = { _tag: "Failure", cause: [{ _tag: "Die", defect: "busy" }] };
     vm1.exit("terminal.close", failure);
-    expect(sent).toHaveLength(2);
+    expect(sent).toHaveLength(0);
     vm2.exit("terminal.close", { _tag: "Success", value: null });
-    expect(sent.slice(2)).toEqual([{ _tag: "Exit", requestId: 2, exit: failure }]);
+    expect(sent).toEqual([{ _tag: "Exit", requestId: 2, exit: failure }]);
+    expect(hub.settings.get("terminalOwners").map(({ terminalId }) => terminalId)).toEqual(["term-1", "term-2"]);
     expect([...leases.values()]).toEqual([0, 0]);
     await rpc.handle(rpcClient, request(3, "terminal.write", { ...draft, data: "pwd" }));
     expect(vm1.sent("terminal.write")).toHaveLength(1);
@@ -305,8 +416,9 @@ describe("terminal RPC", () => {
     vm2.exit("terminal.close", { _tag: "Success", value: null });
     vm1.exit("terminal.close", { _tag: "Success", value: null });
     expect(sent.at(-1)).toEqual({ _tag: "Exit", requestId: 4, exit: { _tag: "Success", value: null } });
+    expect(hub.settings.get("terminalOwners")).toEqual([]);
     await rpc.handle(rpcClient, request(5, "terminal.open", { ...draft, cwd: "/projects/p1/app" }));
-    expect(vm2.sent("terminal.open")).toHaveLength(1);
+    expect(vm2.sent("terminal.open").at(-1)?.payload.terminalId).toBe("term-1");
     hub.close();
   });
 
@@ -353,6 +465,7 @@ describe("terminal RPC", () => {
     expect(rpcClient.cancels.has("2")).toBe(true);
     store.updateVm("vm2", { state: "gone" });
     fleet.emit("offline", "vm2");
+    expect(hub.settings.get("terminalOwners")).toEqual([]);
     expect(values(sent).at(-1)).toEqual({ ...draft, type: "remove" });
     expect(sent.at(-1)).toEqual({ _tag: "Exit", requestId: 2, exit: { _tag: "Success" } });
     await rpc.handle(rpcClient, request(4, "terminal.open", { ...draft, cwd: "/projects/p1/app" }));

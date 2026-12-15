@@ -25,11 +25,20 @@ const pathVariables = new Set(["T3CODE_PROJECT_ROOT", "T3CODE_WORKTREE_PATH"]);
 interface VmTerminals {
   /** T3's ID for its terminal manager, which changes when T3 restarts. Null until the first snapshot. */
   managerId: string | null;
-  /** By `threadId` and `terminalId`, with client paths. Only terminals of threads on this VM. */
+  /** By `threadId` and `terminalId`, with client paths. Includes drafts still hosted on this VM. */
   terminals: Map<string, Wire>;
   stop: () => void;
   /** Set while a command runs in one of them. Releases the lease that keeps the VM awake. */
   release?: () => void;
+}
+
+/** Only routing information survives a bridge restart. */
+export interface DraftOwner {
+  threadId: string;
+  terminalId: string;
+  vmId: string;
+  /** The last T3 manager that actually listed this terminal. */
+  managerId?: string;
 }
 
 interface Grid {
@@ -54,11 +63,11 @@ function failureFrame(error: unknown): Frame {
   return { _tag: "Exit", exit: { _tag: "Failure", cause: [{ _tag: "Die", defect: message(error) }] } };
 }
 
-const key = (terminal: Wire) => `${terminal.threadId}\u0000${terminal.terminalId}`;
+const key = (terminal: Wire | DraftOwner) => JSON.stringify([terminal.threadId, terminal.terminalId]);
 
 /**
- * T3's terminals, for a fleet. A terminal runs on its thread's VM: requests go there by `threadId`, with client paths
- * made the VM's. Every terminal stream VM Bridge passes on stays open while the VM sleeps or reconnects, and attaches
+ * T3's terminals, for a fleet. A terminal runs on its thread's VM unless it opened on another VM before placement.
+ * Every terminal stream VM Bridge passes on stays open while the VM sleeps or reconnects, and attaches
  * again once it is back from where the client is, so the client keeps its output and gets only what it missed.
  *
  * Input is never held or sent again: a write to a VM that is not connected fails. Opening or closing a terminal wakes
@@ -79,7 +88,7 @@ export class Terminals {
     subscribeTerminalMetadata: (call) => this.metadata(call),
   };
   /** Draft terminals keep their original host even when the thread is later placed elsewhere. */
-  private readonly drafts = new Map<string, { vmId: string; pending: number; confirmed: boolean }>();
+  private readonly drafts = new Map<string, DraftOwner & { pending: number; confirmed: boolean }>();
   // RpcClient is rebuilt per message. Its cancellation map belongs to the socket, even across tabs of one device.
   private readonly viewers = new WeakMap<RpcClient["cancels"], Map<string, Viewer>>();
   private readonly sleeping = new Map<string, Wire[]>();
@@ -88,6 +97,12 @@ export class Terminals {
   private readonly touched = new Map<string, number>();
 
   constructor(private readonly hub: Hub) {
+    const owners = hub.settings.get("terminalOwners");
+    for (const owner of owners) {
+      const state = hub.store.vmState(owner.vmId);
+      if (state && state !== "gone") this.drafts.set(key(owner), { ...owner, pending: 0, confirmed: true });
+    }
+    if (this.drafts.size !== owners.length) this.saveDrafts();
     hub.on("awake", (vmId) => this.watch(vmId));
     hub.on("offline", (vmId) => {
       this.unwatch(vmId);
@@ -98,10 +113,18 @@ export class Terminals {
         }
         this.sleeping.delete(vmId);
         this.touched.delete(vmId);
-        for (const [id, draft] of this.drafts) if (draft.vmId === vmId) this.drafts.delete(id);
+        this.forget(vmId);
       }
     });
     for (const vmId of hub.fleet.connected()) this.watch(vmId);
+  }
+
+  private saveDrafts() {
+    const owners: DraftOwner[] = [];
+    for (const { confirmed, threadId, terminalId, vmId, managerId } of this.drafts.values()) {
+      if (confirmed) owners.push({ threadId, terminalId, vmId, managerId });
+    }
+    this.hub.settings.set("terminalOwners", owners);
   }
 
   private owner(terminal: Wire) {
@@ -116,7 +139,7 @@ export class Terminals {
       const placed = this.hub.store.threadVm(String(payload.threadId));
       if (placed) return { vmId: placed };
       const vmId = this.hub.route({ cwd: payload.cwd, worktreePath: payload.worktreePath });
-      draft = { vmId, pending: 0, confirmed: false };
+      draft = { threadId: String(payload.threadId), terminalId: String(payload.terminalId), vmId, pending: 0, confirmed: false };
       this.drafts.set(id, draft);
     }
     draft.pending++;
@@ -127,8 +150,11 @@ export class Terminals {
         if (settled) return;
         settled = true;
         draft.pending--;
-        draft.confirmed ||= confirmed;
-        if (!draft.confirmed && !draft.pending && this.drafts.get(id) === draft) this.drafts.delete(id);
+        if (this.drafts.get(id) !== draft || draft.confirmed) return;
+        if (confirmed) {
+          draft.confirmed = true;
+          this.saveDrafts();
+        } else if (!draft.pending) this.drafts.delete(id);
       },
     };
   }
@@ -138,17 +164,20 @@ export class Terminals {
     const owner = payload.terminalId === undefined ? this.hub.store.threadVm(String(payload.threadId)) : this.owner(payload);
     if (owner && this.hub.store.vmState(owner) !== "gone") hosts.add(owner);
     if (payload.terminalId === undefined) {
-      for (const [id, draft] of this.drafts) if (id.startsWith(`${payload.threadId}\u0000`)) hosts.add(draft.vmId);
+      for (const draft of this.drafts.values()) if (draft.threadId === payload.threadId) hosts.add(draft.vmId);
     }
     return hosts;
   }
 
-  private forget(terminal: Wire, vmId: string) {
-    if (terminal.terminalId !== undefined) {
-      if (this.drafts.get(key(terminal))?.vmId === vmId) this.drafts.delete(key(terminal));
-      return;
+  private forget(vmId: string, terminal?: Wire) {
+    let changed = false;
+    for (const [id, draft] of this.drafts) {
+      if (draft.vmId !== vmId || (terminal && draft.threadId !== terminal.threadId)) continue;
+      if (terminal?.terminalId !== undefined && draft.terminalId !== terminal.terminalId) continue;
+      this.drafts.delete(id);
+      changed ||= draft.confirmed;
     }
-    for (const [id, draft] of this.drafts) if (draft.vmId === vmId && id.startsWith(`${terminal.threadId}\u0000`)) this.drafts.delete(id);
+    if (changed) this.saveDrafts();
   }
 
   /** A launch request with client paths made the VM's, including those in the project script variables. */
@@ -193,7 +222,7 @@ export class Terminals {
           release();
           const ok = (frame.exit as Wire)._tag === "Success";
           launch?.settle?.(ok);
-          if (ok && !launch) this.forget(payload, vmId);
+          if (ok && !launch) this.forget(vmId, payload);
           const answer = this.hub.out(frame, vmId) as Frame;
           if (!ok) failure ??= answer;
           if (pending.size) return;
@@ -380,12 +409,13 @@ export class Terminals {
             const events = (frame.values ?? []) as Wire[];
             for (const event of events) track(event);
             replied = true;
-            placement?.settle?.(true);
+            const closing = events.some((event) => event.type === "closed");
+            if (!closing && events.length) placement?.settle?.(true);
             // Output is most of a terminal stream and holds no paths to translate.
             const values = events.map((event) => (event.type === "output" || event.type === "activity" ? event : this.hub.out(event, vmId)));
             client.send({ _tag: "Chunk", requestId: call.id, values });
-            if (events.some((event) => event.type === "closed")) {
-              this.forget(payload, vmId);
+            if (closing) {
+              this.forget(vmId, payload);
               cancel();
               client.send({ _tag: "Exit", requestId: call.id, exit: { _tag: "Success" } });
             }
@@ -506,26 +536,48 @@ export class Terminals {
     }
   }
 
-  /** One metadata event from a VM. A VM's terminals count only for its own threads; others are dropped. */
+  /** A VM can confirm an existing reservation, but cannot claim another VM's terminal. */
   private receive(vmId: string, vm: VmTerminals, event: Wire) {
+    let changed = false;
     const owned = (terminal: Wire) => {
       const draft = this.drafts.get(key(terminal));
-      if (draft?.vmId === vmId) draft.confirmed = true;
-      return this.owner(terminal) === vmId;
+      if (!draft) return this.hub.store.threadVm(String(terminal.threadId)) === vmId;
+      if (draft.vmId !== vmId) return false;
+      if (!draft.confirmed || (vm.managerId && draft.managerId !== vm.managerId)) {
+        draft.confirmed = true;
+        draft.managerId = vm.managerId || undefined;
+        changed = true;
+      }
+      return true;
     };
     if (event.type === "snapshot") {
       this.sleeping.delete(vmId);
       vm.managerId = str(event.managerId) ?? "";
       const listed = ((event.terminals ?? []) as Wire[]).filter(owned).map((terminal) => this.hub.out(terminal, vmId) as Wire);
       vm.terminals = new Map(listed.map((terminal) => [key(terminal), terminal]));
+      // A missing session on the same manager was removed during a gap. A new manager can still resume it.
+      for (const [id, draft] of this.drafts) {
+        if (draft.vmId === vmId && draft.managerId === vm.managerId && !draft.pending && !vm.terminals.has(id)) {
+          this.drafts.delete(id);
+          changed = true;
+        }
+      }
+      if (changed) this.saveDrafts();
       this.broadcast(this.snapshot());
     } else if (event.type === "upsert" && event.terminal && owned(event.terminal as Wire)) {
       const terminal = this.hub.out(event.terminal, vmId) as Wire;
       vm.terminals.set(key(terminal), terminal);
+      if (changed) this.saveDrafts();
       this.broadcast({ type: "upsert", terminal });
-    } else if (event.type === "remove" && vm.terminals.delete(key(event))) {
-      this.forget(event, vmId);
-      this.broadcast({ type: "remove", threadId: event.threadId, terminalId: event.terminalId });
+    } else if (event.type === "remove") {
+      const id = key(event);
+      const draft = this.drafts.get(id);
+      // After a restart the host may remove a saved terminal before listing it again.
+      const saved = draft?.vmId === vmId && draft.confirmed;
+      if (saved) this.forget(vmId, event);
+      if (vm.terminals.delete(id) || saved) {
+        this.broadcast({ type: "remove", threadId: event.threadId, terminalId: event.terminalId });
+      }
     }
     this.hold(vmId, vm);
   }
