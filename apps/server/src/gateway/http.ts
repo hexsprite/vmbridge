@@ -11,8 +11,11 @@ import { iconOwner, keptIconHeaders } from "./icons.ts";
 import { keptOwner } from "./kept-images.ts";
 import { prepareRunRequest } from "./peer-runs.ts";
 import {
+  downloadPreview,
   pickerGone,
+  previewDownloadPath,
   previewInput,
+  previewOutput,
   previewQuery,
   previewRelay,
   previewStreamPath,
@@ -82,6 +85,7 @@ const knownPaths = new Set([
   pullRequestDiffPath,
   previewStreamPath,
   previewUploadPath,
+  previewDownloadPath,
 ]);
 
 /**
@@ -255,8 +259,8 @@ export class T3Gateway {
       seen.refusal = { reason: "not a WebSocket upgrade", clientId: redeemed.clientId };
       return json({ error: "websocket_required" }, 400);
     }
-    if (path === previewUploadPath) {
-      if (request.method !== "POST") return new Response("Method Not Allowed", { status: 405 });
+    if (path === previewUploadPath || path === previewDownloadPath) {
+      if (request.method !== (path === previewUploadPath ? "POST" : "GET")) return new Response("Method Not Allowed", { status: 405 });
       if (url.searchParams.has("wsTicket")) {
         const redeemed = this.clients.redeemTicket(url.searchParams.get("wsTicket")!, "media", true);
         if ("refused" in redeemed) {
@@ -264,7 +268,7 @@ export class T3Gateway {
           return unauthenticated();
         }
         seen.clientId = redeemed.clientId;
-        return this.previewUpload(request, url, redeemed.clientId);
+        return this.previewFile(request, url, redeemed.clientId);
       }
     }
     if (path === previewStreamPath) return this.previewStream(request, url, relay, seen);
@@ -302,7 +306,7 @@ export class T3Gateway {
     }
     seen.clientId = client.id;
 
-    if (path === previewUploadPath) return this.previewUpload(request, url, client.id);
+    if (path === previewUploadPath || path === previewDownloadPath) return this.previewFile(request, url, client.id);
     if (managerPath(path)) return this.peers.manage(request, path, client.id).catch(() => json({ error: "pairing_failed" }, 400));
     const ticketFor = /^\/api\/auth\/websocket-ticket(?:\/(rpc|media))?$/.exec(path);
     if (ticketFor && request.method === "POST") {
@@ -324,35 +328,43 @@ export class T3Gateway {
     return json({ error: "unsupported_bridge_route" }, 404);
   }
 
-  private async previewUpload(request: Request, url: URL, clientId: string) {
-    if (!bridgeScopes.includes("preview:operate")) {
-      return json({ code: "insufficient_scope", requiredScope: "preview:operate", requiredPermission: "preview:operate", traceId: crypto.randomUUID() }, 403);
+  private async previewFile(request: Request, url: URL, clientId: string) {
+    const download = url.pathname === previewDownloadPath;
+    const scope = download ? "orchestration:read" : "preview:operate";
+    if (!bridgeScopes.includes(scope)) {
+      return json({ code: "insufficient_scope", requiredScope: scope, requiredPermission: scope, traceId: crypto.randomUUID() }, 403);
     }
-    const vmId = this.hub.store.threadVm(url.searchParams.get("threadId") ?? "");
-    const backend = vmId && this.hub.fleet.backend(vmId);
-    if (!vmId || !backend) return pickerGone();
+    const target = this.rpc.previews.resolve(url.searchParams.get("threadId"), url.searchParams.get("tabId"));
+    if (!target?.tabId) return download ? new Response(null, { status: 404 }) : pickerGone();
+    const { backend, vmId, threadId, tabId } = target;
+    const query = new URLSearchParams({ threadId, tabId });
     const release = this.hub.fleet.lease(vmId);
     const controller = new AbortController();
-    const upload = { clientId, end: () => controller.abort() };
+    const transfer = { clientId, end: () => controller.abort() };
     const offline = (id: string) => {
-      if (id === vmId) upload.end();
+      if (id === vmId) transfer.end();
     };
-    this.streams.add(upload);
+    const moved = () => {
+      if (!this.rpc.previews.active(target)) transfer.end();
+    };
+    this.streams.add(transfer);
     this.hub.on("offline", offline);
-    try {
-      const signal = AbortSignal.any([request.signal, controller.signal, AbortSignal.timeout(5 * 60_000)]);
-      return await uploadPreview(backend, request, url.searchParams, signal);
-    } finally {
+    this.hub.on("shell", moved);
+    const finish = () => {
       release();
-      this.streams.delete(upload);
+      this.streams.delete(transfer);
       this.hub.off("offline", offline);
+      this.hub.off("shell", moved);
+    };
+    const signal = AbortSignal.any([request.signal, controller.signal, AbortSignal.timeout(5 * 60_000)]);
+    if (download) {
+      query.set("id", url.searchParams.get("id") ?? "");
+      return downloadPreview(backend, query, signal, finish);
     }
+    query.set("chooser", url.searchParams.get("chooser") ?? "");
+    return uploadPreview(backend, request, query, signal).finally(finish);
   }
 
-  /**
-   * A preview tab's stream, relayed to the T3 server on the VM that owns the tab's thread and no other: a tab exists
-   * only on its thread's VM. A VM that is not awake has no tabs, which the client hears as a closed tab.
-   */
   private previewStream(request: Request, url: URL, relay: WatchUpgrade, seen: Seen) {
     const redeemed = this.clients.redeemTicket(url.searchParams.get("wsTicket") ?? "", "media", true);
     if ("refused" in redeemed) {
@@ -361,27 +373,56 @@ export class T3Gateway {
     }
     const { clientId } = redeemed;
     const query = previewQuery(url);
-    const vmId = this.hub.store.threadVm(query.get("threadId") ?? "");
+    if (!bridgeScopes.includes("orchestration:read")) return json({ code: "insufficient_scope", requiredScope: "orchestration:read" }, 403);
+    const threadId = query.get("threadId");
+    const tabId = query.get("tabId");
+    const target = this.rpc.previews.resolve(threadId, tabId);
+    const reconnecting = () => this.rpc.previews.reconnecting(threadId, tabId);
+    if (target?.tabId) {
+      query.set("threadId", target.threadId);
+      query.set("tabId", target.tabId);
+    }
     if (!bridgeScopes.includes("preview:operate")) query.set("interactive", "false");
     const offline = (id: string) => {
-      if (id === vmId) stream.end(4404, "tab closed");
+      if (id !== target?.vmId) return;
+      if (reconnecting()) stream.end(1011, "reconnect");
+      else stream.end(4404, "tab closed");
+    };
+    const moved = () => {
+      if (target && !this.rpc.previews.active(target)) offline(target.vmId);
     };
     const cleanup = () => {
+      this.hub.off("shell", moved);
       this.streams.delete(stream);
       this.hub.off("offline", offline);
     };
     const stream = {
       clientId,
       ...previewRelay(async () => {
-        const backend = vmId && this.hub.fleet.backend(vmId);
-        return backend ? backend.media(previewStreamPath, query) : null;
+        if (!target?.tabId || !this.rpc.previews.active(target)) {
+          if (reconnecting()) throw new Error("Reconnecting");
+          return null;
+        }
+        return target.backend.media(previewStreamPath, query);
       }, cleanup),
     };
     this.streams.add(stream);
+    this.hub.on("shell", moved);
     this.hub.on("offline", offline);
     const upgraded = relay(request, {
       ...stream.viewer,
-      received: (data) => stream.viewer.received(vmId ? previewInput(data, (url) => this.rpc.localServers.into(vmId, url)) : data),
+      opened: (socket) => {
+        const visit = target?.visit;
+        stream.viewer.opened(visit ? {
+          send: (data) => socket.send(previewOutput(data, (id) => this.rpc.previews.popup(visit, id))),
+          close: (code, reason) => socket.close(code, reason),
+        } : socket);
+      },
+      received: (data) => {
+        if (!target) return;
+        const input = previewInput(data, (url) => this.rpc.localServers.navigate(target.vmId, url));
+        if (input !== undefined) stream.viewer.received(input);
+      },
     });
     if (upgraded !== null) return upgraded;
     cleanup();

@@ -21,6 +21,7 @@ import { KeptImages } from "./kept-images.ts";
 import { KeybindingError, removeKeybinding, upsertKeybinding, type KeybindingRule, type ResolvedKeybinding } from "./keybindings.ts";
 import { LocalServers } from "./local-servers.ts";
 import { projectForPath, projectRoot, vmForPath } from "./paths.ts";
+import { PreviewTabs, type Visit } from "./preview-tabs.ts";
 import { tunnelScope } from "./preview.ts";
 import { githubName, githubRepository, type RemoteBranches } from "./repos.ts";
 import { str, threadsOf, type Projection, type Row, type Wire } from "./types.ts";
@@ -113,8 +114,6 @@ export const pullRequestPage = new Set([
   "pullRequests.threadComments",
   "pullRequests.diffFileContents",
 ]);
-/** Stands in for a T3 server's epoch in the empty tab list of a VM that is not awake. */
-const asleepEpoch = "vmbridge-asleep";
 const mutation =
   /\.(create|write|mutate|switch|remove|stop|forceStop|pull$|runStackedAction$|preparePullRequestThread$|publishRepository$|ensureScratch$|moveWorkspace$|addTaskFolderRepository$|approveLayoutCommands$)/i;
 const scheduleMutations = new Set(["scheduledTasks.upsert", "scheduledTasks.setEnabled", "scheduledTasks.delete", "scheduledTasks.runNow"]);
@@ -171,6 +170,7 @@ export class Rpc {
   private readonly local: Record<string, (call: Call) => unknown>;
   /** Servers listening on awake VMs, which preview tabs and the desktop app's loopback tunnel reach. */
   readonly localServers: LocalServers;
+  readonly previews: PreviewTabs;
   /**
    * The thread each device session (`clientId`) last sent a `thread.visit` for, which its uploads most likely go to.
    * By session, not socket: the gateway gives every frame its own `RpcClient`.
@@ -359,6 +359,7 @@ export class Rpc {
     };
     for (const [tag, card] of Object.entries(cards)) this.local[tag] = (call) => this.answerCard(call, card);
     this.localServers = new LocalServers(hub);
+    this.previews = new PreviewTabs(hub, this.localServers);
   }
 
   async handle(client: RpcClient, frame: Frame) {
@@ -378,8 +379,9 @@ export class Rpc {
     const local = this.local[call.tag];
     try {
       if (!local) return await this.forward(call);
-      if (call.tag.startsWith("preview.") && call.tag !== "preview.list") {
-        const scope = call.tag === "preview.stopLocalServer" ? tunnelScope : "preview:operate";
+      const read = call.tag === "preview.list" || call.tag === "subscribePreviewEvents" || call.tag === "subscribeDiscoveredLocalServers";
+      if (call.tag.startsWith("preview.") || read) {
+        const scope = read ? "orchestration:read" : call.tag === "preview.stopLocalServer" ? tunnelScope : "preview:operate";
         if (!bridgeScopes.includes(scope)) {
           return client.send(
             tagged(call.id, {
@@ -868,7 +870,8 @@ export class Rpc {
   private previewEvents(call: Call) {
     this.fanIn(call, (events, vmId) => {
       for (const event of events) {
-        if (this.hub.store.threadVm(String(event.threadId)) === vmId) this.chunk(call, this.hub.out(this.localServers.preview(vmId, event), vmId));
+        const shown = this.previews.event(vmId, event);
+        if (shown) this.chunk(call, this.hub.out(shown, vmId));
       }
     });
   }
@@ -977,7 +980,7 @@ export class Rpc {
       try {
         const stop = backend.request(call.tag, {}, (frame) => {
           // An Exit is the VM disconnecting; its next connection attaches again.
-          if (frame._tag === "Chunk") receive((frame.values ?? []) as Wire[], vmId);
+          if (frame._tag === "Chunk" && backend === this.hub.fleet.backend(vmId)) receive((frame.values ?? []) as Wire[], vmId);
         });
         upstreams.set(vmId, stop);
       } catch {
@@ -1115,46 +1118,90 @@ export class Rpc {
     }
   }
 
-  /**
-   * A thread's preview tabs live on its VM. One that is not awake has none, nor does a thread no VM has reported,
-   * such as a draft: its list is empty, and closing is done.
-   */
-  private previewTabs(call: Call) {
-    const vmId = this.hub.store.threadVm(String(call.payload.threadId));
-    const backend = vmId && this.hub.fleet.backend(vmId);
-    const { tag, payload } = call;
-    if (!vmId || !backend) {
-      if (tag === "preview.list") return this.reply(call, { sessions: [], serverEpoch: asleepEpoch, revision: 0 });
-      if (tag === "preview.close" || tag === "preview.reportStatus") return this.reply(call, null);
-      throw new Error("This VM is asleep. Sending a message wakes it.");
+  private async previewTabs(call: Call) {
+    const { tag, payload, client } = call;
+    const threadId = str(payload.threadId) ?? "";
+    const id = String(call.id);
+    const controller = new AbortController();
+    const { signal } = controller;
+    const cancel = () => controller.abort();
+    client.cancels.set(id, cancel);
+    try {
+      if (tag === "preview.list" || (tag === "preview.close" && payload.tabId === undefined)) {
+        const result = await (tag === "preview.list" ? this.previews.list(threadId, signal) : this.previews.closeAll(threadId, signal));
+        if (!signal.aborted && client.open()) this.reply(call, result);
+        return;
+      }
+      const target = this.previews.resolve(threadId, tag === "preview.open" ? undefined : payload.tabId);
+      if (!target) {
+        if (tag === "preview.close" || tag === "preview.reportStatus") return this.reply(call, null);
+        throw new Error("This VM is asleep. Sending a message wakes it.");
+      }
+      if (tag === "preview.open" && typeof payload.url === "string" && payload.runtime === "server") {
+        const remote = await this.previews.open(target.vmId, payload, signal);
+        if (signal.aborted || !client.open()) return;
+        if (!this.previews.active(target) || (remote && !this.previews.active(remote))) throw new Error("The preview moved.");
+        if (remote) {
+          const input = { ...payload, threadId: remote.threadId, url: remote.url };
+          return this.sendPreview(call, remote.vmId, remote.backend, input, remote.visit);
+        }
+      }
+      const input: Wire = { ...payload, threadId: target.threadId };
+      if (target.tabId) input.tabId = target.tabId;
+      if (tag === "preview.open" && payload.runtime === "server" && typeof payload.url === "string") {
+        input.url = this.localServers.navigate(target.vmId, payload.url);
+        if (!input.url) throw new Error("The mapped server is no longer available.");
+      }
+      this.sendPreview(call, target.vmId, target.backend, input, target.visit);
+    } catch (error) {
+      if (!signal.aborted && client.open()) throw error;
+    } finally {
+      if (client.cancels.get(id) === cancel) client.cancels.delete(id);
     }
-    let input = payload;
-    if (tag === "preview.open" && typeof payload.url === "string") {
-      input = { ...payload, url: this.localServers.into(vmId, payload.url) };
-    }
-    const nav = payload.navStatus as Wire | undefined;
-    if (tag === "preview.reportStatus" && typeof nav?.url === "string") {
-      input = { ...payload, navStatus: { ...nav, url: this.localServers.into(vmId, nav.url) } };
-    }
-    this.sendPreview(call, vmId, backend, input);
   }
 
-  private sendPreview(call: Call, vmId: string, backend: Backend, input: Wire) {
+  private sendPreview(call: Call, vmId: string, backend: Backend, input: Wire, visit?: Visit) {
     const { client, tag } = call;
     const started = performance.now();
+    const finish = visit && tag === "preview.open" ? this.previews.begin(visit) : undefined;
     let done = false;
-    const stop = backend.request(tag, input, (frame) => {
+    const receive = (frame: Frame) => {
       if (frame._tag !== "Exit") return;
       done = true;
+      finish?.();
       client.cancels.delete(String(call.id));
+      if (!client.open()) return;
       const exit = frame.exit as Wire;
       const ok = exit._tag === "Success";
-      const result = ok && exit.value ? { ...exit, value: this.localServers.preview(vmId, exit.value as Wire) } : exit;
-      client.send({ _tag: "Exit", requestId: call.id, exit: this.hub.out(result, vmId) });
+      try {
+        let result = exit;
+        if (ok && (tag === "preview.open" || tag === "preview.adjust" || tag === "preview.resize")) {
+          const threadId = String(input.threadId);
+          if (tag !== "preview.open" && (exit.value as Wire)?.tabId !== input.tabId) throw new Error("The preview tab changed.");
+          const value = this.previews.reply({ vmId, backend, threadId, visit }, exit.value as Wire);
+          result = { ...exit, value };
+        } else if (ok && visit && tag === "preview.close") {
+          this.previews.closed(visit, [String(input.tabId)]);
+        } else if (!ok && visit) {
+          result = this.previews.failure(visit, exit, call.payload);
+        }
+        client.send({ _tag: "Exit", requestId: call.id, exit: this.hub.out(result, vmId) });
+      } catch (error) {
+        this.fail(call, error);
+      }
       this.traffic.record({ kind: "rpc", operation: tag, clientId: client.clientId, vmId, status: ok ? "ok" : "error", durationMs: Math.round(performance.now() - started) });
-    });
-    call.forwarded = true;
-    if (!done) client.cancels.set(String(call.id), stop);
+    };
+    try {
+      const stop = backend.request(tag, input, receive);
+      call.forwarded = true;
+      if (!done) client.cancels.set(String(call.id), () => {
+        finish?.();
+        stop();
+      });
+    } catch (error) {
+      finish?.();
+      throw error;
+    }
   }
 
   /**

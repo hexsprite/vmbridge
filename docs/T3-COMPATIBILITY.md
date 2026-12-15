@@ -2,7 +2,7 @@
 
 This reference covers the methods and routes an unmodified T3 Code client can use through VM Bridge.
 
-Checked against T3 Code `v0.1.17-nightly.20261213.6171`, commit `39f58555b65f`. Its orchestration protocol is version 2, the one VM Bridge's `/ws` accepts. The scores describe [VM Bridge 1.1.33](https://github.com/vkpdeveloper/vmbridge/tree/17093a8) with the following changes applied together. These results describe the tested combination, ahead of a release.
+Checked against T3 Code `v0.1.17-nightly.20261214.6183`, commit `9399eccfe407`. Its orchestration protocol is version 2, the one VM Bridge's `/ws` accepts. The scores describe [VM Bridge 1.1.33](https://github.com/vkpdeveloper/vmbridge/tree/17093a8) with the following changes applied together. These results describe the tested combination, ahead of a release.
 
 - [#190](https://github.com/vkpdeveloper/vmbridge/pull/190) searches saved conversations.
 - [#192](https://github.com/vkpdeveloper/vmbridge/pull/192) provides terminals and the permission required by preview tunnels.
@@ -11,7 +11,8 @@ Checked against T3 Code `v0.1.17-nightly.20261213.6171`, commit `39f58555b65f`. 
 - [#195](https://github.com/vkpdeveloper/vmbridge/pull/195) supports no-project threads, scratch projects and workspace management.
 - [#196](https://github.com/vkpdeveloper/vmbridge/pull/196) discovers local servers and relays preview tunnels.
 - [Linked environments](LINKED-ENVIRONMENTS.md) covers both directions, approvals, preparing a VM for one run and the limits of the native picker.
-- [#200](https://github.com/vkpdeveloper/vmbridge/pull/200) through [#206](https://github.com/vkpdeveloper/vmbridge/pull/206) add source-specific links, terminal viewers, handoff, cancellation, the MCP gateway, preview profiles and private routes. This checkout also accepts inbound peer connections.
+- [#200](https://github.com/vkpdeveloper/vmbridge/pull/200) through [#206](https://github.com/vkpdeveloper/vmbridge/pull/206) add source-specific links, terminal viewers, handoff, cancellation, the MCP gateway, preview profiles and private routes. [#207](https://github.com/vkpdeveloper/vmbridge/pull/207) accepts inbound peer connections.
+- The current stack adds persistent draft terminals, 50 MiB signed handoffs, sleeping VM approvals, prepared launches, MCP routing, provider cancellation, handoff recovery and cross-VM previews.
 
 On the released 1.1.33 baseline against nightly 6120, 51 of 274 RPC methods were compatible, 65 partial and 158 unsupported. Of 100 HTTP and media routes, 13 were compatible, 3 partial and 84 unsupported.
 
@@ -20,10 +21,10 @@ On the released 1.1.33 baseline against nightly 6120, 51 of 274 RPC methods were
 <!-- t3-compat:totals:start -->
 | Surface | Compatible | Partial | Unsupported | Total |
 | --- | --- | --- | --- | --- |
-| RPC methods | 80 | 87 | 108 | 275 |
+| RPC methods | 80 | 89 | 106 | 275 |
 | HTTP and media routes | 13 | 17 | 70 | 100 |
 
-- RPC methods: 80 of 275 compatible (29%), 167 of 275 at least partly (61%).
+- RPC methods: 80 of 275 compatible (29%), 169 of 275 at least partly (61%).
 - HTTP and media routes: 13 of 100 compatible (13%), 30 of 100 at least partly (30%).
 <!-- t3-compat:totals:end -->
 
@@ -33,7 +34,7 @@ These ratings describe how the gateway handles a request. The client may hide a 
 
 ## Verification
 
-The inventory was checked against nightly 6171. Isolated nightly 6171 servers exercised native peer pairing and revocation, thread launches, terminal viewers, Git handoff, preview uploads and MCP sign-in. Provider transport used local fixtures. The following tests used earlier nightlies. The combined checkout passed typecheck, the full local test suite with one provider test skipped, and the local Cloudflare Workers checks. Two isolated upstream nightly servers verified merged thread metadata, ordinary stop, opening and closing a terminal, tool discovery, image persistence and scratch ownership through the gateway. A media ticket opened a tunnel to a discovered local service through the nightly server. These tests used a local fleet fixture. They did not exercise paid cloud instances or every method listed here.
+The inventory was checked against nightly 6183. Isolated 6183 servers verified a prepared launch and retry, plus Git handoff recovery after dropped replies. Cross-VM browser routing, cancellation and sleeping VM behavior used local fixtures. Isolated nightly 6171 servers exercised native peer pairing and revocation, thread launches, terminal viewers, Git handoff, preview uploads and MCP sign-in. Provider transport used local fixtures. The following tests used earlier nightlies. The combined checkout passed typecheck, the full local test suite with one provider test skipped, and the local Cloudflare Workers checks. Two isolated upstream nightly servers verified merged thread metadata, ordinary stop, opening and closing a terminal, tool discovery, image persistence and scratch ownership through the gateway. A media ticket opened a tunnel to a discovered local service through the nightly server. These tests used a local fleet fixture. They did not exercise paid cloud instances or every method listed here.
 
 ## Reading the tables
 
@@ -103,7 +104,7 @@ Forwarding a prefix is not support. VM Bridge forwards whole prefixes such as `o
 | `server.probe` | Compatible | Answered by VM Bridge with `{}`; T3's `serverTime` is optional. |
 | `server.getConfig` | Compatible | VM Bridge's fleet config. |
 | `server.getSettings` | Compatible | VM Bridge's fleet settings. |
-| `server.updateSettings` | Partial | Applies supported fleet settings. MCP patches require a single connected owner. New server definitions go to the home VM. |
+| `server.updateSettings` | Partial | Applies supported fleet settings. An MCP patch must target one owner. New definitions go to the home VM. |
 | `server.upsertKeybinding` | Compatible | Kept by VM Bridge. |
 | `server.removeKeybinding` | Compatible | Kept by VM Bridge. |
 | `server.refreshProviders` | Compatible | Refreshes the agents across the fleet. |
@@ -178,7 +179,7 @@ Forwarding a prefix is not support. VM Bridge forwards whole prefixes such as `o
 | `projects.ensureScratch` | Compatible | Creates or finds the scratch project on the oldest configured VM, waking it if needed. |
 | `projectClone.start` | Partial | VM Bridge's own clone flow. `destinationPath`, `subdirectory` and `protocol` are not used; projects live at `/projects/<id>/<name>`. |
 | `projectClone.retry` | Compatible | |
-| `projectClone.cancel` | Partial | Cancels placement and Git before registration. Retry is available. A provider may finish an in-flight command, and completed checkouts are kept. |
+| `projectClone.cancel` | Partial | Stops pending placement and active setup before registration. Provider creation and submitted registrations can finish. Completed checkouts are kept. |
 
 ### Version control and review
 
@@ -263,11 +264,11 @@ Forwarding a prefix is not support. VM Bridge forwards whole prefixes such as `o
 | --- | --- | --- |
 | `preview.list` | Compatible | Asleep: no tabs. |
 | `preview.close` | Compatible | Asleep: no tabs to close. |
-| `preview.open` | Partial | Requires an awake owner. A server-rendered tab resolves mapped ports only on its own VM. |
+| `preview.open` | Partial | A discovered mapped port can open a new tab on another connected VM. Existing Chromium tabs cannot switch VMs. |
 | `preview.resize` | Partial | Awake only. |
 | `preview.adjust` | Partial | Awake only. |
-| `preview.reportProfiles` | Partial | Combines connected clients and retains the newest 24 profiles. |
-| `preview.clearProfile` | Partial | Clears awake VMs and queues clears for disconnected machines until they reconnect. |
+| `preview.reportProfiles` | Partial | Combines client catalogs across multiple T3 connections when needed and restores the saved catalog after reconnect. |
+| `preview.clearProfile` | Partial | Records clears before sending. Disconnected owners retry on reconnect. |
 | `preview.reportStatus` | Partial | Forwards to the thread owner while awake. Otherwise acknowledges without forwarding. |
 | `preview.stopLocalServer` | Compatible | Requires `terminal:operate`. Stops only the process matching both the mapped port and the reported PID on the owning VM. |
 
@@ -294,19 +295,19 @@ Forwarding a prefix is not support. VM Bridge forwards whole prefixes such as `o
 
 | Method | Status | Notes |
 | --- | --- | --- |
-| `terminal.open` | Compatible | Wakes the owner. VM Bridge remembers a draft terminal’s original host in memory if the thread moves. |
+| `terminal.open` | Compatible | Wakes the owner. The original VM of a draft terminal survives a bridge restart. |
 | `terminal.attach` | Compatible | First attach wakes the owner. A resumed stream waits for reconnection and uses its last output position. |
 | `terminal.observe` | Compatible | Waits across disconnects. Ends on VM removal. |
 | `terminal.write` | Partial | Requires a connection. Offline writes start a wake and fail immediately so keystrokes are never replayed. |
 | `terminal.resize` | Partial | Connected viewers use separate T3 sessions so native sizing and terminal query ownership apply. |
 | `terminal.clear` | Partial | Requires a connection. |
-| `terminal.close` | Partial | Wakes the owner. Close-all includes draft terminals still on another VM during this bridge process. |
+| `terminal.close` | Partial | Wakes the owner. Close-all includes draft terminals on other VMs, even after restart. |
 
 ### Workspaces
 
 | Method | Status | Notes |
 | --- | --- | --- |
-| `threads.moveWorkspace` | Partial | Cross-VM moves require an idle parent thread, a writable private link and a matching Git checkout. The destination gets a new thread. |
+| `threads.moveWorkspace` | Partial | Cross-VM moves need an idle parent, a writable private link and Git repositories with commits. Local and scratch repositories can use explicit destination projects when T3 permits. Plain folders cannot move. |
 | `workspace.listFolders` | Partial | Reads folders and paths from the owning VM while connected. |
 | `workspace.scanFolders` | Partial | Reads folders and paths from the owning VM while connected. |
 | `workspace.taskFolder` | Partial | Reads folders and paths from the owning VM while connected. |
@@ -322,13 +323,15 @@ Forwarding a prefix is not support. VM Bridge forwards whole prefixes such as `o
 | `mcpApps.toolInfo` | Compatible | Uses the live agent session on the thread owner. Returns session-stopped when that VM is asleep. |
 | `mcpApps.readResource` | Compatible | Uses the live agent session on the thread owner. Returns session-stopped when that VM is asleep. |
 | `mcpApps.updateModelContext` | Compatible | Wakes the thread owner. The conversation must be on the same VM. |
-| `tools.list` | Partial | Needs an existing thread or a project with a connected VM. |
-| `tools.agentMcpServers` | Partial | Combines the servers reported by connected VMs only. |
-| `mcpGateway.servers` | Partial | Combines connected VMs and omits names with ambiguous ownership. |
-| `mcpGateway.serverIcons` | Partial | Fetches icons from connected owners with unambiguous names. |
-| `mcpGateway.signIn.start` | Partial | Starts sign-in on the connected VM that owns the server. |
-| `mcpGateway.signIn.complete` | Partial | Completes sign-in on the same connected owner. |
-| `mcpGateway.signOut` | Partial | Signs out on the connected owner only. |
+| `tools.list` | Partial | Wakes the owner of the thread or project. Session-specific tools still require a live session. |
+| `tools.agentMcpServers` | Partial | Combines live and cached discovery. Sleeping results require a prior report in this bridge process. |
+| `mcpGateway.servers` | Partial | Includes saved server configurations while asleep. Duplicate names are qualified by VM. Runtime status can be stale. |
+| `mcpGateway.serverIcons` | Partial | Uses live icons or the last cached icon for a sleeping owner. |
+| `mcpGateway.signIn.start` | Partial | Wakes the owner of the selected server. Ambiguous unqualified names are refused. |
+| `mcpGateway.signIn.complete` | Partial | Requires the original device and VM connection. Restart sign-in after a reconnect. |
+| `mcpGateway.signOut` | Partial | Wakes the selected owner. Removal from a project uses that project’s owner. |
+| `provider.mcpSignIn.start` | Partial | Uses the thread owner and requires provider thread context. |
+| `provider.mcpSignIn.complete` | Partial | Only the initiating device and original connection can complete the sign-in. |
 
 ### Linked environments
 
@@ -345,7 +348,7 @@ Forwarding a prefix is not support. VM Bridge forwards whole prefixes such as `o
 | `peerLinks.pairClient` | Partial | A trusted device can request native pairing. A private tunnel address is local to the source VM. |
 | `peerLinks.pairLink` | Partial | Native access and pairing rules apply. The new source must be able to reach the target. |
 | `threadHandoff.options` | Partial | Wakes the source and translates managed project choices. Requires native peer support. |
-| `threadHandoff.start` | Partial | Uses the source grant and native import. Private helpers limit Git bundles to 16 MiB. |
+| `threadHandoff.start` | Partial | Signed Git bundles up to 50 MiB work on direct and private routes. Managed handoffs can recover lost replies by checking the recorded import and destination worktree. |
 | `threadHandoff.cancel` | Partial | Forwards the handoff ID to the owner. T3 decides whether import can still be cancelled. |
 | `threadHandoff.adopt` | Partial | Routes adoption to the thread owner when its linked environment policy permits it. |
 
@@ -401,8 +404,6 @@ The gateway refuses the methods below, including device management and workflow 
 | `provider.install.subscribe` | Unsupported | Refused. |
 | `provider.install.remove` | Unsupported | Refused. |
 | `provider.uploadFeedback` | Unsupported | Refused. |
-| `provider.mcpSignIn.start` | Unsupported | Refused. |
-| `provider.mcpSignIn.complete` | Unsupported | Refused. |
 | `shell.openInEditor` | Unsupported | Refused. |
 | `workflows.subscribe` | Unsupported | Refused. |
 | `workflows.counts` | Unsupported | Refused. |
@@ -441,14 +442,14 @@ Unrecognized routes handled by the T3 gateway return 404 (`unsupported_bridge_ro
 | `GET /api/assets/*` | Partial | A link to a sleeping VM's file answers 404, except uploads VM Bridge holds, thread images it kept and project icons. |
 | `GET /api/preview-stream/*` | Partial | Only a tab's stream (`/api/preview-stream/ws`) is relayed, to the VM that owns the tab's thread. |
 | `GET /api/preview/tunnel` | Partial | Requires `terminal:operate` and a media ticket. Routes only to ports currently reported by connected VMs. An unreachable listed service can produce 503. |
-| `POST /api/auth/pairing-token` | Partial | Managers can issue one-time peer codes for compatible connected VMs. |
+| `POST /api/auth/pairing-token` | Partial | Managers can approve compatible connected and known sleeping VMs. Credentials for sleepers are issued on first use. |
 | `POST /api/auth/pairing-links/revoke` | Partial | Revokes bridge peer grants immediately. Remote cleanup requires a reachable owner. |
 | `POST /oauth/mcp/register` | Partial | T3 peer client registration only. |
 | `POST /oauth/mcp/decision` | Partial | Peer pairing codes only. Checks the approved access level and PKCE challenge. |
 | `POST /oauth/mcp/token` | Partial | Exchanges a peer authorization code with PKCE and stores separate encrypted grants per VM. |
 | `POST /oauth/mcp/revoke` | Partial | Revokes the peer bearer and closes its streams. |
 | `* /mcp` | Partial | Peer POST requests for linked T3 sessions. General MCP clients are outside this endpoint’s scope. |
-| `* /mcp/up/*` | Partial | Provider sessions require a unique connected owner and a preview that leaves Authorization available. |
+| `* /mcp/up/*` | Partial | Requires a connected session owner. Providers that reserve Authorization need a verified private tunnel. |
 | `GET /api/links/thread/stream` | Partial | Requires an active grant covering the thread owner. |
 | `GET /api/links/thread/history` | Partial | Requires an active grant covering the thread owner. |
 | `GET /api/links/thread/item` | Partial | Requires an active grant covering the thread owner. |

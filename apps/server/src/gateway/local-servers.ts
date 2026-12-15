@@ -47,6 +47,7 @@ function loopback(hostname: string) {
 
 /** The port a loopback http(s) URL names, with or without a scheme as T3 takes them. Null for any other URL. */
 export function loopbackPort(url: string): number | null {
+  url = url.trim();
   const schemeless = !/^[a-z][a-z0-9+.-]*:\/\//i.test(url);
   let parsed: URL;
   try {
@@ -87,6 +88,10 @@ export class LocalServers {
    * whenever a VM's changes. A client with no awake VM hears an empty list at once. Returns what ends the stream.
    */
   follow(configuredUrls: unknown, send: (list: ServerList) => void): () => void {
+    if (configuredUrls !== undefined && (!Array.isArray(configuredUrls) || configuredUrls.length > 32 ||
+      configuredUrls.some((url) => typeof url !== "string" || !url.trim() || url.trim().length > 2048))) {
+      throw new Error("Invalid configured preview URLs.");
+    }
     const lists = new Map<string, ServerList>();
     const streams = new Map<string, () => void>();
     /** VMs whose stream has sent a list, which `followed` counts. */
@@ -145,23 +150,32 @@ export class LocalServers {
   /** Only the owner should probe a mapped URL. Unassigned ports still need discovery on every VM. */
   private configured(vmId: string, urls: unknown[]) {
     const reserved = this.hub.settings.get("peerRoutes").filter((route) => route.source === vmId);
-    return urls.flatMap((url) => {
-      if (typeof url !== "string") return [];
+    return urls.flatMap((input) => {
+      if (typeof input !== "string") return [];
+      const url = input.trim();
       const port = loopbackPort(url);
-      if (port === null) return [url];
+      if (port === null) return [];
       const bound = this.binding(port);
       if (bound && bound.vmId !== vmId) return [];
       const vmPort = bound?.vmPort ?? port;
       if (reserved.some((route) => route.port === vmPort)) return [];
-      return [port === vmPort ? url : withPort(url, vmPort)];
+      const mapped = port === vmPort ? url : withPort(url, vmPort);
+      return mapped.length <= 2048 ? [mapped] : [];
     });
   }
 
-  /** Public URLs go back to the thread's own VM port. A URL on another VM is never translated here. */
-  into(vmId: string, url: string) {
+  /** A live Chromium tab cannot move to another machine. Never let its address bar
+   * fall through to a different service on the same numbered port. */
+  navigate(vmId: string, input: string) {
+    const url = input.trim();
+    if (url.length > 2048) return;
     const port = loopbackPort(url);
-    const bound = port === null ? undefined : this.binding(port);
-    return bound?.vmId === vmId && bound.vmPort !== port ? withPort(url, bound.vmPort) : url;
+    if (port === null) return input;
+    const binding = this.binding(port);
+    if (binding && binding.vmId !== vmId) return;
+    if (this.hub.settings.get("peerRoutes").some((route) => route.source === vmId && route.port === (binding?.vmPort ?? port))) return;
+    const mapped = binding && binding.vmPort !== port ? withPort(url, binding.vmPort) : url;
+    if (mapped.length <= 2048 && loopbackPort(mapped) === (binding?.vmPort ?? port)) return mapped;
   }
 
   /** A tab can arrive before discovery. Reserving its public port never grants tunnel access (see target). */
@@ -170,14 +184,15 @@ export class LocalServers {
     if (port === null) return url;
     const shown = this.bind(vmId, port);
     this.save();
-    return shown !== null && shown !== port ? withPort(url, shown) : url;
+    const mapped = shown !== null && shown !== port ? withPort(url, shown) : url;
+    return mapped.length <= 2048 ? mapped : mapped.slice(0, 2048).replace(/[\uD800-\uDBFF]$/, "");
   }
 
   /** Only preview URL fields are translated. Titles, error text and download names are opaque. */
   preview(vmId: string, value: Wire): Wire {
-    if (Array.isArray(value.sessions)) return { ...value, sessions: value.sessions.map((session: Wire) => this.preview(vmId, session)) };
-    if (value.snapshot) return { ...value, snapshot: this.preview(vmId, value.snapshot as Wire) };
     if (value.type === "failed" && typeof value.url === "string") return { ...value, url: this.publicUrl(vmId, value.url) };
+    // Desktop surfaces load the public URL through the client's tunnel.
+    if (value.runtime !== "server") return value;
     const nav = value.navStatus as Wire | undefined;
     if (typeof nav?.url !== "string") return value;
     return { ...value, navStatus: { ...nav, url: this.publicUrl(vmId, nav.url) } };
@@ -269,9 +284,11 @@ export class LocalServers {
   private record(vmId: string, backend: Backend, value: unknown): ServerList {
     const list = (value && typeof value === "object" ? value : {}) as Wire;
     const reserved = new Set(this.hub.settings.get("peerRoutes").filter((route) => route.source === vmId).map((route) => route.port));
-    const servers = (Array.isArray(list.servers) ? (list.servers as unknown[]) : []).filter(
-      (server): server is LocalServer => isPort((server as Wire | null)?.port) && !reserved.has((server as LocalServer).port) && typeof (server as Wire).url === "string",
-    );
+    const servers = (Array.isArray(list.servers) ? (list.servers as unknown[]) : []).filter((item): item is LocalServer => {
+      const server = item as Wire | null;
+      return isPort(server?.port) && !reserved.has(server.port) && typeof server.url === "string" &&
+        server.url.length <= 2048 && loopbackPort(server.url) === server.port;
+    });
     if (this.hub.fleet.backend(vmId) === backend) this.listed.set(vmId, { servers, at: Date.now(), backend });
     return { servers, scannedAt: str(list.scannedAt) ?? new Date().toISOString(), ...(list.configuredUrlProbing === true ? { configuredUrlProbing: true } : {}) };
   }

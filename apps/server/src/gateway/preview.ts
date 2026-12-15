@@ -4,6 +4,7 @@ import type { Viewer, ViewerSocket } from "../watch/watch.ts";
 /** T3's file picker accepts up to 100 MiB of multipart data, including boundaries. */
 export const previewUploadPath = "/api/preview-stream/upload";
 export const previewUploadBytes = 100 * 1024 * 1024;
+export const previewDownloadPath = "/api/preview-stream/download";
 export const previewStreamPath = "/api/preview-stream/ws";
 /** Where T3's desktop app opens one TCP connection to a loopback port, as raw bytes, on VM Bridge and on each VM alike. */
 export const previewTunnelPath = "/api/preview/tunnel";
@@ -25,6 +26,32 @@ export function previewQuery(url: URL) {
     if (value !== null) query.set(key, value);
   }
   return query;
+}
+
+/** Only the tab's T3 server can resolve a download ID. Never forward provider headers. */
+export async function downloadPreview(backend: Backend, query: URLSearchParams, signal: AbortSignal, finish: () => void) {
+  let streaming = false;
+  try {
+    if (!query.get("id")) return new Response(null, { status: 404 });
+    const response = await backend.http(`${previewDownloadPath}?${query}`, { signal });
+    if (response.status !== 200 || !response.body || signal.aborted) {
+      await response.body?.cancel();
+      return new Response(null, { status: 404 });
+    }
+    const disposition = response.headers.get("content-disposition");
+    const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>();
+    void response.body.pipeTo(writable, { signal }).then(finish, finish);
+    streaming = true;
+    return new Response(readable, {
+      headers: {
+        "content-type": "application/octet-stream",
+        "content-disposition": disposition?.startsWith("attachment;") ? disposition : "attachment",
+        "cache-control": "no-store",
+      },
+    });
+  } finally {
+    if (!streaming) finish();
+  }
 }
 
 /** T3 accepts its own bearer for media HTTP requests. Keep the multipart boundary and bytes, including an empty
@@ -55,17 +82,31 @@ export async function uploadPreview(backend: Backend, request: Request, params: 
 export const pickerGone = () => new Response("The page's file picker is no longer open.", { status: 409 });
 
 /** Only navigate inputs name a URL. Leave other inputs (including pasted text) and binary frames alone. */
-export function previewInput(data: Parameters<Viewer["received"]>[0], into: (url: string) => string) {
+export function previewInput(data: Parameters<Viewer["received"]>[0], into: (url: string) => string | undefined) {
   const text = typeof data === "string" ? data : new TextDecoder().decode(data);
-  if (!text.includes("navigate")) return data;
+  if (!text.includes("navigate") && !text.includes("\\")) return data;
   try {
     const input = JSON.parse(text) as { type?: unknown; url?: unknown };
     if (input?.type === "navigate" && typeof input.url === "string") {
       const url = into(input.url);
+      if (!url) return;
       if (url !== input.url) return JSON.stringify({ ...input, url });
     }
   } catch {
     // T3 ignores unrecognized input.
+  }
+  return data;
+}
+
+export function previewOutput(data: string | Uint8Array, popup: (id: string) => string) {
+  if (typeof data !== "string" || !data.includes("popup")) return data;
+  try {
+    const message = JSON.parse(data) as { type?: unknown; tabId?: unknown };
+    if (message?.type === "popup" && typeof message.tabId === "string" && message.tabId.length <= 128) {
+      return JSON.stringify({ ...message, tabId: popup(message.tabId) });
+    }
+  } catch {
+    // Leave other messages alone.
   }
   return data;
 }
