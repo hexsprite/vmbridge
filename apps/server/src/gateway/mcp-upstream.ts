@@ -13,6 +13,7 @@ const invalid = () => Response.json(
 
 // T3 provider bearers and VM Bridge tokens are both 32 random bytes. Never send a bridge credential to a VM.
 function bridgeToken(hub: Hub, token: string) {
+  if (hub.settings.get("inboundPeers").some((grant) => grant.hash === hashToken(token))) return true;
   return hub.store.db.one(
     `SELECT 1 FROM clients WHERE token_hash = ?1
      UNION ALL SELECT 1 FROM admin_sessions WHERE token_hash = ?1

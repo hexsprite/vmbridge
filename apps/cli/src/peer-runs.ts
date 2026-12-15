@@ -30,7 +30,11 @@ async function pick(inventory: Inventory) {
   }
 }
 
-export async function prepareLink(args: string[], create: boolean) {
+export async function prepareLink(args: string[], create: boolean, outside?: {
+  senderEnvironmentId?: string;
+  projectId?: string;
+  runId?: string;
+}) {
   const threadId = args.at(-1);
   if (!threadId || args.length > 2) throw new Error("Use vmbridge links prepare [provider] <thread-id> [--create].");
   const { url, token } = signIn();
@@ -45,6 +49,6 @@ export async function prepareLink(args: string[], create: boolean) {
   };
   const selection = args.length === 2 ? { provider: args[0] } : await pick(await (await send()).json() as Inventory);
   if (!selection) return;
-  const result = await send({ ...selection, threadId, create });
+  const result = await send({ ...selection, threadId, create, ...outside });
   console.log(await result.text());
 }

@@ -246,7 +246,8 @@ export async function start(options: StartOptions = {}) {
           return opencode.fetch(request, relay);
         }
         if (isT3Path(path)) {
-          return gateway.fetch(request, (upgrade, data) => (server.upgrade(upgrade, { data }) ? undefined : null), relay).then((response) => gzipJson(request, response));
+          const secure = path.startsWith("/oauth/mcp/") && requestOrigin(request, server.requestIP(request)?.address, viaTunnel).secure;
+          return gateway.fetch(request, (upgrade, data) => (server.upgrade(upgrade, { data }) ? undefined : null), relay, secure).then((response) => gzipJson(request, response));
         }
         // Before the dashboard's files, which would otherwise answer for any path.
         if (isWatchPath(path)) return watch.fetch(request, relay);

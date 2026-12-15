@@ -19,6 +19,7 @@ Usage:
   vmbridge service uninstall                           Remove the background service
   vmbridge links [allow|remove <device>]                List or change who can approve T3 environment links
   vmbridge links prepare [provider] <thread-id> [--create]  Reserve a VM for an active run. Creation may incur charges.
+    For an outside T3 thread add --from <environment-id> --project <project-id> --run <run-id>.
   vmbridge password                                    Set a new dashboard password
   vmbridge opencode [--branch <name>]                  Open OpenCode on a VM, in a new worktree of this repository
   vmbridge opencode resume [<id>]                      Open a worktree again, picked from a list
@@ -206,6 +207,9 @@ async function main() {
       port: { type: "string" },
       check: { type: "boolean" },
       create: { type: "boolean" },
+      from: { type: "string" },
+      project: { type: "string" },
+      run: { type: "string" },
       branch: { type: "string" },
       "enable-aws-provider": { type: "boolean" },
       help: { type: "boolean", short: "h" },
@@ -224,7 +228,9 @@ async function main() {
     case "update":
       return update({ check: values.check === true });
     case "links":
-      if (subcommand === "prepare") return prepareLink(positionals.slice(2), values.create === true);
+      if (subcommand === "prepare") return prepareLink(positionals.slice(2), values.create === true, {
+        senderEnvironmentId: values.from, projectId: values.project, runId: values.run,
+      });
       return console.log(linkManager(subcommand, positionals[2]));
     case "password":
       return ensureKey({ force: true });

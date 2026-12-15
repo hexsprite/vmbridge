@@ -6,6 +6,7 @@ import type { WatchUpgrade } from "../watch/watch.ts";
 import { assetPrefix, bridgeAssetUrl, heldOwner, relayedAsset, uploadPrefix } from "./attachments.ts";
 import { bridgeAuth, bridgeScopes, type Hub } from "./hub.ts";
 import { mcpUpPrefix, mcpUpstream } from "./mcp-upstream.ts";
+import { InboundPeers, managerPath, peerPath } from "./inbound-peers.ts";
 import { iconOwner, keptIconHeaders } from "./icons.ts";
 import { keptOwner } from "./kept-images.ts";
 import { prepareRunRequest } from "./peer-runs.ts";
@@ -111,7 +112,7 @@ const connectTroubleReads = 5;
 const connectTroubleWindowMs = 10 * 60_000;
 
 /** Paths a T3 client uses. Everything else belongs to the dashboard. */
-export const isT3Path = (path: string) => path.startsWith(mcpUpPrefix) || path === "/ws" || path === "/oauth/token" || path.startsWith("/api/") || path.startsWith("/.well-known/t3/");
+export const isT3Path = (path: string) => peerPath(path) || path.startsWith(mcpUpPrefix) || path === "/ws" || path === "/oauth/token" || path.startsWith("/api/") || path.startsWith("/.well-known/t3/");
 
 /**
  * The T3 server surface VM Bridge exposes: pairing, bearer sessions, the RPC WebSocket, and the
@@ -123,6 +124,7 @@ export class T3Gateway {
   private readonly sockets = new Map<ClientSocket, boolean>();
   /** Open preview streams and loopback tunnels, which end with their device's access like its RPC sockets. */
   private readonly streams = new Set<{ clientId: string; end: (code: number, reason: string) => void }>();
+  private readonly peers: InboundPeers;
   private readonly expiry: ReturnType<typeof setInterval>;
   /**
    * When T3 clients read the environment since a WebSocket last opened. A client reads it before every connect, so
@@ -139,7 +141,9 @@ export class T3Gateway {
     /** `vmbridge opencode`, which opens OpenCode in a new worktree and removes it after (see opencode-launch.ts). */
     private readonly openCodeWorktrees?: (request: Request) => Promise<Response>,
   ) {
+    this.peers = new InboundPeers(hub);
     this.expiry = setInterval(() => {
+      this.peers.expire();
       for (const [socket, managedLinks] of this.sockets) {
         const { clientId } = socket.data;
         if (!clients.valid(clientId)) socket.close(1008, "Session expired");
@@ -180,13 +184,13 @@ export class T3Gateway {
   }
 
   /** `upgrade` accepts the RPC WebSocket, and `relay` a preview tab's stream. */
-  async fetch(request: Request, upgrade: Upgrade, relay: WatchUpgrade): Promise<Response | undefined> {
+  async fetch(request: Request, upgrade: Upgrade, relay: WatchUpgrade, secure = false): Promise<Response | undefined> {
     const origin = request.headers.get("origin");
     const started = performance.now();
     const path = new URL(request.url).pathname;
     if (path.startsWith(mcpUpPrefix)) return mcpUpstream(this.hub, request, path.slice(mcpUpPrefix.length));
     const seen: Seen = {};
-    const response = await this.route(request, upgrade, relay, seen).catch((error) => {
+    const response = await this.route(request, upgrade, relay, seen, secure).catch((error) => {
       seen.failure = message(error);
       return json({ error: "bridge_unavailable", message: seen.failure }, 503);
     });
@@ -217,8 +221,9 @@ export class T3Gateway {
     return response;
   }
 
-  private async route(request: Request, upgrade: Upgrade, relay: WatchUpgrade, seen: Seen): Promise<Response | undefined> {
+  private async route(request: Request, upgrade: Upgrade, relay: WatchUpgrade, seen: Seen, secure: boolean): Promise<Response | undefined> {
     const url = new URL(request.url);
+    if (secure) url.protocol = "https:";
     const path = url.pathname;
     if (request.method === "OPTIONS") {
       return new Response(null, {
@@ -233,6 +238,7 @@ export class T3Gateway {
       if (!request.headers.has(connectionTestHeader)) this.noteEnvironmentRead();
       return json(this.hub.descriptor());
     }
+    if (peerPath(path)) return this.peers.handle(request, url).catch(() => json({ error: "peer_unavailable" }, 502));
     if (path === "/oauth/token" && request.method === "POST") return this.exchange(request, seen);
     if (path === "/ws") {
       if (url.searchParams.get("orchestrationProtocol") !== "2") {
@@ -297,6 +303,7 @@ export class T3Gateway {
     seen.clientId = client.id;
 
     if (path === previewUploadPath) return this.previewUpload(request, url, client.id);
+    if (managerPath(path)) return this.peers.manage(request, path, client.id).catch(() => json({ error: "pairing_failed" }, 400));
     const ticketFor = /^\/api\/auth\/websocket-ticket(?:\/(rpc|media))?$/.exec(path);
     if (ticketFor && request.method === "POST") {
       const { ticket, expiresAt } = this.clients.ticket(client.id, ticketFor[1] === "media" ? "media" : "rpc");
@@ -649,6 +656,7 @@ export class T3Gateway {
 
   /** Ends every connection as VM Bridge stops: 1012 (service restart) when another VM Bridge starts right after, 1001 (going away) otherwise. */
   close(restarting = false) {
+    this.peers.close();
     clearInterval(this.expiry);
     clearTimeout(this.troubleCheck);
     const [code, reason] = restarting ? [1012, "VM Bridge is restarting"] : [1001, "VM Bridge stopped"];

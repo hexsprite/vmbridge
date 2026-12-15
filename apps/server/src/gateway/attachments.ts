@@ -145,6 +145,25 @@ export class Attachments {
     this.chat.sweep();
   }
 
+  /** A handoff declares its destination project only at import. Keep its upload scoped
+   * to the caller until then and retain the native ID across interrupted imports. */
+  async sendBundle(id: string, owner: string, vmId: string, send: (input: Wire, file: Blob) => Promise<string>) {
+    const row = this.db.one<Upload>(
+      `SELECT ${columns} FROM attachment_uploads WHERE id = ? AND client_id = ? AND expires_at > ?`, id, owner, Date.now(),
+    );
+    if (!row || row.mimeType !== "application/x-git-bundle") return;
+    if (row.state === "sent") return row.vmId === vmId ? row.vmAttachmentId : undefined;
+    const file = this.file(id);
+    if (!file) return;
+    const { type, name, mimeType, sizeBytes } = row;
+    const native = await send({ type, name, mimeType, sizeBytes }, file.body);
+    return this.db.transaction(() => {
+      if (this.db.run("UPDATE attachment_uploads SET state = 'sent', vm_id = ?, vm_attachment_id = ? WHERE id = ? AND state = 'ready'", vmId, native, id) !== 1) return;
+      this.db.run("DELETE FROM attachment_chunks WHERE upload_id = ?", id);
+      return native;
+    });
+  }
+
   /** `attachments.delete`. */
   remove(attachmentId: string) {
     this.db.run("DELETE FROM attachment_uploads WHERE id = ?", attachmentId);
@@ -185,7 +204,7 @@ export class Attachments {
     const replaced = new Map<string, string>();
     for (const id of ids) {
       signal?.throwIfAborted();
-      const upload = this.db.one<Upload>(`SELECT ${columns} FROM attachment_uploads WHERE id = ? AND expires_at > ?`, id, Date.now());
+      const upload = this.db.one<Upload>(`SELECT ${columns} FROM attachment_uploads WHERE id = ? AND expires_at > ? AND coalesce(client_id, '') NOT LIKE 'peer:%'`, id, Date.now());
       // Not one of VM Bridge's: the VM answers for it as for any unknown attachment.
       if (upload) replaced.set(id, await this.send(upload, vmId, backend, signal));
     }

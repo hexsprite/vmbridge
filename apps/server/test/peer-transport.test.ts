@@ -7,6 +7,7 @@ import { PrivatePeers } from "../src/bun/peer-routes.ts";
 import { openDatabase } from "../src/bun/sqlite.ts";
 import { openSocket } from "../src/bun/socket.ts";
 import type { Fleet } from "../src/fleet.ts";
+import { destination } from "../src/gateway/peer-target.ts";
 import { Hub } from "../src/gateway/hub.ts";
 import type { Box } from "../src/providers/types.ts";
 import { Settings } from "../src/settings.ts";
@@ -208,4 +209,25 @@ test("a failed private channel drops the provisional route and hides provider er
   t.hub.fleet.box = () => ({ run: async () => { throw new Error("private provider token"); } }) as unknown as Box;
   await expect(t.routes.prepare("superserve", "daytona", "daytona", "code", "approval-required")).rejects.toThrow("Could not open the private peer port.");
   expect(t.settings.get("peerRoutes")).toEqual([]);
+});
+
+test("inbound calls through an Authorization preview send only the native peer bearer", async () => {
+  const caps = { mcpModeLimitHeader: true, linkFence: true, peerLinkPairingCodes: true, linkThreadStream: true };
+  const environmentId = "superserve";
+  using server = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    fetch(request) {
+      if (new URL(request.url).pathname === descriptor) return Response.json({ environmentId, capabilities: caps });
+      return Response.json([request.headers.get("authorization"), request.headers.get("cookie")]);
+    },
+  });
+  using t = setup(server.url.origin);
+  const target = { vmId: environmentId, environmentId, sealed: "" };
+  for (let i = 0; i < 2; i++) {
+    const { send, resource } = await destination(t.hub, target, AbortSignal.timeout(5000));
+    expect(resource).toBe(targetOrigin + "/mcp");
+    const result = await send("/mcp", "{}", new Headers({ authorization: "Bearer scoped-peer" }));
+    expect(await result.json()).toEqual(["Bearer scoped-peer", null]);
+  }
+  expect(t.calls.filter((call) => call.path === "/api/preview/tunnel")).toHaveLength(1);
 });

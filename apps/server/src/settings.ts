@@ -1,6 +1,7 @@
 import type { Sql } from "./sql.ts";
 import { machineNameMaxLength, type AgentFeedbackMode, type AgentKind, type GitHubAccount, type ProviderId, type RepoRule, type VmSize } from "@vmbridge/contracts";
 import { Encryption } from "./encryption.ts";
+import type { Grant as InboundPeer, Pin } from "./gateway/inbound-peers.ts";
 import type { KeybindingRule } from "./gateway/keybindings.ts";
 import type { PortBinding } from "./gateway/local-servers.ts";
 import type { ServerConfig, Wire } from "./gateway/types.ts";
@@ -71,6 +72,8 @@ interface SettingValues {
   previewPorts: PortBinding[];
   peerOwners: { source: string; environmentId: string; label: string; linkId?: string }[];
   previewClears: { vmId: string; profileId: string }[];
+  inboundPeers: InboundPeer[];
+  incomingRuns: (Pin & { manager: string; expiresAt: number; environmentId: string })[];
   peerRoutes: { source: string; target: string; environmentId: string; port: number; bearerHash?: string }[];
   provisionedLinks: Record<string, string>;
 }
@@ -117,6 +120,8 @@ const defaults: { [K in keyof SettingValues]: () => SettingValues[K] } = {
   compactedAt: () => null,
   previewPorts: () => [],
   previewClears: () => [],
+  inboundPeers: () => [],
+  incomingRuns: () => [],
   peerOwners: () => [],
   peerRoutes: () => [],
   provisionedLinks: () => ({}),

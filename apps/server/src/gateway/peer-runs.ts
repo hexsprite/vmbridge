@@ -7,6 +7,7 @@ interface PeerRun {
   threadId: string;
   runId: string;
   vmId?: string;
+  externalProject?: string;
 }
 
 /** A pending run can prepare its machine before T3 asks for link approval. No T3 credential
@@ -21,17 +22,20 @@ export async function preparePeerRun(
 ) {
   const { source, threadId, runId } = run;
   const { store, settings, fleet } = hub;
-  const key = JSON.stringify(["run", source, threadId, runId]);
+  const key = JSON.stringify(run.externalProject
+    ? ["incoming", source, threadId, runId, run.externalProject]
+    : ["run", source, threadId, runId]);
   const reservations = settings.get("provisionedLinks");
   const check = () => {
     signal.throwIfAborted();
-    if (!authorized() || store.threadVm(threadId) !== source) throw new Error("Link permission or thread owner changed.");
+    if (!authorized() || (!run.externalProject && store.threadVm(threadId) !== source)) throw new Error("Link permission or thread owner changed.");
   };
   check();
   let target = reservations[key];
   if (target === "pending") throw new Error("This run is already preparing its machine.");
-  const projectId = str(hub.vmThreads(source).find((row) => row.id === threadId)?.projectId);
+  const projectId = run.externalProject ?? str(hub.vmThreads(source).find((row) => row.id === threadId)?.projectId);
   const project = projectId ? store.project(projectId) : undefined;
+  if (run.externalProject && !project) throw new Error("Choose a registered repository.");
   if (!target) {
     if (!provider) throw new Error("Prepare a machine for this run first.");
     const candidates = store.vms().filter((vm) => vm.id !== source && vm.provider === provider && (!run.vmId || vm.id === run.vmId) &&
@@ -58,7 +62,7 @@ export async function preparePeerRun(
   try {
     await fleet.ensure(target);
     check();
-    if (project?.vms.some((row) => row.vmId === source)) await fleet.prepareLinkedProject(target, project.id);
+    if (project && (run.externalProject || project.vms.some((row) => row.vmId === source))) await fleet.prepareLinkedProject(target, project.id);
     check();
     return vm;
   } finally {
@@ -74,12 +78,37 @@ export async function prepareRunRequest(hub: Hub, clientId: string, request: Req
       .map(({ id, name, provider, state }) => ({ id, name, provider, state }));
     return Response.json({ providers: hub.settings.get("providers"), machines });
   }
-  const input = await request.json().catch(() => null) as { provider?: unknown; vmId?: unknown; threadId?: unknown; create?: unknown } | null;
+  const input = await request.json().catch(() => null) as { provider?: unknown; vmId?: unknown; threadId?: unknown; create?: unknown; senderEnvironmentId?: unknown; projectId?: unknown; runId?: unknown } | null;
   const provider = providerIds.find((id) => id === input?.provider);
   const threadId = str(input?.threadId);
   const vmId = str(input?.vmId);
   if (!provider || !threadId || (input?.vmId !== undefined && !vmId) || (input?.create !== undefined && typeof input.create !== "boolean")) {
     return Response.json({ error: "Choose a provider and an active thread." }, { status: 400 });
+  }
+  if (input?.senderEnvironmentId !== undefined || input?.projectId !== undefined || input?.runId !== undefined) {
+    const source = str(input.senderEnvironmentId);
+    const projectId = str(input.projectId);
+    const runId = str(input.runId);
+    if (!source || !projectId || !runId || !hub.store.project(projectId)) {
+      return Response.json({ error: "Specify --from, --project and --run for an outside thread. Use a registered project." }, { status: 400 });
+    }
+    try {
+      const vm = await preparePeerRun(hub, { source, threadId, runId, vmId, externalProject: projectId },
+        provider, input.create === true, request.signal, authorized);
+      const environmentId = str(hub.nativeConfig(vm.id)?.environment?.environmentId);
+      if (!environmentId || !authorized()) throw new Error();
+      // This selects a destination only. A launch still needs an independent grant covering
+      // this exact VM. The sender header alone cannot authorize or extend a link.
+      const pending = hub.settings.get("incomingRuns").filter((row) => row.expiresAt > Date.now() &&
+        !(row.senderEnvironmentId === source && row.senderThreadId === threadId && row.projectId === projectId));
+      const expiresAt = Date.now() + 15 * 60_000;
+      hub.settings.set("incomingRuns", [...pending, {
+        manager: clientId, vmId: vm.id, environmentId, projectId, senderEnvironmentId: source, senderThreadId: threadId, expiresAt,
+      }]);
+      return Response.json({ vmId: vm.id, provider, environmentId: hub.settings.get("bridgeId"), expiresAt: new Date(expiresAt).toISOString() });
+    } catch {
+      return Response.json({ error: "Could not prepare the incoming run. Check the project, provider and budget." }, { status: 409 });
+    }
   }
   const source = hub.store.threadVm(threadId);
   const activeRun = () => source && str(hub.vmThreads(source).find((row) => row.id === threadId)?.activeRunId);

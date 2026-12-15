@@ -24,6 +24,7 @@ import { resolveKeybindings, type KeybindingRule, type ResolvedKeybinding } from
 import { mcpServers } from "./mcp-gateway.ts";
 import { PreviewProfiles } from "./preview-profiles.ts";
 import { tunnelScope } from "./preview.ts";
+import { supported as supportsInbound } from "./peer-target.ts";
 import { isPathKey, projectForPath, projectRoot, translate, vmForPath, within, type Environments } from "./paths.ts";
 import { repositoryIdentity } from "./repos.ts";
 import { threadStamp } from "./saved.ts";
@@ -129,6 +130,7 @@ function launchBranch(strategy: unknown): string | undefined {
  * VM that owns it. Caches what every VM last reported so sleeping VMs keep their threads visible.
  */
 export class Hub extends EventEmitter<HubEvents> {
+  inboundChannel?: (backend: Backend, environmentId: string) => Promise<import("../bun/peer-channel.ts").PeerFetch>;
   /** Each VM's shell as it last reported it. */
   private readonly reported: Map<string, Shell>;
   /** `reported` with the thread commands each VM has not shown yet laid over it: what clients see. */
@@ -849,9 +851,12 @@ export class Hub extends EventEmitter<HubEvents> {
         repositoryIdentity: true,
         connectionProbe: true,
         ...this.workspaceCapabilities(),
-        // Clients can link out from a VM. The bridge itself is not an incoming MCP peer.
         peerLinks: configs.some(offersHandoff),
         agentMcpServerUpdates: true,
+        ...(configs.some((config) => supportsInbound(config.environment)) ? {
+          mcpModeLimitHeader: true, linkFence: true, linkThreadStream: true, peerLinkPairingCodes: true,
+          runScopedThreadWait: configs.every((config) => (config.environment?.capabilities as Wire)?.runScopedThreadWait === true),
+        } : {}),
         inlineMessageContext: true,
         vcsBranchStatus: true,
         // Agents' browser tabs run on the VMs' T3 servers, which VM Bridge relays.

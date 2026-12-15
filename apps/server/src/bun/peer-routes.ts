@@ -38,12 +38,34 @@ export class PrivatePeers implements PeerRoutes {
   private readonly running = new Map<number, Running>();
   private readonly timers = new Map<ReturnType<typeof setTimeout>, number>();
   private closed = false;
+  private readonly inbound = new Map<string, {
+    backend: import("../vm/backend.ts").Backend;
+    environmentId: string;
+    lifetime: AbortController;
+    fetch: Promise<PeerFetch>;
+  }>();
   private readonly tickets = new Map<string, { port: number; code: string; access: string }>();
 
   constructor(private readonly hub: Hub, private readonly localPort: () => Promise<number | undefined>) {
     // A pending sign-in cannot resume without its in-memory grant.
     const saved = this.routes();
     if (saved.some((route) => !route.bearerHash)) hub.settings.set("peerRoutes", saved.filter((route) => route.bearerHash));
+    // A provider may own Authorization. Peer tokens must reach T3 inside its private tunnel.
+    hub.inboundChannel = async (backend, environmentId) => {
+      const id = backend.vmId;
+      if (this.closed || hub.fleet.backend(id) !== backend) throw new Error("Disconnected VM.");
+      const current = this.inbound.get(id);
+      if (current?.backend === backend && current.environmentId === environmentId) return current.fetch;
+      current?.lifetime.abort();
+      const box = hub.fleet.box(id);
+      if (!box) throw new Error("Missing VM.");
+      const lifetime = new AbortController();
+      const fetch = peerChannel(box, backend, { environmentId }, lifetime);
+      this.inbound.set(id, { backend, environmentId, lifetime, fetch });
+      lifetime.signal.addEventListener("abort", () => this.inbound.delete(id), { once: true });
+      fetch.catch(() => lifetime.abort());
+      return fetch;
+    };
     hub.once("close", () => this.close());
     hub.on("awake", this.awake);
     hub.on("offline", this.offline);
@@ -54,6 +76,7 @@ export class PrivatePeers implements PeerRoutes {
   };
 
   private readonly offline = (id: string) => {
+    this.inbound.get(id)?.lifetime.abort();
     const vm = this.hub.store.vm(id);
     for (const route of this.routes()) {
       if (route.source !== id && route.target !== id) continue;
@@ -66,6 +89,7 @@ export class PrivatePeers implements PeerRoutes {
 
   close() {
     this.closed = true;
+    for (const entry of this.inbound.values()) entry.lifetime.abort();
     this.hub.off("awake", this.awake);
     this.hub.off("offline", this.offline);
     for (const entry of this.running.values()) entry.source.abort();

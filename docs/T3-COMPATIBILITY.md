@@ -10,7 +10,8 @@ Checked against T3 Code `v0.1.17-nightly.20261213.6171`, commit `39f58555b65f`. 
 - [#194](https://github.com/vkpdeveloper/vmbridge/pull/194) routes MCP apps, tool discovery and inline images.
 - [#195](https://github.com/vkpdeveloper/vmbridge/pull/195) supports no-project threads, scratch projects and workspace management.
 - [#196](https://github.com/vkpdeveloper/vmbridge/pull/196) discovers local servers and relays preview tunnels.
-- [Linked environments](LINKED-ENVIRONMENTS.md) adds outgoing links, approval cards and private routes from SSH-backed VMs.
+- [Linked environments](LINKED-ENVIRONMENTS.md) covers both directions, approvals, preparing a VM for one run and the limits of the native picker.
+- [#200](https://github.com/vkpdeveloper/vmbridge/pull/200) through [#206](https://github.com/vkpdeveloper/vmbridge/pull/206) add source-specific links, terminal viewers, handoff, cancellation, the MCP gateway, preview profiles and private routes. This checkout also accepts inbound peer connections.
 
 On the released 1.1.33 baseline against nightly 6120, 51 of 274 RPC methods were compatible, 65 partial and 158 unsupported. Of 100 HTTP and media routes, 13 were compatible, 3 partial and 84 unsupported.
 
@@ -19,11 +20,11 @@ On the released 1.1.33 baseline against nightly 6120, 51 of 274 RPC methods were
 <!-- t3-compat:totals:start -->
 | Surface | Compatible | Partial | Unsupported | Total |
 | --- | --- | --- | --- | --- |
-| RPC methods | 80 | 76 | 119 | 275 |
-| HTTP and media routes | 13 | 5 | 82 | 100 |
+| RPC methods | 80 | 87 | 108 | 275 |
+| HTTP and media routes | 13 | 17 | 70 | 100 |
 
-- RPC methods: 80 of 275 compatible (29%), 156 of 275 at least partly (57%).
-- HTTP and media routes: 13 of 100 compatible (13%), 18 of 100 at least partly (18%).
+- RPC methods: 80 of 275 compatible (29%), 167 of 275 at least partly (61%).
+- HTTP and media routes: 13 of 100 compatible (13%), 30 of 100 at least partly (30%).
 <!-- t3-compat:totals:end -->
 
 The first percentage counts compatible methods or routes. The second includes partial support. Every entry has the same weight, so the score does not measure how much of a typical session works.
@@ -32,7 +33,7 @@ These ratings describe how the gateway handles a request. The client may hide a 
 
 ## Verification
 
-The inventory was checked against nightly 6171. The following runtime tests used earlier nightlies. The combined checkout passed typecheck, the full local test suite with one provider test skipped, and the local Cloudflare Workers checks. Two isolated upstream nightly servers verified merged thread metadata, ordinary stop, opening and closing a terminal, tool discovery, image persistence and scratch ownership through the gateway. A media ticket opened a tunnel to a discovered local service through the nightly server. These tests used a local fleet fixture. They did not exercise paid cloud instances or every method listed here.
+The inventory was checked against nightly 6171. Isolated nightly 6171 servers exercised native peer pairing and revocation, thread launches, terminal viewers, Git handoff, preview uploads and MCP sign-in. Provider transport used local fixtures. The following tests used earlier nightlies. The combined checkout passed typecheck, the full local test suite with one provider test skipped, and the local Cloudflare Workers checks. Two isolated upstream nightly servers verified merged thread metadata, ordinary stop, opening and closing a terminal, tool discovery, image persistence and scratch ownership through the gateway. A media ticket opened a tunnel to a discovered local service through the nightly server. These tests used a local fleet fixture. They did not exercise paid cloud instances or every method listed here.
 
 ## Reading the tables
 
@@ -102,7 +103,7 @@ Forwarding a prefix is not support. VM Bridge forwards whole prefixes such as `o
 | `server.probe` | Compatible | Answered by VM Bridge with `{}`; T3's `serverTime` is optional. |
 | `server.getConfig` | Compatible | VM Bridge's fleet config. |
 | `server.getSettings` | Compatible | VM Bridge's fleet settings. |
-| `server.updateSettings` | Partial | Saves only the settings VM Bridge applies to the whole fleet and refuses others by name. Agent instances take only their on/off switch and name. |
+| `server.updateSettings` | Partial | Applies supported fleet settings. MCP patches require a single connected owner. New server definitions go to the home VM. |
 | `server.upsertKeybinding` | Compatible | Kept by VM Bridge. |
 | `server.removeKeybinding` | Compatible | Kept by VM Bridge. |
 | `server.refreshProviders` | Compatible | Refreshes the agents across the fleet. |
@@ -153,7 +154,7 @@ Forwarding a prefix is not support. VM Bridge forwards whole prefixes such as `o
 | `subscribeVcsBranch` | Compatible | |
 | `subscribeVcsStatus` | Partial | Asleep: a stand-in with no working tree changes and no remote. |
 | `subscribeProjectClones` | Compatible | VM Bridge's clone flow. |
-| `subscribeDiscoveredLocalServers` | Partial | Merges live lists from awake VMs. Colliding ports are mapped to stable public ports. Configured URLs go to each VM unchanged. |
+| `subscribeDiscoveredLocalServers` | Partial | Merges connected VMs and routes configured URLs using stable port mappings. |
 | `subscribeAuthAccess` | Unsupported | Refused. |
 | `subscribeDeviceState` | Unsupported | Refused. |
 | `subscribeHtmlPreviewTheme` | Unsupported | Refused. |
@@ -265,8 +266,8 @@ Forwarding a prefix is not support. VM Bridge forwards whole prefixes such as `o
 | `preview.open` | Partial | Requires an awake owner. A server-rendered tab resolves mapped ports only on its own VM. |
 | `preview.resize` | Partial | Awake only. |
 | `preview.adjust` | Partial | Awake only. |
-| `preview.reportProfiles` | Unsupported | Dropped: tabs on a VM use the VM's browser, not the client's profiles. |
-| `preview.clearProfile` | Unsupported | Refused. |
+| `preview.reportProfiles` | Partial | Combines connected clients and retains the newest 24 profiles. |
+| `preview.clearProfile` | Partial | Clears awake VMs and queues clears for disconnected machines until they reconnect. |
 | `preview.reportStatus` | Partial | Forwards to the thread owner while awake. Otherwise acknowledges without forwarding. |
 | `preview.stopLocalServer` | Compatible | Requires `terminal:operate`. Stops only the process matching both the mapped port and the reported PID on the owning VM. |
 
@@ -297,15 +298,15 @@ Forwarding a prefix is not support. VM Bridge forwards whole prefixes such as `o
 | `terminal.attach` | Compatible | First attach wakes the owner. A resumed stream waits for reconnection and uses its last output position. |
 | `terminal.observe` | Compatible | Waits across disconnects. Ends on VM removal. |
 | `terminal.write` | Partial | Requires a connection. Offline writes start a wake and fail immediately so keystrokes are never replayed. |
-| `terminal.resize` | Partial | Requires a connection. With several viewers, the most recent resize wins. |
+| `terminal.resize` | Partial | Connected viewers use separate T3 sessions so native sizing and terminal query ownership apply. |
 | `terminal.clear` | Partial | Requires a connection. |
-| `terminal.close` | Partial | Wakes the owner. If a draft terminal and its placed thread are on different VMs, close terminals individually. |
+| `terminal.close` | Partial | Wakes the owner. Close-all includes draft terminals still on another VM during this bridge process. |
 
 ### Workspaces
 
 | Method | Status | Notes |
 | --- | --- | --- |
-| `threads.moveWorkspace` | Partial | Wakes the thread owner. Rejects moves to another VM. |
+| `threads.moveWorkspace` | Partial | Cross-VM moves require an idle parent thread, a writable private link and a matching Git checkout. The destination gets a new thread. |
 | `workspace.listFolders` | Partial | Reads folders and paths from the owning VM while connected. |
 | `workspace.scanFolders` | Partial | Reads folders and paths from the owning VM while connected. |
 | `workspace.taskFolder` | Partial | Reads folders and paths from the owning VM while connected. |
@@ -323,8 +324,11 @@ Forwarding a prefix is not support. VM Bridge forwards whole prefixes such as `o
 | `mcpApps.updateModelContext` | Compatible | Wakes the thread owner. The conversation must be on the same VM. |
 | `tools.list` | Partial | Needs an existing thread or a project with a connected VM. |
 | `tools.agentMcpServers` | Partial | Combines the servers reported by connected VMs only. |
-| `mcpGateway.servers` | Unsupported | Returns a disabled or empty response. VM Bridge has no shared MCP gateway. |
-| `mcpGateway.serverIcons` | Unsupported | Returns a disabled or empty response. VM Bridge has no shared MCP gateway. |
+| `mcpGateway.servers` | Partial | Combines connected VMs and omits names with ambiguous ownership. |
+| `mcpGateway.serverIcons` | Partial | Fetches icons from connected owners with unambiguous names. |
+| `mcpGateway.signIn.start` | Partial | Starts sign-in on the connected VM that owns the server. |
+| `mcpGateway.signIn.complete` | Partial | Completes sign-in on the same connected owner. |
+| `mcpGateway.signOut` | Partial | Signs out on the connected owner only. |
 
 ### Linked environments
 
@@ -332,14 +336,18 @@ Forwarding a prefix is not support. VM Bridge forwards whole prefixes such as `o
 | --- | --- | --- |
 | `peerLinks.list` | Partial | Lists reachable, expired and unreachable links reported by connected source VMs. |
 | `peerLinks.names` | Partial | Includes the last names saved from sleeping sources. Duplicate environment IDs appear once. |
-| `peerLinks.link` | Partial | Direct links use the home VM. Private targets require an SSH source and a trusted device. |
+| `peerLinks.link` | Partial | Direct links use the home VM. Private links require a manager and a working SSH or T3 tunnel. |
 | `peerLinks.unlink` | Partial | Revokes only the selected source link. Duplicate destinations have separate management IDs. |
-| `peerLinks.answerRequest` | Partial | Goes to the requesting thread’s VM. A trusted device can approve, reuse or decline. Private destinations need an SSH source. |
+| `peerLinks.answerRequest` | Partial | Uses the requesting thread’s VM. A manager can approve, reuse or decline. Private links require a working SSH or T3 tunnel. |
 | `peerLinks.subscribeThread` | Partial | Streams from the selected source, preferring a connected source for a native thread URL. Interrupts reach that source. |
 | `peerLinks.threadHistoryPage` | Partial | Uses the link’s source, even when a local thread ID matches. |
 | `peerLinks.threadItem` | Partial | Uses the selected source. A native thread URL prefers a connected source. |
 | `peerLinks.pairClient` | Partial | A trusted device can request native pairing. A private tunnel address is local to the source VM. |
 | `peerLinks.pairLink` | Partial | Native access and pairing rules apply. The new source must be able to reach the target. |
+| `threadHandoff.options` | Partial | Wakes the source and translates managed project choices. Requires native peer support. |
+| `threadHandoff.start` | Partial | Uses the source grant and native import. Private helpers limit Git bundles to 16 MiB. |
+| `threadHandoff.cancel` | Partial | Forwards the handoff ID to the owner. T3 decides whether import can still be cancelled. |
+| `threadHandoff.adopt` | Partial | Routes adoption to the thread owner when its linked environment policy permits it. |
 
 ### Refused
 
@@ -377,9 +385,6 @@ The gateway refuses the methods below, including device management and workflow 
 | `issueTrackers.list` | Unsupported | Refused. |
 | `issueTrackers.connect` | Unsupported | Refused. |
 | `issueTrackers.bindProject` | Unsupported | Refused. |
-| `mcpGateway.signIn.start` | Unsupported | Refused. |
-| `mcpGateway.signIn.complete` | Unsupported | Refused. |
-| `mcpGateway.signOut` | Unsupported | Refused. |
 | `provider.consumeResetCredit` | Unsupported | Refused. |
 | `provider.auth.start` | Unsupported | Refused. |
 | `provider.auth.complete` | Unsupported | Refused. |
@@ -399,10 +404,6 @@ The gateway refuses the methods below, including device management and workflow 
 | `provider.mcpSignIn.start` | Unsupported | Refused. |
 | `provider.mcpSignIn.complete` | Unsupported | Refused. |
 | `shell.openInEditor` | Unsupported | Refused. |
-| `threadHandoff.options` | Unsupported | Refused. |
-| `threadHandoff.start` | Unsupported | Refused. |
-| `threadHandoff.cancel` | Unsupported | Refused. |
-| `threadHandoff.adopt` | Unsupported | Refused. |
 | `workflows.subscribe` | Unsupported | Refused. |
 | `workflows.counts` | Unsupported | Refused. |
 | `workflows.get` | Unsupported | Refused. |
@@ -440,6 +441,18 @@ Unrecognized routes handled by the T3 gateway return 404 (`unsupported_bridge_ro
 | `GET /api/assets/*` | Partial | A link to a sleeping VM's file answers 404, except uploads VM Bridge holds, thread images it kept and project icons. |
 | `GET /api/preview-stream/*` | Partial | Only a tab's stream (`/api/preview-stream/ws`) is relayed, to the VM that owns the tab's thread. |
 | `GET /api/preview/tunnel` | Partial | Requires `terminal:operate` and a media ticket. Routes only to ports currently reported by connected VMs. An unreachable listed service can produce 503. |
+| `POST /api/auth/pairing-token` | Partial | Managers can issue one-time peer codes for compatible connected VMs. |
+| `POST /api/auth/pairing-links/revoke` | Partial | Revokes bridge peer grants immediately. Remote cleanup requires a reachable owner. |
+| `POST /oauth/mcp/register` | Partial | T3 peer client registration only. |
+| `POST /oauth/mcp/decision` | Partial | Peer pairing codes only. Checks the approved access level and PKCE challenge. |
+| `POST /oauth/mcp/token` | Partial | Exchanges a peer authorization code with PKCE and stores separate encrypted grants per VM. |
+| `POST /oauth/mcp/revoke` | Partial | Revokes the peer bearer and closes its streams. |
+| `* /mcp` | Partial | Peer POST requests for linked T3 sessions. General MCP clients are outside this endpoint’s scope. |
+| `* /mcp/up/*` | Partial | Provider sessions require a unique connected owner and a preview that leaves Authorization available. |
+| `GET /api/links/thread/stream` | Partial | Requires an active grant covering the thread owner. |
+| `GET /api/links/thread/history` | Partial | Requires an active grant covering the thread owner. |
+| `GET /api/links/thread/item` | Partial | Requires an active grant covering the thread owner. |
+| `POST /api/preview-stream/upload` | Partial | Forwards to the current picker on the connected owner and rejects stale pickers. |
 
 ### Not served
 
@@ -448,8 +461,6 @@ Devices pair with VM Bridge from its own Settings, so T3's pairing and session r
 | Route | Status | Notes |
 | --- | --- | --- |
 | `POST /api/auth/browser-session` | Unsupported | |
-| `POST /api/auth/pairing-token` | Unsupported | |
-| `POST /api/auth/pairing-links/revoke` | Unsupported | |
 | `POST /api/auth/clients/revoke` | Unsupported | |
 | `POST /api/auth/clients/revoke-others` | Unsupported | |
 | `POST /api/auth/connect-devices/approve` | Unsupported | |
@@ -457,14 +468,8 @@ Devices pair with VM Bridge from its own Settings, so T3's pairing and session r
 | `GET /.well-known/oauth-protected-resource` | Unsupported | MCP sign-in. |
 | `GET /.well-known/oauth-protected-resource/mcp` | Unsupported | MCP sign-in. |
 | `GET /.well-known/oauth-authorization-server` | Unsupported | MCP sign-in. |
-| `POST /oauth/mcp/register` | Unsupported | MCP sign-in. |
 | `GET /oauth/mcp/authorize` | Unsupported | MCP sign-in. |
 | `POST /oauth/mcp/approval` | Unsupported | MCP sign-in. |
-| `POST /oauth/mcp/decision` | Unsupported | MCP sign-in. |
-| `POST /oauth/mcp/token` | Unsupported | MCP sign-in. |
-| `POST /oauth/mcp/revoke` | Unsupported | MCP sign-in. |
-| `* /mcp` | Unsupported | T3's MCP server for agents. Agents on a VM reach their own T3's. |
-| `* /mcp/up/*` | Unsupported | |
 | `GET /api/voice/synthesis/:provider/models` | Unsupported | Voice. |
 | `POST /api/voice/synthesis/:provider/stream` | Unsupported | Voice. |
 | `POST /api/voice/synthesis/timings` | Unsupported | Voice. |
@@ -507,9 +512,6 @@ Devices pair with VM Bridge from its own Settings, so T3's pairing and session r
 | `POST /api/t3-connect/health` | Unsupported | T3 Connect. |
 | `POST /api/t3-connect/mint-credential` | Unsupported | T3 Connect. |
 | `POST /api/peer-link/client-pairing` | Unsupported | Peer links. |
-| `GET /api/links/thread/stream` | Unsupported | Peer links. |
-| `GET /api/links/thread/history` | Unsupported | Peer links. |
-| `GET /api/links/thread/item` | Unsupported | Peer links. |
 | `GET /api/hooks/:hookId/:token` | Unsupported | Webhook schedules. |
 | `POST /api/hooks/:hookId/:token` | Unsupported | Webhook schedules. |
 | `PUT /api/hooks/:hookId/:token` | Unsupported | Webhook schedules. |
@@ -525,7 +527,6 @@ Devices pair with VM Bridge from its own Settings, so T3's pairing and session r
 | `GET /api/guest/attachment` | Unsupported | Guest shares. |
 | `GET /api/guest/media` | Unsupported | Guest shares. |
 | `* /api/device-hub/*` | Unsupported | Devices. |
-| `POST /api/preview-stream/upload` | Unsupported | |
 | `GET /.well-known/t3/desktop-readiness` | Unsupported | |
 | `POST /api/observability/v1/traces` | Unsupported | |
 | `GET *` | Unsupported | T3's bundled web app. |
