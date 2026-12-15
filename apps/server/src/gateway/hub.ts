@@ -1315,6 +1315,21 @@ export class Hub extends EventEmitter<HubEvents> {
     );
   }
 
+  /** A projection can confirm an import before its shell row arrives. Refresh the departure link too. */
+  claimImport(threadId: string, vmId: string) {
+    if (this.store.threadVm(threadId) === vmId) return true;
+    if (!this.store.claimThread(threadId, vmId)) return false;
+    this.bump();
+    this.emit("shell");
+    return true;
+  }
+
+  /** The native root, including T3's own scratch and local projects outside the catalog. */
+  workspaceRoot(vmId: string, projectId: string) {
+    return str(this.shells.get(vmId)?.projects?.find((row) => row.id === projectId)?.workspaceRoot)
+      ?? this.store.project(projectId)?.vms.find((entry) => entry.vmId === vmId)?.checkoutPath;
+  }
+
   /** Only a project on another VM can receive a Git handoff. Prefer an existing local checkout. */
   migrationTarget(payload: Wire) {
     const target = payload.target as Wire | undefined;
@@ -1339,10 +1354,13 @@ export class Hub extends EventEmitter<HubEvents> {
     const target = (payload.target ?? {}) as Wire;
     const home = this.homeVm();
     if (target.type === "scratch" && home && home !== vmId) {
-      throw new Error("VM Bridge cannot move a thread between VMs into a scratch folder.");
+      throw new Error("VM Bridge cannot move a thread between VMs into scratch. Choose a Git project on the destination VM to keep the files in a new worktree.");
     }
     const { vms, projects } = this.targets(target);
     if ([...vms].some((id) => id !== vmId) || projects.some((project) => !project.vms.some((entry) => entry.vmId === vmId && entry.checkoutPath))) {
+      if (target.type === "directory" || target.type === "project-directory") {
+        throw new Error("VM Bridge cannot move a thread between VMs into a specific directory. Choose a Git project to import into a new worktree, or select a folder on this VM.");
+      }
       throw new Error("VM Bridge cannot move a thread between VMs without a linked project for the same repository.");
     }
   }

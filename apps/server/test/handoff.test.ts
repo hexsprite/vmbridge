@@ -20,7 +20,14 @@ afterEach(() => {
 const move = { threadId: "original", target: { type: "project", projectId: "other" } };
 const start = { threadId: "original", environmentId: "there", projectId: "other" };
 const departed = { state: "departed", threadId: "imported", environmentId: "there", handoffId: "move", label: "There" };
-const imported = { id: "imported", projectId: "other", worktreePath: "/workspace/worktrees/new" };
+const original = { id: "original", projectId: "here", worktreePath: "/workspace/dirty" };
+const imported = {
+  id: "imported",
+  historyOrigin: "v1_import",
+  linkOrigin: { sessionId: "grant" },
+  projectId: "other",
+  worktreePath: "/workspace/worktrees/new",
+};
 
 function setup() {
   const db = openDatabase(":memory:");
@@ -34,7 +41,9 @@ function setup() {
     ["peerLinks.list", { links }],
     ["threadHandoff.options", { options }],
     ["threadHandoff.start", departed],
+    ["sourceProjection", { thread: original }],
     ["orchestration.getThreadProjection", { thread: imported }],
+    ["vcs.listRefs", { isRepo: true, isAtRepositoryRoot: true, hasPrimaryRemote: true }],
   ]);
   const backends = new Map<string, Backend>();
   for (const [id, environmentId] of [
@@ -43,10 +52,11 @@ function setup() {
   ] as const) {
     store.insertVm({ id, name: id, provider: "aws", size: "medium", state: "ready", createdAt: backends.size });
     store.saveSnapshot(id, "config", { environment: { environmentId, capabilities: { peerLinks: true, threadWorkspaceMoves: true } } });
-    store.saveSnapshot(id, "shell", { threads: id === "source" ? [{ id: "original", projectId: "here", worktreePath: "/workspace/dirty" }] : [] });
+    store.saveSnapshot(id, "shell", { threads: id === "source" ? [{ ...original }] : [] });
     const answer = (tag: string, payload: Wire) => {
       requests.push({ vm: id, tag, payload });
-      return replies.get(tag) ?? {};
+      const reply = replies.get(id === "source" && tag === "orchestration.getThreadProjection" ? "sourceProjection" : tag);
+      return typeof reply === "function" ? reply() : (reply ?? {});
     };
     backends.set(id, {
       vmId: id,
@@ -125,11 +135,15 @@ test("native project migration confirms the imported worktree, retains the sourc
   });
   expect(t.requests.map(({ vm, tag }) => [vm, tag])).toEqual([
     ["source", "peerLinks.list"],
+    ["source", "orchestration.getThreadProjection"],
     ["source", "threadHandoff.options"],
+    ["source", "vcs.listRefs"],
+    ["dest", "vcs.listRefs"],
     ["source", "threadHandoff.start"],
     ["dest", "orchestration.getThreadProjection"],
+    ["dest", "vcs.listRefs"],
   ]);
-  expect(t.requests[2]?.payload).toEqual(start);
+  expect(t.requests[5]?.payload).toEqual(start);
   expect(t.store.threadVm("original")).toBe("source");
   expect(t.store.threadVm("imported")).toBe("dest");
   expect(t.hub.out({ handoff: departed }, "source")).toMatchObject({ handoff: { environmentId: t.settings.get("bridgeId") } });
@@ -249,4 +263,132 @@ test("revoking the link during repository matching stops the migration before up
   expect(await task).toMatchObject({ _tag: "Failure" });
   expect(t.requests.some((row) => row.tag === "threadHandoff.start")).toBe(false);
   expect(t.leases.size).toBe(0);
+});
+
+const confirming = { state: "departing", handoffId: "move", environmentId: "there", projectId: "other", confirmingImport: true };
+
+test("a lost import reply waits for the same native handoff and a retry verifies the existing worktree without packing again", async () => {
+  const t = setup();
+  const source = t.hub.vmThreads("source")[0]!;
+  t.replies.set("threadHandoff.start", () => {
+    t.replies.set("sourceProjection", { thread: { ...original, handoff: confirming } });
+    return new Error("Import reply lost");
+  });
+  const task = t.call("threads.moveWorkspace", move);
+  await Bun.sleep(0);
+  expect(t.hub.listenerCount("shell")).toBe(1);
+  expect(t.store.threadVm("original")).toBe("source");
+  expect(t.store.threadVm("imported")).toBeNull();
+  source.handoff = { ...departed, handoffId: "another" };
+  t.hub.emit("shell");
+  await Bun.sleep(0);
+  expect(t.sent).toEqual([]);
+  source.handoff = departed;
+  t.replies.set("sourceProjection", { thread: source });
+  expect(t.hub.shell().threads?.[0]?.handoff).toMatchObject({ environmentId: "there" });
+  t.hub.emit("shell");
+  const result = await task;
+  expect(result).toMatchObject({ _tag: "Success", value: { cwd: "/vms/dest/workspace/worktrees/new" } });
+  expect(t.hub.shell().threads?.[0]?.handoff).toMatchObject({ environmentId: t.settings.get("bridgeId") });
+  expect(await t.call("threads.moveWorkspace", move)).toEqual(result);
+  expect(t.requests.filter((row) => row.tag === "threadHandoff.start")).toHaveLength(1);
+  expect(t.requests.filter((row) => row.tag === "threadHandoff.options")).toHaveLength(1);
+  expect(t.store.threadVm("original")).toBe("source");
+  expect(t.store.threadVm("imported")).toBe("dest");
+  expect(t.hub.listenerCount("shell")).toBe(0);
+  expect(t.leases.size).toBe(0);
+});
+
+test("cancelling the wait does not cancel the native import or duplicate it after reconnect", async () => {
+  const t = setup();
+  t.replies.set("sourceProjection", { thread: { ...original, handoff: confirming } });
+  const task = t.call("threads.moveWorkspace", move);
+  await Bun.sleep(0);
+  expect(t.hub.listenerCount("shell")).toBe(1);
+  t.client.cancels.get("1")!();
+  await task;
+  expect(t.sent).toEqual([]);
+  expect(t.hub.listenerCount("shell")).toBe(0);
+  expect(t.leases.size).toBe(0);
+  t.replies.set("sourceProjection", { thread: { ...original, handoff: departed } });
+  expect(await t.call("threads.moveWorkspace", move)).toMatchObject({ _tag: "Success" });
+  expect(t.requests.some(({ tag }) => tag.startsWith("threadHandoff."))).toBe(false);
+});
+
+test("a direct start recovers a lost result only for the requested destination, never for a stale card", async () => {
+  const t = setup();
+  t.replies.set("threadHandoff.start", new Error("Already moved"));
+  t.replies.set("sourceProjection", { thread: { ...original, handoff: departed } });
+  expect(await t.call("threadHandoff.start", { ...start, turnItemId: "old" })).toMatchObject({ _tag: "Failure" });
+  expect(await t.call("threadHandoff.start", { ...start, projectId: "different" })).toMatchObject({ _tag: "Failure" });
+  expect(t.store.threadVm("imported")).toBeNull();
+  expect(await t.call("threadHandoff.start", start)).toEqual({
+    _tag: "Success",
+    value: { ...departed, environmentId: t.settings.get("bridgeId") },
+  });
+  expect(t.leases.size).toBe(0);
+});
+
+test("recovery rejects conflicting ownership, changed grants, and unrelated destination threads", async () => {
+  const t = setup();
+  const refused = async () => expect(await t.call("threads.moveWorkspace", move)).toMatchObject({ _tag: "Failure" });
+  t.replies.set("sourceProjection", { thread: { ...original, handoff: { ...confirming, projectId: "different" } } });
+  await refused();
+  t.replies.set("sourceProjection", { thread: { ...original, handoff: departed } });
+  t.replies.set("orchestration.getThreadProjection", { thread: { ...imported, historyOrigin: undefined } });
+  await refused();
+  t.replies.set("orchestration.getThreadProjection", { thread: { ...imported, projectId: "different" } });
+  await refused();
+  const saved = t.settings.get("peerRoutes");
+  t.replies.set("orchestration.getThreadProjection", () => {
+    t.settings.set("peerRoutes", []);
+    return { thread: imported };
+  });
+  await refused();
+  expect(t.store.threadVm("imported")).toBeNull();
+  t.settings.set("peerRoutes", saved);
+  t.store.setThreadVm("imported", "source");
+  t.replies.set("orchestration.getThreadProjection", { thread: imported });
+  await refused();
+  expect(t.store.threadVm("imported")).toBe("source");
+  expect(t.store.threadVm("original")).toBe("source");
+  expect(t.requests.some(({ tag }) => tag === "threadHandoff.start")).toBe(false);
+});
+
+test("a local Git scratch folder can move into an explicit project, without bypassing native refusals or moving its parent", async () => {
+  const t = setup();
+  const choice = { environmentId: "there", projectId: null, projectSelectionRequired: true, reason: "Choose the destination project for this thread." };
+  t.options[0] = choice;
+  const refs = { isRepo: true, isAtRepositoryRoot: true, hasPrimaryRemote: false };
+  const refused = async () => expect(await t.call("threads.moveWorkspace", move)).toMatchObject({ _tag: "Failure" });
+  await refused();
+  t.replies.set("vcs.listRefs", { ...refs, isAtRepositoryRoot: false });
+  await refused();
+  t.replies.set("vcs.listRefs", refs);
+  t.options[0] = { ...choice, projectChoices: [{ id: "another" }] };
+  await refused();
+  t.options[0] = { environmentId: "there", projectId: null, reason: "This thread's folder is not a Git repository with a commit." };
+  expect(JSON.stringify(await t.call("threads.moveWorkspace", move))).toContain("Git repository with a commit");
+  expect(t.requests.some(({ tag }) => tag === "threadHandoff.start")).toBe(false);
+  t.options[0] = choice;
+  expect(await t.call("threads.moveWorkspace", move)).toMatchObject({ _tag: "Success" });
+  expect(t.requests.find(({ tag }) => tag === "threadHandoff.start")?.payload).toEqual(start);
+  expect(t.store.threadVm("original")).toBe("source");
+});
+
+test("a definitive native failure leaves the source in place and reports the reason without another start", async () => {
+  const t = setup();
+  const lastError = "Commit or stash changes in the tracked repository first.";
+  t.replies.set("threadHandoff.start", () => {
+    const handoff = { ...confirming, state: "failed", lastError };
+    t.replies.set("sourceProjection", { thread: { ...original, handoff } });
+    return new Error("T3 threadHandoff.start failed");
+  });
+  expect(await t.call("threads.moveWorkspace", move)).toMatchObject({
+    _tag: "Failure",
+    cause: [{ error: { _tag: "OrchestrationDispatchCommandError", message: lastError } }],
+  });
+  expect(t.requests.filter(({ tag }) => tag === "threadHandoff.start")).toHaveLength(1);
+  expect(t.store.threadVm("original")).toBe("source");
+  expect(t.store.threadVm("imported")).toBeNull();
 });

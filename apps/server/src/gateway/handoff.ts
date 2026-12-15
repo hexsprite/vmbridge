@@ -2,7 +2,7 @@ import type { Exit } from "../vm/backend.ts";
 import type { ToolCall } from "./agent-tools.ts";
 import { offersHandoff } from "./capabilities.ts";
 import type { Hub } from "./hub.ts";
-import { migrateWorkspace } from "./migration.ts";
+import { migrateWorkspace, recoverStart } from "./migration.ts";
 import { str, type Wire } from "./types.ts";
 
 const methods = ["threadHandoff.options", "threadHandoff.start", "threadHandoff.cancel", "threadHandoff.adopt"];
@@ -30,14 +30,14 @@ export class ThreadHandoffs {
     const { signal } = controller;
     const key = String(id);
     const release = this.hub.fleet.lease(source);
-    const finish = () => {
-      client.cancels.delete(key);
-      release();
+    let stop: (() => void) | undefined;
+    const cancel = () => {
+      controller.abort();
+      stop?.();
     };
-    client.cancels.set(key, () => controller.abort());
+    client.cancels.set(key, cancel);
     const connected = () => !signal.aborted && client.open();
     const current = () => connected() && this.hub.store.threadVm(threadId) === source;
-    let sent = false;
     try {
       const backend = await this.hub.fleet.ensure(source);
       if (!connected()) return;
@@ -53,31 +53,38 @@ export class ThreadHandoffs {
         return;
       }
       // Preserve native tagged errors, request IDs and the cancellation fence (handoffId).
-      const stop = backend.request(tag, payload, (frame) => {
-        if (frame._tag !== "Exit") return;
-        finish();
-        if (!connected()) return;
-        const { exit } = frame as Exit;
-        if (exit._tag === "Success" && tag === "threadHandoff.options") {
-          const { options } = exit.value as { options: Wire[] };
-          const value = { options: options.map((option) => this.option(source, option)) };
-          client.send({ ...frame, requestId: id, exit: { ...exit, value } });
-        } else if (exit._tag === "Success" && tag === "threadHandoff.start") {
-          client.send({ ...frame, requestId: id, exit: { ...exit, value: this.hub.out(exit.value, source) } });
-        } else client.send({ ...frame, requestId: id });
-      });
-      sent = true;
-      if (client.cancels.has(key)) {
-        client.cancels.set(key, () => {
-          controller.abort();
-          stop();
-          finish();
+      const frame = await new Promise<Exit>((resolve, reject) => {
+        stop = backend.request(tag, payload, (frame) => {
+          if (frame._tag === "Exit") resolve(frame as Exit);
         });
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      });
+      if (!connected()) return;
+      stop = undefined;
+      const { exit } = frame;
+      if (exit._tag === "Success" && tag === "threadHandoff.options") {
+        const { options } = exit.value as { options: Wire[] };
+        const value = { options: options.map((option) => this.option(source, option)) };
+        client.send({ ...frame, requestId: id, exit: { ...exit, value } });
+        return;
       }
+      if (tag === "threadHandoff.start") {
+        let value = exit._tag === "Success" ? exit.value : undefined;
+        if (exit._tag === "Failure" && Array.isArray(exit.cause) && exit.cause[0]?.error?._tag === "ThreadHandoffError") {
+          value = await recoverStart(this.hub, backend, payload, signal).catch(() => undefined);
+        }
+        if (!connected()) return;
+        if (value) {
+          client.send({ ...frame, requestId: id, exit: { _tag: "Success", value: this.hub.out(value, source) } });
+          return;
+        }
+      }
+      client.send({ ...frame, requestId: id });
     } catch (error) {
       if (connected()) failure(call, destination && error instanceof Error ? error.message : "The thread's VM could not complete the handoff.", "failed");
     } finally {
-      if (!sent) finish();
+      if (client.cancels.get(key) === cancel) client.cancels.delete(key);
+      release();
     }
   }
 
