@@ -1,3 +1,5 @@
+import { providerIds } from "@vmbridge/contracts";
+import { preparePeerRun } from "./peer-runs.ts";
 import type { Backend } from "../vm/backend.ts";
 import type { ToolCall } from "./agent-tools.ts";
 import type { Hub } from "./hub.ts";
@@ -36,9 +38,23 @@ export class PeerLinks {
     signal.throwIfAborted();
     const saved = this.hub.settings.get("peerOwners");
     const previous = saved.filter((entry) => entry.source === source);
-    const current = links.map(({ environmentId, label }) => ({ source, environmentId, label }));
+    const current = links.map(({ environmentId, label }) => ({
+      source, environmentId, label, linkId: previous.find((entry) => entry.environmentId === environmentId)?.linkId,
+    }));
     if (JSON.stringify(previous) !== JSON.stringify(current)) {
-      this.hub.settings.set("peerOwners", [...saved.filter((entry) => entry.source !== source), ...current]);
+      const owners = [...saved.filter((entry) => entry.source !== source), ...current];
+      // The management RPCs carry only one ID. Once two sources link the same destination,
+      // keep distinct IDs even after one is removed so a stale unlink cannot hit the survivor.
+      const seen = new Map<string, typeof owners[number]>();
+      for (const row of owners) {
+        const other = seen.get(row.environmentId);
+        if (other) {
+          other.linkId ??= crypto.randomUUID();
+          row.linkId ??= crypto.randomUUID();
+        }
+        seen.set(row.environmentId, row);
+      }
+      this.hub.settings.set("peerOwners", owners);
       for (const entry of previous) {
         if (!current.some((row) => row.environmentId === entry.environmentId)) this.routes?.remove(source, entry.environmentId);
       }
@@ -49,14 +65,27 @@ export class PeerLinks {
   private async list(method: string, signal: AbortSignal) {
     const sources = this.hub.fleet.connected();
     const replies = await Promise.all(sources.map((id) => this.refresh(id, method, signal).catch(() => [])));
-    const links = new Map<string, PeerName>();
-    for (const link of replies.flat()) if (!links.has(link.environmentId)) links.set(link.environmentId, link);
+    const owners = this.owners();
     if (method === "peerLinks.names") {
-      for (const { source, environmentId, label } of this.owners()) {
-        if (!links.has(environmentId) && !sources.includes(source)) links.set(environmentId, { environmentId, label });
+      // Deep links embedded in conversations always use the actual destination ID.
+      const names = new Map<string, PeerName>();
+      for (const { environmentId, label } of owners) {
+        if (!names.has(environmentId)) names.set(environmentId, { environmentId, label });
       }
+      return { links: [...names.values()] };
     }
-    return { links: [...links.values()] };
+    const links = replies.flatMap((rows, index) => {
+      const source = sources[index]!;
+      const vm = this.hub.store.vm(source);
+      return rows.flatMap((link) => {
+        const owner = owners.find((entry) => entry.source === source && entry.environmentId === link.environmentId);
+        if (!owner) return [];
+        return [owner.linkId
+          ? { ...link, environmentId: owner.linkId, label: `${link.label} via ${vm?.name ?? source}` }
+          : link];
+      });
+    });
+    return { links };
   }
 
   private owners() {
@@ -66,23 +95,55 @@ export class PeerLinks {
     });
   }
 
-  private async source(call: ToolCall, signal: AbortSignal) {
-    if (call.tag === "peerLinks.answerRequest") return this.hub.store.threadVm(String(call.payload.threadId));
-    if (call.tag === "peerLinks.link") return this.hub.homeVm();
-    // A thread read names the *peer's* thread. Routing by that thread could cross a link's access boundary.
-    const matches = () => this.owners().filter((entry) => entry.environmentId === call.payload.environmentId);
-    if (!matches().length) await this.list("peerLinks.names", signal);
-    const found = matches();
-    return found.length === 1 ? found[0]!.source : undefined;
+  private async resolve(call: ToolCall, signal: AbortSignal) {
+    const { tag, payload } = call;
+    if (tag === "peerLinks.answerRequest") {
+      const source = this.hub.store.threadVm(String(payload.threadId));
+      const answer = payload.answer as Wire;
+      if (answer.type !== "use-existing") return { source, payload };
+      const owner = this.owners().find((row) => row.linkId && row.linkId === answer.environmentId);
+      if (!owner) return { source, payload };
+      if (owner.source !== source) throw new Error();
+      return { source, payload: { ...payload, answer: { ...answer, environmentId: owner.environmentId } } };
+    }
+    if (tag === "peerLinks.link") return { source: this.hub.homeVm(), payload };
+    // A peer's thread ID can also exist on an unrelated VM. Only use the link's owner.
+    const id = str(payload.environmentId);
+    if (!id) throw new Error();
+    const matches = () => this.owners().filter((row) => row.environmentId === id || row.linkId === id);
+    let found = matches();
+    if (!found.length) {
+      await this.list("peerLinks.names", signal);
+      found = matches();
+    }
+    if (found.length === 1 && found[0]!.linkId === id) {
+      const { source, environmentId } = found[0]!;
+      return { source, payload: { ...payload, environmentId } };
+    }
+    if (!found.length || found.some((row) => row.environmentId !== id)) throw new Error();
+    if (!read.has(tag) && (found.length !== 1 || found[0]!.linkId)) throw new Error();
+    // For a native thread URL, prefer a connected link. Choose once, without retrying a
+    // refused read under another grant. The same ordering applies after a gateway restart.
+    const live = new Set(this.hub.fleet.connected());
+    found.sort((a, b) => Number(live.has(b.source)) - Number(live.has(a.source)) || a.source.localeCompare(b.source));
+    return { source: found[0]!.source, payload };
   }
 
   /** A new billable VM requires a live agent card and an explicit confirmation from a link manager.
    * Reserve the card before yielding so a repeated click or reconnect never provisions twice. */
-  private async provision(source: string, backend: Backend, payload: Wire, signal: AbortSignal) {
-    const { threadId, turnItemId: itemId } = payload;
+  private async provision(source: string, backend: Backend, call: ToolCall, signal: AbortSignal, selection: string, create: boolean) {
+    const { threadId, turnItemId: itemId } = call.payload;
     const { item } = await backend.call<{ item: Wire | null }>("orchestration.getTurnItem", { threadId, itemId }, 15_000, signal);
     if (item?.type !== "link_request" || item.id !== itemId || item.linkStatus !== "pending" || !item.runId || !item.nodeId) throw new Error();
     signal.throwIfAborted();
+    const authorized = () => call.client.open() && this.hub.managesLinks(call.client.clientId);
+    if (!authorized()) throw new Error();
+    if (selection !== "new") {
+      const provider = providerIds.find((id) => id === selection);
+      if ((!provider && selection !== "run") || typeof threadId !== "string" || typeof item.runId !== "string") throw new Error();
+      const run = { source, threadId, runId: item.runId };
+      return (await preparePeerRun(this.hub, run, provider, create, signal, authorized)).id;
+    }
     const key = JSON.stringify([source, threadId, itemId]);
     const { settings, fleet, store } = this.hub;
     const reservations = settings.get("provisionedLinks");
@@ -113,8 +174,9 @@ export class PeerLinks {
     if (!card && tag !== "peerLinks.link") return payload;
     const expected = str(card ? input.environmentId : input.expectedEnvironmentId);
     const address = str(card ? (input.urls as unknown[])?.[0] : input.url);
-    const managed = /^https:\/\/([a-f0-9]{12}|new)\.vmbridge\.invalid\/?$/i.exec(address ?? "")?.[1]?.toLowerCase();
-    const manualLocal = /^https:\/\/local\.vmbridge\.invalid\/?$/i.test(address ?? "");
+    const destination = /^https:\/\/([a-z0-9]+)\.vmbridge\.invalid\/?$/i.exec(address ?? "")?.[1]?.toLowerCase();
+    const managed = destination === "local" ? undefined : destination;
+    const manualLocal = destination === "local";
     const local = this.routes && (expected || manualLocal) ? await this.routes.local() : undefined;
     if (manualLocal && (!local || (expected && expected !== local.environmentId))) throw new Error();
     if (!managed && !manualLocal && (!local || local.environmentId !== expected || !this.routes?.supported(source))) return payload;
@@ -123,12 +185,14 @@ export class PeerLinks {
     let environmentId = local?.environmentId;
     let code = str(input.pairingCode);
     const access = str(input.access);
-    if (!code || !access) throw new Error();
+    if (!code || !access || !["read-only", "approval-required", "auto-accept-edits", "auto", "full-access"].includes(access)) throw new Error();
     if (managed) {
       if (expected || managed === source) throw new Error();
-      if (managed === "new" && (!card || code !== "CREATE")) throw new Error();
-      if (managed !== "new" && code !== "LINK") throw new Error();
-      target = managed === "new" ? await this.provision(source, backend, payload, signal) : managed;
+      const namedVm = /^[a-f0-9]{12}$/.test(managed);
+      const canCreate = managed === "new" || providerIds.some((id) => id === managed);
+      if (code === "CREATE" ? !canCreate : code !== "LINK" || managed === "new") throw new Error();
+      if (!namedVm && !card) throw new Error();
+      target = namedVm ? managed : await this.provision(source, backend, call, signal, managed, code === "CREATE");
       const vm = this.hub.store.vm(target);
       if (!vm || vm.state === "gone") throw new Error();
       signal.throwIfAborted();
@@ -153,10 +217,10 @@ export class PeerLinks {
   }
 
   private async handle(call: ToolCall) {
-    const { client, tag, payload } = call;
+    const { client, tag } = call;
     const list = tag === "peerLinks.list" || tag === "peerLinks.names";
-    const allowed = () => list || read.has(tag) || this.hub.managesLinks(client.clientId);
-    if (!allowed()) return fail(call, { _tag: "EnvironmentAuthorizationError", message: "This device cannot manage environment links.", requiredScope: "access:write" });
+    const allowed = () => tag === "peerLinks.names" || read.has(tag) || this.hub.managesLinks(client.clientId);
+    if (!allowed()) return fail(call, { _tag: "EnvironmentAuthorizationError", message: "This device cannot manage environment links.", requiredScope: list ? "access:read" : "access:write" });
     const controller = new AbortController();
     const { signal } = controller;
     const key = String(call.id);
@@ -177,12 +241,12 @@ export class PeerLinks {
         if (!signal.aborted && client.open()) exit(call, { _tag: "Success", value });
         return finish();
       }
-      const source = await this.source(call, signal);
+      const { source, payload: routed } = await this.resolve(call, signal);
       if (!source || signal.aborted || !client.open()) throw new Error();
       release = this.hub.fleet.lease(source);
       const backend = await this.hub.fleet.ensure(source);
       if (signal.aborted || !client.open() || !allowed()) throw new Error();
-      const request = await this.prepare(call, source, backend, signal);
+      const request = await this.prepare({ ...call, payload: routed }, source, backend, signal);
       if (signal.aborted || !client.open() || !allowed()) throw new Error();
       stop = backend.request(tag, request, (frame) => {
         if (signal.aborted) return;
@@ -191,8 +255,8 @@ export class PeerLinks {
         finish();
         if ((frame.exit as Wire)?._tag !== "Success") return;
         if (tag === "peerLinks.unlink") {
-          this.routes?.remove(source, String(payload.environmentId));
-          this.hub.settings.set("peerOwners", this.owners().filter((row) => row.source !== source || row.environmentId !== payload.environmentId));
+          this.routes?.remove(source, String(routed.environmentId));
+          this.hub.settings.set("peerOwners", this.owners().filter((row) => row.source !== source || row.environmentId !== routed.environmentId));
         }
         if (!read.has(tag)) void this.refresh(source, "peerLinks.names", signal).catch(() => {});
       });

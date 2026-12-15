@@ -32,7 +32,7 @@ These ratings describe how the gateway handles a request. The client may hide a 
 
 ## Verification
 
-The inventory was checked against nightly 6158. The following runtime tests used earlier nightlies. The combined checkout passed typecheck, the full local test suite with one provider test skipped, and the local Cloudflare Workers checks. Two isolated upstream nightly servers verified merged thread metadata, ordinary stop, opening and closing a terminal, tool discovery, image persistence and scratch ownership through the gateway. A media ticket opened a tunnel to a discovered local service through the nightly server. These tests used a local fleet fixture. They did not exercise paid cloud instances or every method listed here.
+The inventory was checked against nightly 6171. The following runtime tests used earlier nightlies. The combined checkout passed typecheck, the full local test suite with one provider test skipped, and the local Cloudflare Workers checks. Two isolated upstream nightly servers verified merged thread metadata, ordinary stop, opening and closing a terminal, tool discovery, image persistence and scratch ownership through the gateway. A media ticket opened a tunnel to a discovered local service through the nightly server. These tests used a local fleet fixture. They did not exercise paid cloud instances or every method listed here.
 
 ## Reading the tables
 
@@ -333,11 +333,11 @@ Forwarding a prefix is not support. VM Bridge forwards whole prefixes such as `o
 | `peerLinks.list` | Partial | Lists reachable, expired and unreachable links reported by connected source VMs. |
 | `peerLinks.names` | Partial | Includes the last names saved from sleeping sources. Duplicate environment IDs appear once. |
 | `peerLinks.link` | Partial | Direct links use the home VM. Private targets require an SSH source and a trusted device. |
-| `peerLinks.unlink` | Partial | Revokes through a unique source VM and retires its private route. |
+| `peerLinks.unlink` | Partial | Revokes only the selected source link. Duplicate destinations have separate management IDs. |
 | `peerLinks.answerRequest` | Partial | Goes to the requesting thread’s VM. A trusted device can approve, reuse or decline. Private destinations need an SSH source. |
-| `peerLinks.subscribeThread` | Partial | Streams from the unique source of the link. Interrupts reach that source. |
+| `peerLinks.subscribeThread` | Partial | Streams from the selected source, preferring a connected source for a native thread URL. Interrupts reach that source. |
 | `peerLinks.threadHistoryPage` | Partial | Uses the link’s source, even when a local thread ID matches. |
-| `peerLinks.threadItem` | Partial | Uses the link’s source. Ambiguous sources are refused. |
+| `peerLinks.threadItem` | Partial | Uses the selected source. A native thread URL prefers a connected source. |
 | `peerLinks.pairClient` | Partial | A trusted device can request native pairing. A private tunnel address is local to the source VM. |
 | `peerLinks.pairLink` | Partial | Native access and pairing rules apply. The new source must be able to reach the target. |
 

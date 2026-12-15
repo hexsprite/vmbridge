@@ -53,6 +53,7 @@ type HubEvents = {
   placement: [projectId: string, detail: string];
   awake: [vmId: string];
   offline: [vmId: string];
+  close: [];
 };
 
 export const bridgeScopes = [
@@ -1950,6 +1951,7 @@ export class Hub extends EventEmitter<HubEvents> {
   }
 
   close() {
+    this.emit("close");
     for (const timer of this.projectionRefreshes.values()) clearTimeout(timer);
   }
 }

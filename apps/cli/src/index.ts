@@ -6,6 +6,7 @@ import { compiled, linkManager, dashboardKey, dataDir, defaultPort, start, versi
 import { pidFile, restartSignal, runningPid, stopProcess } from "./process.ts";
 import { protectLog, service, serviceAddresses } from "./service.ts";
 import { login, openCode, resumeOpenCode } from "./opencode.ts";
+import { prepareLink } from "./peer-runs.ts";
 import { update, updateFromDashboard } from "./update.ts";
 
 const help = `VM Bridge ${version}
@@ -17,6 +18,7 @@ Usage:
   vmbridge service install [--host] [--port]           Run VM Bridge in the background at login
   vmbridge service uninstall                           Remove the background service
   vmbridge links [allow|remove <device>]                List or change who can approve T3 environment links
+  vmbridge links prepare [provider] <thread-id> [--create]  Reserve a VM for an active run. Creation may incur charges.
   vmbridge password                                    Set a new dashboard password
   vmbridge opencode [--branch <name>]                  Open OpenCode on a VM, in a new worktree of this repository
   vmbridge opencode resume [<id>]                      Open a worktree again, picked from a list
@@ -203,6 +205,7 @@ async function main() {
       host: { type: "string" },
       port: { type: "string" },
       check: { type: "boolean" },
+      create: { type: "boolean" },
       branch: { type: "string" },
       "enable-aws-provider": { type: "boolean" },
       help: { type: "boolean", short: "h" },
@@ -221,6 +224,7 @@ async function main() {
     case "update":
       return update({ check: values.check === true });
     case "links":
+      if (subcommand === "prepare") return prepareLink(positionals.slice(2), values.create === true);
       return console.log(linkManager(subcommand, positionals[2]));
     case "password":
       return ensureKey({ force: true });

@@ -33,7 +33,7 @@ function save(signIn: SignIn) {
 }
 
 /** The saved sign-in. On the machine VM Bridge runs on, the CLI pairs itself the first time; elsewhere it needs `login`. */
-function signIn(): SignIn {
+export function signIn(): SignIn {
   const existing = saved();
   if (existing) return existing;
   if (!existsSync(databasePath())) {

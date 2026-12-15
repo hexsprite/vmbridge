@@ -31,9 +31,16 @@ function selected(headers: Headers, names: string[]) {
  * bridge's administrator token or access to the rest of the local T3 HTTP server. */
 export class PrivatePeers implements PeerRoutes {
   private readonly running = new Map<number, { ready: Promise<void>; close(): void }>();
+  private readonly expiries = new Map<ReturnType<typeof setTimeout>, number>();
   private readonly tickets = new Map<string, { port: number; code: string; access: string }>();
 
   constructor(private readonly hub: Hub, private readonly localPort: () => Promise<number | undefined>) {
+    hub.once("close", () => {
+      for (const timer of this.expiries.keys()) clearTimeout(timer);
+      this.expiries.clear();
+      this.tickets.clear();
+      for (const route of this.running.values()) route.close();
+    });
     hub.on("awake", (source) => {
       for (const route of this.routes()) if (route.source === source) void this.open(route).catch(() => {});
     });
@@ -91,12 +98,14 @@ export class PrivatePeers implements PeerRoutes {
     const ticket = crypto.randomUUID();
     this.tickets.set(ticket, { port: route.port, code, access });
     const port = route.port;
-    setTimeout(() => {
+    const expiry = setTimeout(() => {
+      this.expiries.delete(expiry);
       this.tickets.delete(ticket);
       // A refused card or failed sign-in leaves no permanent listener.
       const current = this.routes().find((entry) => entry.port === port);
       if (current && !current.bearerHash && ![...this.tickets.values()].some((entry) => entry.port === port)) this.remove(source, environmentId);
     }, 60_000).unref();
+    this.expiries.set(expiry, port);
     return { url: "http://127.0.0.1:" + route.port, ticket };
   }
 
@@ -104,6 +113,11 @@ export class PrivatePeers implements PeerRoutes {
     const keep = this.routes().filter((route) => {
       if (route.source !== source || route.environmentId !== environmentId) return true;
       this.running.get(route.port)?.close();
+      for (const [timer, port] of this.expiries) {
+        if (port !== route.port) continue;
+        clearTimeout(timer);
+        this.expiries.delete(timer);
+      }
       for (const [key, grant] of this.tickets) if (grant.port === route.port) this.tickets.delete(key);
       return false;
     });

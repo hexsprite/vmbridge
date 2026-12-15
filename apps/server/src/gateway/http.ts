@@ -7,6 +7,7 @@ import { assetPrefix, bridgeAssetUrl, heldOwner, relayedAsset, uploadPrefix } fr
 import { bridgeAuth, bridgeScopes, type Hub } from "./hub.ts";
 import { iconOwner, keptIconHeaders } from "./icons.ts";
 import { keptOwner } from "./kept-images.ts";
+import { prepareRunRequest } from "./peer-runs.ts";
 import { previewQuery, previewRelay, previewStreamPath, previewTunnelPath, tunnelRelay, tunnelScope } from "./preview.ts";
 import type { Rpc, RpcClient } from "./rpc.ts";
 import { frameText } from "./rpc.ts";
@@ -264,6 +265,7 @@ export class T3Gateway {
       const { ticket, expiresAt } = this.clients.ticket(client.id, ticketFor[1] === "media" ? "media" : "rpc");
       return json({ ticket, expiresAt: new Date(expiresAt).toISOString() });
     }
+    if (path === "/api/vmbridge/links/prepare" && (request.method === "POST" || request.method === "GET")) return prepareRunRequest(this.hub, client.id, request);
     if (path === "/api/vmbridge/opencode" && this.openCodeWorktrees) return this.openCodeWorktrees(request);
     if (path === "/api/orchestration/shell" && request.method === "GET") return json(this.hub.shell());
     if (path === "/api/projects" && request.method === "GET") {
@@ -436,7 +438,9 @@ export class T3Gateway {
   }
 
   private scopes(clientId: string) {
-    return this.hub.managesLinks(clientId) ? [...bridgeScopes, "access:write"] : bridgeScopes;
+    return this.hub.managesLinks(clientId)
+      ? [...bridgeScopes, "access:write"]
+      : bridgeScopes.filter((scope) => scope !== "access:read");
   }
 
   private async exchange(request: Request, seen: Seen) {
