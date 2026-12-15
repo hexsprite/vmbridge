@@ -2,7 +2,7 @@ import { bundleUpload } from "../vm/peer-agent.ts";
 import { hashToken } from "../auth/tokens.ts";
 import type { Hub } from "./hub.ts";
 import type { Grant, Pin } from "./inbound-peers.ts";
-import { destination, targetBearer, type Target } from "./peer-target.ts";
+import { destination, type Target } from "./peer-target.ts";
 import { str, type Wire } from "./types.ts";
 
 const protocol = "2025-06-18";
@@ -44,7 +44,10 @@ async function decode(response: Response) {
 export class PeerMcp {
   private readonly sessions = new Map<string, { controller: AbortController; native: Map<string, string>; expiresAt: number }>();
 
-  constructor(private readonly hub: Hub) {}
+  constructor(
+    private readonly hub: Hub,
+    private readonly bearer: (grant: Grant, target: Target) => Promise<string>,
+  ) {}
 
   close(id?: string) {
     for (const [key, session] of this.sessions) {
@@ -52,6 +55,11 @@ export class PeerMcp {
       this.sessions.delete(key);
       session.controller.abort();
     }
+  }
+
+  limitExpiry(grant: Grant) {
+    const session = this.sessions.get(grant.id);
+    if (session) session.expiresAt = Math.min(session.expiresAt, grant.expiresAt);
   }
 
   expire() {
@@ -70,8 +78,8 @@ export class PeerMcp {
       const target = grant.targets.find((row) => row.vmId === owner);
       if (!target) return unknownThread();
       const { send } = await destination(this.hub, target, signal);
+      const headers = new Headers({ authorization: "Bearer " + (await this.bearer(grant, target)) });
       if (this.hub.store.threadVm(thread) !== owner) return unknownThread();
-      const headers = new Headers({ authorization: "Bearer " + targetBearer(this.hub, grant.id, target) });
       const response = await send(url.pathname + url.search, undefined, headers);
       return new Response(response.body, { status: response.status, headers: { "content-type": response.headers.get("content-type") ?? "application/json" } });
     }
@@ -224,6 +232,8 @@ export class PeerMcp {
     let total = 0;
     let more = false;
     for (const target of targets) {
+      // Only T3 can filter peer-visible rows. Skip offline VMs instead of exposing cached admin data.
+      if (!this.hub.fleet.backend(target.vmId)) continue;
       let offset = 0;
       do {
         const page = { cursor: offset, limit: 100 };
@@ -273,8 +283,9 @@ export class PeerMcp {
   private async call(grant: Grant, target: Target, sessions: Map<string, string>, incoming: Headers, name: string, args: Wire, signal: AbortSignal) {
     const release = this.hub.fleet.lease(target.vmId);
     try {
-      const { send } = await destination(this.hub, target, signal);
-      const headers = new Headers({ authorization: "Bearer " + targetBearer(this.hub, grant.id, target), accept: "application/json, text/event-stream" });
+      const list = name === "t3_project_list" || name === "t3_thread_list";
+      const { send } = await destination(this.hub, target, signal, !list);
+      const headers = new Headers({ authorization: "Bearer " + (await this.bearer(grant, target)), accept: "application/json, text/event-stream" });
       for (const key of ["t3-mode-limit", "t3-sender-thread", "t3-link-label"]) {
         const value = incoming.get(key);
         if (value) headers.set(key, value);

@@ -10,24 +10,30 @@ export const redirectUri = "http://127.0.0.1/t3code-peer-link";
 export const softwareId = "t3code-peer-link";
 export const challenge = (verifier: string) => createHash("sha256").update(verifier).digest("base64url");
 
-export interface Target {
+interface Identity {
   vmId: string;
   environmentId: string;
-  sealed: string;
 }
+
+// Approval is bound to the identity reported before sleep. It can only be exchanged once.
+export type Approval = Identity & { sealed: null; manager: string };
+type Credential = Identity & { sealed: string };
+export type Target = Approval | Credential;
 
 export function supported(environment: Wire | undefined) {
   const caps = environment?.capabilities as Wire | undefined;
   return caps?.mcpModeLimitHeader === true && caps.linkFence === true && caps.peerLinkPairingCodes === true && caps.linkThreadStream === true;
 }
 
-const context = (id: string, target: Target) => JSON.stringify(["inbound", id, target.vmId, target.environmentId]);
+const context = (id: string, target: Identity) => JSON.stringify(["inbound", id, target.vmId, target.environmentId]);
 
 /** Verify the live preview before sending a credential, even when the VM's cached config matches. */
 export async function destination(hub: Hub, target: Target, signal: AbortSignal, wake = true) {
   const { vmId, environmentId } = target;
-  const vm = hub.store.vm(vmId);
-  if (!vm || vm.state === "gone" || hub.nativeConfig(vmId)?.environment?.environmentId !== environmentId) throw new Error();
+  signal.throwIfAborted();
+  if (target.sealed === null && !hub.managesLinks(target.manager)) throw new Error();
+  const state = hub.store.vmState(vmId);
+  if (!state || state === "gone" || hub.nativeConfig(vmId)?.environment?.environmentId !== environmentId) throw new Error();
   const backend = wake ? await hub.fleet.ensure(vmId) : hub.fleet.backend(vmId);
   if (!backend || backend.vmId !== vmId) throw new Error();
   const preview = backend.peerPreview();
@@ -66,12 +72,10 @@ export async function destination(hub: Hub, target: Target, signal: AbortSignal,
   return { backend, send, resource: (channel ? targetOrigin : new URL(preview.url).origin) + "/mcp" };
 }
 
-/** Only a manager's authenticated pairing request may mint a one-use code. Never use Backend.http for peer traffic. */
-export async function prepareTarget(hub: Hub, id: string, vmId: string, access: string, signal: AbortSignal) {
-  const environmentId = str(hub.nativeConfig(vmId)?.environment?.environmentId);
-  if (!environmentId) throw new Error();
-  const target = { vmId, environmentId, sealed: "" };
+/** Mint only for the identity the manager approved, even if the VM has since restarted. */
+export async function prepareTarget(hub: Hub, id: string, target: Approval, access: string, signal: AbortSignal, check?: () => void) {
   const { backend } = await destination(hub, target, signal, false);
+  check?.();
   const result = await backend.json<Wire>("/api/auth/pairing-token", {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -81,14 +85,15 @@ export async function prepareTarget(hub: Hub, id: string, vmId: string, access: 
   const credential = str(result.credential);
   const expiresAt = Date.parse(str(result.expiresAt) ?? "");
   if (!credential || !(expiresAt > Date.now()) || result.purpose !== "peer-link" || result.access !== access) throw new Error();
-  target.sealed = hub.store.encryption.seal(credential, context(id, target));
-  return { target, expiresAt };
+  const sealed = hub.store.encryption.seal(credential, context(id, target));
+  return { target: { vmId: target.vmId, environmentId: target.environmentId, sealed }, expiresAt };
 }
 
 /** Each VM registers a separate peer. Neither the outside bearer nor its PKCE verifier goes to a VM. */
-export async function redeemTarget(hub: Hub, id: string, target: Target, access: string, label: string, signal: AbortSignal) {
+export async function redeemTarget(hub: Hub, id: string, target: Credential, access: string, label: string, signal: AbortSignal, check?: () => void) {
   const { send, resource } = await destination(hub, target, signal, false);
   const post = async (path: string, body: Wire | URLSearchParams) => {
+    check?.();
     const response = await send("/oauth/mcp/" + path, body instanceof URLSearchParams ? body : JSON.stringify(body));
     if (!response.ok) throw new Error();
     return (await response.json()) as Wire;
@@ -109,7 +114,7 @@ export async function redeemTarget(hub: Hub, id: string, target: Target, access:
       code_challenge: challenge(verifier),
       code_challenge_method: "S256",
     },
-    decision: { _tag: "pairing-code", access, code: encryption.open(target.sealed, context(id, target)) },
+    decision: { _tag: "pairing-code", access, code: targetBearer(hub, id, target) },
   });
   const redirect = new URL(String(decision.redirectTo));
   const code = redirect.searchParams.get("code");
@@ -130,6 +135,6 @@ export async function redeemTarget(hub: Hub, id: string, target: Target, access:
   return { target: { ...target, sealed: encryption.seal(bearer, context(id, target)) }, seconds: issued.expires_in };
 }
 
-export function targetBearer(hub: Hub, id: string, target: Target) {
+export function targetBearer(hub: Hub, id: string, target: Credential) {
   return hub.store.encryption.open(target.sealed, context(id, target));
 }

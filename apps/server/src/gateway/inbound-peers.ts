@@ -1,8 +1,20 @@
 import { clientSessionMs, pairingLinkMs } from "../auth/clients.ts";
 import { hashToken, newToken } from "../auth/tokens.ts";
+import type { VmRow } from "../store.ts";
 import type { Hub } from "./hub.ts";
 import { PeerMcp } from "./peer-mcp.ts";
-import { challenge, destination, prepareTarget, redeemTarget, redirectUri, softwareId, supported, targetBearer, type Target } from "./peer-target.ts";
+import {
+  challenge,
+  destination,
+  prepareTarget,
+  redeemTarget,
+  redirectUri,
+  softwareId,
+  supported,
+  targetBearer,
+  type Approval,
+  type Target,
+} from "./peer-target.ts";
 import { str, type Wire } from "./types.ts";
 
 const accessLevels = new Set(["read-only", "approval-required", "auto-accept-edits", "auto", "full-access"]);
@@ -51,12 +63,24 @@ function pinFor(hub: Hub, input: Wire): Pin {
   return { vmId, projectId, senderThreadId, senderEnvironmentId };
 }
 
+function candidate(hub: Hub, vm: VmRow, manager: string): Approval | undefined {
+  const environment = hub.nativeConfig(vm.id)?.environment;
+  const environmentId = str(environment?.environmentId);
+  if (vm.state === "gone" || !environmentId || !supported(environment)) return;
+  const preview = hub.fleet.backend(vm.id)?.peerPreview();
+  if (preview) {
+    if (!hub.inboundChannel && new Headers(preview.headers).has("authorization")) return;
+  } else if (vm.state !== "sleeping" || !vm.sandboxId) return;
+  return { vmId: vm.id, environmentId, sealed: null, manager };
+}
+
 /** Outside agents can only spend a manager's one-use approval. They cannot request a VM credential. */
 export class InboundPeers {
   private readonly mcp: PeerMcp;
+  private readonly activating = new Map<string, Promise<void>>();
 
   constructor(private readonly hub: Hub) {
-    this.mcp = new PeerMcp(hub);
+    this.mcp = new PeerMcp(hub, (grant, target) => this.bearer(grant, target));
   }
 
   private grants() {
@@ -65,6 +89,67 @@ export class InboundPeers {
 
   private save(grant: Grant) {
     this.hub.settings.set("inboundPeers", [...this.grants().filter((row) => row.id !== grant.id), grant]);
+  }
+
+  private active(grant: Grant) {
+    const current = this.grants().find((row) => row.id === grant.id && row.state === "active" && row.hash === grant.hash && row.access === grant.access);
+    if (!current) throw new Error();
+    return current;
+  }
+
+  /** Concurrent reads and tools share one native sign-in. A cancelled caller cannot cancel another's sign-in. */
+  private async bearer(grant: Grant, target: Target) {
+    const current = () => this.active(grant).targets.find((row) => row.vmId === target.vmId && row.environmentId === target.environmentId);
+    const saved = current();
+    if (!saved) throw new Error();
+    if (saved.sealed !== null) return targetBearer(this.hub, grant.id, saved);
+    await this.activate(grant, saved);
+    const issued = current();
+    if (!issued?.sealed) throw new Error();
+    return targetBearer(this.hub, grant.id, issued);
+  }
+
+  private activate(grant: Grant, target: Approval, pin?: Pin, signal?: AbortSignal) {
+    const key = JSON.stringify([grant.id, target.vmId]);
+    const pending = this.activating.get(key);
+    if (pending) {
+      if (pin) throw new Error(); // A different manager request cannot spend an in-flight approval.
+      return pending;
+    }
+    const task = this.issueTarget(grant, target, pin, signal).finally(() => this.activating.delete(key));
+    this.activating.set(key, task);
+    return task;
+  }
+
+  private async issueTarget(grant: Grant, target: Approval, pin?: Pin, signal = AbortSignal.timeout(30_000)) {
+    const check = () => {
+      const current = this.active(grant);
+      const approved = current.targets.find((row) => row.vmId === target.vmId);
+      if (!this.hub.managesLinks(target.manager)) throw new Error();
+      if (pin) {
+        if (approved || !this.hub.store.project(pin.projectId)?.vms.some((row) => row.vmId === pin.vmId && row.checkoutPath)) throw new Error();
+      } else if (approved?.sealed !== null || approved.environmentId !== target.environmentId || approved.manager !== target.manager) throw new Error();
+      return current;
+    };
+    check();
+    const prepared = await prepareTarget(this.hub, grant.id, target, grant.access, signal, check);
+    const started = Date.now();
+    const added = await redeemTarget(this.hub, grant.id, prepared.target, grant.access, grant.label, signal, check);
+    try {
+      // Merge into the latest grant so a concurrent pin, launch or other VM's sign-in survives.
+      const current = check();
+      if (pin) {
+        current.targets.push(added.target);
+        current.pin = pin;
+      } else current.targets = current.targets.map((row) => (row.vmId === target.vmId ? added.target : row));
+      current.expiresAt = Math.min(current.expiresAt, started + added.seconds * 1000);
+      if (current.expiresAt <= Date.now()) throw new Error();
+      this.save(current);
+      this.mcp.limitExpiry(current);
+    } catch (error) {
+      await this.endTarget(grant.id, added.target);
+      throw error;
+    }
   }
 
   async manage(request: Request, path: string, manager: string) {
@@ -92,38 +177,44 @@ export class InboundPeers {
     const signal = AbortSignal.any([request.signal, AbortSignal.timeout(30_000)]);
     if (path === "/api/vmbridge/peer-links/pin") {
       const grant = this.grants().find((row) => row.id === input.id && row.state === "active");
-      if (!grant) return invalid();
+      if (!grant || (input.access !== undefined && input.access !== grant.access)) return invalid();
       const pin = pinFor(this.hub, input);
-      if (!grant.targets.some((target) => target.vmId === pin.vmId)) {
-        const prepared = await prepareTarget(this.hub, grant.id, pin.vmId, grant.access, signal);
-        const added = await redeemTarget(this.hub, grant.id, prepared.target, grant.access, grant.label, signal);
-        const current = this.grants().find((row) => row.id === grant.id);
-        if (!current || !this.hub.managesLinks(manager) || current.targets.some((target) => target.vmId === pin.vmId)) {
-          await this.endTarget(grant.id, added.target);
-          return denied();
-        }
-        current.targets.push(added.target);
-        current.expiresAt = Math.min(current.expiresAt, Date.now() + added.seconds * 1000);
-        this.save({ ...current, pin });
-      } else this.save({ ...grant, pin });
+      const vm = this.hub.store.vm(pin.vmId);
+      const target = vm && candidate(this.hub, vm, manager);
+      if (!target) return invalid();
+      const existing = grant.targets.find((row) => row.vmId === pin.vmId);
+      if (existing && existing.environmentId !== target.environmentId) return invalid();
+      if (!existing && this.hub.fleet.backend(pin.vmId)) {
+        await this.activate(grant, target, pin, signal);
+      } else {
+        if (!existing) grant.targets.push(target);
+        else if (existing.sealed === null) existing.manager = manager;
+        this.save({ ...grant, pin });
+      }
       return Response.json({ pinned: true });
     }
     const access = str(input.access);
     if (path !== "/api/auth/pairing-token" || input.purpose !== "peer-link" || !access || !accessLevels.has(access)) return invalid();
     const pin = input.pin === undefined ? undefined : pinFor(this.hub, input.pin as Wire);
     const id = crypto.randomUUID();
-    // Snapshot awake peers only. Pairing never provisions, wakes a fleet, or trusts a future replacement.
-    const vms = this.hub.fleet.connected().filter((vm) => {
-      const preview = this.hub.fleet.backend(vm)?.peerPreview();
-      return preview && (this.hub.inboundChannel || !new Headers(preview.headers).has("authorization")) && supported(this.hub.nativeConfig(vm)?.environment);
-    });
-    if (!vms.length || (pin && !vms.includes(pin.vmId))) return invalid();
-    const prepared = await Promise.all(vms.map((vm) => prepareTarget(this.hub, id, vm, access, signal)));
+    // Freeze membership at approval. A future machine cannot join by waking or matching a sender.
+    const awake: Approval[] = [];
+    const sleeping: Approval[] = [];
+    for (const vm of this.hub.store.vms()) {
+      const target = candidate(this.hub, vm, manager);
+      if (!target) continue;
+      if (this.hub.fleet.backend(vm.id)) awake.push(target);
+      else sleeping.push(target);
+    }
+    if (!awake.length && !sleeping.length) return invalid();
+    if (pin && ![...awake, ...sleeping].some((target) => target.vmId === pin.vmId)) return invalid();
+    const prepared = await Promise.all(awake.map((target) => prepareTarget(this.hub, id, target, access, signal)));
+    const targets = [...prepared.map((entry) => entry.target), ...sleeping];
     if (!this.hub.managesLinks(manager)) return denied();
     const expiresAt = Math.min(Date.now() + pairingLinkMs, ...prepared.map((entry) => entry.expiresAt));
     const credential = Array.from(crypto.getRandomValues(new Uint8Array(12)), (byte) => alphabet[byte % alphabet.length]).join("");
     const label = str(input.label)?.trim().slice(0, 80) || "VM Bridge link";
-    this.save({ id, manager, label, access, expiresAt, targets: prepared.map((entry) => entry.target), pin, hash: hashToken(credential), state: "pairing" });
+    this.save({ id, manager, label, access, expiresAt, targets, pin, hash: hashToken(credential), state: "pairing" });
     return Response.json({ id, credential, label, expiresAt: new Date(expiresAt).toISOString(), purpose: "peer-link", access });
   }
 
@@ -224,11 +315,13 @@ export class InboundPeers {
     }
     const signal = AbortSignal.any([request.signal, AbortSignal.timeout(30_000)]);
     const started = Date.now();
-    const results = await Promise.allSettled(grant.targets.map((target) => redeemTarget(this.hub, grant.id, target, grant.access, grant.label, signal)));
+    const results = await Promise.allSettled(
+      grant.targets.filter((target) => target.sealed !== null).map((target) => redeemTarget(this.hub, grant.id, target, grant.access, grant.label, signal)),
+    );
     const issued = results.flatMap((result) => (result.status === "fulfilled" ? [result.value] : []));
-    const targets = issued.map((entry) => entry.target);
+    const targets = [...issued.map((entry) => entry.target), ...grant.targets.filter((target) => target.sealed === null)];
     if (
-      targets.length !== results.length ||
+      issued.length !== results.length ||
       !this.hub.managesLinks(grant.manager) ||
       !this.grants().some((row) => row.id === grant.id && row.state === "redeeming")
     ) {
@@ -254,6 +347,7 @@ export class InboundPeers {
   }
 
   private async endTarget(id: string, target: Target) {
+    if (target.sealed === null) return;
     const { send } = await destination(this.hub, target, AbortSignal.timeout(3000), false);
     await send("/oauth/mcp/revoke", new URLSearchParams({ token: targetBearer(this.hub, id, target) }));
   }

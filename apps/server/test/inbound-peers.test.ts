@@ -34,6 +34,12 @@ function setup() {
   const calls: { vm: string; path: string; auth: string | null; body: string; limit: string | null; sender: string | null }[] = [];
   const identities = new Map<string, string>();
   const awake = new Set(["one", "two"]);
+  const wakes: string[] = [];
+  const pauseToken = new Map<string, () => Promise<void>>();
+  function sleep(vm: string) {
+    awake.delete(vm);
+    store.updateVm(vm, { state: "sleeping" });
+  }
   store.insertProject({ id: "shared", url: "https://example.com/repo", title: "Repo", branch: null, createdAt: 1 });
   for (const vm of awake) {
     const environment = {
@@ -65,7 +71,10 @@ function setup() {
             return new Response(null, { status: 400 });
           return Response.json({ redirectTo: redirect + "?code=approved&state=" + authorization.state });
         }
-        if (path === "/oauth/mcp/token") return Response.json({ access_token: "peer-" + vm, token_type: "Bearer", expires_in: 600 });
+        if (path === "/oauth/mcp/token") {
+          await pauseToken.get(vm)?.();
+          return Response.json({ access_token: "peer-" + vm, token_type: "Bearer", expires_in: 600 });
+        }
         if (path === "/oauth/mcp/revoke") return new Response(null);
         if (path.startsWith("/api/attachments/upload/") && !auth) return new Response(null, { status: 204 });
         if (auth !== "Bearer peer-" + vm) return new Response(null, { status: 401 });
@@ -87,6 +96,7 @@ function setup() {
         const args = params.arguments;
         let value: Wire = { vm };
         if (params.name === "t3_project_list") value = { projects: [{ id: "shared" }, { id: vm }], nextCursor: null };
+        if (params.name === "t3_thread_list") value = { threads: [{ threadId: "thread-" + vm }], total: 1, nextCursor: null };
         if (params.name === "t3_attachment_prepare_upload") {
           value = { attachmentId: "native-" + vm, relativeUrl: "/api/attachments/upload/claims." + "a".repeat(43) };
         }
@@ -112,7 +122,15 @@ function setup() {
   const fleet = Object.assign(new EventEmitter(), {
     connected: () => [...awake],
     backend: (id: string) => (awake.has(id) ? backends.get(id) : undefined),
-    ensure: async (id: string) => backends.get(id),
+    ensure: async (id: string) => {
+      if (!awake.has(id)) {
+        wakes.push(id);
+        if (store.vmState(id) !== "sleeping") throw new Error("offline");
+        awake.add(id);
+        store.updateVm(id, { state: "ready" });
+      }
+      return backends.get(id);
+    },
     lease: () => () => {},
     leased: (vm: string) => vm === "one",
     prepareLinkedProject: async () => {},
@@ -221,6 +239,10 @@ function setup() {
     settings,
     identities,
     awake,
+    sleep,
+    wakes,
+    pauseToken,
+    store,
     restart() {
       gateway.close();
       gateway = open();
@@ -353,4 +375,146 @@ test("an inbound Git handoff waits for the destination project and keeps each up
   t.restart();
   expect(await value(await first.call("t3_thread_import", input))).toMatchObject({ vm: "two", attachment: "native-two" });
   expect(t.calls.filter((row) => row.path.startsWith("/api/attachments/upload/"))).toMatchObject([{ vm: "two", auth: null, body: "bundle" }]);
+});
+
+test("pairing snapshots sleeping identities, then concurrent native calls share one credential per VM", async () => {
+  const t = setup();
+  t.sleep("one");
+  t.sleep("two");
+  const { id, call, token } = await t.link();
+  expect((await value(await call("t3_project_list", {}))).projects).toEqual([]);
+  expect(t.calls).toHaveLength(0);
+  expect(t.wakes).toEqual([]);
+  t.restart();
+  t.store.claimThread("existing", "two");
+  const read = () => t.send("/api/links/thread/item?thread=existing", undefined, token);
+  const [item, tool] = await Promise.all([read(), call("t3_thread_read", { threadId: "existing" })]);
+  expect(await item.json()).toEqual({ vm: "two" });
+  expect((await value(tool)).vm).toBe("two");
+  expect(t.wakes).toEqual(["two"]);
+  expect(t.calls.filter((c) => c.path === "/api/auth/pairing-token")).toMatchObject([{ vm: "two", auth: "Bearer admin-two" }]);
+  expect(t.calls.filter((c) => c.path === "/oauth/mcp/token")).toHaveLength(1);
+  expect((await value(await call("t3_project_list", {}))).projects).toEqual([{ id: "shared" }, { id: "two" }]);
+  expect(t.wakes).toEqual(["two"]);
+  t.restart();
+  expect((await read()).status).toBe(200);
+  expect(t.calls.filter((c) => c.path === "/oauth/mcp/token")).toHaveLength(1);
+  expect((await value(await call("t3_project_read", { projectId: "shared" }))).vm).toBe("one");
+  expect(t.calls.filter((c) => c.path === "/oauth/mcp/token").map((c) => c.vm)).toEqual(["two", "one"]);
+  expect(t.calls.filter((c) => c.path === "/mcp").every((c) => c.auth === "Bearer peer-" + c.vm)).toBe(true);
+  expect(JSON.stringify(t.settings.get("inboundPeers"))).not.toContain("peer-two");
+  t.sleep("one");
+  t.awake.delete("two");
+  await t.send("/api/auth/pairing-links/revoke", { id }, t.manager);
+  expect((await read()).status).toBe(401);
+  expect(t.wakes).toEqual(["two", "one"]);
+});
+
+test("a prepared sleeper outside the snapshot needs a manager's approval at the existing level", async () => {
+  const t = setup();
+  t.awake.delete("two");
+  const { id, call } = await t.link();
+  t.sleep("two");
+  t.store.claimThread("new", "two");
+  const read = () => call("t3_thread_read", { threadId: "new" });
+  expect((await read()).status).toBe(404);
+  const add = (manager: string, extra: Wire = {}) => t.send("/api/vmbridge/peer-links/pin", { ...pin, id, ...extra }, manager);
+  expect((await add(t.device)).status).toBe(403);
+  expect((await add(t.manager, { access: "full-access" })).status).toBe(400);
+  expect((await add(t.manager, { projectId: "missing" })).status).toBe(400);
+  expect((await add(t.manager)).status).toBe(200);
+  expect(t.wakes).toEqual([]);
+  expect(t.calls.some((c) => c.vm === "two")).toBe(false);
+  t.identities.set("two", "replacement");
+  expect((await read()).status).toBe(502);
+  expect(t.calls.filter((c) => c.vm === "two").map((c) => c.auth)).toEqual([null]);
+  t.identities.set("two", "env-two");
+  const launch = await call("t3_thread_launch", { projectId: "shared", clientRequestId: "added" });
+  expect((await value(launch)).vm).toBe("two");
+  expect(JSON.parse(t.calls.find((c) => c.vm === "two" && c.path === "/api/auth/pairing-token")!.body).access).toBe(access);
+  await t.send("/api/auth/pairing-links/revoke", { id }, t.manager);
+  expect((await add(t.manager)).status).toBe(400);
+});
+
+test("listing uses connected targets and skips sleeping or disconnected peers", async () => {
+  const t = setup();
+  const { call } = await t.link();
+  t.sleep("one");
+  const threads = async () => value(await call("t3_thread_list", { allProjects: true }));
+  expect(await threads()).toMatchObject({ threads: [{ threadId: "thread-two" }], total: 1 });
+  t.awake.add("one");
+  t.store.updateVm("one", { state: "ready" });
+  t.awake.delete("two");
+  expect(await threads()).toMatchObject({ threads: [{ threadId: "thread-one" }], total: 1 });
+  expect(t.wakes).toEqual([]);
+});
+
+for (const reason of ["revoked", "expired"]) {
+  test(`a grant ${reason} during first use rejects the new credential and cannot be extended`, async () => {
+    const t = setup();
+    t.sleep("one");
+    t.sleep("two");
+    const { id, call } = await t.link();
+    const reached = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    t.pauseToken.set("one", () => {
+      reached.resolve();
+      return resume.promise;
+    });
+    const read = () => call("t3_project_read", { projectId: "shared" });
+    const pending = read();
+    await reached.promise;
+    if (reason === "revoked") {
+      await t.send("/api/auth/pairing-links/revoke", { id }, t.manager);
+    } else {
+      t.settings.set(
+        "inboundPeers",
+        t.settings.get("inboundPeers").map((grant) => ({ ...grant, expiresAt: Date.now() - 1 })),
+      );
+    }
+    resume.resolve();
+    expect((await pending).ok).toBe(false);
+    expect((await read()).status).toBe(401);
+    expect((await t.send("/api/vmbridge/peer-links/pin", { id, ...pin }, t.manager)).status).toBe(400);
+    expect(t.calls.filter((c) => c.path === "/oauth/mcp/revoke")).toMatchObject([{ vm: "one", body: "token=peer-one" }]);
+    expect(t.calls.some((c) => c.path === "/mcp")).toBe(false);
+    expect(t.wakes).toEqual(["one"]);
+  });
+}
+
+test("a deferred approval cannot mint a peer after the approving device loses permission", async () => {
+  const t = setup();
+  t.sleep("one");
+  t.sleep("two");
+  const { call } = await t.link();
+  t.clients.setManageLinks(t.clients.authenticate(t.manager)!.id, false);
+  expect((await call("t3_project_read", { projectId: "shared" })).ok).toBe(false);
+  expect(t.calls.some((c) => c.auth)).toBe(false);
+  expect(t.wakes).toEqual([]);
+});
+
+test("initial pairing ignores unavailable VMs and keeps a sleeping pin through a concurrent sign-in", async () => {
+  const t = setup();
+  t.sleep("one");
+  t.sleep("two");
+  t.store.updateVm("two", { state: "gone" });
+  t.store.updateVm("one", { sandboxId: null });
+  expect((await t.issue()).status).toBe(400);
+  t.store.updateVm("one", { sandboxId: "one" });
+  const { call, id } = await t.link();
+  t.sleep("two");
+  const reached = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  t.pauseToken.set("one", () => {
+    reached.resolve();
+    return resume.promise;
+  });
+  const first = call("t3_project_read", { projectId: "shared" });
+  await reached.promise;
+  const added = await t.send("/api/vmbridge/peer-links/pin", { ...pin, id }, t.manager);
+  resume.resolve();
+  expect(added.status).toBe(200);
+  expect((await value(await first)).vm).toBe("one");
+  expect((await value(await call("t3_thread_launch", { projectId: "shared", clientRequestId: "concurrent" }))).vm).toBe("two");
+  expect(t.wakes).toEqual(["one", "two"]);
 });
