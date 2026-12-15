@@ -13,6 +13,9 @@ interface Route {
   bearerHash?: string;
 }
 
+// T3 signs the exact upload and verifies ownership during import. It posts the
+// bundle without a bearer, after preparing the upload over authenticated MCP.
+const bundleUpload = /^\/api\/attachments\/upload\/[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{43}$/;
 const descriptor = "/.well-known/t3/environment";
 const publicPosts = new Set(["/oauth/mcp/register", "/oauth/mcp/decision", "/oauth/mcp/token", "/oauth/mcp/revoke"]);
 const reads = new Set(["/api/links/thread/stream", "/api/links/thread/item", "/api/links/thread/history"]);
@@ -130,7 +133,7 @@ export class PrivatePeers implements PeerRoutes {
     const ssh = this.transport(route.source);
     if (!ssh) throw new Error("This VM does not support reverse tunnels.");
     const server = Bun.serve({
-      hostname: "127.0.0.1", port: 0, idleTimeout: 0, maxRequestBodySize: 16 * 1024 * 1024,
+      hostname: "127.0.0.1", port: 0, idleTimeout: 0, maxRequestBodySize: 50 * 1024 * 1024,
       fetch: (request) => this.relay(route, request).catch(() => new Response(null, { status: 502 })),
     });
     let closed = false;
@@ -173,7 +176,9 @@ export class PrivatePeers implements PeerRoutes {
     const get = request.method === "GET";
     const post = request.method === "POST";
     const publicRoute = (get && path === descriptor) || (post && publicPosts.has(path));
-    if (!publicRoute) {
+    const upload = post && bundleUpload.test(path) && !search && request.headers.get("content-type") === "application/x-git-bundle";
+    if (upload && !this.routes().some((entry) => entry.port === route.port && entry.bearerHash)) return denied();
+    if (!publicRoute && !upload) {
       if (!request.headers.get("authorization")?.startsWith("Bearer ")) return denied();
       if (!(get && reads.has(path)) && !(post && (path === "/mcp" || path === "/api/peer-link/client-pairing"))) return denied();
     }
@@ -191,12 +196,13 @@ export class PrivatePeers implements PeerRoutes {
     const preview = await this.destination(route);
     if (!preview) return denied();
     const url = previewTarget(preview, path + (reads.has(path) ? search : ""));
-    const headers = selected(request.headers, requestHeaders);
+    const headers = selected(request.headers, upload ? ["content-type"] : requestHeaders);
     for (const [key, value] of Object.entries(preview.headers ?? {})) {
       if (key.toLowerCase() === "authorization") return denied();
       headers.set(key, value);
     }
-    let body: string | ArrayBuffer | undefined;
+    let body: RequestInit["body"];
+    if (!upload && Number(request.headers.get("content-length")) > 16 * 1024 * 1024) return new Response(null, { status: 413 });
     if (path === "/oauth/mcp/decision") {
       const data = await request.json() as { authorization: Wire; decision: Wire };
       const ticket = String(data.decision.code);
@@ -210,7 +216,7 @@ export class PrivatePeers implements PeerRoutes {
       const form = new URLSearchParams(await request.text());
       form.set("resource", url.origin + "/mcp");
       body = form.toString();
-    } else if (post) body = await request.arrayBuffer();
+    } else if (post) body = upload ? request.body ?? undefined : await request.arrayBuffer();
     const result = await fetch(url, { method: request.method, headers, body, redirect: "error", signal: request.signal });
     if (path === "/oauth/mcp/token" && result.ok) {
       const token = (await result.clone().json() as Wire).access_token;

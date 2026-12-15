@@ -63,3 +63,9 @@ export function refusal(tag: string, payload: Wire, config: ServerConfig | undef
   const capability = needed(tag, payload);
   return capability && !serves(config, capability) ? unsupported[capability] : undefined;
 }
+
+/** Nightly offers handoff under peerLinks, subject to the owning VM's managed policy. */
+export function offersHandoff(config: ServerConfig | undefined) {
+  const policy = config?.managedPolicy as { limits?: { linkedEnvironments?: boolean } } | undefined;
+  return (config?.environment?.capabilities as Wire | undefined)?.peerLinks === true && policy?.limits?.linkedEnvironments !== false;
+}

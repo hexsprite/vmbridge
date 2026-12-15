@@ -26,6 +26,7 @@ export type Direction = "in" | "out";
 export interface Environments {
   vm: string;
   client: string;
+  localThread?: (environmentId: string, threadId: string) => boolean;
 }
 
 /**
@@ -66,6 +67,13 @@ export function translate(value: unknown, vmId: string, direction: Direction, pr
         const value = visit((item as Record<string, unknown>)[name], name);
         if (name === "__proto__") Object.defineProperty(copy, name, { value, enumerable: true, writable: true, configurable: true });
         else copy[name] = value;
+      }
+      // Only a confirmed fleet thread can be opened through the bridge. Options and
+      // pending moves still name the actual peer, as does every external handoff.
+      if (direction === "out" && (copy.state === "departed" || key === "linkedSender") &&
+        typeof copy.environmentId === "string" && typeof copy.threadId === "string" &&
+        environments?.localThread?.(copy.environmentId, copy.threadId)) {
+        copy.environmentId = environments.client;
       }
       return copy;
     }

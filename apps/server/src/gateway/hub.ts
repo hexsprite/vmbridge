@@ -14,7 +14,7 @@ import { T3Rejected, type Backend, type Frame } from "../vm/backend.ts";
 import type { Stats } from "../vm/stats.ts";
 import { defaultAgents, pendingAgent, presentAgent, type AgentReport } from "./agents.ts";
 import { Attachments, maxUploadBytes } from "./attachments.ts";
-import { relayedCapabilities } from "./capabilities.ts";
+import { offersHandoff, relayedCapabilities } from "./capabilities.ts";
 import { hasSettings, mergeSettings, refusedSettings } from "./fleet-settings.ts";
 import type { FileTrees, Worktree } from "./files.ts";
 import { applyHeldCommand, nextTurnCommandTypes } from "./held.ts";
@@ -264,7 +264,15 @@ export class Hub extends EventEmitter<HubEvents> {
   /** The VM's own environment ID, from its last config, and VM Bridge's, which clients know. */
   private environments(vmId: string): Environments | undefined {
     const vm = str(this.configs.get(vmId)?.environment?.environmentId);
-    return vm ? { vm, client: this.settings.get("bridgeId") } : undefined;
+    if (!vm) return;
+    return {
+      vm,
+      client: this.settings.get("bridgeId"),
+      localThread: (environmentId, threadId) => {
+        const owner = this.store.threadVm(threadId);
+        return !!owner && this.configs.get(owner)?.environment?.environmentId === environmentId && this.store.vmState(owner) !== "gone";
+      },
+    };
   }
 
   private bump() {
@@ -742,7 +750,9 @@ export class Hub extends EventEmitter<HubEvents> {
     }
     const translated = cache.rows;
     return (rows ?? []).map((row) => {
-      let shown = translated.get(row);
+      // A destination can report the imported thread after the source reports departure.
+      const departed = (row.handoff as Wire | undefined)?.state === "departed";
+      let shown = departed ? undefined : translated.get(row);
       if (!shown) {
         shown = translate(row, vmId, "out", projects, environments) as Row;
         translated.set(row, shown);
@@ -833,7 +843,7 @@ export class Hub extends EventEmitter<HubEvents> {
         connectionProbe: true,
         ...this.workspaceCapabilities(),
         // Clients can link out from a VM. The bridge itself is not an incoming MCP peer.
-        peerLinks: configs.some((config) => (config.environment?.capabilities as Wire | undefined)?.peerLinks === true),
+        peerLinks: configs.some(offersHandoff),
         inlineMessageContext: true,
         vcsBranchStatus: true,
         // Agents' browser tabs run on the VMs' T3 servers, which VM Bridge relays.
@@ -1278,22 +1288,35 @@ export class Hub extends EventEmitter<HubEvents> {
     );
   }
 
-  /**
-   * Refuses a `threads.moveWorkspace` to a project or folder on another VM before T3 starts it. T3 moves a workspace
-   * on the thread's own VM, and a thread cannot change VMs: its transcript and files are there.
-   */
+  /** Only a project on another VM can receive a Git handoff. Prefer an existing local checkout. */
+  migrationTarget(payload: Wire) {
+    const target = payload.target as Wire | undefined;
+    const projectId = str(target?.projectId);
+    const threadId = str(payload.threadId);
+    const source = threadId && this.store.threadVm(threadId);
+    if (!source || target?.type !== "project" || !projectId) return;
+    const project = this.store.project(projectId);
+    if (project?.vms.some((entry) => entry.vmId === source && entry.checkoutPath)) return;
+    const destination = this.routeOrNull({ projectId });
+    if (!destination || destination === source || this.store.vmState(destination) === "gone") return;
+    if (project && !project.vms.some((entry) => entry.vmId === destination && entry.checkoutPath)) return;
+    if (!this.settings.get("peerRoutes").some((row) => row.source === source && row.target === destination && row.bearerHash)) return;
+    return destination;
+  }
+
+  /** Never forward a cross-VM target to the local-only workspace RPC. */
   private checkMove(payload: Wire) {
     const threadId = str(payload.threadId);
     const vmId = threadId && this.store.threadVm(threadId);
-    if (!vmId) return;
+    if (!vmId) throw new Error("Thread not found.");
     const target = (payload.target ?? {}) as Wire;
     const home = this.homeVm();
     if (target.type === "scratch" && home && home !== vmId) {
-      throw new Error("Threads without a project are on another VM, and VM Bridge cannot move a thread between VMs. Start a new thread without a project instead.");
+      throw new Error("VM Bridge cannot move a thread between VMs into a scratch folder.");
     }
     const { vms, projects } = this.targets(target);
     if ([...vms].some((id) => id !== vmId) || projects.some((project) => !project.vms.some((entry) => entry.vmId === vmId && entry.checkoutPath))) {
-      throw new Error("That is on another VM, and VM Bridge cannot move a thread between VMs. Start a new thread there instead.");
+      throw new Error("VM Bridge cannot move a thread between VMs without a linked project for the same repository.");
     }
   }
 

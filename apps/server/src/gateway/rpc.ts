@@ -2,6 +2,7 @@ import type { Traffic } from "../traffic.ts";
 import { message, NoProvider } from "../fleet.ts";
 import { primaryVm } from "../store.ts";
 import type { Frame } from "../vm/backend.ts";
+import { ThreadHandoffs } from "./handoff.ts";
 import { PeerLinks, type PeerRoutes } from "./peer-links.ts";
 import { AgentTools } from "./agent-tools.ts";
 import { heldAssetUrl, relayedAssetUrl } from "./attachments.ts";
@@ -194,6 +195,7 @@ export class Rpc {
     peers?: PeerRoutes,
   ) {
     this.savedSearch = new SavedThreadSearch((threadId, vmId) => hub.store.projection<Projection>(threadId, vmId));
+    const handoffs = new ThreadHandoffs(hub);
     this.local = {
       "server.probe": (call) => this.reply(call, {}),
       // A void answer is `null` in Effect's JSON; `undefined` would drop the `value` key the client requires.
@@ -327,8 +329,13 @@ export class Rpc {
         this.reply(call, null);
       },
       "assets.createUrl": (call) => this.assetUrl(call),
-      // MCP apps, the tools agents load, and images sent inline. See `AgentTools`.
       ...new PeerLinks(hub, peers).handlers(),
+      ...handoffs.handlers(),
+      "threads.moveWorkspace": (call) => {
+        const destination = hub.migrationTarget(call.payload);
+        return destination ? handoffs.handle(call, destination) : this.forward(call);
+      },
+      // MCP apps, the tools agents load, and images sent inline. See `AgentTools`.
       ...new AgentTools(hub, traffic).handlers(),
     };
     for (const [tag, card] of Object.entries(cards)) this.local[tag] = (call) => this.answerCard(call, card);
@@ -379,6 +386,8 @@ export class Rpc {
       client.send(tagged(id, { _tag: "OrchestrationV2ThreadLaunchError", commandId: payload.commandId, projectId: payload.projectId, message: text }));
     } else if (tag === "orchestration.dispatchCommand" && typeof payload.commandId === "string" && typeof payload.type === "string") {
       client.send(tagged(id, { _tag: "OrchestrationV2DispatchCommandError", commandId: payload.commandId, commandType: payload.type, message: text }));
+    } else if (tag === "threads.moveWorkspace") {
+      client.send(tagged(id, { _tag: "OrchestrationDispatchCommandError", message: text }));
     } else if (tag === "server.updateProvider") {
       client.send(tagged(id, { _tag: "ServerProviderUpdateError", provider: str(payload.provider) ?? "unknown", reason: text }));
     } else if (tag.startsWith("scheduledTasks.")) {
