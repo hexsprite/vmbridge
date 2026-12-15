@@ -35,6 +35,7 @@ export class Backend {
   private socket?: WebSocket;
   private serial = 0;
   private readonly handlers = new Map<string, (frame: Frame) => void>();
+  private readonly viewers = new Set<Promise<Backend>>();
   private heartbeat?: ReturnType<typeof setInterval>;
   private closing = false;
   onClose?: () => void;
@@ -47,7 +48,7 @@ export class Backend {
   ) {}
 
   get open() {
-    return this.socket?.readyState === WebSocket.OPEN;
+    return !this.closing && this.socket?.readyState === WebSocket.OPEN;
   }
 
   /** Provider routing only. Peer calls must authenticate with their own T3 link. */
@@ -116,11 +117,34 @@ export class Backend {
     socket.addEventListener("close", () => {
       clearInterval(this.heartbeat);
       // First, so the streams this ends see the VM reconnecting rather than a dropped connection.
-      if (!this.closing) this.onClose?.();
+      if (!this.closing) {
+        this.onClose?.();
+        void this.closeViewers();
+      }
       for (const [requestId, handler] of this.handlers) handler(disconnected(requestId));
       this.handlers.clear();
     });
     this.heartbeat = setInterval(() => this.open && this.socket?.send('{"_tag":"Ping"}'), 5_000);
+  }
+
+  /** T3 identifies a terminal viewer by its RPC socket. Close even a pending connection before the VM sleeps. */
+  async connectViewer() {
+    if (!this.open) throw new Error(`VM ${this.vmId} is disconnected.`);
+    const viewer = new Backend(this.vmId, this.preview, this.token, this.openSocket);
+    const ready = viewer.connect().then(() => viewer);
+    this.viewers.add(ready);
+    try {
+      await ready;
+      viewer.socket!.addEventListener("close", () => this.viewers.delete(ready));
+      return viewer;
+    } catch (error) {
+      this.viewers.delete(ready);
+      throw error;
+    }
+  }
+
+  private async closeViewers() {
+    await Promise.allSettled(Array.from(this.viewers, (ready) => ready.then((viewer) => viewer.close())));
   }
 
   /**
@@ -207,9 +231,13 @@ export class Backend {
    * Closes the socket and resolves once it has closed. Some providers (boxd) wake a paused VM on any
    * proxy traffic, so a close handshake still in flight would undo a sleep.
    */
-  close(): Promise<void> {
+  async close(): Promise<void> {
     this.closing = true;
     clearInterval(this.heartbeat);
+    await Promise.all([this.closeSocket(), this.closeViewers()]);
+  }
+
+  private closeSocket(): Promise<void> {
     const socket = this.socket;
     if (!socket || socket.readyState === WebSocket.CLOSED) return Promise.resolve();
     return new Promise((resolve) => {

@@ -1,3 +1,4 @@
+import { message } from "../fleet.ts";
 import type { Backend, Frame } from "../vm/backend.ts";
 import type { Hub } from "./hub.ts";
 import type { RpcClient } from "./rpc.ts";
@@ -31,6 +32,28 @@ interface VmTerminals {
   release?: () => void;
 }
 
+interface Grid {
+  cols: number;
+  rows: number;
+}
+
+interface Viewer {
+  terminals: Map<string, { streams: number; grid?: Grid }>;
+  connection?: { main: Backend; ready: Promise<Backend>; socket?: Backend };
+}
+
+function grid(payload: Wire): Grid | undefined {
+  const { cols, rows } = payload;
+  // Don't let an invalid resize poison every subsequent reattach.
+  if (typeof cols !== "number" || !Number.isInteger(cols) || cols < 1 || cols > 1000) return;
+  if (typeof rows !== "number" || !Number.isInteger(rows) || rows < 1 || rows > 500) return;
+  return { cols, rows };
+}
+
+function failureFrame(error: unknown): Frame {
+  return { _tag: "Exit", exit: { _tag: "Failure", cause: [{ _tag: "Die", defect: message(error) }] } };
+}
+
 const key = (terminal: Wire) => `${terminal.threadId}\u0000${terminal.terminalId}`;
 
 /**
@@ -56,7 +79,10 @@ export class Terminals {
     subscribeTerminalMetadata: (call) => this.metadata(call),
   };
   /** Draft terminals keep their original host even when the thread is later placed elsewhere. */
-  private readonly drafts = new Map<string, string>();
+  private readonly drafts = new Map<string, { vmId: string; pending: number; confirmed: boolean }>();
+  // RpcClient is rebuilt per message. Its cancellation map belongs to the socket, even across tabs of one device.
+  private readonly viewers = new WeakMap<RpcClient["cancels"], Map<string, Viewer>>();
+  private readonly sleeping = new Map<string, Wire[]>();
   private readonly vms = new Map<string, VmTerminals>();
   private readonly watchers = new Set<(event: Wire) => void>();
   private readonly touched = new Map<string, number>();
@@ -67,40 +93,62 @@ export class Terminals {
       this.unwatch(vmId);
       const vm = hub.store.vm(vmId);
       if (!vm || vm.state === "gone") {
-        for (const [id, owner] of this.drafts) if (owner === vmId) this.drafts.delete(id);
+        for (const terminal of this.sleeping.get(vmId) ?? []) {
+          this.broadcast({ type: "remove", ...terminal });
+        }
+        this.sleeping.delete(vmId);
+        this.touched.delete(vmId);
+        for (const [id, draft] of this.drafts) if (draft.vmId === vmId) this.drafts.delete(id);
       }
     });
     for (const vmId of hub.fleet.connected()) this.watch(vmId);
   }
 
-  /** The VM a terminal is on: its thread's, or for a draft, the one its path points to. Throws when there is none. */
-  private vmFor(payload: Wire): string {
-    if (payload.terminalId === undefined) {
-      // A close without an ID means every terminal in the thread.
-      const hosts = new Set<string>();
-      const owner = this.hub.store.threadVm(String(payload.threadId));
-      if (owner) hosts.add(owner);
-      for (const [id, vm] of this.drafts) if (id.startsWith(`${payload.threadId}\u0000`)) hosts.add(vm);
-      if (hosts.size > 1) throw new Error("This thread has terminals on multiple VMs. Close them individually.");
-      if (hosts.size === 1) return [...hosts][0]!;
-    }
-    const owner = this.owner(payload);
-    if (owner) return owner;
-    const vmId = this.hub.route({ cwd: payload.cwd, worktreePath: payload.worktreePath });
-    this.drafts.set(key(payload), vmId);
-    return vmId;
+  private owner(terminal: Wire) {
+    return this.drafts.get(key(terminal))?.vmId ?? this.hub.store.threadVm(String(terminal.threadId));
   }
 
-  private owner(terminal: Wire) {
-    return this.drafts.get(key(terminal)) ?? this.hub.store.threadVm(String(terminal.threadId));
+  /** Reserve the draft before waking. A failed launch must not unpin another successful one. */
+  private placement(payload: Wire) {
+    const id = key(payload);
+    let draft = this.drafts.get(id);
+    if (!draft) {
+      const placed = this.hub.store.threadVm(String(payload.threadId));
+      if (placed) return { vmId: placed };
+      const vmId = this.hub.route({ cwd: payload.cwd, worktreePath: payload.worktreePath });
+      draft = { vmId, pending: 0, confirmed: false };
+      this.drafts.set(id, draft);
+    }
+    draft.pending++;
+    let settled = false;
+    return {
+      vmId: draft.vmId,
+      settle: (confirmed: boolean) => {
+        if (settled) return;
+        settled = true;
+        draft.pending--;
+        draft.confirmed ||= confirmed;
+        if (!draft.confirmed && !draft.pending && this.drafts.get(id) === draft) this.drafts.delete(id);
+      },
+    };
+  }
+
+  private closeHosts(payload: Wire) {
+    const hosts = new Set<string>();
+    const owner = payload.terminalId === undefined ? this.hub.store.threadVm(String(payload.threadId)) : this.owner(payload);
+    if (owner && this.hub.store.vmState(owner) !== "gone") hosts.add(owner);
+    if (payload.terminalId === undefined) {
+      for (const [id, draft] of this.drafts) if (id.startsWith(`${payload.threadId}\u0000`)) hosts.add(draft.vmId);
+    }
+    return hosts;
   }
 
   private forget(terminal: Wire, vmId: string) {
     if (terminal.terminalId !== undefined) {
-      if (this.drafts.get(key(terminal)) === vmId) this.drafts.delete(key(terminal));
+      if (this.drafts.get(key(terminal))?.vmId === vmId) this.drafts.delete(key(terminal));
       return;
     }
-    for (const [id, owner] of this.drafts) if (owner === vmId && id.startsWith(`${terminal.threadId}\u0000`)) this.drafts.delete(id);
+    for (const [id, draft] of this.drafts) if (draft.vmId === vmId && id.startsWith(`${terminal.threadId}\u0000`)) this.drafts.delete(id);
   }
 
   /** A launch request with client paths made the VM's, including those in the project script variables. */
@@ -119,31 +167,54 @@ export class Terminals {
    * answers. A client that interrupts or leaves while it wakes gets nothing sent for it.
    */
   private async wakeAndSend(call: TerminalCall) {
-    const { client } = call;
+    const { client, payload } = call;
     const id = String(call.id);
-    const vmId = this.vmFor(call.payload);
-    const release = this.hub.fleet.lease(vmId);
-    let cancelled = false;
-    client.cancels.set(id, () => {
-      cancelled = true;
-      release();
-    });
-    let backend: Backend;
-    try {
-      backend = await this.hub.fleet.ensure(vmId);
-    } catch (error) {
-      release();
-      client.cancels.delete(id);
-      if (cancelled) return;
-      throw error;
-    }
-    if (cancelled || !client.open()) {
-      release();
-      client.cancels.delete(id);
+    const launch = call.tag === "terminal.open" ? this.placement(payload) : undefined;
+    const hosts = launch ? [launch.vmId] : [...this.closeHosts(payload)];
+    if (!hosts.length) {
+      client.send({ _tag: "Exit", requestId: call.id, exit: { _tag: "Success", value: null } });
       return;
     }
-    const payload = call.tag === "terminal.open" ? this.launch(call.payload, vmId) : call.payload;
-    this.send(call, vmId, backend, payload, release);
+
+    // A thread-wide close may span draft hosts and the placed thread. Finish every host, but reply only once.
+    const pending = new Map(hosts.map((vmId) => [vmId, this.hub.fleet.lease(vmId)] as const));
+    let failure: Frame | undefined;
+    const cancel = () => {
+      for (const stop of pending.values()) stop();
+      pending.clear();
+      launch?.settle?.(false);
+    };
+    client.cancels.set(id, cancel);
+    await Promise.all(
+      hosts.map(async (vmId) => {
+        const release = pending.get(vmId)!;
+        const finish = (frame: Frame) => {
+          if (frame._tag !== "Exit" || !pending.delete(vmId)) return;
+          release();
+          const ok = (frame.exit as Wire)._tag === "Success";
+          launch?.settle?.(ok);
+          if (ok && !launch) this.forget(payload, vmId);
+          const answer = this.hub.out(frame, vmId) as Frame;
+          if (!ok) failure ??= answer;
+          if (pending.size) return;
+          client.cancels.delete(id);
+          client.send({ ...(failure ?? answer), requestId: call.id });
+        };
+        try {
+          const backend = await this.hub.fleet.ensure(vmId);
+          if (!pending.has(vmId)) return;
+          if (!client.open()) return cancel();
+          const stop = backend.request(call.tag, launch ? this.launch(payload, vmId) : payload, finish);
+          if (pending.has(vmId))
+            pending.set(vmId, () => {
+              release();
+              stop();
+            });
+        } catch (error) {
+          finish(failureFrame(error));
+        }
+      }),
+    );
   }
 
   /**
@@ -151,49 +222,34 @@ export class Terminals {
    * connected fails rather than wait, and starts waking it when it sleeps.
    */
   private input(call: TerminalCall) {
-    const vmId = this.vmFor(call.payload);
-    const backend = this.hub.fleet.backend(vmId);
-    if (!backend) {
-      if (call.tag === "terminal.write") this.hub.prewake(vmId, "terminal input");
+    const { client, payload } = call;
+    const vmId = this.owner(payload);
+    if (!vmId) throw new Error("This terminal has no VM.");
+    const main = this.hub.fleet.backend(vmId);
+    const viewer = this.viewers.get(client.cancels)?.get(vmId);
+    const terminal = viewer?.terminals.get(key(payload));
+    const connection = viewer?.connection;
+    // Never fall back to the shared socket while this viewer reconnects. That would change the
+    // sender T3 uses for split writes and query replies. Clear has no viewer identity.
+    let backend = main;
+    if (terminal && call.tag !== "terminal.clear") backend = connection?.main === main ? connection?.socket : undefined;
+    if (!backend?.open) {
+      if (!main && call.tag === "terminal.write") this.hub.prewake(vmId, "terminal input");
       throw new Error("This terminal's VM is not connected, so nothing was sent. Try again once the terminal is back.");
     }
     if (call.tag === "terminal.write") this.touch(vmId);
-    // Each keystroke and resize is a request. Logged one by one, they would push every other request out of the log.
     if (call.tag !== "terminal.clear") call.forwarded = true;
-    this.send(call, vmId, backend, call.payload);
-  }
-
-  /** Sends one request to the VM and passes T3's answer on. */
-  private send(call: TerminalCall, vmId: string, backend: Backend, payload: Wire, release = () => {}) {
-    const { client } = call;
     const id = String(call.id);
     let done = false;
-    let stop: () => void;
-    try {
-      stop = backend.request(call.tag, payload, (frame) => {
-        if (frame._tag !== "Exit") return;
-        done = true;
-        release();
-        client.cancels.delete(id);
-        // A void answer holds no paths; most are keystrokes.
-        const result = frame.exit as Wire | undefined;
-        if ((call.tag === "terminal.close" && result?._tag === "Success") || (call.tag === "terminal.open" && result?._tag === "Failure")) {
-          this.forget(payload, vmId);
-        }
-        const answer = result?._tag === "Success" && result.value === null ? frame : (this.hub.out(frame, vmId) as Frame);
-        client.send({ ...answer, requestId: call.id });
-      });
-    } catch (error) {
-      release();
+    const stop = backend.request(call.tag, payload, (frame) => {
+      if (frame._tag !== "Exit") return;
+      done = true;
       client.cancels.delete(id);
-      throw error;
-    }
-    if (!done) {
-      client.cancels.set(id, () => {
-        release();
-        stop();
-      });
-    }
+      const answer = (frame.exit as Wire)._tag === "Success" ? frame : (this.hub.out(frame, vmId) as Frame);
+      client.send({ ...answer, requestId: call.id });
+    });
+    if (!done) client.cancels.set(id, stop);
+    if (terminal && call.tag === "terminal.resize") terminal.grid = grid(payload) ?? terminal.grid;
   }
 
   private touch(vmId: string) {
@@ -201,6 +257,44 @@ export class Terminals {
     if (now - (this.touched.get(vmId) ?? 0) < touchEveryMs) return;
     this.touched.set(vmId, now);
     this.hub.fleet.touch(vmId, now);
+  }
+
+  /** Multiple streams of the same client share one T3 viewer and its last reported size. */
+  private retain(client: RpcClient, vmId: string, payload: Wire) {
+    const hosts = this.viewers.get(client.cancels) ?? new Map<string, Viewer>();
+    this.viewers.set(client.cancels, hosts);
+    const viewer: Viewer = hosts.get(vmId) ?? { terminals: new Map() };
+    hosts.set(vmId, viewer);
+    const id = key(payload);
+    const terminal = viewer.terminals.get(id) ?? { streams: 0 };
+    terminal.streams++;
+    terminal.grid ??= grid(payload);
+    viewer.terminals.set(id, terminal);
+    return {
+      terminal,
+      socket: (main: Backend) => {
+        const current = viewer.connection;
+        if (current?.main === main && (!current.socket || current.socket.open)) return current.ready;
+        const connection: Viewer["connection"] = { main, ready: main.connectViewer() };
+        viewer.connection = connection;
+        void connection.ready.then(
+          (socket) => {
+            if (viewer.connection !== connection || !viewer.terminals.size) return socket.close();
+            connection.socket = socket;
+          },
+          () => {
+            if (viewer.connection === connection) viewer.connection = undefined;
+          },
+        );
+        return connection.ready;
+      },
+      release: () => {
+        if (--terminal.streams === 0) viewer.terminals.delete(id);
+        if (viewer.terminals.size) return;
+        hosts.delete(vmId);
+        void viewer.connection?.socket?.close();
+      },
+    };
   }
 
   /**
@@ -212,8 +306,11 @@ export class Terminals {
   private async follow(call: TerminalCall) {
     const { client, payload } = call;
     const id = String(call.id);
-    const vmId = this.vmFor(payload);
     const attaching = call.tag === "terminal.attach";
+    const placement = attaching ? this.placement(payload) : undefined;
+    const vmId = placement?.vmId ?? this.owner(payload);
+    if (!vmId) throw new Error("This terminal has no VM.");
+    const viewer = attaching ? this.retain(client, vmId, payload) : undefined;
     const firstAttach = attaching && payload.resume !== true;
     let release = firstAttach ? this.hub.fleet.lease(vmId) : undefined;
     const initialized = () => {
@@ -221,7 +318,7 @@ export class Terminals {
       release = undefined;
     };
     let closed = false;
-    let upstream: { backend: Backend; stop: () => void } | undefined;
+    let upstream: { main: Backend; stop?: () => void } | undefined;
     // Where the client's copy is, from what this stream passed on. T3 sends what came after while its session lives.
     let generation = str(payload.sessionGeneration) ?? null;
     let last = typeof payload.afterSequence === "number" ? payload.afterSequence : null;
@@ -239,7 +336,7 @@ export class Terminals {
       } else if (event.type === "cleared" || event.type === "closed") {
         generation = null;
         last = null;
-      } else if (event.type === "output" && typeof event.sequence === "number") {
+      } else if (typeof event.sequence === "number") {
         last = Math.max(last ?? event.sequence, event.sequence);
       }
     };
@@ -250,62 +347,87 @@ export class Terminals {
         generation !== null && last !== null
           ? { sessionGeneration: generation, afterSequence: last }
           : { sessionGeneration: undefined, afterSequence: undefined };
-      const next = { ...payload, ...cursor, ...(attaching && replied ? { resume: true } : {}) };
+      const next = { ...payload, ...viewer?.terminal.grid, ...cursor, ...(attaching && replied ? { resume: true } : {}) };
       return attaching ? this.launch(next, vmId) : next;
     };
 
     const end = () => {
+      if (closed) return;
       closed = true;
+      placement?.settle?.(false);
+      viewer?.release();
       initialized();
       this.hub.off("awake", onAwake);
       this.hub.off("offline", onOffline);
       client.cancels.delete(id);
     };
 
-    const attach = () => {
-      const backend = this.hub.fleet.backend(vmId);
-      if (closed || (backend && upstream?.backend === backend)) return;
+    const attach = async () => {
+      const main = this.hub.fleet.backend(vmId);
+      if (closed || !main || upstream?.main === main) return;
       if (!client.open()) return cancel();
-      if (!backend) return initialized();
-      upstream?.stop();
+      upstream?.stop?.();
+      const stream: typeof upstream = { main };
+      upstream = stream;
       try {
-        const stop = backend.request(call.tag, request(), (frame) => {
-          if (closed) return;
-          if (frame._tag === "Chunk" || frame._tag === "Exit") initialized();
+        const backend = viewer ? await viewer.socket(main) : main;
+        if (closed || upstream !== stream || this.hub.fleet.backend(vmId) !== main) return;
+        if (!client.open()) return cancel();
+        stream.stop = backend.request(call.tag, request(), (frame) => {
+          if (closed || upstream !== stream) return;
           if (frame._tag === "Chunk") {
+            initialized();
             const events = (frame.values ?? []) as Wire[];
             for (const event of events) track(event);
             replied = true;
+            placement?.settle?.(true);
             // Output is most of a terminal stream and holds no paths to translate.
             const values = events.map((event) => (event.type === "output" || event.type === "activity" ? event : this.hub.out(event, vmId)));
             client.send({ _tag: "Chunk", requestId: call.id, values });
+            if (events.some((event) => event.type === "closed")) {
+              this.forget(payload, vmId);
+              cancel();
+              client.send({ _tag: "Exit", requestId: call.id, exit: { _tag: "Success" } });
+            }
             return;
           }
           if (frame._tag !== "Exit") return;
-          // The VM went to sleep or its socket dropped: attach again once it is back.
           if (!backend.open) {
             upstream = undefined;
+            initialized();
+            // A viewer socket can drop while the VM's main socket stays connected.
+            if (viewer && this.hub.fleet.backend(vmId) === main && main.open) void attach();
             return;
           }
           end();
           client.send({ ...(this.hub.out(frame, vmId) as Wire), requestId: call.id });
         });
-        upstream = { backend, stop };
-      } catch {
+      } catch (error) {
+        if (closed || upstream !== stream) return;
+        upstream = undefined;
         initialized();
-        // It disconnected meanwhile. Its next connection attaches.
+        if (this.hub.fleet.backend(vmId) !== main || !main.open) return;
+        end();
+        client.send({ ...failureFrame(error), requestId: call.id });
       }
     };
-    const onAwake = (awoken: string) => awoken === vmId && attach();
+    const onAwake = (awoken: string) => {
+      if (awoken === vmId) void attach();
+    };
 
     const cancel = () => {
+      upstream?.stop?.();
       end();
-      upstream?.stop();
     };
     const onOffline = (offline: string) => {
       if (offline !== vmId || closed) return;
       const vm = this.hub.store.vm(vmId);
-      if (vm && vm.state !== "gone") return;
+      if (vm && vm.state !== "gone") {
+        upstream?.stop?.();
+        upstream = undefined;
+        initialized();
+        return;
+      }
       cancel();
       client.send({ _tag: "Exit", requestId: call.id, exit: { _tag: "Success" } });
     };
@@ -313,9 +435,9 @@ export class Terminals {
     this.hub.on("awake", onAwake);
     this.hub.on("offline", onOffline);
     client.cancels.set(id, cancel);
+    const state = this.hub.store.vmState(vmId);
+    if (!state || state === "gone") return onOffline(vmId);
     if (this.hub.fleet.backend(vmId)) return attach();
-    onOffline(vmId);
-    if (closed) return;
     // Re-attaching and observing wait for the VM. A first attach means someone opened the terminal, so it wakes the VM.
     if (!firstAttach) return;
     try {
@@ -325,7 +447,7 @@ export class Terminals {
       end();
       throw error;
     }
-    attach();
+    return attach();
   }
 
   /**
@@ -375,13 +497,24 @@ export class Terminals {
     this.vms.delete(vmId);
     vm.stop();
     vm.release?.();
-    if (vm.managerId !== null) this.broadcast(this.snapshot());
+    if (vm.managerId !== null) {
+      this.sleeping.set(
+        vmId,
+        [...vm.terminals.values()].map(({ threadId, terminalId }) => ({ threadId, terminalId })),
+      );
+      this.broadcast(this.snapshot());
+    }
   }
 
   /** One metadata event from a VM. A VM's terminals count only for its own threads; others are dropped. */
   private receive(vmId: string, vm: VmTerminals, event: Wire) {
-    const owned = (terminal: Wire) => this.owner(terminal) === vmId;
+    const owned = (terminal: Wire) => {
+      const draft = this.drafts.get(key(terminal));
+      if (draft?.vmId === vmId) draft.confirmed = true;
+      return this.owner(terminal) === vmId;
+    };
     if (event.type === "snapshot") {
+      this.sleeping.delete(vmId);
       vm.managerId = str(event.managerId) ?? "";
       const listed = ((event.terminals ?? []) as Wire[]).filter(owned).map((terminal) => this.hub.out(terminal, vmId) as Wire);
       vm.terminals = new Map(listed.map((terminal) => [key(terminal), terminal]));

@@ -71,28 +71,48 @@ function client() {
 
 /** A VM's T3 server as the RPC socket sees it: records requests, and lets the test answer them or drop the socket. */
 function fakeVm() {
-  const requests: { id: number; tag: string; payload: Wire }[] = [];
+  const requests: { id: number; tag: string; payload: Wire; socket: number }[] = [];
   const handlers = new Map<number, (frame: Wire) => void>();
   const interrupted: number[] = [];
-  let open = true;
-  const backend = {
-    get open() {
-      return open;
-    },
-    request: (tag: string, payload: Wire, handler: (frame: Wire) => void) => {
-      if (!open) throw new Error("disconnected");
-      const id = requests.length;
-      requests.push({ id, tag, payload: JSON.parse(JSON.stringify(payload)) });
-      handlers.set(id, handler);
-      return () => {
-        if (handlers.delete(id)) interrupted.push(id);
-      };
-    },
-  } as unknown as Backend;
+  const sockets: Backend[] = [];
+  const disconnect = (socket: number) => {
+    for (const [id, handler] of handlers) {
+      if (requests[id]!.socket !== socket) continue;
+      handlers.delete(id);
+      handler({ _tag: "Exit", requestId: String(id), exit: { _tag: "Failure", cause: [{ _tag: "Die", defect: "The VM disconnected." }] } });
+    }
+  };
+  function connect(): Backend {
+    const socket = sockets.length;
+    let open = true;
+    const backend = {
+      get open() {
+        return open;
+      },
+      connectViewer: async () => connect(),
+      close: async () => {
+        open = false;
+        disconnect(socket);
+      },
+      request: (tag: string, payload: Wire, handler: (frame: Wire) => void) => {
+        if (!open) throw new Error("disconnected");
+        const id = requests.length;
+        requests.push({ id, tag, payload: JSON.parse(JSON.stringify(payload)), socket });
+        handlers.set(id, handler);
+        return () => {
+          if (handlers.delete(id)) interrupted.push(id);
+        };
+      },
+    } as unknown as Backend;
+    sockets.push(backend);
+    return backend;
+  }
+  const backend = connect();
   const sent = (tag: string) => requests.filter((request) => request.tag === tag);
   return {
     backend,
     requests,
+    sockets,
     sent,
     interrupted,
     chunk: (tag: string, ...values: Wire[]) => handlers.get(sent(tag).at(-1)!.id)?.({ _tag: "Chunk", values }),
@@ -104,9 +124,7 @@ function fakeVm() {
     },
     /** The socket closes: every open request ends as `Backend` ends them. */
     disconnect: () => {
-      open = false;
-      for (const [id, handler] of handlers) handler({ _tag: "Exit", requestId: String(id), exit: { _tag: "Failure", cause: [{ _tag: "Die", defect: "The VM disconnected." }] } });
-      handlers.clear();
+      for (const socket of sockets) void socket.close();
     },
   };
 }
@@ -195,6 +213,153 @@ describe("terminal RPC", () => {
     hub.close();
   });
 
+  test("one viewer per socket and VM owns its resizes, query replies and split writes across overlapping attaches", async () => {
+    const vm = fakeVm();
+    const { hub, rpc } = setup({ vm1: vm.backend });
+    // Two tabs of the same device, with separate cancellation maps but the same clientId.
+    const a = client().rpcClient;
+    const b = client().rpcClient;
+    const terminal = { threadId: "t1", terminalId: "term-1" };
+    const attach = { ...terminal, cwd: "/projects/p1/app", cols: 100, rows: 30 };
+    await Promise.all([rpc.handle(a, request(1, "terminal.attach", attach)), rpc.handle({ ...a }, request(2, "terminal.attach", attach))]);
+    await rpc.handle(b, request(1, "terminal.attach", { ...attach, cols: 60, rows: 45 }));
+    await rpc.handle(client().rpcClient, request(1, "terminal.observe", terminal));
+    expect(vm.sent("terminal.attach").map((entry) => entry.socket)).toEqual([1, 1, 2]);
+    expect(vm.sent("terminal.observe")[0]!.socket).toBe(0);
+    await rpc.handle({ ...a }, request(3, "terminal.resize", { ...terminal, cols: 123, rows: 40 }));
+    expect(vm.sent("terminal.resize")[0]!.socket).toBe(1);
+
+    const reply = { ...terminal, data: "\x1b[1;1R", reply: true };
+    const paste = { ...terminal, data: "\x1b[200~cd /projects/p1/app", bracketedPaste: "start", expectedPid: 123 };
+    const binary = { ...terminal, data: "\x00\xff", binary: true };
+    await rpc.handle({ ...a }, request(4, "terminal.write", reply));
+    await rpc.handle(b, request(2, "terminal.write", reply));
+    await rpc.handle(b, request(3, "terminal.write", paste));
+    await rpc.handle(a, request(5, "terminal.write", binary));
+    expect(vm.sent("terminal.write").map(({ socket, payload }) => [socket, payload])).toEqual([
+      [1, reply],
+      [2, reply],
+      [2, paste],
+      [1, binary],
+    ]);
+
+    await rpc.handle(a, { _tag: "Interrupt", requestId: 1 });
+    expect(vm.sockets[1]!.open).toBe(true);
+    await rpc.handle(a, { _tag: "Interrupt", requestId: 2 });
+    expect(vm.sockets[1]!.open).toBe(false);
+    expect(vm.sockets[2]!.open).toBe(true);
+    hub.close();
+  });
+
+  test("a dropped viewer resumes its current grid and cursor without replaying any in-flight input", async () => {
+    const vm = fakeVm();
+    const { hub, rpc } = setup({ vm1: vm.backend });
+    const { sent, rpcClient } = client();
+    const terminal = { threadId: "t1", terminalId: "term-1" };
+    const attach = { ...terminal, cwd: "/projects/p1/app", cols: 100, rows: 30 };
+    await rpc.handle(rpcClient, request(1, "terminal.attach", attach));
+    vm.chunk("terminal.attach", { type: "snapshot", snapshot: { sessionGeneration: "a", sequence: 3 } });
+    const size = { cols: 77, rows: 32 };
+    await rpc.handle(rpcClient, request(2, "terminal.resize", { ...terminal, ...size }));
+    vm.exit("terminal.resize", { _tag: "Success", value: null });
+    vm.chunk("terminal.attach", { type: "activity", cols: 40, rows: 22, sequence: 4 });
+    await rpc.handle(rpcClient, request(3, "terminal.write", { ...terminal, plainWrite: "start", expectedPid: 123, data: "echo " }));
+    void vm.sockets[1]!.close();
+    await rpc.handle(rpcClient, request(4, "terminal.write", { ...terminal, data: "lost" }));
+    await Bun.sleep(0);
+    expect(defects(sent)).toHaveLength(2);
+    expect(vm.sent("terminal.attach").at(-1)).toMatchObject({
+      socket: 2,
+      payload: { ...attach, ...size, cwd: "/workspace/app", sessionGeneration: "a", afterSequence: 4, resume: true },
+    });
+    expect(vm.sent("terminal.write")).toHaveLength(1);
+    vm.chunk("terminal.attach", { ...terminal, type: "closed" });
+    expect(rpcClient.cancels.size).toBe(0);
+    expect(vm.sockets[2]!.open).toBe(false);
+    hub.close();
+  });
+
+  test("close all waits for each distinct draft and placed host, preserves failures and releases only successful placements", async () => {
+    const vm1 = fakeVm();
+    const vm2 = fakeVm();
+    const { hub, store, rpc, leases } = setup({ vm1: vm1.backend, vm2: vm2.backend });
+    const { sent, rpcClient } = client();
+    const draft = { threadId: "draft", terminalId: "term-1" };
+    for (const terminalId of ["term-1", "term-2"]) {
+      await rpc.handle(rpcClient, request(1, "terminal.open", { ...draft, terminalId, cwd: "/vms/vm1/workspace/tmp" }));
+      vm1.exit("terminal.open", { _tag: "Success", value: draft });
+    }
+    store.setThreadVm("draft", "vm2");
+    const close = { threadId: "draft", deleteHistory: true };
+    await rpc.handle(rpcClient, request(2, "terminal.close", close));
+    for (const vm of [vm1, vm2]) expect(vm.sent("terminal.close").map((entry) => entry.payload)).toEqual([close]);
+    const failure = { _tag: "Failure", cause: [{ _tag: "Die", defect: "busy" }] };
+    vm1.exit("terminal.close", failure);
+    expect(sent).toHaveLength(2);
+    vm2.exit("terminal.close", { _tag: "Success", value: null });
+    expect(sent.slice(2)).toEqual([{ _tag: "Exit", requestId: 2, exit: failure }]);
+    expect([...leases.values()]).toEqual([0, 0]);
+    await rpc.handle(rpcClient, request(3, "terminal.write", { ...draft, data: "pwd" }));
+    expect(vm1.sent("terminal.write")).toHaveLength(1);
+    await rpc.handle(rpcClient, request(4, "terminal.close", close));
+    vm2.exit("terminal.close", { _tag: "Success", value: null });
+    vm1.exit("terminal.close", { _tag: "Success", value: null });
+    expect(sent.at(-1)).toEqual({ _tag: "Exit", requestId: 4, exit: { _tag: "Success", value: null } });
+    await rpc.handle(rpcClient, request(5, "terminal.open", { ...draft, cwd: "/projects/p1/app" }));
+    expect(vm2.sent("terminal.open")).toHaveLength(1);
+    hub.close();
+  });
+
+  test("interrupting close all stops connected hosts and releases sleeping hosts without sending on wake", async () => {
+    const vm1 = fakeVm();
+    const vm2 = fakeVm();
+    const backends: Record<string, Backend | undefined> = { vm1: vm1.backend };
+    const { hub, store, rpc, leases, finishWake } = setup(backends);
+    const { sent, rpcClient } = client();
+    const draft = { threadId: "draft", terminalId: "term-1" };
+    await rpc.handle(rpcClient, request(1, "terminal.open", { ...draft, cwd: "/vms/vm1/workspace/tmp" }));
+    vm1.exit("terminal.open", { _tag: "Success", value: draft });
+    store.setThreadVm("draft", "vm2");
+    const closing = rpc.handle(rpcClient, request(2, "terminal.close", { threadId: "draft" }));
+    await Bun.sleep(0);
+    await rpc.handle(rpcClient, { _tag: "Interrupt", requestId: 2 });
+    expect(vm1.interrupted).toContain(vm1.sent("terminal.close")[0]!.id);
+    expect([...leases.values()]).toEqual([0, 0]);
+    backends.vm2 = vm2.backend;
+    finishWake();
+    await closing;
+    expect(vm2.sent("terminal.close")).toHaveLength(0);
+    expect(sent).toHaveLength(1);
+    hub.close();
+  });
+
+  test("failed draft attaches release their reservation, and VM removal drops sleeping metadata and streams", async () => {
+    const vm1 = fakeVm();
+    const vm2 = fakeVm();
+    const backends: Record<string, Backend | undefined> = { vm1: vm1.backend, vm2: vm2.backend };
+    const { hub, store, rpc, fleet } = setup(backends);
+    const { sent, rpcClient } = client();
+    const draft = { threadId: "draft", terminalId: "term-1" };
+    await rpc.handle(rpcClient, request(1, "terminal.attach", { ...draft, cwd: "/vms/vm1/workspace/tmp" }));
+    vm1.exit("terminal.attach", { _tag: "Failure", cause: [{ _tag: "Die", defect: "missing cwd" }] });
+    await rpc.handle(rpcClient, request(2, "terminal.attach", { ...draft, cwd: "/vms/vm2/workspace/tmp" }));
+    vm2.chunk("terminal.attach", { type: "snapshot", snapshot: { sequence: 1 } });
+    await rpc.handle(rpcClient, request(3, "subscribeTerminalMetadata", {}));
+    vm2.chunk("subscribeTerminalMetadata", { type: "snapshot", managerId: "m2", terminals: [summary("draft", "/workspace/tmp")] });
+    store.setThreadVm("draft", "vm1");
+    backends.vm2 = undefined;
+    vm2.disconnect();
+    fleet.emit("offline", "vm2");
+    expect(rpcClient.cancels.has("2")).toBe(true);
+    store.updateVm("vm2", { state: "gone" });
+    fleet.emit("offline", "vm2");
+    expect(values(sent).at(-1)).toEqual({ ...draft, type: "remove" });
+    expect(sent.at(-1)).toEqual({ _tag: "Exit", requestId: 2, exit: { _tag: "Success" } });
+    await rpc.handle(rpcClient, request(4, "terminal.open", { ...draft, cwd: "/projects/p1/app" }));
+    expect(vm1.sent("terminal.open")).toHaveLength(1);
+    hub.close();
+  });
+
   test("a first attach holds its VM only until output or cancellation", async () => {
     const vm = fakeVm();
     const { hub, leases, rpc } = setup({ vm1: vm.backend });
@@ -273,6 +438,7 @@ describe("terminal RPC", () => {
     const back = fakeVm();
     backends.vm1 = back.backend;
     fleet.emit("awake", "vm1");
+    await Bun.sleep(0);
     expect(back.sent("terminal.attach")[0]!.payload).toEqual({ ...attach, cwd: "/workspace/app", resume: true, sessionGeneration: "m1:1", afterSequence: 7 });
 
     // After a clear, the client holds no cursor, and the next resume asks for the whole session.
@@ -282,6 +448,7 @@ describe("terminal RPC", () => {
     const again = fakeVm();
     backends.vm1 = again.backend;
     fleet.emit("awake", "vm1");
+    await Bun.sleep(0);
     expect(again.sent("terminal.attach")[0]!.payload).toEqual({ ...attach, cwd: "/workspace/app", resume: true });
 
     // T3 ending the stream itself ends the client's.
@@ -311,6 +478,7 @@ describe("terminal RPC", () => {
     finishWake();
     await opening;
     fleet.emit("awake", "vm1");
+    await Bun.sleep(0);
     expect(vm1.requests.map((request) => request.tag).sort()).toEqual(["subscribeTerminalMetadata", "terminal.attach", "terminal.observe"]);
     expect(sent).toEqual([]);
     hub.close();
