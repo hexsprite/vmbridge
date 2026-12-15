@@ -262,6 +262,20 @@ describe("feedback card answers", () => {
     hub.close();
   });
 
+  test("interrupting feedback while its VM reconnects cancels delivery", async () => {
+    const vm1 = fakeVm();
+    const { hub, rpc, leases } = setup({}, { vm1: vm1.backend });
+    const { sent, rpcClient } = client();
+    const pending = rpc.handle(rpcClient, feedback(1, card("t1", "send")));
+    await rpc.handle(rpcClient, { _tag: "Interrupt", requestId: 1 });
+    await pending;
+    await settle();
+    expect(vm1.requests).toEqual([]);
+    expect(sent).toEqual([]);
+    expect(leases).toEqual([]);
+    hub.close();
+  });
+
   test("send nothing for a device that left while its VM reconnected", async () => {
     const vm1 = fakeVm();
     const { hub, rpc, woken, leases } = setup({}, { vm1: vm1.backend });

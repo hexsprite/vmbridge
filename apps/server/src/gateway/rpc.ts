@@ -3,6 +3,7 @@ import { message, NoProvider } from "../fleet.ts";
 import { primaryVm } from "../store.ts";
 import type { Frame } from "../vm/backend.ts";
 import { heldAssetUrl, relayedAssetUrl } from "./attachments.ts";
+import { refusal } from "./capabilities.ts";
 import type { Clones } from "./clones.ts";
 import type { FileTrees } from "./files.ts";
 import { threadStamp } from "./saved.ts";
@@ -90,6 +91,34 @@ export const pullRequestPage = new Set([
 const asleepEpoch = "vmbridge-asleep";
 const mutation = /\.(create|write|mutate|switch|remove|stop|forceStop|pull$|runStackedAction$|preparePullRequestThread$|publishRepository$)/i;
 const scheduleMutations = new Set(["scheduledTasks.upsert", "scheduledTasks.setEnabled", "scheduledTasks.delete", "scheduledTasks.runNow"]);
+/**
+ * Changes a user makes on purpose to what a VM already holds, such as a review on a pull request or a new repository
+ * in a checkout. They wake the VM and hold it awake until answered, as other changes do, but never place a project.
+ */
+const intentionalWrites = new Set([
+  "pullRequests.setFilesViewed",
+  "pullRequests.runAction",
+  "pullRequests.update",
+  "pullRequests.comment",
+  "pullRequests.updateComment",
+  "pullRequests.submitReview",
+  "pullRequests.replyToThread",
+  "pullRequests.setThreadResolution",
+  "pullRequests.setReaction",
+  "pullRequests.requestReviewers",
+  "pullRequests.setLabels",
+  "pullRequests.generateReviewGuide",
+  "vcs.init",
+]);
+/** The most of a finished command's output T3 sends, from the end, as `CommandOutputHub` does. */
+const commandOutputChars = 256 * 1024;
+
+/** The pull requests a thread links that T3 counts as linked: none for a side chat, and none dismissed from a stack. */
+const visibleLinks = (thread: Wire) =>
+  (thread.lineage as Wire | undefined)?.sideChat === true || !Array.isArray(thread.pullRequests)
+    ? []
+    : (thread.pullRequests as Wire[]).filter((link) => link.source !== "stack-dismissed");
+const settled = (thread: Wire) => thread.settledAt != null || thread.settledOverride === "settled";
 
 interface Card {
   /** T3's tagged error for the answer. VM Bridge sends it with `not_found`, and with `agent_stopped` when not `wakes`. */
@@ -198,7 +227,16 @@ export class Rpc {
         this.reply(call, null);
       },
       "pullRequests.subscribeRefreshes": (call) => this.refreshes(call),
-      "pullRequests.subscribeLinkedThreadRefreshes": (call) => this.refreshes(call),
+      "pullRequests.subscribeLinkedThreadRefreshes": (call) => this.linkedThreadRefreshes(call),
+      "pullRequests.linkedThreads": (call) => this.linkedThreads(call),
+      "pullRequests.listStats": (call) => this.pullRequestStats(call),
+      "pullRequests.filterOptions": (call) => this.filterOptions(call),
+      "pullRequests.routingIdentity": (call) => this.routingIdentity(call),
+      // A state a client saw, for the threads linked to the pull request on any VM. A sleeping VM reads the host again.
+      "pullRequests.reportState": async (call) => {
+        await this.awakeAnswers(call.tag, () => call.payload);
+        this.reply(call, null);
+      },
       // A project with no awake checkout has no changes to show, as its VCS status already says.
       "review.getDiffPreview": (call) => {
         const target = this.unreachableProject(call);
@@ -215,6 +253,13 @@ export class Rpc {
         const rows = [...(shell.threads ?? []), ...(shell.archivedThreads ?? [])].filter((thread) => ids.has(thread.id));
         this.reply(call, Object.fromEntries(rows.map((thread) => [thread.id, thread.title])));
       },
+      // As T3 answers it: every thread asked about that is not deleted, archived ones too.
+      "orchestration.getThreadLinkMetadata": (call) => {
+        const ids = new Set(Array.isArray(call.payload.threadIds) ? call.payload.threadIds : []);
+        const rows = threadsOf(hub.shell()).filter((thread) => ids.has(thread.id));
+        this.reply(call, Object.fromEntries(rows.map((thread) => [thread.id, { title: thread.title, projectId: thread.projectId ?? null }])));
+      },
+      "orchestration.subscribeCommandOutput": (call) => this.commandOutput(call),
       "sourceControl.appAccess": (call) =>
         call.payload.provider === "github" ? this.reply(call, { status: "signed-out" }) : this.forward(call),
       "sourceControl.lookupRepository": (call) => this.lookupRepository(call),
@@ -301,6 +346,13 @@ export class Rpc {
       client.send(tagged(id, { _tag: "ServerProviderUpdateError", provider: str(payload.provider) ?? "unknown", reason: text }));
     } else if (tag.startsWith("scheduledTasks.")) {
       client.send(tagged(id, { _tag: "ScheduledTaskError", message: text, ...(typeof payload.id === "string" ? { taskId: payload.id } : {}) }));
+    } else if (tag.startsWith("pullRequests.")) {
+      client.send(tagged(id, { _tag: "PullRequestOperationError", operation: tag.slice("pullRequests.".length), detail: text }));
+    } else if (tag === "orchestration.subscribeCommandOutput" && typeof payload.threadId === "string") {
+      client.send(tagged(id, { _tag: "OrchestrationV2CommandOutputError", threadId: payload.threadId, message: text }));
+    } else if (tag === "orchestration.forceStopThread" && typeof payload.threadId === "string") {
+      // T3's error has no text of its own: the client shows that force stop failed.
+      client.send(tagged(id, { _tag: "OrchestrationV2ForceStopThreadError", threadId: payload.threadId }));
     } else client.send(defect(id, text));
   }
 
@@ -738,6 +790,87 @@ export class Rpc {
     this.fanIn(call, () => this.chunk(call, ++revision));
   }
 
+  /**
+   * Changes to `pullRequests.linkedThreads` answers on every VM, as one count: each awake VM's own signals, and any
+   * change in the merged shell to which threads link which pull requests, or to their titles, projects, archiving and
+   * settling. The shell covers sleeping VMs, whose threads `linkedThreads` reads there, and VMs whose T3 sends none.
+   */
+  private linkedThreadRefreshes(call: Call) {
+    let revision = 0;
+    const bump = () => this.chunk(call, ++revision);
+    const links = () =>
+      JSON.stringify(
+        threadsOf(this.hub.shell()).flatMap((thread) => {
+          const linked = visibleLinks(thread);
+          return linked.length ? [[thread.id, linked, thread.title, thread.projectId, thread.archivedAt ?? null, settled(thread)]] : [];
+        }),
+      );
+    let seen = links();
+    const onShell = () => {
+      const next = links();
+      if (next === seen) return;
+      seen = next;
+      bump();
+    };
+    this.fanIn(call, bump);
+    const id = String(call.id);
+    const stopVms = call.client.cancels.get(id);
+    this.hub.on("shell", onShell);
+    call.client.cancels.set(id, () => {
+      stopVms?.();
+      this.hub.off("shell", onShell);
+    });
+  }
+
+  /**
+   * The threads on every VM that link a pull request, as T3 orders them: the most recently updated first. Each awake
+   * VM answers for its own threads, as T3 matches links. A sleeping VM's, or one whose T3 failed, come from its shell,
+   * matched by host (when the client names one), repository and number.
+   */
+  private async linkedThreads(call: Call) {
+    const answers = await this.awakeAnswers<{ threads?: Row[] }>(call.tag, () => call.payload);
+    const answered = new Set<string>();
+    const threads: Row[] = [];
+    for (const { vmId, value } of answers) {
+      if (!value) continue;
+      answered.add(vmId);
+      threads.push(...(value.threads ?? []).filter((thread) => this.hub.store.threadVm(thread.id) === vmId));
+    }
+    const host = str(call.payload.host)?.toLowerCase();
+    const repository = str(call.payload.repository)?.toLowerCase();
+    const rows = threadsOf(this.hub.shell());
+    for (const row of rows) {
+      const vmId = this.hub.store.threadVm(row.id);
+      if (!vmId || answered.has(vmId)) continue;
+      const matches = visibleLinks(row).some(
+        (link) =>
+          link.number === call.payload.number &&
+          str(link.repository)?.toLowerCase() === repository &&
+          (host === undefined || str(link.host)?.toLowerCase() === host),
+      );
+      if (matches) threads.push({ id: row.id, projectId: row.projectId, title: row.title, archivedAt: row.archivedAt ?? null, settled: settled(row) });
+    }
+    const updatedAt = new Map(rows.map((row) => [row.id, str(row.updatedAt) ?? ""]));
+    threads.sort((left, right) => (updatedAt.get(right.id) ?? "").localeCompare(updatedAt.get(left.id) ?? "") || left.id.localeCompare(right.id));
+    this.reply(call, { threads });
+  }
+
+  /**
+   * A command's output, streamed by its thread's VM while awake. A sleeping VM's commands have all ended, so the output
+   * is the one its saved transcript holds, sent as T3 sends a finished command's: one frame, then the end.
+   */
+  private commandOutput(call: Call) {
+    const threadId = String(call.payload.threadId);
+    const vmId = this.hub.store.threadVm(threadId);
+    if (!vmId || this.hub.fleet.backend(vmId)) return this.forward(call);
+    const item = this.hub.store.projection<Projection>(threadId, vmId)?.turnItems?.find((entry) => entry.id === call.payload.itemId);
+    const output = item?.type === "command_execution" ? str(item.output) : undefined;
+    if (output === undefined) throw new Error("This thread's VM is asleep. Sending a message wakes it.");
+    const text = output.slice(-commandOutputChars);
+    this.chunk(call, { kind: "replace", text, truncated: text.length < output.length, running: false });
+    this.reply(call, null);
+  }
+
   /** The same stream from every awake VM, and from each VM that wakes later, until the client interrupts. */
   private fanIn(call: Call, receive: (values: Wire[], vmId: string) => void) {
     const upstreams = new Map<string, () => void>();
@@ -846,16 +979,25 @@ export class Rpc {
       this.traffic.record({ kind: "rpc", operation: call.tag, clientId: client.clientId, vmId, status: ok ? "ok" : "error", reason, durationMs: Math.round(performance.now() - started) });
     // Held until T3 answers, so the VM does not go back to sleep in between.
     const release = this.hub.fleet.lease(vmId);
+    const id = String(call.id);
+    let interrupted = false;
+    const pending = () => {
+      interrupted = true;
+    };
+    if (!backend && !early) client.cancels.set(id, pending);
     try {
       backend ??= await this.hub.fleet.ensure(vmId);
     } catch (error) {
       release();
+      if (interrupted) return;
       if (!early) throw error;
       return record(false, `not sent, the VM did not wake: ${message(error)}`);
+    } finally {
+      if (client.cancels.get(id) === pending) client.cancels.delete(id);
     }
     // Waking can take a minute. A device that left or was removed meanwhile gets nothing sent for it, unless its answer
     // was already accepted.
-    if (!early && !client.open()) return release();
+    if (!early && (interrupted || !client.open())) return release();
     let done = false;
     let stop: () => void;
     try {
@@ -864,7 +1006,7 @@ export class Rpc {
         if (frame._tag !== "Exit") return;
         done = true;
         release();
-        client.cancels.delete(String(call.id));
+        if (!early) client.cancels.delete(id);
         record((frame.exit as Wire | undefined)?._tag === "Success");
       });
     } catch (error) {
@@ -874,7 +1016,7 @@ export class Rpc {
     }
     call.forwarded = true;
     if (!done && !early) {
-      client.cancels.set(String(call.id), () => {
+      client.cancels.set(id, () => {
         release();
         stop();
       });
@@ -1017,18 +1159,13 @@ export class Rpc {
    * and merged. A project whose VM is asleep is listed as an error rather than waking it.
    */
   private async pullRequestList(call: Call) {
-    const { projectId, projectIds, ...rest } = call.payload;
-    const projects = this.hub.shell().projects ?? [];
-    const named = Array.isArray(projectIds) ? projects.filter((project) => projectIds.includes(project.id)) : projects;
-    const asked = typeof projectId === "string" ? named.filter((project) => project.id === projectId) : named;
-    const byVm = new Map<string, Row[]>();
+    const { projectId: _, projectIds: __, ...rest } = call.payload;
+    const { byVm, unread } = this.pullRequestOwners(call.payload);
     const merged: PullRequestList = { viewers: {}, providers: [], entries: [], errors: [], truncated: false, nextCursors: {} };
     const unlisted = (project: Row, message: string) =>
       merged.errors.push({ projectId: project.id, projectTitle: str(project.title) || "Project", message });
-    for (const project of asked) {
-      const vmId = this.hub.routeOrNull({ projectId: project.id });
-      if (vmId && this.hub.fleet.backend(vmId)) byVm.set(vmId, [...(byVm.get(vmId) ?? []), project]);
-      else unlisted(project, vmId ? "Its VM is asleep. Sending a message in one of its threads wakes it." : "This project is not on a VM yet.");
+    for (const { project, vmId } of unread) {
+      unlisted(project, vmId ? "Its VM is asleep. Sending a message in one of its threads wakes it." : "This project is not on a VM yet.");
     }
     const answers = await this.awakeAnswers<PullRequestList>(call.tag, (vmId) => {
       const rows = byVm.get(vmId);
@@ -1067,6 +1204,79 @@ export class Rpc {
   }
 
   /**
+   * The projects a pull request read asks about (`projectId`, `projectIds`, or every project), by the awake primary VM
+   * that reads each, and those no VM can read now, with the VM they are on, if any.
+   */
+  private pullRequestOwners(payload: Wire) {
+    const { projectId, projectIds } = payload;
+    const projects = this.hub.shell().projects ?? [];
+    const named = Array.isArray(projectIds) ? projects.filter((project) => projectIds.includes(project.id)) : projects;
+    const asked = typeof projectId === "string" ? named.filter((project) => project.id === projectId) : named;
+    const byVm = new Map<string, Row[]>();
+    const unread: { project: Row; vmId: string | null }[] = [];
+    for (const project of asked) {
+      const vmId = this.hub.routeOrNull({ projectId: project.id });
+      if (vmId && this.hub.fleet.backend(vmId)) byVm.set(vmId, [...(byVm.get(vmId) ?? []), project]);
+      else unread.push({ project, vmId });
+    }
+    return { byVm, unread };
+  }
+
+  /**
+   * Line counts for listed pull requests, each read by its project's VM, as the list was. A sleeping VM's are left out,
+   * as T3 leaves out those its host cannot count.
+   */
+  private async pullRequestStats(call: Call) {
+    const refs = Array.isArray(call.payload.refs) ? (call.payload.refs as Wire[]) : [];
+    const byVm = new Map<string, Wire[]>();
+    for (const ref of refs) {
+      const vmId = this.hub.routeOrNull({ projectId: ref.projectId });
+      if (vmId && this.hub.fleet.backend(vmId)) byVm.set(vmId, [...(byVm.get(vmId) ?? []), ref]);
+    }
+    const answers = await this.awakeAnswers<{ stats?: Wire[] }>(call.tag, (vmId) => {
+      const owned = byVm.get(vmId);
+      return owned ? { refs: owned } : null;
+    });
+    this.reply(call, { stats: answers.flatMap(({ value }) => value?.stats ?? []) });
+  }
+
+  /**
+   * Labels, authors or references to filter pull requests by, from the VMs that read the projects asked about, as the
+   * list is read. Options for projects no VM read are missing, so the answer says it is cut short.
+   */
+  private async filterOptions(call: Call) {
+    const { projectId: _, projectIds: __, ...rest } = call.payload;
+    const { byVm, unread } = this.pullRequestOwners(call.payload);
+    const answers = await this.awakeAnswers<{ labels: Wire[]; authors: Wire[]; references: Wire[]; truncated: boolean }>(call.tag, (vmId) => {
+      const rows = byVm.get(vmId);
+      return rows ? { ...rest, projectIds: rows.map((project) => project.id) } : null;
+    });
+    const found = answers.flatMap(({ value }) => (value ? [value] : []));
+    const distinct = (items: Wire[], key: string) => [...new Map(items.map((item) => [item[key], item])).values()];
+    this.reply(call, {
+      labels: distinct(found.flatMap((value) => value.labels), "name"),
+      authors: distinct(found.flatMap((value) => value.authors), "login"),
+      references: distinct(found.flatMap((value) => value.references), "reference"),
+      truncated: unread.length > 0 || found.length < answers.length || found.some((value) => value.truncated),
+    });
+  }
+
+  /**
+   * The account a host is read with, which clients ask before they read a pull request through another environment.
+   * Every VM reads a host with the credentials VM Bridge gives it, so the first awake VM that reads the host answers.
+   * None is woken: clients wait 2 seconds for this.
+   */
+  private async routingIdentity(call: Call) {
+    const reads = this.hub.fleet.connected().flatMap((vmId) => {
+      const backend = this.hub.fleet.backend(vmId);
+      return backend ? [backend.call<unknown>(call.tag, this.hub.into(call.payload, vmId)).then((value) => this.hub.out(value, vmId))] : [];
+    });
+    const identity = await Promise.any(reads).catch(() => null);
+    if (!identity) throw new Error("No awake VM reads this host.");
+    this.reply(call, identity);
+  }
+
+  /**
    * T3 clients detach a thread's agent sessions, and wait for it, before they delete the thread. A VM that is not
    * connected has no session to detach until it connects, so the detach is held like the delete, to reach it just
    * before the delete, instead of waking it. A connected VM gets it at once, as any stop.
@@ -1075,6 +1285,17 @@ export class Rpc {
     const threadId = str(payload.threadId);
     const vmId = threadId ? this.hub.store.threadVm(threadId) : null;
     return payload.type === "provider-session.detach" && vmId !== null && !this.hub.fleet.backend(vmId);
+  }
+
+  /**
+   * A message to a sleeping VM is held for it (see `Hub.holdsMessage`), unless the T3 the VM last ran cannot serve it,
+   * such as one asking for a fresh context: that one waits for the wake, which may bring a T3 that can, and is refused
+   * if it does not.
+   */
+  private holdsMessage(payload: Wire) {
+    if (!this.hub.holdsMessage(payload)) return false;
+    const vmId = this.hub.store.threadVm(String(payload.threadId));
+    return !vmId || !refusal("orchestration.dispatchCommand", payload, this.hub.nativeConfig(vmId));
   }
 
   /** The composer's file search on a sleeping VM, from the files the VM listed as it went to sleep, or GitHub's. */
@@ -1098,7 +1319,7 @@ export class Rpc {
     if (scheduled && (payload.schedule as Wire | undefined)?.type === "webhook") {
       throw new Error("Webhook automations need a directly reachable T3 server.");
     }
-    if (tag === "orchestration.dispatchCommand" && (isHeldCommand(payload) || this.detachesAway(payload) || this.hub.holdsMessage(payload))) {
+    if (tag === "orchestration.dispatchCommand" && (isHeldCommand(payload) || this.detachesAway(payload) || this.holdsMessage(payload))) {
       this.reply(call, { sequence: this.hub.holdCommand(payload) });
       // T3 only sends visits while the user is looking at the thread. Only the open (`opened`, sent once per thread
       // every 10 minutes) wakes its VM, not the visits it repeats while they read it.
@@ -1107,15 +1328,42 @@ export class Rpc {
       if (visited && payload.opened === true) this.hub.prewakeThread(visited, "thread opened");
       return;
     }
-    const mutating = scheduled || tag === "orchestration.launchThread" || tag === "orchestration.dispatchCommand" || mutation.test(tag);
+    // Placement, a wake and handing files over can each take minutes. An interrupt in that time stops the request
+    // before it reaches the VM. Sending it replaces this with the VM request's own interrupt.
+    const requestId = String(call.id);
+    let interrupted = false;
+    const pending = () => {
+      interrupted = true;
+    };
+    client.cancels.set(requestId, pending);
+    try {
+      await this.sendToVm(call, () => interrupted || !client.open());
+    } catch (error) {
+      if (!interrupted && client.open()) throw error;
+      if (tag === "orchestration.launchThread") this.hub.reportSetup(String(payload.threadId), "The launch was interrupted.", "failed");
+    } finally {
+      if (client.cancels.get(requestId) === pending) client.cancels.delete(requestId);
+    }
+  }
+
+  /** Sends a request to its VM, unless `stopped` says the client no longer wants it by the time the VM is ready. */
+  private async sendToVm(call: Call, stopped: () => boolean) {
+    const { tag, payload, client } = call;
+    const scheduled = scheduleMutations.has(tag);
+    const intentional = intentionalWrites.has(tag);
+    const mutating = scheduled || tag === "orchestration.launchThread" || tag === "orchestration.dispatchCommand" || mutation.test(tag) || intentional;
     const launching = tag === "orchestration.launchThread" ? str(payload.threadId) : undefined;
     const progress = (detail: string) => launching && this.hub.reportSetup(launching, detail);
     progress("Finding a VM for this project");
 
     const routed = scheduled
       ? await this.hub.scheduleTarget(tag, payload).then((vmId) => ({ vmId, payload: this.hub.into(payload, vmId) }))
-      : await this.hub.prepare(tag, payload, mutating, progress);
+      : await this.hub.prepare(tag, payload, mutating && !intentional, progress);
     const { vmId } = routed;
+    if (stopped()) {
+      if (launching) this.hub.reportSetup(launching, "The launch was interrupted.", "failed");
+      return;
+    }
 
     const awake = Boolean(this.hub.fleet.backend(vmId));
     if (!mutating && !awake) {
@@ -1124,6 +1372,7 @@ export class Rpc {
       const cached = tag === "orchestration.getThreadProjection" ? this.hub.store.projection(String(payload.threadId), vmId) : null;
       if (cached) return this.reply(call, this.hub.out(cached, vmId));
       const found = tag === "projects.searchEntries" ? await this.searchAsleep(payload, vmId) : undefined;
+      if (stopped()) return;
       if (found) return this.reply(call, found);
       if (!pullRequestPage.has(tag)) throw new Error("This VM is asleep. Sending a message wakes it.");
     }
@@ -1137,11 +1386,17 @@ export class Rpc {
       release();
       throw error;
     }
-    // Placement and waking can take minutes. A device that left or was removed meanwhile gets nothing run for it.
-    if (!client.open()) {
+    // Placement and waking can take minutes. A device that left, was removed or interrupted meanwhile gets nothing run for it.
+    if (stopped()) {
       release();
       if (launching) this.hub.reportSetup(launching, "The launch was interrupted.", "failed");
       return;
+    }
+    // As the VM's T3 reported itself when it connected, which a wake may just have done.
+    const refused = refusal(tag, payload, this.hub.nativeConfig(vmId));
+    if (refused) {
+      release();
+      throw new Error(refused);
     }
     progress("Preparing the workspace");
     let outgoing = routed.payload;
@@ -1154,7 +1409,7 @@ export class Rpc {
         throw error;
       }
       // Handing files over can take minutes too.
-      if (!client.open()) {
+      if (stopped()) {
         release();
         if (launching) this.hub.reportSetup(launching, "The launch was interrupted.", "failed");
         return;
