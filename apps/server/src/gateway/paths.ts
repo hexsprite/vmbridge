@@ -59,7 +59,15 @@ export function translate(value: unknown, vmId: string, direction: Direction, pr
     if (typeof item === "string") return isPathKey(key) ? path(item) : link(item);
     if (Array.isArray(item)) return item.map((entry) => visit(entry, key));
     if (item && typeof item === "object") {
-      return Object.fromEntries(Object.entries(item).map(([name, entry]) => [name, visit(entry, name)]));
+      // A loop: `Object.fromEntries(Object.entries(...))` takes over twice as long, and every frame and shell row
+      // passes through here. A `__proto__` key is defined rather than assigned, so it stays a key as it was sent.
+      const copy: Record<string, unknown> = {};
+      for (const name of Object.keys(item)) {
+        const value = visit((item as Record<string, unknown>)[name], name);
+        if (name === "__proto__") Object.defineProperty(copy, name, { value, enumerable: true, writable: true, configurable: true });
+        else copy[name] = value;
+      }
+      return copy;
     }
     return item;
   };

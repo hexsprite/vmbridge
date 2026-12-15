@@ -9,6 +9,7 @@ import { iconOwner, keptIconHeaders } from "./icons.ts";
 import { keptOwner } from "./kept-images.ts";
 import { previewQuery, previewRelay, previewStreamPath, previewTunnelPath, tunnelRelay, tunnelScope } from "./preview.ts";
 import type { Rpc, RpcClient } from "./rpc.ts";
+import { frameText } from "./rpc.ts";
 import { historyPage, latestOrdinal } from "./saved.ts";
 import type { Projection, Wire } from "./types.ts";
 
@@ -537,7 +538,7 @@ export class T3Gateway {
       cancels: socket.data.cancels,
       send: (frame) => {
         if (socket.readyState !== open) return;
-        const text = JSON.stringify(frame);
+        const text = frameText(frame);
         socket.send(text, text.length >= compressFrom);
       },
       open: () => socket.readyState === open && this.clients.valid(socket.data.clientId),

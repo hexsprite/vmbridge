@@ -189,6 +189,11 @@ export class Store {
     return vm ? this.openVm(vm) : null;
   }
 
+  /** A VM's state alone, without opening its secrets as `vm` does: cheap enough to check on every read. */
+  vmState(id: string): VmState | null {
+    return this.db.one<{ state: VmState }>("SELECT state FROM vms WHERE id = ?", id)?.state ?? null;
+  }
+
   /** The token for a VM's T3 server and its OpenCode password are stored encrypted. */
   private openVm(vm: StoredVm): VmRow {
     return {
@@ -424,6 +429,18 @@ export class Store {
       this.db.one<{ vmId: string }>("SELECT vm_id AS vmId FROM threads WHERE id = ?", threadId)?.vmId ??
       null
     );
+  }
+
+  /** The VM of each of these threads VM Bridge knows, by thread: one query per 100, rather than one per thread. */
+  threadVms(threadIds: readonly string[]): Map<string, string> {
+    const found = new Map<string, string>();
+    // Durable Object SQL takes at most 100 bound values per statement.
+    for (let start = 0; start < threadIds.length; start += 100) {
+      const part = threadIds.slice(start, start + 100);
+      const rows = this.db.all<{ id: string; vmId: string }>(`SELECT id, vm_id AS vmId FROM threads WHERE id IN (${part.map(() => "?").join(", ")})`, ...part);
+      for (const row of rows) found.set(row.id, row.vmId);
+    }
+    return found;
   }
 
   /** Every thread VM Bridge has placed, with its VM. */

@@ -166,6 +166,15 @@ export class Hub extends EventEmitter<HubEvents> {
   private readonly wokenForUpdate = new Set<string>();
   /** Threads a VM reported that belong to another VM, logged once each. */
   private readonly refusedClaims = new Set<string>();
+  /** The merged shell as last built, with what it was built from (see `shell`). */
+  private merged?: { sequence: number; projects: readonly ProjectRow[]; sources: ShellSource[]; shell: Shell };
+  /**
+   * Per VM, its thread rows as clients see them, by the rows it reported, while the paths they were translated with
+   * hold. Keyed weakly: a row the VM no longer lists is dropped with it.
+   */
+  private readonly clientRows = new Map<string, { projects: readonly ProjectRow[]; environments: string; rows: WeakMap<Row, Row> }>();
+  /** Visible rows by owner and thread ID, including archived threads and pending edits. */
+  private readonly threadIndex = new Map<string, Map<string, Row>>();
   private sequence: number;
   /** Uploads waiting for the message that sends them. */
   readonly attachments: Attachments;
@@ -484,8 +493,10 @@ export class Hub extends EventEmitter<HubEvents> {
    * started itself, but only VM Bridge's placement gives it one another VM has: a VM cannot take over others' threads.
    */
   private owned(vmId: string, shell: Shell): Shell {
+    // Looked up together: a VM's every report comes here, with all its threads. Only the rest are claimed one by one.
+    const known = this.store.threadVms(threadsOf(shell).map((row) => row.id));
     const mine = (row: Row) => {
-      if (this.store.claimThread(row.id, vmId)) return true;
+      if (known.get(row.id) === vmId || this.store.claimThread(row.id, vmId)) return true;
       const key = `${vmId}:${row.id}`;
       if (!this.refusedClaims.has(key)) {
         this.refusedClaims.add(key);
@@ -505,6 +516,8 @@ export class Hub extends EventEmitter<HubEvents> {
   private forget(vmId: string) {
     this.reported.delete(vmId);
     this.shells.delete(vmId);
+    this.clientRows.delete(vmId);
+    this.threadIndex.delete(vmId);
     const config = this.configs.get(vmId);
     if (config && this.configs.size === 1) this.settings.set("fallbackConfig", { vmId, config });
     else this.configs.delete(vmId);
@@ -666,11 +679,79 @@ export class Hub extends EventEmitter<HubEvents> {
     const shell = { ...reported };
     for (const held of this.store.heldCommands(vmId)) applyHeldCommand(shell, held.payload, new Date(held.createdAt).toISOString());
     this.shells.set(vmId, shell);
+    // Index only the reporting VM, after held changes. A delete can also remove its side chats.
+    const rows = new Map<string, Row>();
+    for (const row of threadsOf(shell)) rows.set(row.id, row);
+    this.threadIndex.set(vmId, rows);
     return shell;
   }
 
-  /** The merged shell: every registered project, then each VM's threads. */
+  /**
+   * The merged shell: every registered project, then each VM's threads. Clients read it on every shell update and on
+   * many requests, so it is built again only once something it is built from changed, and is the same object until
+   * then: callers must not change it.
+   */
   shell(): Shell {
+    const projects = this.projects();
+    const sources = this.shellSources();
+    const merged = this.merged;
+    if (merged?.sequence === this.sequence && merged.projects === projects && sameSources(merged.sources, sources)) return merged.shell;
+    const shell = this.mergeShells();
+    this.merged = { sequence: this.sequence, projects, sources, shell };
+    return shell;
+  }
+
+  /** Look up only the requested rows. Ownership and VM state can change without a shell event. */
+  threadTitles(ids: readonly string[]) {
+    const byVm = new Map<string, Row[]>();
+    for (const [id, vmId] of this.store.threadVms(ids)) {
+      const row = this.threadIndex.get(vmId)?.get(id);
+      if (!row) continue;
+      const rows = byVm.get(vmId);
+      if (rows) rows.push(row);
+      else byVm.set(vmId, [row]);
+    }
+    const titles: [string, unknown][] = [];
+    for (const [vmId, rows] of byVm) {
+      if (this.store.vmState(vmId) === "gone") continue;
+      for (const row of this.outRows(rows, vmId)) titles.push([row.id, row.title]);
+    }
+    return Object.fromEntries(titles);
+  }
+
+  /** What `mergeShells` reads of each VM: its shell, whether it is gone, and the environments its paths translate with. */
+  private shellSources(): ShellSource[] {
+    return [...this.shells].map(([vmId, shell]) => ({
+      vmId,
+      shell,
+      gone: this.store.vmState(vmId) === "gone",
+      environments: environmentsKey(this.environments(vmId)),
+    }));
+  }
+
+  /** `out` for a VM's shell rows, translating only the rows it reported since they were last translated. */
+  private outRows(rows: Row[] | undefined, vmId: string): Row[] {
+    const projects = this.projects();
+    const environments = this.environments(vmId);
+    const key = environmentsKey(environments);
+    let cache = this.clientRows.get(vmId);
+    if (cache?.projects !== projects || cache.environments !== key) {
+      cache = { projects, environments: key, rows: new WeakMap() };
+      this.clientRows.set(vmId, cache);
+    }
+    const translated = cache.rows;
+    return (rows ?? []).map((row) => {
+      let shown = translated.get(row);
+      if (!shown) {
+        shown = translate(row, vmId, "out", projects, environments) as Row;
+        translated.set(row, shown);
+      }
+      return shown;
+    });
+  }
+
+  /** Builds the merged shell, which `shell` keeps. */
+  private mergeShells(): Shell {
     const registered = this.projects();
     const projects: Row[] = registered.map((project) => this.catalogProject(project));
     // Each registered project's rows from the VMs holding it, its primary VM's last: project changes go to the
@@ -699,8 +780,8 @@ export class Hub extends EventEmitter<HubEvents> {
         if (index < 0) projects.push(project);
         else projects[index] = merge(projects[index]!, project);
       }
-      threads.push(...(this.out(shell.threads ?? [], vmId) as Row[]));
-      archivedThreads.push(...(this.out(shell.archivedThreads ?? [], vmId) as Row[]));
+      threads.push(...this.outRows(shell.threads, vmId));
+      archivedThreads.push(...this.outRows(shell.archivedThreads, vmId));
     }
     registered.forEach((project, index) => {
       // The title is VM Bridge's, which follows the primary VM's (see `followPrimaries`).
@@ -1272,8 +1353,14 @@ export class Hub extends EventEmitter<HubEvents> {
    * saved before the request is forwarded, so a retried command reaches the same VM.
    */
   async prepare(tag: string, payload: Wire, allocate: boolean, progress?: (detail: string) => void) {
-    const fingerprint = sha256(JSON.stringify({ tag, payload }));
+    // A read naming only a thread has no paths to translate or other targets to reconcile.
+    // An unseen thread still needs routeSoon to wait for its first shell update.
+    if (!allocate && tag !== "orchestration.launchThread" && typeof payload.threadId === "string" && Object.keys(payload).length === 1) {
+      const vmId = this.store.threadVm(payload.threadId);
+      if (vmId) return { vmId, payload };
+    }
     const commandId = str(payload.commandId);
+    const fingerprint = commandId ? sha256(JSON.stringify({ tag, payload })) : "";
     const previous = commandId ? this.store.command(commandId) : null;
     if (previous && previous.fingerprint !== fingerprint) throw new Error("This commandId was already used for another request.");
     if (tag === "threads.moveWorkspace") this.checkMove(payload);
@@ -1857,6 +1944,23 @@ export class Hub extends EventEmitter<HubEvents> {
     for (const timer of this.projectionRefreshes.values()) clearTimeout(timer);
   }
 }
+
+/** One VM's part of the merged shell, as `Hub.shell` compares it with what the shell it keeps was built from. */
+interface ShellSource {
+  vmId: string;
+  shell: Shell;
+  gone: boolean;
+  environments: string;
+}
+
+const sameSources = (kept: ShellSource[], now: ShellSource[]) =>
+  kept.length === now.length &&
+  kept.every((source, index) => {
+    const current = now[index]!;
+    return source.vmId === current.vmId && source.shell === current.shell && source.gone === current.gone && source.environments === current.environments;
+  });
+
+const environmentsKey = (environments: Environments | undefined) => (environments ? `${environments.vm}\n${environments.client}` : "");
 
 /** A notice shown at the end of a thread on a sleeping VM, as a T3 system notice. */
 interface Notice {
