@@ -45,7 +45,7 @@ function client() {
  * A VM's T3 server as the RPC socket sees it: records requests, lets the test push stream chunks, and lists `servers`
  * to each discovery request at once and again on `list`.
  */
-function fakeVm(servers: Wire[] = []) {
+function fakeVm(servers: Wire[] = [], replies: Wire = {}) {
   const requests: { tag: string; payload: unknown }[] = [];
   const streams = new Map<string, (values: unknown[]) => void>();
   const discoveries = new Set<() => void>();
@@ -62,10 +62,11 @@ function fakeVm(servers: Wire[] = []) {
         interrupted++;
         discoveries.delete(send);
       };
-    } else queueMicrotask(() => handler({ _tag: "Exit", exit: { _tag: "Success", value: { from: tag } } }));
+    } else queueMicrotask(() => handler({ _tag: "Exit", exit: { _tag: "Success", value: replies[tag] ?? { from: tag } } }));
     return () => interrupted++;
   };
-  const backend = { request } as unknown as Backend;
+  const backend = new Backend("fake", { url: "http://unused" }, "token", openSocket);
+  backend.request = request;
   const list = (next: Wire[]) => {
     listed = next;
     for (const send of discoveries) send();
@@ -152,11 +153,60 @@ describe("preview RPC", () => {
     hub.close();
   });
 
+  test("profile catalogs follow sockets, keep the latest frame rate and reach a VM that wakes later", async () => {
+    const vm1 = fakeVm();
+    const vm2 = fakeVm();
+    const backends: Record<string, Backend> = { vm1: vm1.backend };
+    const { hub, rpc, fleet } = setup(backends);
+    const a = client();
+    const b = client();
+    const work = { id: "work", name: "Work", kind: "persistent" };
+    const home = { id: "home", name: "Home", kind: "persistent" };
+    const tag = "preview.reportProfiles";
+    await rpc.handle(a.rpcClient, { _tag: "Request", id: 1, tag, payload: { profiles: [work], defaultProfileId: "work", recordingFrameRate: 60 } });
+    await rpc.handle(b.rpcClient, { _tag: "Request", id: 2, tag, payload: { profiles: [home], defaultProfileId: "home" } });
+    expect(vm1.requests.at(-1)).toEqual({ tag, payload: { profiles: [work, home], defaultProfileId: "home", recordingFrameRate: 60 } });
+    hub.previewProfiles.disconnect(b.rpcClient.cancels);
+    expect(vm1.requests.at(-1)).toEqual({ tag, payload: { profiles: [work], defaultProfileId: "work", recordingFrameRate: 60 } });
+    hub.previewProfiles.disconnect(a.rpcClient.cancels);
+    backends.vm2 = vm2.backend;
+    fleet.emit("awake", "vm2");
+    expect(vm2.requests).toContainEqual(vm1.requests.at(-1)!);
+    hub.close();
+  });
+
+  test("clearing a profile reaches awake VMs, survives a restart for sleepers, and surfaces a rejection", async () => {
+    const vm1 = fakeVm();
+    const vm2 = fakeVm();
+    const backends: Record<string, Backend> = { vm1: vm1.backend };
+    const { hub, rpc, fleet, store } = setup(backends);
+    const { rpcClient, sent } = client();
+    const tag = "preview.clearProfile";
+    const payload = { profileId: "work" };
+    await rpc.handle(rpcClient, { _tag: "Request", id: 1, tag, payload });
+    expect(vm1.requests).toEqual([{ tag, payload }]);
+    expect(sent.at(-1)?.exit).toEqual({ _tag: "Success", value: null });
+    hub.close();
+    const next = new Hub(store, new Settings(store.db), fleet, traffic, unmeasured);
+    backends.vm2 = vm2.backend;
+    await next.previewProfiles.clearPending("vm2", vm2.backend);
+    await next.previewProfiles.clearPending("vm2", vm2.backend);
+    expect(vm2.requests).toEqual([{ tag, payload }]);
+    vm2.backend.call = async () => {
+      throw new Error("private");
+    };
+    const nextRpc = new Rpc(next, {} as never, {} as never, traffic, () => false);
+    await nextRpc.handle(rpcClient, { _tag: "Request", id: 2, tag, payload });
+    expect(sent.at(-1)?.exit).toMatchObject({ _tag: "Failure", cause: [{ _tag: "Fail", error: { _tag: "PreviewClearProfileError", profileId: "work" } }] });
+    expect(JSON.stringify(sent)).not.toContain("private");
+    next.close();
+  });
+
   test("other preview methods stay refused", async () => {
     const vm1 = fakeVm();
     const { hub, rpc } = setup({ vm1: vm1.backend });
     const { sent, rpcClient } = client();
-    const refused = ["preview.clearProfile", "preview.listX"];
+    const refused = ["preview.clearProfileX", "preview.listX"];
     for (const [index, tag] of refused.entries()) {
       await rpc.handle(rpcClient, { _tag: "Request", id: index, tag, payload: { threadId: "t1", tabId: "tab1", pid: 1, port: 3000 } });
     }
@@ -167,7 +217,7 @@ describe("preview RPC", () => {
     hub.close();
   });
 
-  test("clients are told to show agents' tabs when the VMs have a server browser, and their profiles stay with them", async () => {
+  test("clients are told to show agents' tabs when the VMs have a server browser, and the VM gets their profiles", async () => {
     const vm1 = fakeVm();
     const { store, fleet, hub } = setup({ vm1: vm1.backend });
     expect(bridgeScopes).toContain("preview:operate");
@@ -181,7 +231,7 @@ describe("preview RPC", () => {
     const { sent, rpcClient } = client();
     const rpc = new Rpc(withBrowser, {} as never, {} as never, traffic, () => false);
     await rpc.handle(rpcClient, { _tag: "Request", id: 1, tag: "preview.reportProfiles", payload: { profiles: [], defaultProfileId: "default" } });
-    expect(vm1.requests).toEqual([]);
+    expect(vm1.requests).toMatchObject([{ tag: "preview.reportProfiles", payload: { profiles: [], defaultProfileId: "default" } }]);
     expect(sent).toMatchObject([{ requestId: 1, exit: { _tag: "Success" } }]);
     withBrowser.close();
   });
@@ -191,7 +241,7 @@ describe("preview RPC", () => {
  * A VM's T3 server: hands out media tickets to VM Bridge's token, serves preview streams that echo, and tunnels to the
  * `listening` ports, where a server greets with its port and echoes.
  */
-function fakeT3Server(listening: number[] = []) {
+function fakeT3Server(listening: number[] = [], upload?: (request: Request) => Promise<Response>) {
   const opened: URL[] = [];
   const tunnels: number[] = [];
   const server = Bun.serve<{ url: URL }>({
@@ -202,6 +252,7 @@ function fakeT3Server(listening: number[] = []) {
         if (request.headers.get("authorization") !== "Bearer vm-token") return new Response(null, { status: 401 });
         return Response.json({ ticket: "vm-media-ticket" });
       }
+      if (url.pathname === "/api/preview-stream/upload" && upload) return upload(request);
       if (url.pathname === "/api/preview/tunnel" && url.searchParams.get("wsTicket") === "vm-media-ticket") {
         if (!listening.includes(Number(url.searchParams.get("port")))) return new Response(null, { status: 404, headers: { "x-t3-tunnel-port-refused": "1" } });
         return bun.upgrade(request, { data: { url } }) ? undefined : new Response(null, { status: 400 });
@@ -261,7 +312,7 @@ function bridge(backends: Record<string, Backend | undefined>) {
     return ((await response.json()) as { ticket: string }).ticket;
   };
   const deviceId = clients.authenticate(bearer)!.id;
-  return { server, gateway, hub, ticket, deviceId, backends, stop: () => (gateway.close(), hub.close(), server.stop(true)) };
+  return { server, gateway, hub, rpc, ticket, deviceId, backends, stop: () => (gateway.close(), hub.close(), server.stop(true)) };
 }
 
 /** Opens a preview stream, or a tunnel with `path`, as T3 clients do, and records what arrives and how it ends. */
@@ -283,6 +334,88 @@ const until = async (check: () => boolean) => {
 };
 
 describe("preview stream relay", () => {
+  test("the stream ticket also answers its picker, including cancellation, only on the awake owner", async () => {
+    const uploads: string[][] = [];
+    const vm = fakeT3Server([], async (request) => {
+      const url = new URL(request.url);
+      expect(Object.fromEntries(url.searchParams)).toEqual({ threadId: "t2", tabId: "tab", chooser: "pick+1" });
+      expect(request.headers.get("authorization")).toBe("Bearer vm-token");
+      expect(request.headers.get("cookie")).toBeNull();
+      const files = (await request.formData()).getAll("file") as File[];
+      uploads.push(await Promise.all(files.map(async (file) => file.name + "=" + (await file.text()))));
+      return files.length ? new Response(null, { status: 204 }) : new Response("private", { status: 409, headers: { "set-cookie": "private" } });
+    });
+    using _vm = vm.server;
+    const { server, ticket, stop } = bridge({ vm2: new Backend("vm2", { url: vm.server.url.origin }, "vm-token", openSocket) });
+    try {
+      const media = await ticket("media");
+      const tab = watchTab(server.url.origin, `threadId=t2&tabId=tab&wsTicket=${media}`);
+      await until(() => tab.received.length === 2);
+      const upload = (token: string, threadId: string, body = new FormData()) =>
+        fetch(`${server.url.origin}/api/preview-stream/upload?threadId=${threadId}&tabId=tab&chooser=pick%2B1&extra=x&wsTicket=${token}`, {
+          method: "POST",
+          body,
+          headers: { cookie: "client", authorization: "Bearer client" },
+        });
+      expect((await upload(await ticket("rpc"), "t2")).status).toBe(401);
+      expect((await upload(media, "t1")).status).toBe(409);
+      expect(uploads).toEqual([]);
+      const form = new FormData();
+      form.append("file", new File(["{}"], "data.json", { type: "application/json" }));
+      form.append("file", new File(["a\0b"], "two.bin"));
+      expect((await upload(media, "t2", form)).status).toBe(204);
+      const cancelled = await upload(media, "t2");
+      expect(cancelled.status).toBe(409);
+      expect(cancelled.headers.has("set-cookie")).toBe(false);
+      expect(await cancelled.text()).toBe("The page's file picker is no longer open.");
+      expect(uploads).toEqual([["data.json={}", "two.bin=a\0b"], []]);
+    } finally {
+      stop();
+    }
+  });
+
+  test("a viewer without preview:operate cannot clear data, control a tab or upload", async () => {
+    const vm = fakeT3Server();
+    using _vm = vm.server;
+    const { server, rpc, ticket, stop } = bridge({ vm1: new Backend("vm1", { url: vm.server.url.origin }, "vm-token", openSocket) });
+    const index = bridgeScopes.indexOf("preview:operate");
+    bridgeScopes.splice(index, 1);
+    try {
+      const { rpcClient, sent } = client();
+      await rpc.handle(rpcClient, { _tag: "Request", id: 1, tag: "preview.clearProfile", payload: { profileId: "work" } });
+      expect(sent[0]?.exit).toMatchObject({ _tag: "Failure", cause: [{ error: { _tag: "EnvironmentAuthorizationError", requiredScope: "preview:operate" } }] });
+      const query = `threadId=t1&tabId=tab&wsTicket=${await ticket("media")}`;
+      const tab = watchTab(server.url.origin, query);
+      await until(() => tab.received.length === 2);
+      expect(vm.opened[0]?.searchParams.get("interactive")).toBe("false");
+      const result = await fetch(`${server.url.origin}/api/preview-stream/upload?${query}&chooser=pick`, { method: "POST", body: new FormData() });
+      expect(result.status).toBe(403);
+    } finally {
+      bridgeScopes.splice(index, 0, "preview:operate");
+      stop();
+    }
+  });
+
+  test("stream navigation uses the owner's real port and ends when it goes offline", async () => {
+    const vm = fakeT3Server();
+    using _vm = vm.server;
+    const { server, ticket, hub, stop } = bridge({ vm2: new Backend("vm2", { url: vm.server.url.origin }, "vm-token", openSocket) });
+    hub.settings.set("previewPorts", [{ port: 20000, vmId: "vm2", vmPort: 3000, seenAt: Date.now() }]);
+    try {
+      const tab = watchTab(server.url.origin, `threadId=t2&tabId=tab1&paused=true&wsTicket=${await ticket("media")}`);
+      await tab.opened;
+      tab.socket.send(JSON.stringify({ type: "navigate", url: "http://[::1]:20000/app?q=1#x" }));
+      tab.socket.send(JSON.stringify({ type: "paste", text: "localhost:20000" }));
+      await until(() => tab.received.length === 4);
+      expect(vm.opened[0]!.searchParams.get("paused")).toBe("true");
+      expect(tab.received.slice(-2)).toEqual(['echo {"type":"navigate","url":"http://[::1]:3000/app?q=1#x"}', 'echo {"type":"paste","text":"localhost:20000"}']);
+      hub.emit("offline", "vm2");
+      expect((await tab.closed).code).toBe(4404);
+    } finally {
+      stop();
+    }
+  });
+
   test("reaches the thread's VM with its own ticket and only T3's parameters, and passes frames both ways", async () => {
     const vm = fakeT3Server();
     using _vm = vm.server;
@@ -405,13 +538,58 @@ describe("local servers", () => {
       rpc.handle(rpcClient, { _tag: "Request", id, tag: "preview.open", payload: { threadId, url, ...(runtime ? { runtime } : {}) } });
     await open(1, "t2", "http://localhost:20000/app?x=1", "server");
     await open(2, "t2", "localhost:20000/app", "server");
-    // A tab the client hosts reaches 20000 through the tunnel.
+    // The VM stores its own port even for client-hosted tabs. The reply gives the client its public port back.
     await open(3, "t2", "http://localhost:20000/", undefined);
     // vm1's browser cannot reach vm2's server, so its URL is left alone.
     await open(4, "t1", "http://localhost:20000/", "server");
     const opened = (vm: ReturnType<typeof fakeVm>) => vm.requests.filter((request) => request.tag === "preview.open").map((request) => (request.payload as Wire).url);
-    expect(opened(vm2)).toEqual(["http://localhost:3000/app?x=1", "localhost:3000/app", "http://localhost:20000/"]);
+    expect(opened(vm2)).toEqual(["http://localhost:3000/app?x=1", "localhost:3000/app", "http://localhost:3000/"]);
     expect(opened(vm1)).toEqual(["http://localhost:20000/"]);
+    hub.close();
+  });
+
+  test("mapped configured URLs are probed only by their owner, and replies and events use public ports", async () => {
+    const url = "http://[::1]:3000/app?q=1#part";
+    const shown = "http://[::1]:20000/app?q=1#part";
+    const navStatus = { _tag: "Success", url, title: url };
+    const snapshot = { threadId: "t2", tabId: "tab1", navStatus };
+    const vm1 = fakeVm([localServer(3000)]);
+    const vm2 = fakeVm([localServer(3000, { url })], {
+      "preview.open": snapshot,
+      "preview.resize": snapshot,
+      "preview.adjust": snapshot,
+      "preview.list": { sessions: [snapshot] },
+    });
+    const { hub, rpc } = setup({ vm1: vm1.backend, vm2: vm2.backend });
+    const { sent, rpcClient } = client();
+    expect(await rpc.localServers.target(20000)).toMatchObject({ vmId: "vm2", vmPort: 3000 });
+    const request = (id: number, tag: string, payload: Wire) => rpc.handle(rpcClient, { _tag: "Request", id, tag, payload });
+    await request(1, "subscribeDiscoveredLocalServers", { configuredUrls: [shown, "http://localhost:3000/one"] });
+    expect(vm1.requests.at(-1)?.payload).toEqual({ configuredUrls: ["http://localhost:3000/one"] });
+    expect(vm2.requests.at(-1)?.payload).toEqual({ configuredUrls: [url] });
+    expect(listed(sent).at(-1)?.servers).toMatchObject([{ port: 3000 }, { port: 20000, url: shown }]);
+    const visible = { ...snapshot, navStatus: { ...navStatus, url: shown } };
+    for (const tag of ["preview.open", "preview.resize", "preview.adjust", "preview.list"]) {
+      await request(2, tag, { threadId: "t2", tabId: "tab1", url: shown });
+      expect(sent.at(-1)?.exit).toEqual({ _tag: "Success", value: tag === "preview.list" ? { sessions: [visible] } : visible });
+    }
+    await request(3, "preview.reportStatus", visible);
+    expect(vm2.requests.at(-1)?.payload).toEqual(snapshot);
+    await request(4, "subscribePreviewEvents", {});
+    vm2.push([
+      { ...event("t2"), snapshot },
+      { ...event("t2", "failed"), url, title: url },
+    ]);
+    expect(sent.slice(-2).map((frame) => frame.values)).toEqual([[{ ...event("t2"), snapshot: visible }], [{ ...event("t2", "failed"), url: shown, title: url }]]);
+    hub.close();
+  });
+
+  test("a newly connected VM must list the server again before a tunnel can reach it", async () => {
+    const backends = { vm1: fakeVm([localServer(3000)]).backend };
+    const { rpc, hub } = setup(backends);
+    expect(await rpc.localServers.target(3000)).toMatchObject({ vmId: "vm1" });
+    backends.vm1 = fakeVm().backend;
+    expect(await rpc.localServers.target(3000)).toBeNull();
     hub.close();
   });
 

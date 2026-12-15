@@ -1,8 +1,8 @@
 import type { Traffic } from "../traffic.ts";
 import { message, NoProvider } from "../fleet.ts";
 import { primaryVm } from "../store.ts";
-import type { Frame } from "../vm/backend.ts";
 import { ThreadHandoffs } from "./handoff.ts";
+import type { Backend, Frame } from "../vm/backend.ts";
 import { PeerLinks, type PeerRoutes } from "./peer-links.ts";
 import { McpGateway } from "./mcp-gateway.ts";
 import { AgentTools } from "./agent-tools.ts";
@@ -15,11 +15,11 @@ import { SavedThreadSearch, type SavedThread } from "./search.ts";
 import { SavedThreadFind } from "./find.ts";
 import { isHeldCommand } from "./held.ts";
 import type { Terminals } from "./terminals.ts";
-import type { Hub } from "./hub.ts";
+import { bridgeScopes, type Hub } from "./hub.ts";
 import { iconAssetUrl } from "./icons.ts";
 import { KeptImages } from "./kept-images.ts";
 import { KeybindingError, removeKeybinding, upsertKeybinding, type KeybindingRule, type ResolvedKeybinding } from "./keybindings.ts";
-import { LocalServers, loopbackPort, withPort } from "./local-servers.ts";
+import { LocalServers } from "./local-servers.ts";
 import { projectForPath, projectRoot, vmForPath } from "./paths.ts";
 import { tunnelScope } from "./preview.ts";
 import { githubName, githubRepository, type RemoteBranches } from "./repos.ts";
@@ -95,13 +95,10 @@ interface PullRequestList {
 }
 
 /**
- * Requests T3 clients may forward to a VM. Anything else is refused rather than guessed at. Of the preview methods,
- * the ones on a thread's own tabs: the client opens a tab with `preview.open` when it reopens tabs a restarted T3 lost
- * (every Kubi wake restarts it) and when a link is opened in T3 Code's browser, and reports the state of a tab it
- * hosts itself with `preview.reportStatus`. None wakes a sleeping VM.
+ * Requests T3 clients may forward to a VM. Anything else is refused rather than guessed at.
  */
 const forwardable =
-  /^(orchestration\.|projects\.|vcs\.|sourceControl\.|git\.|review\.|filesystem\.|pullRequests\.|server\.(getProvider|refreshProvider)|preview\.(list|close|open|resize|adjust)$|threads\.moveWorkspace$|workspace\.(listFolders|scanFolders|taskFolder|addTaskFolderRepository|layoutCommands|approveLayoutCommands)$)/;
+  /^(orchestration\.|projects\.|vcs\.|sourceControl\.|git\.|review\.|filesystem\.|pullRequests\.|server\.(getProvider|refreshProvider)|threads\.moveWorkspace$|workspace\.(listFolders|scanFolders|taskFolder|addTaskFolderRepository|layoutCommands|approveLayoutCommands)$)/;
 /**
  * Reads for one pull request's page. Opening it is as deliberate as opening a thread, so these wake the project's
  * VM, which reads the host for them, instead of failing while it sleeps.
@@ -325,10 +322,19 @@ export class Rpc {
       "preview.list": (call) => this.previewTabs(call),
       "preview.close": (call) => this.previewTabs(call),
       "preview.reportStatus": (call) => this.previewTabs(call),
-      "preview.open": (call) => this.openPreview(call),
+      "preview.open": (call) => this.previewTabs(call),
+      "preview.resize": (call) => this.previewTabs(call),
+      "preview.adjust": (call) => this.previewTabs(call),
       "preview.stopLocalServer": (call) => this.stopLocalServer(call),
-      // The client's own browser profiles, for tabs it hosts. Tabs on a VM use the VM's browser, so this is dropped.
-      "preview.reportProfiles": (call) => this.reply(call, null),
+      "preview.reportProfiles": async (call) => {
+        await hub.previewProfiles.report(call.client.cancels, call.payload);
+        this.reply(call, null);
+      },
+      "preview.clearProfile": async (call) => {
+        const { profileId } = call.payload;
+        if (await hub.previewProfiles.clear(profileId)) return this.reply(call, null);
+        call.client.send(tagged(call.id, { _tag: "PreviewClearProfileError", profileId, cause: "A VM could not clear the browser profile." }));
+      },
       // T3 asks for an upload URL without naming a thread, so VM Bridge takes the upload. See `Attachments`.
       "attachments.createUploadUrl": (call) => {
         this.reply(call, hub.attachments.mint(call.payload, call.client.clientId));
@@ -372,6 +378,19 @@ export class Rpc {
     const local = this.local[call.tag];
     try {
       if (!local) return await this.forward(call);
+      if (call.tag.startsWith("preview.") && call.tag !== "preview.list") {
+        const scope = call.tag === "preview.stopLocalServer" ? tunnelScope : "preview:operate";
+        if (!bridgeScopes.includes(scope)) {
+          return client.send(
+            tagged(call.id, {
+              _tag: "EnvironmentAuthorizationError",
+              message: `The authenticated token is missing required scope: ${scope}.`,
+              requiredScope: scope,
+              requiredPermission: scope,
+            }),
+          );
+        }
+      }
       await local(call);
       if (!call.forwarded) this.traffic.record({ kind: "rpc", operation: call.tag, clientId: client.clientId, status: "ok", durationMs: Math.round(performance.now() - started) });
     } catch (error) {
@@ -849,7 +868,7 @@ export class Rpc {
   private previewEvents(call: Call) {
     this.fanIn(call, (events, vmId) => {
       for (const event of events) {
-        if (this.hub.store.threadVm(String(event.threadId)) === vmId) this.chunk(call, this.hub.out(event, vmId));
+        if (this.hub.store.threadVm(String(event.threadId)) === vmId) this.chunk(call, this.hub.out(this.localServers.preview(vmId, event), vmId));
       }
     });
   }
@@ -1102,23 +1121,40 @@ export class Rpc {
    */
   private previewTabs(call: Call) {
     const vmId = this.hub.store.threadVm(String(call.payload.threadId));
-    if (vmId && this.hub.fleet.backend(vmId)) return this.forward(call);
-    this.reply(call, call.tag === "preview.list" ? { sessions: [], serverEpoch: asleepEpoch, revision: 0 } : null);
+    const backend = vmId && this.hub.fleet.backend(vmId);
+    const { tag, payload } = call;
+    if (!vmId || !backend) {
+      if (tag === "preview.list") return this.reply(call, { sessions: [], serverEpoch: asleepEpoch, revision: 0 });
+      if (tag === "preview.close" || tag === "preview.reportStatus") return this.reply(call, null);
+      throw new Error("This VM is asleep. Sending a message wakes it.");
+    }
+    let input = payload;
+    if (tag === "preview.open" && typeof payload.url === "string") {
+      input = { ...payload, url: this.localServers.into(vmId, payload.url) };
+    }
+    const nav = payload.navStatus as Wire | undefined;
+    if (tag === "preview.reportStatus" && typeof nav?.url === "string") {
+      input = { ...payload, navStatus: { ...nav, url: this.localServers.into(vmId, nav.url) } };
+    }
+    this.sendPreview(call, vmId, backend, input);
   }
 
-  /**
-   * A tab the VM's browser renders loads the VM's own ports, so a server's port as clients see it becomes the port it
-   * listens on, when that server is on the thread's VM. Any other URL goes as it came: a tab T3 reopens names the VM's
-   * own port, which clients learn from the tab's events. A tab the client hosts loads through the tunnel instead.
-   */
-  private openPreview(call: Call) {
-    const url = str(call.payload.url);
-    const port = url && call.payload.runtime === "server" ? loopbackPort(url) : null;
-    const bound = port === null ? undefined : this.localServers.binding(port);
-    if (url && bound && bound.vmId === this.hub.store.threadVm(String(call.payload.threadId))) {
-      call.payload = { ...call.payload, url: withPort(url, bound.vmPort) };
-    }
-    return this.forward(call);
+  private sendPreview(call: Call, vmId: string, backend: Backend, input: Wire) {
+    const { client, tag } = call;
+    const started = performance.now();
+    let done = false;
+    const stop = backend.request(tag, input, (frame) => {
+      if (frame._tag !== "Exit") return;
+      done = true;
+      client.cancels.delete(String(call.id));
+      const exit = frame.exit as Wire;
+      const ok = exit._tag === "Success";
+      const result = ok && exit.value ? { ...exit, value: this.localServers.preview(vmId, exit.value as Wire) } : exit;
+      client.send({ _tag: "Exit", requestId: call.id, exit: this.hub.out(result, vmId) });
+      this.traffic.record({ kind: "rpc", operation: tag, clientId: client.clientId, vmId, status: ok ? "ok" : "error", durationMs: Math.round(performance.now() - started) });
+    });
+    call.forwarded = true;
+    if (!done) client.cancels.set(String(call.id), stop);
   }
 
   /**
@@ -1127,16 +1163,6 @@ export class Rpc {
    */
   private async stopLocalServer(call: Call) {
     const { client } = call;
-    if (!this.hub.canOperateLocalServers()) {
-      return client.send(
-        tagged(call.id, {
-          _tag: "EnvironmentAuthorizationError",
-          message: `The authenticated token is missing required scope: ${tunnelScope}.`,
-          requiredScope: tunnelScope,
-          requiredPermission: tunnelScope,
-        }),
-      );
-    }
     const { pid, port } = call.payload;
     // Discovery can take seconds. Never stop a process for a client that interrupted or disconnected meanwhile.
     const id = String(call.id);
@@ -1153,19 +1179,7 @@ export class Rpc {
     }
     if (interrupted || !client.open()) return;
     if (!target) return client.send(tagged(call.id, { _tag: "PreviewStopLocalServerError", reason: "not-found" }));
-    const { vmId, backend } = target;
-    const started = performance.now();
-    let done = false;
-    const stop = backend.request(call.tag, { pid, port: target.vmPort }, (frame) => {
-      client.send({ ...(this.hub.out(frame, vmId) as Wire), requestId: call.id });
-      if (frame._tag !== "Exit") return;
-      done = true;
-      client.cancels.delete(String(call.id));
-      const ok = (frame.exit as Wire | undefined)?._tag === "Success";
-      this.traffic.record({ kind: "rpc", operation: call.tag, clientId: client.clientId, vmId, status: ok ? "ok" : "error", durationMs: Math.round(performance.now() - started) });
-    });
-    call.forwarded = true;
-    if (!done) client.cancels.set(String(call.id), stop);
+    this.sendPreview(call, target.vmId, target.backend, { pid, port: target.vmPort });
   }
 
   /** Each awake VM's answer to the same read, `null` for a VM that failed it. Sleeping VMs are not woken for it. */
@@ -1467,7 +1481,6 @@ export class Rpc {
     if (
       !scheduled &&
       !forwardable.test(tag) &&
-      tag !== "preview.reportStatus" &&
       tag !== "worktreeSetup.cancel" &&
       tag !== "sourceControl.appAccess" &&
       tag !== "sourceControl.lookupRepository"

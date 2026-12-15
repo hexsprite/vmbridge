@@ -70,6 +70,7 @@ interface SettingValues {
   /** The port T3 clients see for each server found listening on a VM (see gateway/local-servers.ts). */
   previewPorts: PortBinding[];
   peerOwners: { source: string; environmentId: string; label: string; linkId?: string }[];
+  previewClears: { vmId: string; profileId: string }[];
   peerRoutes: { source: string; target: string; environmentId: string; port: number; bearerHash?: string }[];
   provisionedLinks: Record<string, string>;
 }
@@ -115,6 +116,7 @@ const defaults: { [K in keyof SettingValues]: () => SettingValues[K] } = {
   latestRelease: () => null,
   compactedAt: () => null,
   previewPorts: () => [],
+  previewClears: () => [],
   peerOwners: () => [],
   peerRoutes: () => [],
   provisionedLinks: () => ({}),

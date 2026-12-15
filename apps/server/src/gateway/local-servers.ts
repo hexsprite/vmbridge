@@ -42,7 +42,7 @@ const isPort = (value: unknown): value is number => typeof value === "number" &&
 /** Loopback names as T3's desktop app tunnels them: localhost and its subdomains, 127.0.0.0/8 and ::1. */
 function loopback(hostname: string) {
   const name = hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
-  return name === "localhost" || name.endsWith(".localhost") || name === "::1" || /^127(?:\.\d{1,3}){3}$/.test(name);
+  return name === "0.0.0.0" || name === "localhost" || name.endsWith(".localhost") || name === "::1" || /^127(?:\.\d{1,3}){3}$/.test(name);
 }
 
 /** The port a loopback http(s) URL names, with or without a scheme as T3 takes them. Null for any other URL. */
@@ -54,12 +54,13 @@ export function loopbackPort(url: string): number | null {
   } catch {
     return null;
   }
-  if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !loopback(parsed.hostname) || !parsed.port) return null;
-  return Number(parsed.port);
+  if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !loopback(parsed.hostname)) return null;
+  const port = parsed.port ? Number(parsed.port) : parsed.protocol === "https:" ? 443 : 80;
+  return isPort(port) ? port : null;
 }
 
 /** A URL `loopbackPort` read, on another port. Replaced in place, so the rest of it stays as it came. */
-export const withPort = (url: string, port: number) => url.replace(/^((?:[a-z][a-z0-9+.-]*:\/\/)?[^/?#]*):\d+/i, `$1:${port}`);
+export const withPort = (url: string, port: number) => url.replace(/^((?:https?:\/\/)?(?:[^/?#]*@)?(?:\[[^\]]+\]|[^:/?#]+))(?::\d*)?(?=[/?#]|$)/i, `$1:${port}`);
 
 const emptyList = (): ServerList => ({ servers: [], scannedAt: new Date().toISOString() });
 
@@ -71,7 +72,7 @@ const emptyList = (): ServerList => ({ servers: [], scannedAt: new Date().toISOS
  */
 export class LocalServers {
   /** The latest list each VM gave while awake, for `target`. */
-  private readonly listed = new Map<string, { servers: LocalServer[]; at: number }>();
+  private readonly listed = new Map<string, { servers: LocalServer[]; at: number; backend: Backend }>();
   /** How many clients' streams each VM is sending lists to, which keep its entry in `listed` current. */
   private readonly followed = new Map<string, number>();
   private readonly checks = new Map<string, Promise<void>>();
@@ -86,7 +87,6 @@ export class LocalServers {
    * whenever a VM's changes. A client with no awake VM hears an empty list at once. Returns what ends the stream.
    */
   follow(configuredUrls: unknown, send: (list: ServerList) => void): () => void {
-    const payload = Array.isArray(configuredUrls) ? { configuredUrls } : {};
     const lists = new Map<string, ServerList>();
     const streams = new Map<string, () => void>();
     /** VMs whose stream has sent a list, which `followed` counts. */
@@ -107,13 +107,14 @@ export class LocalServers {
       stopStream(vmId);
       const backend = this.hub.fleet.backend(vmId);
       if (!backend) return;
+      const payload = Array.isArray(configuredUrls) ? { configuredUrls: this.configured(vmId, configuredUrls) } : {};
       const receive = (frame: Frame) => {
         if (frame._tag === "Chunk") {
           if (!counted.has(vmId)) {
             counted.add(vmId);
             this.followed.set(vmId, (this.followed.get(vmId) ?? 0) + 1);
           }
-          lists.set(vmId, this.record(vmId, (frame.values as unknown[] | undefined)?.at(-1)));
+          lists.set(vmId, this.record(vmId, backend, (frame.values as unknown[] | undefined)?.at(-1)));
           return emit();
         }
         // The VM disconnecting, which `offline` follows, or a T3 without discovery: no servers to show either way.
@@ -139,6 +140,47 @@ export class LocalServers {
       this.hub.off("offline", detach);
       for (const vmId of [...streams.keys()]) stopStream(vmId);
     };
+  }
+
+  /** Only the owner should probe a mapped URL. Unassigned ports still need discovery on every VM. */
+  private configured(vmId: string, urls: unknown[]) {
+    const reserved = this.hub.settings.get("peerRoutes").filter((route) => route.source === vmId);
+    return urls.flatMap((url) => {
+      if (typeof url !== "string") return [];
+      const port = loopbackPort(url);
+      if (port === null) return [url];
+      const bound = this.binding(port);
+      if (bound && bound.vmId !== vmId) return [];
+      const vmPort = bound?.vmPort ?? port;
+      if (reserved.some((route) => route.port === vmPort)) return [];
+      return [port === vmPort ? url : withPort(url, vmPort)];
+    });
+  }
+
+  /** Public URLs go back to the thread's own VM port. A URL on another VM is never translated here. */
+  into(vmId: string, url: string) {
+    const port = loopbackPort(url);
+    const bound = port === null ? undefined : this.binding(port);
+    return bound?.vmId === vmId && bound.vmPort !== port ? withPort(url, bound.vmPort) : url;
+  }
+
+  /** A tab can arrive before discovery. Reserving its public port never grants tunnel access (see target). */
+  private publicUrl(vmId: string, url: string) {
+    const port = loopbackPort(url);
+    if (port === null) return url;
+    const shown = this.bind(vmId, port);
+    this.save();
+    return shown !== null && shown !== port ? withPort(url, shown) : url;
+  }
+
+  /** Only preview URL fields are translated. Titles, error text and download names are opaque. */
+  preview(vmId: string, value: Wire): Wire {
+    if (Array.isArray(value.sessions)) return { ...value, sessions: value.sessions.map((session: Wire) => this.preview(vmId, session)) };
+    if (value.snapshot) return { ...value, snapshot: this.preview(vmId, value.snapshot as Wire) };
+    if (value.type === "failed" && typeof value.url === "string") return { ...value, url: this.publicUrl(vmId, value.url) };
+    const nav = value.navStatus as Wire | undefined;
+    if (typeof nav?.url !== "string") return value;
+    return { ...value, navStatus: { ...nav, url: this.publicUrl(vmId, nav.url) } };
   }
 
   /** The VM server a port clients use was given to, whether or not it runs now. */
@@ -177,7 +219,7 @@ export class LocalServers {
   /** A VM's servers, when what it last said still counts. */
   private fresh(vmId: string): LocalServer[] | undefined {
     const entry = this.listed.get(vmId);
-    if (!entry) return undefined;
+    if (!entry || entry.backend !== this.hub.fleet.backend(vmId)) return undefined;
     return this.followed.has(vmId) || Date.now() - entry.at < checkedFreshMs ? entry.servers : undefined;
   }
 
@@ -207,10 +249,10 @@ export class LocalServers {
       try {
         stop = backend.request(discovery, {}, (frame) => {
           if (frame._tag === "Chunk") {
-            this.record(vmId, (frame.values as unknown[] | undefined)?.at(-1));
+            this.record(vmId, backend, (frame.values as unknown[] | undefined)?.at(-1));
             finish(true);
           } else if (frame._tag === "Exit") {
-            this.record(vmId, null);
+            this.record(vmId, backend, null);
             finish(false);
           }
         });
@@ -224,13 +266,13 @@ export class LocalServers {
   }
 
   /** Keeps what an awake VM listed, leaving out servers with no valid port or URL. */
-  private record(vmId: string, value: unknown): ServerList {
+  private record(vmId: string, backend: Backend, value: unknown): ServerList {
     const list = (value && typeof value === "object" ? value : {}) as Wire;
     const reserved = new Set(this.hub.settings.get("peerRoutes").filter((route) => route.source === vmId).map((route) => route.port));
     const servers = (Array.isArray(list.servers) ? (list.servers as unknown[]) : []).filter(
       (server): server is LocalServer => isPort((server as Wire | null)?.port) && !reserved.has((server as LocalServer).port) && typeof (server as Wire).url === "string",
     );
-    if (this.hub.fleet.backend(vmId)) this.listed.set(vmId, { servers, at: Date.now() });
+    if (this.hub.fleet.backend(vmId) === backend) this.listed.set(vmId, { servers, at: Date.now(), backend });
     return { servers, scannedAt: str(list.scannedAt) ?? new Date().toISOString(), ...(list.configuredUrlProbing === true ? { configuredUrlProbing: true } : {}) };
   }
 
@@ -265,7 +307,7 @@ export class LocalServers {
     };
     const links = { terminal: own(server.terminal), ...("agent" in server ? { agent: own(server.agent) } : {}) };
     const shown = this.hub.out({ ...server, ...links }, vmId) as Wire;
-    return { ...shown, port, url: loopbackPort(server.url) === server.port ? withPort(server.url, port) : server.url };
+    return { ...shown, port, url: port !== server.port && loopbackPort(server.url) === server.port ? withPort(server.url, port) : server.url };
   }
 
   /** The port clients use for `vmPort` on `vmId`, given now when it has none. Null when every port to give is taken. */

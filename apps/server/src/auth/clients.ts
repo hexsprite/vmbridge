@@ -4,7 +4,8 @@ import { hashToken, newToken } from "./tokens.ts";
 
 export const pairingLinkMs = 15 * 60_000;
 export const clientSessionMs = 30 * 86_400_000;
-const ticketMs = 30_000;
+// T3 reuses the stream's media ticket when the viewer answers a file picker.
+const ticketMs = { rpc: 30_000, media: 5 * 60_000 };
 
 /** What a ticket opens: the RPC WebSocket, or a media stream such as a preview tab's. T3 asks for each separately. */
 export type TicketUse = "rpc" | "media";
@@ -149,7 +150,7 @@ export class Clients {
     const now = Date.now();
     for (const [key, entry] of this.tickets) if (entry.expiresAt < now) this.tickets.delete(key);
     const ticket = newToken();
-    const expiresAt = now + ticketMs;
+    const expiresAt = now + ticketMs[use];
     this.tickets.set(hashToken(ticket), { clientId, use, expiresAt });
     return { ticket, expiresAt };
   }

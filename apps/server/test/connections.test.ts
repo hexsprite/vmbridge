@@ -21,7 +21,15 @@ function bridge() {
   const traffic = new Traffic();
   const clients = new Clients(openDatabase(":memory:"));
   const managers = new Set<string>();
-  const hub = { traffic, managesLinks: (id: string) => managers.has(id), descriptor: () => ({ environmentId: "env" }), store: { vm: () => undefined }, fleet: { emit: () => {} }, attachments: { receive: async () => ({ status: 404 }) } } as unknown as Hub;
+  const hub = {
+    traffic,
+    previewProfiles: { disconnect: () => {} },
+    managesLinks: (id: string) => managers.has(id),
+    descriptor: () => ({ environmentId: "env" }),
+    store: { vm: () => undefined },
+    fleet: { emit: () => {} },
+    attachments: { receive: async () => ({ status: 404 }) },
+  } as unknown as Hub;
   const gateway = new T3Gateway(hub, {} as Rpc, clients);
   const pair = (name: string) => {
     const access = clients.exchange(clients.createLink(name).token)!;

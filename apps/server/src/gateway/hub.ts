@@ -22,6 +22,7 @@ import { ProjectIcons } from "./icons.ts";
 import { KeptImages } from "./kept-images.ts";
 import { resolveKeybindings, type KeybindingRule, type ResolvedKeybinding } from "./keybindings.ts";
 import { mcpServers } from "./mcp-gateway.ts";
+import { PreviewProfiles } from "./preview-profiles.ts";
 import { tunnelScope } from "./preview.ts";
 import { isPathKey, projectForPath, projectRoot, translate, vmForPath, within, type Environments } from "./paths.ts";
 import { repositoryIdentity } from "./repos.ts";
@@ -180,6 +181,7 @@ export class Hub extends EventEmitter<HubEvents> {
   private sequence: number;
   /** Uploads waiting for the message that sends them. */
   readonly attachments: Attachments;
+  readonly previewProfiles = new PreviewProfiles(this);
   /** Each project's logo, kept for while its VMs sleep. */
   readonly icons: ProjectIcons;
   /** Images threads show, kept for while their VMs sleep. */
@@ -216,6 +218,7 @@ export class Hub extends EventEmitter<HubEvents> {
       this.emit("awake", vmId);
       // A save while the VM connected reached neither it (not yet awake) nor the mode it was sent.
       const backend = fleet.backend(vmId);
+      if (backend) void this.previewProfiles.send(backend).catch(() => {});
       if (backend && this.feedbackModes.get(vmId) !== settings.get("agentFeedback")) void this.applyAgentFeedback(vmId, backend);
       if (backend) void this.applyFleetSettings(vmId, backend);
       void this.replayHeld(vmId);
@@ -296,6 +299,7 @@ export class Hub extends EventEmitter<HubEvents> {
     // Before the VM counts as awake, so the turns that woke it already use the mode.
     if (this.feedbackModes.get(vmId) !== this.settings.get("agentFeedback")) await this.applyAgentFeedback(vmId, backend);
     await this.applyFleetSettings(vmId, backend);
+    await this.previewProfiles.clearPending(vmId, backend);
 
     backend.request(
       "subscribeServerConfig",
@@ -524,6 +528,7 @@ export class Hub extends EventEmitter<HubEvents> {
    * stays until another VM connects: T3 clients need one, and without it VM Bridge would start a VM to read one.
    */
   private forget(vmId: string) {
+    this.previewProfiles.forget(vmId);
     this.reported.delete(vmId);
     this.shells.delete(vmId);
     this.clientRows.delete(vmId);

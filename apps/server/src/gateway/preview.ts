@@ -1,6 +1,9 @@
+import type { Backend } from "../vm/backend.ts";
 import type { Viewer, ViewerSocket } from "../watch/watch.ts";
 
-/** Where T3 clients open a preview tab's stream, on VM Bridge and on each VM's T3 server alike. */
+/** T3's file picker accepts up to 100 MiB of multipart data, including boundaries. */
+export const previewUploadPath = "/api/preview-stream/upload";
+export const previewUploadBytes = 100 * 1024 * 1024;
 export const previewStreamPath = "/api/preview-stream/ws";
 /** Where T3's desktop app opens one TCP connection to a loopback port, as raw bytes, on VM Bridge and on each VM alike. */
 export const previewTunnelPath = "/api/preview/tunnel";
@@ -8,7 +11,7 @@ export const previewTunnelPath = "/api/preview/tunnel";
 export const tunnelScope = "terminal:operate";
 
 /** The query parameters T3 clients send for a preview stream, and the only ones passed on to the VM. */
-const passed = ["threadId", "tabId", "maxWidth", "maxHeight", "quality", "interactive"];
+const passed = ["threadId", "tabId", "maxWidth", "maxHeight", "quality", "interactive", "paused"];
 
 /** T3's close code for a tab that is gone, on which clients stop instead of reconnecting. */
 const goneCode = 4404;
@@ -22,6 +25,49 @@ export function previewQuery(url: URL) {
     if (value !== null) query.set(key, value);
   }
   return query;
+}
+
+/** T3 accepts its own bearer for media HTTP requests. Keep the multipart boundary and bytes, including an empty
+ * form cancelling the picker. Only T3 knows whether the picker is still open and who controls it. */
+export async function uploadPreview(backend: Backend, request: Request, params: URLSearchParams, signal: AbortSignal) {
+  const type = request.headers.get("content-type");
+  if (!type || !/^multipart\/form-data\s*;/i.test(type) || !request.body) return new Response("Expected multipart form data.", { status: 400 });
+  if (Number(request.headers.get("content-length")) > previewUploadBytes) return new Response("Upload too large.", { status: 413 });
+  const query = new URLSearchParams();
+  for (const name of ["threadId", "tabId", "chooser"]) {
+    const value = params.get(name);
+    if (!value) return new Response("Missing file picker.", { status: 400 });
+    query.set(name, value);
+  }
+  const response = await backend.http(`${previewUploadPath}?${query}`, {
+    method: "POST",
+    headers: { "content-type": type },
+    body: request.body,
+    signal,
+  });
+  // A provider's error page or headers can contain preview credentials.
+  await response.body?.cancel();
+  if (response.status === 204) return new Response(null, { status: 204 });
+  if (response.status === 409) return pickerGone();
+  return new Response("The upload was refused.", { status: response.status >= 400 ? response.status : 502 });
+}
+
+export const pickerGone = () => new Response("The page's file picker is no longer open.", { status: 409 });
+
+/** Only navigate inputs name a URL. Leave other inputs (including pasted text) and binary frames alone. */
+export function previewInput(data: Parameters<Viewer["received"]>[0], into: (url: string) => string) {
+  const text = typeof data === "string" ? data : new TextDecoder().decode(data);
+  if (!text.includes("navigate")) return data;
+  try {
+    const input = JSON.parse(text) as { type?: unknown; url?: unknown };
+    if (input?.type === "navigate" && typeof input.url === "string") {
+      const url = into(input.url);
+      if (url !== input.url) return JSON.stringify({ ...input, url });
+    }
+  } catch {
+    // T3 ignores unrecognized input.
+  }
+  return data;
 }
 
 const payload = (data: unknown) =>

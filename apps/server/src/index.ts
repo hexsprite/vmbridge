@@ -23,8 +23,9 @@ import { BunNetwork } from "./bun/bridge-network.ts";
 import { localKey } from "./bun/key.ts";
 import { bridgeJobs } from "./jobs.ts";
 import { fetchGitHubAccount } from "./github.ts";
-import { maxUploadBytes, uploadPrefix } from "./gateway/attachments.ts";
 import { mcpUpPrefix } from "./gateway/mcp-upstream.ts";
+import { previewUploadBytes, previewUploadPath } from "./gateway/preview.ts";
+import { uploadPrefix } from "./gateway/attachments.ts";
 import { isT3Path, type SocketData } from "./gateway/http.ts";
 import { isOpenCodeRequest } from "./gateway/opencode.ts";
 import { Listeners } from "./bun/listeners.ts";
@@ -199,8 +200,8 @@ export async function start(options: StartOptions = {}) {
     Bun.serve<Socket>({
       hostname,
       port,
-      // T3 takes files of up to 50 MB. Smaller limits for other requests are enforced below.
-      maxRequestBodySize: maxUploadBytes + 1024 * 1024,
+      // T3 accepts up to 100 MiB for a preview picker. Attachments enforce their own smaller limit.
+      maxRequestBodySize: previewUploadBytes,
       // Long enough for the dashboard's event stream between heartbeats.
       idleTimeout: 60,
       development,
@@ -222,7 +223,8 @@ export async function start(options: StartOptions = {}) {
             return response;
           });
         }
-        if (request.body && !path.startsWith(uploadPrefix) && !opencodeRequest && (length === null || !(Number(length) <= 2 * 1024 * 1024))) {
+        const picker = path === previewUploadPath && request.method === "POST";
+        if (request.body && !picker && !path.startsWith(uploadPrefix) && !opencodeRequest && (length === null || !(Number(length) <= 2 * 1024 * 1024))) {
           return new Response("Request body too large", { status: 413 });
         }
         // Routes match exactly, so /dashboard/ would miss. The browser keeps the fragment (onboarding's #code=) across the redirect.

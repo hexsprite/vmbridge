@@ -9,7 +9,18 @@ import { mcpUpPrefix, mcpUpstream } from "./mcp-upstream.ts";
 import { iconOwner, keptIconHeaders } from "./icons.ts";
 import { keptOwner } from "./kept-images.ts";
 import { prepareRunRequest } from "./peer-runs.ts";
-import { previewQuery, previewRelay, previewStreamPath, previewTunnelPath, tunnelRelay, tunnelScope } from "./preview.ts";
+import {
+  pickerGone,
+  previewInput,
+  previewQuery,
+  previewRelay,
+  previewStreamPath,
+  previewTunnelPath,
+  previewUploadPath,
+  tunnelRelay,
+  tunnelScope,
+  uploadPreview,
+} from "./preview.ts";
 import type { Rpc, RpcClient } from "./rpc.ts";
 import { frameText } from "./rpc.ts";
 import { historyPage, latestOrdinal } from "./saved.ts";
@@ -59,7 +70,18 @@ interface Seen {
 }
 
 const pullRequestDiffPath = "/api/pull-requests/diff";
-const knownPaths = new Set(["/ws", "/oauth/token", "/.well-known/t3/environment", "/api/auth/session", "/api/orchestration/shell", "/api/projects", "/api/projects/mutate", pullRequestDiffPath, previewStreamPath]);
+const knownPaths = new Set([
+  "/ws",
+  "/oauth/token",
+  "/.well-known/t3/environment",
+  "/api/auth/session",
+  "/api/orchestration/shell",
+  "/api/projects",
+  "/api/projects/mutate",
+  pullRequestDiffPath,
+  previewStreamPath,
+  previewUploadPath,
+]);
 
 /**
  * A path as the log shows it. Ids are folded, and an upload or asset URL's token, which is what lets anyone send or
@@ -227,6 +249,18 @@ export class T3Gateway {
       seen.refusal = { reason: "not a WebSocket upgrade", clientId: redeemed.clientId };
       return json({ error: "websocket_required" }, 400);
     }
+    if (path === previewUploadPath) {
+      if (request.method !== "POST") return new Response("Method Not Allowed", { status: 405 });
+      if (url.searchParams.has("wsTicket")) {
+        const redeemed = this.clients.redeemTicket(url.searchParams.get("wsTicket")!, "media", true);
+        if ("refused" in redeemed) {
+          seen.refusal = redeemed.refused;
+          return unauthenticated();
+        }
+        seen.clientId = redeemed.clientId;
+        return this.previewUpload(request, url, redeemed.clientId);
+      }
+    }
     if (path === previewStreamPath) return this.previewStream(request, url, relay, seen);
     if (path === previewTunnelPath) return this.previewTunnel(request, url, relay, seen);
     // Signed URLs, as on T3: the token in the path is the credential, and clients send no bearer with them.
@@ -262,6 +296,7 @@ export class T3Gateway {
     }
     seen.clientId = client.id;
 
+    if (path === previewUploadPath) return this.previewUpload(request, url, client.id);
     const ticketFor = /^\/api\/auth\/websocket-ticket(?:\/(rpc|media))?$/.exec(path);
     if (ticketFor && request.method === "POST") {
       const { ticket, expiresAt } = this.clients.ticket(client.id, ticketFor[1] === "media" ? "media" : "rpc");
@@ -282,33 +317,67 @@ export class T3Gateway {
     return json({ error: "unsupported_bridge_route" }, 404);
   }
 
+  private async previewUpload(request: Request, url: URL, clientId: string) {
+    if (!bridgeScopes.includes("preview:operate")) {
+      return json({ code: "insufficient_scope", requiredScope: "preview:operate", requiredPermission: "preview:operate", traceId: crypto.randomUUID() }, 403);
+    }
+    const vmId = this.hub.store.threadVm(url.searchParams.get("threadId") ?? "");
+    const backend = vmId && this.hub.fleet.backend(vmId);
+    if (!vmId || !backend) return pickerGone();
+    const release = this.hub.fleet.lease(vmId);
+    const controller = new AbortController();
+    const upload = { clientId, end: () => controller.abort() };
+    const offline = (id: string) => {
+      if (id === vmId) upload.end();
+    };
+    this.streams.add(upload);
+    this.hub.on("offline", offline);
+    try {
+      const signal = AbortSignal.any([request.signal, controller.signal, AbortSignal.timeout(5 * 60_000)]);
+      return await uploadPreview(backend, request, url.searchParams, signal);
+    } finally {
+      release();
+      this.streams.delete(upload);
+      this.hub.off("offline", offline);
+    }
+  }
+
   /**
    * A preview tab's stream, relayed to the T3 server on the VM that owns the tab's thread and no other: a tab exists
    * only on its thread's VM. A VM that is not awake has no tabs, which the client hears as a closed tab.
    */
   private previewStream(request: Request, url: URL, relay: WatchUpgrade, seen: Seen) {
-    const redeemed = this.clients.redeemTicket(url.searchParams.get("wsTicket") ?? "", "media");
+    const redeemed = this.clients.redeemTicket(url.searchParams.get("wsTicket") ?? "", "media", true);
     if ("refused" in redeemed) {
       seen.refusal = redeemed.refused;
       return unauthenticated();
     }
     const { clientId } = redeemed;
     const query = previewQuery(url);
+    const vmId = this.hub.store.threadVm(query.get("threadId") ?? "");
+    if (!bridgeScopes.includes("preview:operate")) query.set("interactive", "false");
+    const offline = (id: string) => {
+      if (id === vmId) stream.end(4404, "tab closed");
+    };
+    const cleanup = () => {
+      this.streams.delete(stream);
+      this.hub.off("offline", offline);
+    };
     const stream = {
       clientId,
-      ...previewRelay(
-        async () => {
-          const vmId = this.hub.store.threadVm(query.get("threadId") ?? "");
-          const backend = vmId ? this.hub.fleet.backend(vmId) : undefined;
-          return backend ? backend.media(previewStreamPath, query) : null;
-        },
-        () => this.streams.delete(stream),
-      ),
+      ...previewRelay(async () => {
+        const backend = vmId && this.hub.fleet.backend(vmId);
+        return backend ? backend.media(previewStreamPath, query) : null;
+      }, cleanup),
     };
     this.streams.add(stream);
-    const upgraded = relay(request, stream.viewer);
+    this.hub.on("offline", offline);
+    const upgraded = relay(request, {
+      ...stream.viewer,
+      received: (data) => stream.viewer.received(vmId ? previewInput(data, (url) => this.rpc.localServers.into(vmId, url)) : data),
+    });
     if (upgraded !== null) return upgraded;
-    this.streams.delete(stream);
+    cleanup();
     seen.refusal = { reason: "not a WebSocket upgrade", clientId };
     return json({ error: "websocket_required" }, 400);
   }
@@ -570,6 +639,7 @@ export class T3Gateway {
   /** `code` and `reason` are the WebSocket close frame's, or 1006 and nothing when the connection just dropped. */
   closed(socket: ClientSocket, code: number, reason: string) {
     this.sockets.delete(socket);
+    this.hub.previewProfiles.disconnect(socket.data.cancels);
     this.clients.markConnected(socket.data.clientId, true);
     this.hub.traffic.record({ kind: "system", operation: "Device disconnected", clientId: socket.data.clientId, reason: closeText(code, reason) });
     for (const cancel of socket.data.cancels.values()) cancel();
