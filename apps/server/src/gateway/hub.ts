@@ -65,6 +65,10 @@ export const bridgeScopes = [
   "settings:write",
   // T3 clients show agents' browser tabs only with this scope. VM Bridge forwards what that takes, see `Rpc`.
   "preview:operate",
+  // T3 clients attach to a terminal only with `terminal:operate`, and list or observe them with `terminal:read`.
+  // VM Bridge answers both on the thread's VM, see `Terminals`.
+  "terminal:read",
+  "terminal:operate",
 ];
 
 export const bridgeAuth = {
