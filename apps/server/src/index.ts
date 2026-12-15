@@ -253,8 +253,9 @@ export async function start(options: StartOptions = {}) {
           return admin.fetch(request, requestOrigin(request, server.requestIP(request)?.address, viaTunnel)).then(withSecurityHeaders);
         }
         if (isT3Path(path)) {
-          const secure = path.startsWith("/oauth/mcp/") && requestOrigin(request, server.requestIP(request)?.address, viaTunnel).secure;
-          return gateway.fetch(request, (upgrade, data) => (server.upgrade(upgrade, { data }) ? undefined : null), relay, secure).then((response) => gzipJson(request, response));
+          const { address, secure } = requestOrigin(request, server.requestIP(request)?.address, viaTunnel);
+          const origin = { address, secure: path.startsWith("/oauth/mcp/") && secure };
+          return gateway.fetch(request, (upgrade, data) => (server.upgrade(upgrade, { data }) ? undefined : null), relay, origin).then((response) => gzipJson(request, response));
         }
         // Before the dashboard's files, which would otherwise answer for any path.
         if (isWatchPath(path)) return watch.fetch(request, relay);

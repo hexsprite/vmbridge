@@ -159,7 +159,7 @@ function setup() {
       req,
       () => null,
       () => null,
-      true,
+      { secure: true },
     ))!;
   };
   const issue = (token = manager) => send("/api/auth/pairing-token", { purpose: "peer-link", access }, token);

@@ -33,6 +33,14 @@ import type { Projection, Wire } from "./types.ts";
 export interface SocketData {
   clientId: string;
   cancels: Map<string, () => void>;
+  /** The address the socket came from (see `requestOrigin`), when known. */
+  address?: string;
+}
+
+/** Who sent a request: `secure` when it arrived over HTTPS, and the address it came from, when known. */
+export interface RequestOrigin {
+  secure?: boolean;
+  address?: string;
 }
 
 /** A connected T3 client: Bun's ServerWebSocket, or a Worker's WebSocket with its data beside it. */
@@ -134,6 +142,8 @@ export class T3Gateway {
    * When T3 clients read the environment since a WebSocket last opened. A client reads it before every connect, so
    * reads that no WebSocket follows are clients that reach VM Bridge but fail to connect, as when a browser refuses
    * the answers. Such a client sends no credential before failing, so this cannot say which device it is.
+   * Connected clients also read it to check the host still answers, so reads from an address with an open socket
+   * do not count. A failing device behind the same address as a connected one goes unnoticed.
    */
   private unfollowedReads: number[] = [];
   private troubleCheck?: ReturnType<typeof setTimeout>;
@@ -165,7 +175,8 @@ export class T3Gateway {
     return failed.length >= connectTroubleReads ? { since: failed[0]!, reads: failed.length } : null;
   }
 
-  private noteEnvironmentRead() {
+  private noteEnvironmentRead(address: string | undefined) {
+    if (address && [...this.sockets.keys()].some((socket) => socket.data.address === address)) return;
     const now = Date.now();
     this.unfollowedReads = [...this.unfollowedReads.filter((at) => now - at <= connectTroubleWindowMs), now];
     // The dashboard follows fleet changes; it hears once the read has had its time to be followed.
@@ -188,13 +199,13 @@ export class T3Gateway {
   }
 
   /** `upgrade` accepts the RPC WebSocket, and `relay` a preview tab's stream. */
-  async fetch(request: Request, upgrade: Upgrade, relay: WatchUpgrade, secure = false): Promise<Response | undefined> {
+  async fetch(request: Request, upgrade: Upgrade, relay: WatchUpgrade, from: RequestOrigin = {}): Promise<Response | undefined> {
     const origin = request.headers.get("origin");
     const started = performance.now();
     const path = new URL(request.url).pathname;
     if (path.startsWith(mcpUpPrefix)) return mcpUpstream(this.hub, request, path.slice(mcpUpPrefix.length));
     const seen: Seen = {};
-    const response = await this.route(request, upgrade, relay, seen, secure).catch((error) => {
+    const response = await this.route(request, upgrade, relay, seen, from).catch((error) => {
       seen.failure = message(error);
       return json({ error: "bridge_unavailable", message: seen.failure }, 503);
     });
@@ -228,9 +239,9 @@ export class T3Gateway {
     return response;
   }
 
-  private async route(request: Request, upgrade: Upgrade, relay: WatchUpgrade, seen: Seen, secure: boolean): Promise<Response | undefined> {
+  private async route(request: Request, upgrade: Upgrade, relay: WatchUpgrade, seen: Seen, from: RequestOrigin): Promise<Response | undefined> {
     const url = new URL(request.url);
-    if (secure) url.protocol = "https:";
+    if (from.secure) url.protocol = "https:";
     const path = url.pathname;
     if (request.method === "OPTIONS") {
       return new Response(null, {
@@ -242,7 +253,7 @@ export class T3Gateway {
       });
     }
     if (path === "/.well-known/t3/environment" && request.method === "GET") {
-      if (!request.headers.has(connectionTestHeader)) this.noteEnvironmentRead();
+      if (!request.headers.has(connectionTestHeader)) this.noteEnvironmentRead(from.address);
       return json(this.hub.descriptor());
     }
     if (peerPath(path)) return this.peers.handle(request, url).catch(() => json({ error: "peer_unavailable" }, 502));
@@ -257,7 +268,7 @@ export class T3Gateway {
         seen.refusal = redeemed.refused;
         return unauthenticated();
       }
-      const upgraded = upgrade(request, { clientId: redeemed.clientId, cancels: new Map() });
+      const upgraded = upgrade(request, { clientId: redeemed.clientId, cancels: new Map(), ...(from.address ? { address: from.address } : {}) });
       if (upgraded !== null) return upgraded;
       seen.refusal = { reason: "not a WebSocket upgrade", clientId: redeemed.clientId };
       return json({ error: "websocket_required" }, 400);

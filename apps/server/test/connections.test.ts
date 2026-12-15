@@ -198,4 +198,22 @@ describe("clients that reach VM Bridge but cannot connect", () => {
     jest.setSystemTime(start + 6 * 60_000);
     expect(gateway.connectTrouble()).toBeNull();
   });
+
+  test("connected clients checking the host are not trouble, but another address still is", async () => {
+    const { gateway, pair } = bridge();
+    const read = (address: string) => gateway.fetch(new Request("http://bridge/.well-known/t3/environment"), () => null, () => null, { address });
+    const desk = socket(pair("Desk").id);
+    gateway.opened({ ...desk, data: { ...desk.data, address: "203.0.113.1" } });
+    const start = Date.now();
+    for (let check = 0; check < 10; check++) {
+      jest.setSystemTime(start + check * 20_000);
+      await read("203.0.113.1");
+    }
+    jest.setSystemTime(start + 10 * 60_000 - 1);
+    expect(gateway.connectTrouble()).toBeNull();
+
+    for (let attempt = 0; attempt < 5; attempt++) await read("198.51.100.7");
+    jest.setSystemTime(Date.now() + 30_000);
+    expect(gateway.connectTrouble()).toMatchObject({ reads: 5 });
+  });
 });
