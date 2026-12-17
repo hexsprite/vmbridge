@@ -10,8 +10,8 @@ Docs: [vmbridge.ordinity.com/docs](https://vmbridge.ordinity.com/docs)
 
 ## Features
 
-- Works with boxd, Instabox, Daytona, Boat, Railway, E2B, Freestyle, Superserve, Kubi, Vast.ai and
-  Agent37, several at once.
+- Works with boxd, Instabox, Daytona, Boat, Railway, E2B, Freestyle, Superserve, Kubi, Vast.ai,
+  Agent37 and bead, several at once.
 - VMs sleep when idle and wake when you send a message, so you only pay for what runs.
 - Repositories share VMs with room, and VM Bridge makes a new one only when none has room.
 - One dashboard for providers, GitHub, agent sign-ins, devices and your VMs.

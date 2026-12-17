@@ -5,6 +5,7 @@ import codex from "./assets/agents/codex.svg";
 import opencode from "./assets/agents/opencode.svg";
 import agent37 from "./assets/providers/agent37.svg";
 import aws from "./assets/providers/aws.svg";
+import bead from "./assets/providers/bead.svg";
 import boat from "./assets/providers/boat.svg";
 import boxd from "./assets/providers/boxd.svg";
 import daytona from "./assets/providers/daytona.png";
@@ -35,6 +36,7 @@ export function Logo({ className }: { className?: string }) {
 const providerLogos: Record<string, { src: string; tile: string; inset: string }> = {
   agent37: { src: agent37, tile: "bg-white", inset: "p-[12%]" },
   aws: { src: aws, tile: "bg-[#232f3e]", inset: "p-[14%]" },
+  bead: { src: bead, tile: "bg-white", inset: "" },
   boat: { src: boat, tile: "bg-white", inset: "p-[18%]" },
   boxd: { src: boxd, tile: "bg-black", inset: "p-[24%]" },
   instabox: { src: instabox, tile: "bg-black", inset: "" },
