@@ -1,6 +1,7 @@
+import { EventEmitter } from "node:events";
 import type { Sql } from "./sql.ts";
 import type { ProviderId, SpotCapacity, VmSize, VmState } from "@vmbridge/contracts";
-import { Encryption } from "./encryption.ts";
+import { Encryption, EncryptionKeyError } from "./encryption.ts";
 import type { Plaintext } from "./settings.ts";
 
 export interface VmRow {
@@ -142,7 +143,7 @@ export interface Turn {
 }
 
 /** JSON caches of what each VM's T3 server last reported, kept so sleeping VMs still render. */
-type SnapshotKind = "shell" | "config" | "scheduled_tasks";
+type SnapshotKind = "shell" | "config" | "scheduled_tasks" | "opencode_due";
 
 /** Under Durable Object SQL's 2 MB value limit: a UTF-16 unit takes at most 3 bytes of UTF-8. */
 const projectionPartChars = 600_000;
@@ -170,23 +171,44 @@ function assignments<T extends object>(fields: Record<string, string>, update: T
 }
 
 /** Typed access to fleet, project, and routing tables. */
-export class Store {
+export class Store extends EventEmitter<{ openCodeRevoked: [projectId: string] }> {
   /** Projects are read on every routed frame for path rewriting, so they are kept in memory. */
-  private projectCache: ProjectRow[] | null = null;
+  private projectCache: { rows: ProjectRow[]; byId: Map<string, ProjectRow> } | null = null;
+  private readonly openCodeGrants = new Map<string, symbol>();
+  private openCodeOwners: { byPassword: Map<string, string>; byProject: Map<string, string> } | null = null;
 
   constructor(
     readonly db: Sql,
     readonly encryption: Encryption,
-  ) {}
+  ) {
+    super();
+  }
 
   vms(): VmRow[] {
     return this.db.all<StoredVm>(`SELECT ${vmColumns} FROM vms ORDER BY created_at`)
       .map((vm) => this.openVm(vm));
   }
 
+  /** Toasts and stream heartbeats need no VM credentials. */
+  vmLabel(id: string) {
+    return this.db.one<Pick<VmRow, "name" | "provider">>("SELECT name, provider FROM vms WHERE id = ?", id);
+  }
+
+  /** A retained server can answer its wake probe without loading the T3 token or parsing machine metadata. */
+  openCodeVm(id: string) {
+    const vm = this.db.one<Pick<VmRow, "provider" | "opencodePassword">>("SELECT provider, opencode_password AS opencodePassword FROM vms WHERE id = ?", id);
+    if (vm?.opencodePassword) vm.opencodePassword = this.encryption.open(vm.opencodePassword, `vm:${id}:opencodePassword`);
+    return vm;
+  }
+
   vm(id: string): VmRow | null {
     const vm = this.db.one<StoredVm>(`SELECT ${vmColumns} FROM vms WHERE id = ?`, id);
     return vm ? this.openVm(vm) : null;
+  }
+
+  /** A VM's state alone, without opening its secrets as `vm` does: cheap enough to check on every read. */
+  vmState(id: string): VmState | null {
+    return this.db.one<{ state: VmState }>("SELECT state FROM vms WHERE id = ?", id)?.state ?? null;
   }
 
   /** The token for a VM's T3 server and its OpenCode password are stored encrypted. */
@@ -286,26 +308,32 @@ export class Store {
   /** Forgets a VM. Its projects stay, on their other VMs or a fresh one next time they are used. */
   deleteVm(id: string) {
     // Its project_vms rows go with it (ON DELETE CASCADE).
+    const projects = this.vmProjects(id);
     this.db.run("DELETE FROM vms WHERE id = ?", id);
     this.projectCache = null;
+    for (const { projectId } of projects) this.revokeOpenCode(projectId);
   }
 
-  projects(): readonly ProjectRow[] {
+  private projectIndex() {
     if (!this.projectCache) {
+      const rows = this.db.all<Omit<ProjectRow, "vms">>(`SELECT ${projectColumns} FROM projects ORDER BY created_at`)
+        .map<ProjectRow>((project) => ({ ...project, vms: [] }));
+      const byId = new Map(rows.map((project) => [project.id, project]));
       const links = this.db.all<ProjectVm & { projectId: string }>(
         "SELECT project_id AS projectId, vm_id AS vmId, checkout_path AS checkoutPath FROM project_vms ORDER BY added_at, rowid",
       );
-      this.projectCache = this.db.all<Omit<ProjectRow, "vms">>(`SELECT ${projectColumns} FROM projects ORDER BY created_at`)
-        .map((project) => ({
-          ...project,
-          vms: links.filter((link) => link.projectId === project.id).map(({ vmId, checkoutPath }) => ({ vmId, checkoutPath })),
-        }));
+      for (const { projectId, vmId, checkoutPath } of links) byId.get(projectId)?.vms.push({ vmId, checkoutPath });
+      this.projectCache = { rows, byId };
     }
     return this.projectCache;
   }
 
+  projects(): readonly ProjectRow[] {
+    return this.projectIndex().rows;
+  }
+
   project(id: string): ProjectRow | null {
-    return this.projects().find((project) => project.id === id) ?? null;
+    return this.projectIndex().byId.get(id) ?? null;
   }
 
   insertProject(project: Omit<ProjectRow, "vms">) {
@@ -328,9 +356,75 @@ export class Store {
     return sealed ? this.encryption.open(sealed, `project:${projectId}:opencodePassword`) : null;
   }
 
+  /** Root requests have no project ID. Index only keyed fingerprints of configured passwords, never client input. */
+  openCodeProjectByFingerprint(digest: string) {
+    if (!this.openCodeOwners) {
+      const byPassword = new Map<string, string>();
+      const byProject = new Map<string, string>();
+      const rows = this.db.all<{ id: string; sealed: string }>(
+        "SELECT id, opencode_password AS sealed FROM projects WHERE opencode_password IS NOT NULL ORDER BY created_at",
+      );
+      for (const { id, sealed } of rows) {
+        let fingerprint: string;
+        try {
+          fingerprint = this.encryption.fingerprint(this.encryption.open(sealed, `project:${id}:opencodePassword`));
+        } catch (error) {
+          // A damaged record cannot authenticate. Never let it disable other projects or overwrite it.
+          if (error instanceof EncryptionKeyError) continue;
+          throw error;
+        }
+        byProject.set(id, fingerprint);
+        if (!byPassword.has(fingerprint)) byPassword.set(fingerprint, id);
+      }
+      this.openCodeOwners = { byPassword, byProject };
+    }
+    return this.openCodeOwners.byPassword.get(digest) ?? null;
+  }
+
+  /** After authentication, a wake or ticket exchange can check for rotation without decrypting the password again. */
+  openCodeGrant(projectId: string) {
+    let grant = this.openCodeGrants.get(projectId);
+    if (!grant) {
+      grant = Symbol();
+      this.openCodeGrants.set(projectId, grant);
+    }
+    return grant;
+  }
+
   setOpenCodePassword(projectId: string, password: string | null) {
     const sealed = password && this.encryption.seal(password, `project:${projectId}:opencodePassword`);
-    this.db.run("UPDATE projects SET opencode_password = ? WHERE id = ?", sealed, projectId);
+    if (!this.db.run("UPDATE projects SET opencode_password = ? WHERE id = ?", sealed, projectId)) return;
+    this.updateOpenCodeOwner(projectId, password);
+    this.revokeOpenCode(projectId);
+  }
+
+  /** Once warm, changing one password should never decrypt all the other projects' passwords. */
+  private updateOpenCodeOwner(projectId: string, password: string | null) {
+    if (!this.openCodeOwners) return;
+    const { byPassword, byProject } = this.openCodeOwners;
+    const next = password ? this.encryption.fingerprint(password) : null;
+    const previous = byProject.get(projectId);
+    if (next === previous) return;
+    // A shared password uses the oldest project's route. Recompute that order only on collisions.
+    if (byPassword.size !== byProject.size || (next && byPassword.has(next))) {
+      this.openCodeOwners = null;
+      this.projectCache = null;
+      return;
+    }
+    if (previous) byPassword.delete(previous);
+    if (next) {
+      byPassword.set(next, projectId);
+      byProject.set(projectId, next);
+    } else byProject.delete(projectId);
+  }
+
+  private revokeOpenCode(projectId: string) {
+    this.openCodeGrants.delete(projectId);
+    this.emit("openCodeRevoked", projectId);
+  }
+
+  private vmProjects(vmId: string) {
+    return this.db.all<{ projectId: string }>("SELECT project_id AS projectId FROM project_vms WHERE vm_id = ?", vmId);
   }
 
   /** Adds a VM to a project, after its existing ones. */
@@ -340,8 +434,11 @@ export class Store {
   }
 
   setCheckout(projectId: string, vmId: string, checkoutPath: string) {
+    const previous = this.db.one<{ path: string | null }>("SELECT checkout_path AS path FROM project_vms WHERE project_id = ? AND vm_id = ?", projectId, vmId);
     this.db.run("UPDATE project_vms SET checkout_path = ? WHERE project_id = ? AND vm_id = ?", checkoutPath, projectId, vmId);
     this.projectCache = null;
+    // Initial placement completes a pending request. Only a replacement invalidates an existing route.
+    if (previous?.path && previous.path !== checkoutPath) this.revokeOpenCode(projectId);
   }
 
   /** Notes a worktree, unless it is noted already. `at` is when it was made and last used, now unless given. */
@@ -393,13 +490,17 @@ export class Store {
 
   /** Takes a VM away from every project it held, such as when the provider lost it. */
   removeVmFromProjects(vmId: string) {
+    const projects = this.vmProjects(vmId);
     this.db.run("DELETE FROM project_vms WHERE vm_id = ?", vmId);
     this.projectCache = null;
+    for (const { projectId } of projects) this.revokeOpenCode(projectId);
   }
 
   deleteProject(id: string) {
     this.db.run("DELETE FROM projects WHERE id = ?", id);
     this.projectCache = null;
+    this.updateOpenCodeOwner(id, null);
+    this.revokeOpenCode(id);
   }
 
   snapshot<T>(vmId: string, kind: SnapshotKind): T | null {
@@ -424,6 +525,18 @@ export class Store {
       this.db.one<{ vmId: string }>("SELECT vm_id AS vmId FROM threads WHERE id = ?", threadId)?.vmId ??
       null
     );
+  }
+
+  /** The VM of each of these threads VM Bridge knows, by thread: one query per 100, rather than one per thread. */
+  threadVms(threadIds: readonly string[]): Map<string, string> {
+    const found = new Map<string, string>();
+    // Durable Object SQL takes at most 100 bound values per statement.
+    for (let start = 0; start < threadIds.length; start += 100) {
+      const part = threadIds.slice(start, start + 100);
+      const rows = this.db.all<{ id: string; vmId: string }>(`SELECT id, vm_id AS vmId FROM threads WHERE id IN (${part.map(() => "?").join(", ")})`, ...part);
+      for (const row of rows) found.set(row.id, row.vmId);
+    }
+    return found;
   }
 
   /** Every thread VM Bridge has placed, with its VM. */

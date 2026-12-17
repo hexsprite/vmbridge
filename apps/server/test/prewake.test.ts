@@ -21,8 +21,8 @@ const unmeasured = { get: () => null, lastDisk: () => null };
  */
 function setup(files?: FileTrees, budget?: ConstructorParameters<typeof Hub>[5]) {
   const store = new Store(openDatabase(":memory:"), testEncryption);
-  store.insertVm({ id: "vm1", provider: "boxd", name: "vm1", size: "medium", state: "sleeping", createdAt: 0 });
-  store.insertVm({ id: "vm2", provider: "boxd", name: "vm2", size: "medium", state: "ready", createdAt: 0 });
+  store.insertVm({ id: "vm1", provider: "boxd", name: "vm1", size: "2x8", state: "sleeping", createdAt: 0 });
+  store.insertVm({ id: "vm2", provider: "boxd", name: "vm2", size: "2x8", state: "ready", createdAt: 0 });
   store.insertProject({ id: "p1", url: "https://github.com/acme/app.git", branch: null, title: "app", createdAt: 0 });
   store.addProjectVm("p1", "vm1");
   const row = (id: string) => ({ id, title: id, updatedAt: "2026-11-21T00:00:00.000Z" });
@@ -94,7 +94,7 @@ describe("waking a thread's VM before its message", () => {
 
   test("opening a new thread's composer wakes the VM placement would put the thread on, when that is not the primary", async () => {
     const { woken, client, hub } = setup();
-    hub.store.insertVm({ id: "vm3", provider: "boxd", name: "vm3", size: "medium", state: "sleeping", createdAt: 0 });
+    hub.store.insertVm({ id: "vm3", provider: "boxd", name: "vm3", size: "2x8", state: "sleeping", createdAt: 0 });
     hub.store.addProjectVm("p1", "vm3");
     Object.assign(hub.fleet, { nextThreadVm: () => "vm3" });
     expect(await client().call("server.refreshProviders", { cwd: "/projects/p1/app", workspaceSnapshotsOnDemand: true })).toBe("Success");

@@ -39,7 +39,7 @@ function longThread() {
 /** vm1 sleeps with a saved copy of long thread t1. Nothing may wake it. */
 function setup() {
   const store = new Store(openDatabase(":memory:"), testEncryption);
-  store.insertVm({ id: "vm1", provider: "boxd", name: "vm1", size: "medium", state: "sleeping", createdAt: 0 });
+  store.insertVm({ id: "vm1", provider: "boxd", name: "vm1", size: "2x8", state: "sleeping", createdAt: 0 });
   store.setThreadVm("t1", "vm1");
   store.setThreadVm("t2", "vm1");
   store.saveProjection("t1", "vm1", "2026-11-25T00:00:00.000Z", null, longThread());

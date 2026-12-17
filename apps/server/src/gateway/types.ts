@@ -80,4 +80,7 @@ export function threadActivity(thread: Wire): SessionActivity {
 }
 
 /** Working threads keep a VM awake. Open UIs do not. */
-export const hasLiveWork = (shell: Shell) => threadsOf(shell).some(isWorking);
+export const hasLiveWork = (shell: Shell) => threadsOf(shell).some((thread) => {
+  const state = (thread.handoff as Wire | undefined)?.state;
+  return isWorking(thread) || state === "pending" || state === "departing";
+});

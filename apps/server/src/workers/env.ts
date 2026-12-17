@@ -6,6 +6,7 @@ export interface Env {
   BRIDGE: DurableObjectNamespace;
   ASSETS: WorkersFetcher;
   VMBRIDGE_PASSWORD?: string;
+  VMBRIDGE_OPENCODE_DOMAIN?: string;
   VMBRIDGE_ENCRYPTION_KEY?: string;
 }
 

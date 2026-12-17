@@ -1,10 +1,9 @@
 import { SandboxError, type ErrorCode } from "@opencoredev/sandbox-sdk";
 import { createHttpClient, type Fetch, type Provider, type SandboxInfo } from "@opencoredev/sandbox-sdk/provider";
-import type { VmSize } from "@vmbridge/contracts";
 import { sleep } from "../runtime.ts";
 import { sdkDriver } from "./sdk.ts";
 import { forgetHost, sshDir, sshKey, sshProblem, sshReason, sshSandbox, sshTransport, type SshTarget, type Transport } from "./ssh.ts";
-import { required, type ProviderDefinition } from "./types.ts";
+import { required, shape, type ProviderDefinition } from "./types.ts";
 
 /**
  * Vast.ai (vast.ai) over its REST API, as a sandbox-sdk provider. Vast.ai rents GPU machines from independent hosts, and
@@ -24,12 +23,16 @@ const keyLabel = "sandbox-sdk-key";
 /** How long an instance runs with no SSH connection from VM Bridge before it stops itself (see `onstart`). */
 const idleStopMinutes = 60;
 
-/** What each size rents: the least share of the host's CPU and memory with one GPU, and the disk VM Bridge asks for. */
-export const vastSizes: Record<VmSize, { cores: number; ramMb: number; diskGb: number }> = {
-  small: { cores: 4, ramMb: 8_000, diskGb: 40 },
-  medium: { cores: 8, ramMb: 16_000, diskGb: 60 },
-  large: { cores: 16, ramMb: 32_000, diskGb: 100 },
-};
+/** A size Vast.ai rents: one GPU with at least this share of its host's CPU and memory, and the disk VM Bridge asks for. */
+const vastSize = (vcpus: number, memoryGb: number, diskGb: number) =>
+  shape(vcpus, memoryGb, { diskGb, label: `1 GPU, ${vcpus}+ vCPU, ${memoryGb}+ GB, ${diskGb} GB disk` });
+
+/** A size as the SDK passes it, in Vast.ai's units: memory in decimal MB, as its search takes it. */
+interface VastMachine {
+  cores: number;
+  ramMb: number;
+  diskGb: number;
+}
 
 /** The GPU field's choices, as Vast.ai names the cards. The empty one, the default, is the cheapest that fits. */
 const gpuModels: Record<string, string[]> = {
@@ -162,6 +165,7 @@ const defaultTiming = {
 export type VastProvider = Provider<Record<string, never>, "pause" | "size"> & {
   /** Throws a readable error when the key is refused, or this computer cannot run SSH. */
   verify(): Promise<void>;
+  reverse?: Transport["reverse"];
 };
 
 const fail = (message: string, code: ErrorCode, sandboxId?: string) => new SandboxError(message, { code, provider: "vast", sandboxId });
@@ -340,8 +344,7 @@ export function vast(options: VastOptions): VastProvider {
     if (!known && !knownAs) await json("POST", "/v0/ssh/", undefined, { ssh_key: key });
   }
 
-  async function offers(size: VmSize) {
-    const { cores, ramMb, diskGb } = vastSizes[size];
+  async function offers({ cores, ramMb, diskGb }: VastMachine) {
     const highest = maxPrice(options.maxPrice);
     const skipped = skippedMachines();
     const { offers: found } = await json<{ offers: Offer[] }>("POST", "/v0/bundles/", undefined, {
@@ -388,7 +391,8 @@ export function vast(options: VastOptions): VastProvider {
   async function create(input: Parameters<VastProvider["create"]>[0]): Promise<SandboxInfo> {
     if (input.from !== undefined) throw fail("Vast.ai snapshots are not supported here", "unsupported");
     if (Object.keys(input.env ?? {}).length > 0) throw fail("Vast.ai sets no environment at create here", "unsupported");
-    const size = typeof input.size === "string" ? input.size : "small";
+    if (typeof input.size !== "object" || input.size.diskGb === undefined) throw fail("Vast.ai needs a size with its disk", "invalid_argument");
+    const size: VastMachine = { cores: input.size.cpu, ramMb: (input.size.memoryMb / 1024) * 1000, diskGb: input.size.diskGb };
     const key = await publicKey();
     await registerKey(key);
     const labels = { ...input.labels, ...(input.key ? { [keyLabel]: input.key } : {}) };
@@ -401,7 +405,7 @@ export function vast(options: VastOptions): VastProvider {
         const body = {
           client_id: "me",
           image,
-          disk: vastSizes[size].diskGb,
+          disk: size.diskGb,
           label,
           runtype: "ssh_direct",
           onstart,
@@ -459,6 +463,7 @@ export function vast(options: VastOptions): VastProvider {
 
   return {
     name: "vast",
+    reverse: transport.reverse,
     keyMode: "best-effort",
     capabilities: new Set(["pause", "size"] as const),
 
@@ -525,15 +530,11 @@ export const vastProvider: ProviderDefinition = {
     keepsDisk: true,
     keepsMemory: false,
   },
-  sizes: {
-    small: "1 GPU, 4+ vCPU, 8+ GB, 40 GB disk",
-    medium: "1 GPU, 8+ vCPU, 16+ GB, 60 GB disk",
-    large: "1 GPU, 16+ vCPU, 32+ GB, 100 GB disk",
-  },
-  defaultSize: "small",
+  sizes: [vastSize(4, 8, 40), vastSize(8, 16, 60), vastSize(16, 32, 100), vastSize(32, 64, 200), vastSize(64, 128, 300)],
+  defaultSize: "4x8",
 
   open(config) {
     const provider = vast({ apiKey: required(config, "apiKey", "Vast.ai API key"), gpu: config.values.gpu, maxPrice: config.values.maxPrice });
-    return { ...sdkDriver({ id: "vast", provider, sleep: "pause" }), verify: provider.verify };
+    return { ...sdkDriver({ id: "vast", provider, sleep: "pause" }), reverse: provider.reverse, verify: provider.verify };
   },
 };

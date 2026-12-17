@@ -1,10 +1,22 @@
 // Types shared by the VM Bridge server and its web dashboard. The admin API returns these shapes.
 
-export const providerIds = ["aws", "boat", "boxd", "daytona", "e2b", "freestyle", "instabox", "kubi", "railway", "superserve", "vast"] as const;
+export const providerIds = ["agent37", "aws", "boat", "boxd", "daytona", "e2b", "freestyle", "instabox", "kubi", "railway", "superserve", "vast"] as const;
 export type ProviderId = (typeof providerIds)[number];
 
-export const vmSizes = ["small", "medium", "large"] as const;
-export type VmSize = (typeof vmSizes)[number];
+/** One of a provider's sizes (see `VmShape`), such as "4x16". Each provider lists its own. */
+export type VmSize = string;
+
+/** A machine size a provider offers. */
+export interface VmShape {
+  /** vCPUs x GB of memory, such as "4x16". */
+  id: VmSize;
+  /** Such as "4 vCPU, 16 GB". */
+  label: string;
+  vcpus: number;
+  memoryGb: number;
+  /** Its disk, where VM Bridge asks for one (Agent37, Vast.ai) or the provider bills it by size (Daytona). */
+  diskGb?: number;
+}
 
 export const machineNameMaxLength = 40;
 
@@ -44,7 +56,8 @@ export interface ProviderInfo {
   website: string;
   fields: ProviderField[];
   features: ProviderFeatures;
-  sizes: Record<VmSize, string>;
+  /** Smallest first. */
+  sizes: VmShape[];
   /** The size new VMs get when no setting or rule picks one. */
   defaultSize: VmSize;
   /** Non-secret field values. Secret fields report only whether they are set. */
@@ -237,6 +250,7 @@ export interface AddressTest {
 }
 
 export interface PairingLink {
+  manageLinks: boolean;
   id: string;
   name: string;
   createdAt: number;
@@ -246,6 +260,7 @@ export interface PairingLink {
 
 /** A device paired with VM Bridge through a pairing link. */
 export interface ClientInfo {
+  manageLinks: boolean;
   id: string;
   name: string;
   createdAt: number;
@@ -564,8 +579,8 @@ export interface GitHubAccount {
 export interface BridgeSettings {
   /** The name T3 shows for this machine. */
   machineName: string;
-  /** Null: each provider's default size. */
-  vmSize: VmSize | null;
+  /** The size new VMs on each provider get unless a repository rule picks one. Missing: the provider's default size. */
+  vmSizes: Partial<Record<ProviderId, VmSize>>;
   idleMinutes: number;
   t3Version: string | null;
   /** Set in T3 on every VM. */
@@ -636,18 +651,13 @@ export type Currency = "USD" | "EUR";
 export interface ProviderPricing {
   provider: ProviderId;
   label: string;
-  /** The machine each size gets. */
-  machines: Record<VmSize, string>;
   /** The currency the provider publishes its prices in. Estimates convert them to US dollars. */
   currency: Currency;
   /** The pricing page the numbers come from. */
   source: string;
   /** When they were read from it, YYYY-MM-DD. */
   asOf: string;
-  /** Per hour while running, at full use. Null: each VM has its own price (AWS), shown with its usage. */
-  runningHourly: Record<VmSize, number | null>;
-  /** Per hour while asleep, before storage billed per GiB. */
-  asleepHourly: Record<VmSize, number | null>;
+  sizes: SizePrice[];
   /** Disk or snapshot storage per GiB-month. Null when included or not published. */
   storageGibMonth: number | null;
   sleeping: string;
@@ -655,6 +665,16 @@ export interface ProviderPricing {
   plans: string;
   /** Why an estimate may be off, such as billing only busy CPU. */
   caveat?: string;
+}
+
+/** One size's machine and prices. A null price is not published, or each VM has its own (AWS), shown with its usage. */
+export interface SizePrice {
+  size: VmSize;
+  label: string;
+  /** Per hour while running, at full use. */
+  runningHourly: number | null;
+  /** Per hour while asleep, before storage billed per GiB. */
+  asleepHourly: number | null;
 }
 
 /** An estimated cost in US dollars. `partial` when part of the time has no published price. */
@@ -670,6 +690,8 @@ export interface VmUsage {
   size: VmSize;
   /** The machine it ran on, when its provider prices each VM on its own, such as "t3.large, spot". */
   machine: string | null;
+  /** `machine`, else the size's, such as "4 vCPU, 16 GB". */
+  sizeLabel: string;
   awakeMs: number;
   asleepMs: number;
   /** The VM was deleted since. */
@@ -764,6 +786,8 @@ export interface ProviderActivity {
 export interface SizeActivity {
   provider: ProviderId;
   size: VmSize;
+  /** Such as "4 vCPU, 16 GB". */
+  label: string;
   vms: number;
   awakeMs: number;
 }
@@ -836,7 +860,7 @@ export interface OpenCodeConnection {
   urls: Address[];
   password: string;
   /**
-   * What OpenCode's QR codes carry: a one-use code that trades for the password at any of `urls`, VM Bridge's own
+   * What OpenCode's QR codes carry: a one-use code that trades for a session token at any of `urls`, VM Bridge's own
    * addresses without the project's path. Null when only this machine can reach VM Bridge.
    */
   pairing: { code: string; urls: string[]; expiresInSeconds: number } | null;

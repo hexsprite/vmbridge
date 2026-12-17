@@ -7,7 +7,7 @@ import { awsApi, onDemandPrice, parseXml } from "../src/providers/aws-api.ts";
 import { aws, bootScript } from "../src/providers/aws.ts";
 import { sdkDriver } from "../src/providers/sdk.ts";
 import { isNoCapacity, isTakenBack } from "../src/providers/types.ts";
-import { providerEnabled } from "../src/providers/index.ts";
+import { providerEnabled, sizeOf } from "../src/providers/index.ts";
 import type { SshTarget, Transport } from "../src/providers/ssh.ts";
 
 interface FakeInstance {
@@ -293,7 +293,7 @@ describe("spot capacity", () => {
     const instances: FakeInstance[] = [{ id: "i-a", state: "stopped", spot: true, spotRequest: "persistent", tags: { vmbridge: JSON.stringify({ ...labels, "sandbox-sdk-key": "vm-1" }) } }];
     const { api, provider } = setup(instances);
     const driver = sdkDriver({ id: "aws", provider, sleep: "pause" });
-    const wake = () => driver.wake({ key: "vm-1", size: "medium", labels, ports: [], sandboxId: "i-a", checkpoint: null }).catch((error: unknown) => error);
+    const wake = () => driver.wake({ key: "vm-1", size: sizeOf("aws", "instance"), labels, ports: [], sandboxId: "i-a", checkpoint: null }).catch((error: unknown) => error);
     for (const [code, takenBack] of [["InsufficientInstanceCapacity", false], ["IncorrectSpotRequestState", true]] as const) {
       api.control.startError = code;
       const error = await wake();
@@ -335,7 +335,7 @@ describe("spot capacity", () => {
     });
     const provider = aws({ accessKeyId: "a", secretAccessKey: "s", region: "us-east-1", instances: ["i-a"], user: "ubuntu", fetch: api.fetch, transport, publicKey, ownAddress, timing });
     const driver = sdkDriver({ id: "aws", provider, sleep: "pause" });
-    const wake = () => driver.wake({ key: "vm-1", size: "medium", labels, ports: [], sandboxId: "i-a", checkpoint: null });
+    const wake = () => driver.wake({ key: "vm-1", size: sizeOf("aws", "instance"), labels, ports: [], sandboxId: "i-a", checkpoint: null });
 
     const box = await wake();
     await box.run("echo hi");

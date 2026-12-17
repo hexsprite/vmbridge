@@ -1,5 +1,5 @@
-import { vmSizes, type Currency, type Estimate, type ProviderId, type ProviderPricing, type VmSize } from "@vmbridge/contracts";
-import { providers } from "./providers/index.ts";
+import type { Currency, Estimate, ProviderId, ProviderPricing, VmShape, VmSize } from "@vmbridge/contracts";
+import { providers, sizeOf } from "./providers/index.ts";
 
 /**
  * Each provider's published prices for the machines VM Bridge creates, read from its pricing page on `asOf`.
@@ -10,12 +10,13 @@ interface Published {
   source: string;
   asOf: string;
   /**
-   * Per hour while running. `perSize` for flat machine prices, else per vCPU and GiB of memory of the size's machine.
-   * Null: each VM has its own price, which its driver reads (see Driver.machine) and usage records.
+   * Per hour while running. `perSize` for flat machine prices, where a size missing is not published. Else per vCPU and
+   * GiB of memory of the size, and per GiB of its disk (`VmShape.diskGb`) where that is billed. Null: each VM has its
+   * own price, which its driver reads (see Driver.machine) and usage records.
    */
-  running: { vcpuHour: number; gibHour: number; diskGibHour?: number; diskGib?: Record<VmSize, number> } | { perSize: Record<VmSize, number> } | null;
+  running: { vcpuHour: number; gibHour: number; diskGibHour?: number } | { perSize: Record<VmSize, number> } | null;
   /** Per hour while VM Bridge has it asleep, before storage billed per GiB. Null: not published. */
-  asleep: { perHour: number } | { gibHour: number } | { diskGibHour: number; diskGib: Record<VmSize, number> } | 0 | null;
+  asleep: { perHour: number } | { gibHour: number } | { diskGibHour: number } | 0 | null;
   storageGibMonth: number | null;
   sleeping: string;
   snapshots: string;
@@ -33,13 +34,21 @@ export const eurUsd = {
 };
 const hoursPerMonth = 730;
 
-// Daytona's built-in snapshots VM Bridge creates from (see providers/daytona.ts) fix the reserved disk.
-const daytonaDisk = { small: 3, medium: 8, large: 10 };
-
-// Disk sizes of the Vast.ai sizes (see providers/vast.ts).
-const vastDisk = { small: 40, medium: 60, large: 100 };
+const agent37DiskGibHour = 0.08 / hoursPerMonth;
 
 const published: Record<ProviderId, Published> = {
+  // Default (gVisor) instances. Agent37 publishes monthly rates and meters them per minute over 730 hours.
+  agent37: {
+    currency: "USD",
+    source: "https://www.agent37.com/docs/agents-api/billing",
+    asOf: "2026-12-17",
+    running: { vcpuHour: 0.8 / hoursPerMonth, gibHour: 0.7 / hoursPerMonth, diskGibHour: agent37DiskGibHour },
+    asleep: { diskGibHour: agent37DiskGibHour },
+    storageGibMonth: 0.08,
+    sleeping: "Sleeping VMs pay for their reserved disk only.",
+    snapshots: "A snapshot is a stopped copy of the VM, which pays for its reserved disk.",
+    plans: "Prepaid wallet, billed per minute. $5 free credit when a card is added, and up to 32 GB of memory awake at once until the first top-up.",
+  },
   // The user's own instances: VM Bridge reads each one's price from AWS when it wakes (see providers/aws.ts).
   aws: {
     currency: "USD",
@@ -56,13 +65,13 @@ const published: Record<ProviderId, Published> = {
   boat: {
     currency: "USD",
     source: "https://docs.boat.dev/pricing",
-    asOf,
-    running: { perSize: { small: 0.018, medium: 0.036, large: 0.072 } },
+    asOf: "2026-12-17",
+    running: { perSize: { "2x4": 0.018, "4x8": 0.036, "8x16": 0.072, "16x32": 0.2 } },
     asleep: 0,
     storageGibMonth: null,
     sleeping: "Free. A stopped VM keeps its disk for free for at least 14 days.",
-    snapshots: "Automatic snapshots are free. Saved snapshots: 10 included per $20 of plan, then $0.056 a day each.",
-    plans: "From $20 a month, all of it paid back as VM time. 7 day trial with a card.",
+    snapshots: "Automatic snapshots are free. Saved snapshots: 10 included per $20 of plan, then $0.0448 a day each.",
+    plans: "From $20 a month, all of it paid back as VM time. 8 vCPU machines from $100 a month, 16 vCPU from $250. 7 day trial with a card.",
   },
   boxd: {
     currency: "EUR",
@@ -81,8 +90,8 @@ const published: Record<ProviderId, Published> = {
     currency: "USD",
     source: "https://www.daytona.io/pricing",
     asOf,
-    running: { vcpuHour: 0.0504, gibHour: 0.0162, diskGibHour: 0.000108, diskGib: daytonaDisk },
-    asleep: { diskGibHour: 0.000108, diskGib: daytonaDisk },
+    running: { vcpuHour: 0.0504, gibHour: 0.0162, diskGibHour: 0.000108 },
+    asleep: { diskGibHour: 0.000108 },
     storageGibMonth: 0.0788,
     sleeping: "Stopped sandboxes pay for their reserved disk only.",
     snapshots: "Billed for storage, rate not published.",
@@ -127,7 +136,7 @@ const published: Record<ProviderId, Published> = {
     currency: "USD",
     source: "https://trykubi.com/pricing",
     asOf,
-    running: { perSize: { small: 20 / hoursPerMonth, medium: 20 / hoursPerMonth, large: 20 / hoursPerMonth } },
+    running: { perSize: { "4x8": 20 / hoursPerMonth } },
     asleep: { perHour: 20 / hoursPerMonth },
     storageGibMonth: null,
     sleeping: "A persistent VM costs the same asleep as awake. A disposable one pays $0.003 an hour for its disk.",
@@ -162,9 +171,9 @@ const published: Record<ProviderId, Published> = {
   vast: {
     currency: "USD",
     source: "https://vast.ai/pricing",
-    asOf: "2026-11-30",
-    running: { perSize: { small: 0.058, medium: 0.07, large: 0.109 } },
-    asleep: { diskGibHour: 0.2 / hoursPerMonth, diskGib: vastDisk },
+    asOf: "2026-12-17",
+    running: { perSize: { "4x8": 0.058, "8x16": 0.077, "16x32": 0.121, "32x64": 0.196, "64x128": 0.47 } },
+    asleep: { diskGibHour: 0.2 / hoursPerMonth },
     storageGibMonth: 0.2,
     sleeping: "A stopped VM pays only for its disk, about $0.20 per GB a month (some hosts charge $0.40).",
     snapshots: "Not available.",
@@ -173,33 +182,20 @@ const published: Record<ProviderId, Published> = {
   },
 };
 
-/**
- * "2 vCPU, 4 GB" from a provider's size labels, or the least a size gets from labels such as Vast.ai's
- * "1 GPU, 4+ vCPU, 8+ GB, 40 GB disk". Memory is taken as GiB, as the pricing pages bill it.
- */
-export function machine(provider: ProviderId, size: VmSize) {
-  const match = /(?:^|, )(\d+)\+? vCPU, (\d+)\+? GB(?:,|$)/.exec(providers[provider].sizes[size]);
-  if (!match) throw new Error(`Unreadable size label for ${provider} ${size}.`);
-  return { vcpu: Number(match[1]), gib: Number(match[2]) };
-}
-
-function runningHourly(provider: ProviderId, size: VmSize) {
+function runningHourly(provider: ProviderId, size: VmShape) {
   const { running } = published[provider];
   if (running === null) return null;
-  if ("perSize" in running) return running.perSize[size];
-  const { vcpu, gib } = machine(provider, size);
-  return vcpu * running.vcpuHour + gib * running.gibHour + (running.diskGibHour ?? 0) * (running.diskGib?.[size] ?? 0);
+  if ("perSize" in running) return running.perSize[size.id] ?? null;
+  return size.vcpus * running.vcpuHour + size.memoryGb * running.gibHour + (running.diskGibHour ?? 0) * (size.diskGb ?? 0);
 }
 
-function asleepHourly(provider: ProviderId, size: VmSize) {
+function asleepHourly(provider: ProviderId, size: VmShape) {
   const { asleep } = published[provider];
   if (asleep === null || asleep === 0) return asleep;
   if ("perHour" in asleep) return asleep.perHour;
-  if ("gibHour" in asleep) return machine(provider, size).gib * asleep.gibHour;
-  return asleep.diskGibHour * asleep.diskGib[size];
+  if ("gibHour" in asleep) return size.memoryGb * asleep.gibHour;
+  return asleep.diskGibHour * (size.diskGb ?? 0);
 }
-
-const perSize = <T>(value: (size: VmSize) => T) => Object.fromEntries(vmSizes.map((size) => [size, value(size)])) as Record<VmSize, T>;
 
 export function pricing(provider: ProviderId): ProviderPricing {
   const { running, asleep, ...rest } = published[provider];
@@ -207,9 +203,12 @@ export function pricing(provider: ProviderId): ProviderPricing {
     ...rest,
     provider,
     label: providers[provider].label,
-    machines: providers[provider].sizes,
-    runningHourly: perSize((size) => runningHourly(provider, size)),
-    asleepHourly: perSize((size) => asleepHourly(provider, size)),
+    sizes: providers[provider].sizes.map((size) => ({
+      size: size.id,
+      label: size.label,
+      runningHourly: runningHourly(provider, size),
+      asleepHourly: asleepHourly(provider, size),
+    })),
   };
 }
 
@@ -221,7 +220,8 @@ const hourMs = 3_600_000;
  * at a price that is not published.
  */
 export function estimate(provider: ProviderId, size: VmSize, awakeMs: number, asleepMs: number): Estimate {
-  return cost(provider, awakeMs, runningHourly(provider, size), asleepMs, asleepHourly(provider, size));
+  const shape = sizeOf(provider, size);
+  return cost(provider, awakeMs, runningHourly(provider, shape), asleepMs, asleepHourly(provider, shape));
 }
 
 /** Time awake and asleep at the given rates, in US dollars. `partial` when time passed at a rate that is unknown. */

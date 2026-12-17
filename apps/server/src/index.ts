@@ -8,6 +8,7 @@ import { Admin } from "./admin.ts";
 import { Clients } from "./auth/clients.ts";
 import { DashboardAuth } from "./auth/dashboard.ts";
 import { importAuthFiles } from "./bun/auth-files.ts";
+import { PrivatePeers } from "./bun/peer-routes.ts";
 import { bunMachine } from "./bun/machine.ts";
 import { openDashboard } from "./bun/dashboard.ts";
 import { withSecurityHeaders } from "./security-headers.ts";
@@ -22,9 +23,11 @@ import { BunNetwork } from "./bun/bridge-network.ts";
 import { localKey } from "./bun/key.ts";
 import { bridgeJobs } from "./jobs.ts";
 import { fetchGitHubAccount } from "./github.ts";
-import { maxUploadBytes, uploadPrefix } from "./gateway/attachments.ts";
+import { mcpUpPrefix } from "./gateway/mcp-upstream.ts";
+import { previewUploadBytes, previewUploadPath } from "./gateway/preview.ts";
+import { uploadPrefix } from "./gateway/attachments.ts";
 import { isT3Path, type SocketData } from "./gateway/http.ts";
-import { isOpenCodeRequest } from "./gateway/opencode.ts";
+import { matchOpenCodeRequest } from "./gateway/opencode.ts";
 import { Listeners } from "./bun/listeners.ts";
 import { wantedHosts } from "./bun/network.ts";
 import { Secrets, type Plaintext } from "./settings.ts";
@@ -79,6 +82,27 @@ export function pairThisMachine(name: string, dir = dataDir()) {
   }
 }
 
+/** The local CLI and dashboard change the same per-pairing permission. */
+export function linkManager(action?: string, name?: string) {
+  const db = openDatabase(databasePath());
+  try {
+    const paired = new Clients(db);
+    const devices = paired.list(new Set());
+    if (action) {
+      const matches = devices.filter((client) => client.name === name || client.id === name);
+      if (!["allow", "remove"].includes(action) || matches.length !== 1) throw new Error("Use vmbridge links allow/remove with one paired device name or ID.");
+      const device = matches[0]!;
+      device.manageLinks = action === "allow";
+      if (!paired.setManageLinks(device.id, device.manageLinks)) throw new Error("This device is no longer paired.");
+    }
+    const clients = devices.map(({ id, name, manageLinks }) => [name, id, manageLinks ? "can manage links" : "read only"].join("\t"));
+    const machines = db.all<{ name: string; id: string }>("SELECT name, id FROM vms WHERE state != 'gone'");
+    return [...clients, ...machines.map(({ name, id }) => name + "\thttps://" + id + ".vmbridge.invalid")].join("\n");
+  } finally {
+    db.close();
+  }
+}
+
 /** Dashboard password setup, for the CLI to run before the server starts. */
 export function dashboardKey(dir = dataDir()) {
   const db = openDatabase(databasePath(dir));
@@ -116,13 +140,22 @@ export async function start(options: StartOptions = {}) {
   const dashboard = await openDashboard(development);
   // Set before the bridge calls it, once listening.
   let network: BunNetwork;
+  let peers: PrivatePeers | undefined;
   const bridge = openBridge({
     db,
     key: (create) => localKey(dir, create),
     passwords: bunPasswords,
+    openCodeDomain: process.env.VMBRIDGE_OPENCODE_DOMAIN,
     openSocket,
     resolve: async (hostname) => (await Bun.dns.lookup(hostname)).map((entry) => entry.address),
     machine: bunMachine(dir),
+    peers(hub) {
+      peers = new PrivatePeers(hub, async () => {
+        const file = Bun.file(join(homedir(), ".t3", "userdata", "server-runtime.json"));
+        return ((await file.json()) as { port: number }).port;
+      });
+      return peers;
+    },
     addresses: async () => (await network.info()).addresses,
     watchPage: dashboard.watchPage,
     prepare: ({ encryption, migrated, markMigrated, secrets, store, skills }) => {
@@ -172,25 +205,46 @@ export async function start(options: StartOptions = {}) {
     Bun.serve<Socket>({
       hostname,
       port,
-      // Attachment uploads are the one large body: T3 takes files of up to 50 MB. Every other body is held to 2 MB below.
-      maxRequestBodySize: maxUploadBytes + 1024 * 1024,
+      // T3 accepts up to 100 MiB for a preview picker. Attachments enforce their own smaller limit.
+      maxRequestBodySize: previewUploadBytes,
       // Long enough for the dashboard's event stream between heartbeats.
       idleTimeout: 60,
       development,
       routes: {
         ...dashboard.routes,
-        "/": new Response(null, { status: 302, headers: { location: "/dashboard" } }),
       },
       fetch(request, server) {
         if (stopping) return new Response("VM Bridge is stopping", { status: 503, headers: { "retry-after": "1" } });
-        const { pathname: path, search } = new URL(request.url);
+        const repeated = opencode.repeat(request);
+        if (repeated) {
+          server.timeout(request, 100);
+          return repeated;
+        }
+        const url = new URL(request.url);
+        const { pathname: path, search } = url;
         // A body without a length (chunked) could otherwise grow to the upload limit. OpenCode's go to the VM as they
         // arrive, and its prompts can carry files.
         const length = request.headers.get("content-length");
-        const opencodeRequest = isOpenCodeRequest(request);
-        if (request.body && !path.startsWith(uploadPrefix) && !opencodeRequest && (length === null || !(Number(length) <= 2 * 1024 * 1024))) {
+        const opencodeRequest = matchOpenCodeRequest(request, opencode.domain, url);
+        if (path.startsWith(mcpUpPrefix)) {
+          // MCP limits its own requests and can answer with a long-lived event stream.
+          return gateway.fetch(request, () => null, () => null).then((response) => {
+            if (response?.headers.get("content-type")?.startsWith("text/event-stream")) server.timeout(request, 0);
+            return response;
+          });
+        }
+        const picker = path === previewUploadPath && request.method === "POST";
+        if (request.body && !picker && !path.startsWith(uploadPrefix) && !opencodeRequest && (length === null || !(Number(length) <= 2 * 1024 * 1024))) {
           return new Response("Request body too large", { status: 413 });
         }
+        const relay = (upgrade: Request, viewer: Viewer) => (server.upgrade(upgrade, { data: { viewer } }) ? undefined : null);
+        // Before T3's paths: `opencode api` asks for /api/ paths at the root.
+        if (opencodeRequest) {
+          // A request can wait for its VM to wake for longer than the 60 seconds above (see OpenCodeGateway).
+          server.timeout(request, 100);
+          return opencode.fetch(request, relay, opencodeRequest, server);
+        }
+        if (path === "/") return new Response(null, { status: 302, headers: { location: "/dashboard" } });
         // Routes match exactly, so /dashboard/ would miss. The browser keeps the fragment (onboarding's #code=) across the redirect.
         if (path.startsWith("/dashboard/") && path.endsWith("/")) {
           return new Response(null, { status: 302, headers: { location: `${path.replace(/\/+$/, "")}${search}` } });
@@ -198,15 +252,10 @@ export async function start(options: StartOptions = {}) {
         if (path.startsWith("/admin/api/")) {
           return admin.fetch(request, requestOrigin(request, server.requestIP(request)?.address, viaTunnel)).then(withSecurityHeaders);
         }
-        const relay = (upgrade: Request, viewer: Viewer) => (server.upgrade(upgrade, { data: { viewer } }) ? undefined : null);
-        // Before T3's paths: `opencode api` asks for /api/ paths at the root.
-        if (opencodeRequest) {
-          // A request can wait for its VM to wake for longer than the 60 seconds above (see OpenCodeGateway).
-          server.timeout(request, 100);
-          return opencode.fetch(request, relay);
-        }
         if (isT3Path(path)) {
-          return gateway.fetch(request, (upgrade, data) => (server.upgrade(upgrade, { data }) ? undefined : null), relay).then((response) => gzipJson(request, response));
+          const { address, secure } = requestOrigin(request, server.requestIP(request)?.address, viaTunnel);
+          const origin = { address, secure: path.startsWith("/oauth/mcp/") && secure };
+          return gateway.fetch(request, (upgrade, data) => (server.upgrade(upgrade, { data }) ? undefined : null), relay, origin).then((response) => gzipJson(request, response));
         }
         // Before the dashboard's files, which would otherwise answer for any path.
         if (isWatchPath(path)) return watch.fetch(request, relay);
@@ -300,6 +349,7 @@ export async function start(options: StartOptions = {}) {
       stopping = true;
       stopJobs();
       gateway.close(restarting);
+      peers?.close();
       await Promise.all([tunnel.stop(), listeners.stop(), dashboard.stop()]);
       // Some providers have no idle timeout of their own: a VM left awake here would run until VM Bridge starts again.
       // On a restart that is moments away, and the next one's idle sweep puts them to sleep as usual.

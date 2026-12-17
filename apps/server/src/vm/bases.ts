@@ -1,6 +1,6 @@
 import { SandboxError } from "@opencoredev/sandbox-sdk";
 import type { ProviderId, ProviderSetup, VmSize } from "@vmbridge/contracts";
-import { providers, type Driver } from "../providers/index.ts";
+import { providers, sizeOf, type Driver } from "../providers/index.ts";
 import type { BaseSnapshot, Store } from "../store.ts";
 import type { Traffic } from "../traffic.ts";
 import { prepareBase, setupStamp, t3Port } from "./runtime.ts";
@@ -219,7 +219,7 @@ export class Bases {
         this.store.saveBase(provider, size, { builder: null });
       }
       const key = `base-${crypto.randomUUID().replaceAll("-", "").slice(0, 12)}`;
-      const box = await driver.create({ key, size, labels: this.labels(), ports: [t3Port] });
+      const box = await driver.create({ key, size: sizeOf(provider, size), labels: this.labels(), ports: [t3Port] });
       if (signal.aborted) {
         await driver.destroy(box.id).catch((error) => this.record(provider, "delete base snapshot VM", "error", undefined, error));
         signal.throwIfAborted();

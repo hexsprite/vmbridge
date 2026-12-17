@@ -17,7 +17,7 @@ const unmeasured = { get: () => null, lastDisk: () => null };
 
 function setup() {
   const store = new Store(openDatabase(":memory:"), testEncryption);
-  store.insertVm({ id: "vm1", provider: "boxd", name: "vm1", size: "medium", state: "sleeping", createdAt: 0 });
+  store.insertVm({ id: "vm1", provider: "boxd", name: "vm1", size: "2x8", state: "sleeping", createdAt: 0 });
   const thread = {
     id: "t1",
     title: "Fix login",

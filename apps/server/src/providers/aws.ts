@@ -187,6 +187,7 @@ const defaultTiming = {
 export type AwsProvider = Provider<Record<string, never>, "pause"> & {
   /** Throws a readable error when the key is refused, or this computer cannot run SSH. */
   verify(): Promise<void>;
+  reverse?: Transport["reverse"];
   /** The instances in the region, for the instance picker, with what it shows of each. */
   choices(): Promise<SelectOption[]>;
   machine(id: string): Promise<MachineInfo>;
@@ -691,6 +692,7 @@ export function aws(options: AwsOptions): AwsProvider {
 
   return {
     name: "aws",
+    reverse: transport.reverse,
     keyMode: "best-effort",
     capabilities: new Set(["pause"] as const),
 
@@ -825,9 +827,9 @@ export const awsProvider: ProviderDefinition = {
     keepsDisk: true,
     keepsMemory: false,
   },
-  // VM Bridge does not size AWS VMs: each is the instance it claims.
-  sizes: { small: "Your instance", medium: "Your instance", large: "Your instance" },
-  defaultSize: "medium",
+  // VM Bridge does not size AWS VMs: each is the instance it claims. Its vCPUs count as one until it reports its own.
+  sizes: [{ id: "instance", label: "Your instance", vcpus: 1, memoryGb: 0 }],
+  defaultSize: "instance",
 
   open(config) {
     const provider = aws({
@@ -839,6 +841,7 @@ export const awsProvider: ProviderDefinition = {
     });
     return {
       ...sdkDriver({ id: "aws", provider, sleep: "pause" }),
+      reverse: provider.reverse,
       verify: provider.verify,
       options: async (name) => (name === "instances" ? provider.choices() : []),
       machine: provider.machine,

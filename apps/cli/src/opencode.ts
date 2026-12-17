@@ -17,7 +17,7 @@ interface SignIn {
 
 const signInPath = () => join(dataDir(), "cli.json");
 
-function saved(): SignIn | null {
+export function savedSignIn(): SignIn | null {
   try {
     const value = JSON.parse(readFileSync(signInPath(), "utf8")) as Partial<SignIn>;
     return typeof value.url === "string" && typeof value.token === "string" ? { url: value.url, token: value.token, local: value.local === true } : null;
@@ -33,8 +33,8 @@ function save(signIn: SignIn) {
 }
 
 /** The saved sign-in. On the machine VM Bridge runs on, the CLI pairs itself the first time; elsewhere it needs `login`. */
-function signIn(): SignIn {
-  const existing = saved();
+export function signIn(): SignIn {
+  const existing = savedSignIn();
   if (existing) return existing;
   if (!existsSync(databasePath())) {
     throw new Error("Sign in to VM Bridge first with `vmbridge login <pairing link>`. Make the link in the dashboard, under Devices.");

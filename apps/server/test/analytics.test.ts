@@ -41,7 +41,7 @@ function setup() {
   const awake = new Set<string>();
   const usage = new Usage(store, () => awake);
   const addVm = (id: string, provider: "boat" | "boxd" = "boat") => {
-    store.insertVm({ id, provider, name: `vm-${id}`, size: "medium", state: "provisioning", createdAt: 0 });
+    store.insertVm({ id, provider, name: `vm-${id}`, size: provider === "boat" ? "4x8" : "2x8", state: "provisioning", createdAt: 0 });
     return store.vm(id)!;
   };
   const wake = (id: string, at: number) => {
@@ -77,8 +77,8 @@ describe("report", () => {
     expect(days[1]!.providers[0]!.asleepMs).toBe(22 * hour);
     expect(days[0]!.providers[0]!.estimate).toEqual({ amount: 2 * 0.036, partial: false });
     // boxd bills memory while paused: one hour awake, then 23 asleep.
-    const boxd = pricing("boxd");
-    const boxdDay = (boxd.runningHourly.medium! + 23 * boxd.asleepHourly.medium!) * eurUsd.rate;
+    const boxd = pricing("boxd").sizes.find((price) => price.size === "2x8")!;
+    const boxdDay = (boxd.runningHourly! + 23 * boxd.asleepHourly!) * eurUsd.rate;
     expect(days[1]!.providers[1]!.estimate.amount).toBeCloseTo(boxdDay, 6);
     // Matches what the Costs tab totals, in US dollars.
     expect(total.amount).toBeCloseTo(4 * 0.036 + boxdDay, 6);
@@ -146,7 +146,7 @@ describe("report", () => {
     wake("b", monday);
     sleep("a", monday + hour);
     sleep("b", monday + 3 * hour);
-    expect(report(monday, monday + day).sizes).toEqual([{ provider: "boat", size: "medium", vms: 2, awakeMs: 4 * hour }]);
+    expect(report(monday, monday + day).sizes).toEqual([{ provider: "boat", size: "4x8", label: "4 vCPU, 8 GB", vms: 2, awakeMs: 4 * hour }]);
   });
 
   test("errors count by day and by the provider of their VM, even once the VM is deleted", () => {
@@ -172,7 +172,7 @@ describe("report", () => {
 describe("turns from the shell", () => {
   test("each run is recorded once with its repository, agent and model", async () => {
     const store = new Store(openDatabase(":memory:"), testEncryption);
-    store.insertVm({ id: "vm1", provider: "boxd", name: "vm1", size: "medium", state: "ready", createdAt: 0 });
+    store.insertVm({ id: "vm1", provider: "boxd", name: "vm1", size: "2x8", state: "ready", createdAt: 0 });
     store.insertProject({ id: "p1", url: "https://github.com/acme/app.git", branch: null, title: "app", createdAt: 0 });
     store.addProjectVm("p1", "vm1");
     let shell: (values: unknown[]) => void = () => {};

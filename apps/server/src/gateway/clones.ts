@@ -16,7 +16,8 @@ const canonical = (url: string) => {
  */
 export class Clones {
   private readonly snapshots = new Map<string, Wire>();
-  private readonly running = new Map<string, Promise<void>>();
+  private readonly running = new Map<string, { controller: AbortController; committed: boolean }>();
+  private readonly jobs = new Set<Promise<void>>();
 
   constructor(private readonly hub: Hub) {
     for (const snapshot of hub.store.clones<Wire>()) {
@@ -38,6 +39,14 @@ export class Clones {
 
   list() {
     return [...this.snapshots.values()];
+  }
+
+  /** A new thread must not queue another placement behind a clone that may be cancelled. */
+  requireReady(projectId: string) {
+    const snapshot = this.snapshots.get(projectId);
+    if (!snapshot || snapshot.phase === "done") return;
+    if (snapshot.phase === "running") throw new Error("The repository is still being cloned.");
+    throw new Error("The repository was not cloned. Retry the clone first.");
   }
 
   /** The project for a remote, if there is one. */
@@ -87,12 +96,29 @@ export class Clones {
     return { ...result, cwd: destinationPath };
   }
 
+  cancel(projectId: string) {
+    const attempt = this.running.get(projectId);
+    if (!attempt || attempt.committed) return false;
+    attempt.controller.abort();
+    return true;
+  }
+
   /** T3 `projectClone.retry`. */
   retry(projectId: string) {
     const project = this.hub.store.project(projectId);
-    if (!project || this.running.has(projectId) || this.snapshots.get(projectId)?.phase !== "failed") return false;
+    const phase = this.snapshots.get(projectId)?.phase;
+    if (!project || this.running.has(projectId) || (phase !== "failed" && phase !== "cancelled")) return false;
     this.run(project);
     return true;
+  }
+
+  /** T3 `project.delete` for a project VM Bridge placed: removes it everywhere (see `Hub.removeProject`), clone and all. */
+  async remove(project: ProjectRow, mutation: Wire): Promise<Wire> {
+    if (this.running.has(project.id)) throw new Error("This repository is still being added. Remove it once that ends.");
+    const removed = await this.hub.removeProject(project, mutation);
+    this.snapshots.delete(project.id);
+    this.hub.emit("clones");
+    return removed;
   }
 
   private run(project: ProjectRow) {
@@ -108,26 +134,36 @@ export class Clones {
       endedAt: null,
       sequence: Number(previous?.sequence ?? -1) + 1,
     };
-    const publish = (next: Wire) => {
-      snapshot = { ...snapshot, ...next, sequence: Number(snapshot.sequence) + 1 };
+    const attempt = { controller: new AbortController(), committed: false };
+    const { signal } = attempt.controller;
+    this.running.set(project.id, attempt);
+    const publish = (next?: Wire) => {
+      // A cancelled placement may finish after a retry or project removal.
+      if (this.running.get(project.id) !== attempt) return;
+      if (next) snapshot = { ...snapshot, ...next, sequence: Number(snapshot.sequence) + 1 };
+      if (snapshot.phase !== "running") this.running.delete(project.id);
       this.snapshots.set(project.id, snapshot);
       this.hub.store.saveClone(project.id, snapshot);
       this.hub.emit("clones");
     };
-    this.snapshots.set(project.id, snapshot);
-    this.hub.store.saveClone(project.id, snapshot);
-    this.hub.emit("clones");
+    signal.addEventListener("abort", () => publish({ phase: "cancelled", detail: null, endedAt: new Date().toISOString() }), { once: true });
+    publish();
     const job = this.hub.fleet
-      .place(project.id, (detail) => publish({ detail }))
+      .place(project.id, (detail) => publish({ detail }), {
+        signal,
+        onCommit: () => {
+          attempt.committed = true;
+        },
+      })
       .then(
         () => publish({ phase: "done", stage: "checkout", percent: 100, detail: null, endedAt: new Date().toISOString() }),
         (error) => publish({ phase: "failed", error: message(error).slice(0, 1000), endedAt: new Date().toISOString() }),
       )
-      .finally(() => this.running.delete(project.id));
-    this.running.set(project.id, job);
+      .finally(() => this.jobs.delete(job));
+    this.jobs.add(job);
   }
 
   settle() {
-    return Promise.all(this.running.values());
+    return Promise.all(this.jobs);
   }
 }

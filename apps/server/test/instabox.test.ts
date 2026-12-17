@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { SandboxError } from "@opencoredev/sandbox-sdk";
-import { providers } from "../src/providers/index.ts";
+import { providers, sizeOf } from "../src/providers/index.ts";
 import type { CreateVm } from "../src/providers/types.ts";
 
 /**
@@ -99,7 +99,7 @@ describe("Instabox base snapshots", () => {
 
   test("build, start a VM from the snapshot, delete the replaced snapshot, and sleep and wake that VM", async () => {
     const driver = providers.instabox.open({ values: { apiKey: "test-key" } });
-    const input = (key: string): CreateVm => ({ key, size: providers.instabox.defaultSize, labels: { vmbridge: "test" }, ports: [3773] });
+    const input = (key: string): CreateVm => ({ key, size: sizeOf("instabox", providers.instabox.defaultSize), labels: { vmbridge: "test" }, ports: [3773] });
     const creates = () => fake.requests.filter((entry) => entry.method === "POST" && entry.path === "/v1/machines").map((entry) => entry.body);
 
     // Build: a throwaway VM at the default size, which is the only size the free plan allows.

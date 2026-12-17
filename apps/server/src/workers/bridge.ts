@@ -7,7 +7,8 @@ import { openBridge, type Bridge } from "../bridge.ts";
 import { keyFromText, keyVariable } from "../encryption.ts";
 import { message } from "../fleet.ts";
 import type { Upgrade } from "../gateway/http.ts";
-import { isOpenCodeRequest } from "../gateway/opencode.ts";
+import { dedicatedHost } from "../gateway/opencode-auth.ts";
+import { matchOpenCodeRequest } from "../gateway/opencode.ts";
 import { bridgeJobs } from "../jobs.ts";
 import { releaseCheck } from "../release.ts";
 import { isWatchPath, type WatchUpgrade } from "../watch/watch.ts";
@@ -70,6 +71,7 @@ export class BridgeObject extends DurableObject<Env> {
       db: openDoDatabase(this.ctx.storage),
       key: () => ({ key, location: keyVariable, created: false }),
       passwords: webPasswords,
+      openCodeDomain: env.VMBRIDGE_OPENCODE_DOMAIN,
       openSocket,
       // The Durable Object learns its address from the requests it gets: see `fetch`.
       addresses: async () => {
@@ -113,20 +115,24 @@ export class BridgeObject extends DurableObject<Env> {
     const running = this.running;
     if (!running) return setupPage(this.failure ? [this.failure] : secretProblems(this.env));
     const url = new URL(request.url);
-    const { settings, watch } = running.bridge;
-    if (settings.get("workerOrigin") !== url.origin) {
+    const { settings, watch, opencode } = running.bridge;
+    // A dedicated project hostname must never replace the shared address used for watch links.
+    if (settings.get("workerOrigin") !== url.origin && !dedicatedHost(url, opencode.domain)) {
       settings.set("workerOrigin", url.origin);
       void watch.refresh();
     }
+    const repeated = opencode.repeat(request);
+    if (repeated) return repeated;
+    const matched = matchOpenCodeRequest(request, opencode.domain, url);
+    if (matched) return (await opencode.fetch(request, running.watchUpgrade, matched)) ?? new Response("Not found", { status: 404 });
     if (isWatchPath(url.pathname)) return (await watch.fetch(request, running.watchUpgrade)) ?? new Response("Not found", { status: 404 });
     if (url.pathname.startsWith("/admin/api/")) {
       // Cloudflare sets cf-connecting-ip itself, replacing any a client sent.
       const origin = { address: request.headers.get("cf-connecting-ip") ?? "unknown", secure: url.protocol === "https:" };
       return withSecurityHeaders(await running.admin.fetch(request, origin));
     }
-    // Before T3's paths: `opencode api` asks for /api/ paths at the root.
-    if (isOpenCodeRequest(request)) return (await running.bridge.opencode.fetch(request, running.watchUpgrade)) ?? new Response("Not found", { status: 404 });
-    return (await running.bridge.gateway.fetch(request, running.upgrade, running.watchUpgrade)) ?? new Response("Not found", { status: 404 });
+    const address = request.headers.get("cf-connecting-ip") ?? undefined;
+    return (await running.bridge.gateway.fetch(request, running.upgrade, running.watchUpgrade, { address })) ?? new Response("Not found", { status: 404 });
   }
 
   async alarm() {

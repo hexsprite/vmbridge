@@ -6,16 +6,17 @@ import { fetchPullRequest } from "../github.ts";
 import { providers } from "../providers/index.ts";
 import type { Store } from "../store.ts";
 import type { Traffic } from "../traffic.ts";
-import { NoOpenCodeKey, type OpenCodeServer } from "../vm/opencode.ts";
+import type { OpenCodeServer } from "../vm/opencode.ts";
 import type { Clones } from "./clones.ts";
 import type { Hub } from "./hub.ts";
 import { githubName } from "./repos.ts";
 import { openCodePrefix } from "./opencode.ts";
+import { issueSession } from "./opencode-auth.ts";
 
 /** A branch as the clone flow takes one. */
 const branchName = (branch: string) => /^[\w./-]+$/.test(branch) && !branch.startsWith("-") && !branch.includes("..");
 
-type Deps = { store: Store; hub: Hub; clones: Clones; traffic: Traffic; hasKey: () => boolean; githubToken: (repository: string) => string | undefined };
+type Deps = { store: Store; hub: Hub; clones: Clones; traffic: Traffic; githubToken: (repository: string) => string | undefined };
 
 /**
  * `/api/vmbridge/opencode`. POST starts OpenCode in a new worktree, or one made before (see `launch`). DELETE, sent when
@@ -36,7 +37,7 @@ export function openCodeLauncher(deps: Deps) {
  * the terminal shows each as it happens. The last line has the OpenCode address under this server and its password, or
  * the error.
  */
-async function launch({ store, hub, clones, traffic, hasKey }: Deps, request: Request) {
+async function launch({ store, hub, clones, traffic }: Deps, request: Request) {
   const body = (await request.json().catch(() => null)) as { remote?: unknown; branch?: unknown; resume?: unknown } | null;
   const remote = typeof body?.remote === "string" ? body.remote : "";
   const branch = typeof body?.branch === "string" && branchName(body.branch) ? body.branch : null;
@@ -56,7 +57,6 @@ async function launch({ store, hub, clones, traffic, hasKey }: Deps, request: Re
       const started = performance.now();
       let vmId: string | undefined;
       try {
-        if (!hasKey()) throw new NoOpenCodeKey();
         const project = clones.add(remote);
         let password = store.openCodePassword(project.id);
         if (!password) {
@@ -118,7 +118,7 @@ async function launch({ store, hub, clones, traffic, hasKey }: Deps, request: Re
         send({
           ready: {
             path: `${openCodePrefix}${project.id}/w/${vmId}/${worktree.name}`,
-            password,
+            password: issueSession(password, project.id, { vmId, name: worktree.name }),
             projectId: project.id,
             project: project.title,
             repositoryUrl: github ? `https://github.com/${github}` : null,

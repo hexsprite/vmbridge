@@ -1,4 +1,5 @@
 import type { Preview } from "@opencoredev/sandbox-sdk";
+import { hashToken } from "../auth/tokens.ts";
 import type { OpenSocket } from "../runtime.ts";
 
 /** One Effect RPC frame. VM Bridge forwards T3's payloads without modelling them. */
@@ -17,9 +18,10 @@ const disconnected = (requestId: string): Exit => ({
 });
 
 /** `path`, with any query, on a VM's preview. */
-export function previewTarget(preview: Preview, path: string) {
-  const base = new URL(preview.url);
+export function previewTarget(preview: Preview | URL, path: string) {
+  const base = preview instanceof URL ? preview : new URL(preview.url);
   const url = new URL(path, base.origin);
+  if (!base.search) return url;
   // Some providers carry preview credentials in the query string. They replace any the client sent under the same
   // name, which would otherwise reach the provider's proxy in place of the real ones.
   for (const key of new Set(base.searchParams.keys())) url.searchParams.delete(key);
@@ -35,6 +37,7 @@ export class Backend {
   private socket?: WebSocket;
   private serial = 0;
   private readonly handlers = new Map<string, (frame: Frame) => void>();
+  private readonly viewers = new Set<Promise<Backend>>();
   private heartbeat?: ReturnType<typeof setInterval>;
   private closing = false;
   onClose?: () => void;
@@ -44,10 +47,22 @@ export class Backend {
     private readonly preview: Preview,
     private readonly token: string,
     private readonly openSocket: OpenSocket,
+    private readonly environmentId?: string,
   ) {}
 
   get open() {
-    return this.socket?.readyState === WebSocket.OPEN;
+    return !this.closing && this.socket?.readyState === WebSocket.OPEN;
+  }
+
+  /** Provider routing only. MCP provider sessions supply their own bearer. */
+  peerPreview() {
+    return this.preview;
+  }
+
+  /** Only a private SSH forward needs no provider credentials. */
+  peerLoopback() {
+    const url = new URL(this.preview.url);
+    if (url.protocol === "http:" && url.hostname === "127.0.0.1" && !url.search && !this.preview.headers) return url.origin;
   }
 
   private url(path: string) {
@@ -57,7 +72,15 @@ export class Backend {
   private headers(extra?: RequestInit["headers"]) {
     const headers = new Headers(extra);
     for (const [name, value] of Object.entries(this.preview.headers ?? {})) headers.set(name, value);
-    headers.set("authorization", `Bearer ${this.token}`);
+    if (new Headers(this.preview.headers).has("authorization")) {
+      // Remote web servers scope their session cookie to the environment and read it before
+      // Authorization. Leave that header to the provider, even if its proxy passes it through.
+      if (!this.environmentId) throw new Error("Missing T3 environment ID.");
+      const cookie = `t3_session_${hashToken(this.environmentId).slice(0, 12)}=${this.token}`;
+      headers.set("cookie", [headers.get("cookie"), cookie].filter(Boolean).join("; "));
+    } else {
+      headers.set("authorization", `Bearer ${this.token}`);
+    }
     headers.set("x-t3-orchestration-protocol", "2");
     return headers;
   }
@@ -111,11 +134,34 @@ export class Backend {
     socket.addEventListener("close", () => {
       clearInterval(this.heartbeat);
       // First, so the streams this ends see the VM reconnecting rather than a dropped connection.
-      if (!this.closing) this.onClose?.();
+      if (!this.closing) {
+        this.onClose?.();
+        void this.closeViewers();
+      }
       for (const [requestId, handler] of this.handlers) handler(disconnected(requestId));
       this.handlers.clear();
     });
     this.heartbeat = setInterval(() => this.open && this.socket?.send('{"_tag":"Ping"}'), 5_000);
+  }
+
+  /** T3 identifies a terminal viewer by its RPC socket. Close even a pending connection before the VM sleeps. */
+  async connectViewer() {
+    if (!this.open) throw new Error(`VM ${this.vmId} is disconnected.`);
+    const viewer = new Backend(this.vmId, this.preview, this.token, this.openSocket);
+    const ready = viewer.connect().then(() => viewer);
+    this.viewers.add(ready);
+    try {
+      await ready;
+      viewer.socket!.addEventListener("close", () => this.viewers.delete(ready));
+      return viewer;
+    } catch (error) {
+      this.viewers.delete(ready);
+      throw error;
+    }
+  }
+
+  private async closeViewers() {
+    await Promise.allSettled(Array.from(this.viewers, (ready) => ready.then((viewer) => viewer.close())));
   }
 
   /**
@@ -167,24 +213,32 @@ export class Backend {
   }
 
   /** A request with a single result. Rejects with `T3Rejected` only when T3 itself answered with a failure. */
-  call<T>(tag: string, payload: unknown, timeoutMs = 60_000): Promise<T> {
+  call<T>(tag: string, payload: unknown, timeoutMs = 60_000, signal?: AbortSignal): Promise<T> {
     return new Promise((resolve, reject) => {
+      if (signal?.aborted) return reject(signal.reason);
       let cancel = () => {};
-      const timer = setTimeout(() => {
+      const finish = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", abort);
+      };
+      const abort = () => {
+        finish();
         cancel();
-        reject(new Error(`T3 ${tag} timed out on VM ${this.vmId}.`));
-      }, timeoutMs);
+        reject(signal?.reason ?? new Error(`T3 ${tag} timed out on VM ${this.vmId}.`));
+      };
+      const timer = setTimeout(abort, timeoutMs);
+      signal?.addEventListener("abort", abort);
       try {
         cancel = this.request(tag, payload, (frame) => {
           if (frame._tag !== "Exit") return;
-          clearTimeout(timer);
+          finish();
           const { exit } = frame as Exit;
           if (exit._tag === "Success") resolve(exit.value as T);
           // A closed socket fails its open requests too; that is not T3's answer.
           else reject(this.open ? new T3Rejected(tag, this.vmId) : new Error(`VM ${this.vmId} disconnected during T3 ${tag}.`));
         });
       } catch (error) {
-        clearTimeout(timer);
+        finish();
         reject(error);
       }
     });
@@ -194,9 +248,13 @@ export class Backend {
    * Closes the socket and resolves once it has closed. Some providers (boxd) wake a paused VM on any
    * proxy traffic, so a close handshake still in flight would undo a sleep.
    */
-  close(): Promise<void> {
+  async close(): Promise<void> {
     this.closing = true;
     clearInterval(this.heartbeat);
+    await Promise.all([this.closeSocket(), this.closeViewers()]);
+  }
+
+  private closeSocket(): Promise<void> {
     const socket = this.socket;
     if (!socket || socket.readyState === WebSocket.CLOSED) return Promise.resolve();
     return new Promise((resolve) => {

@@ -58,7 +58,7 @@ describe("path translation", () => {
 describe("routing a project on two VMs", () => {
   function setup() {
     const store = new Store(openDatabase(":memory:"), testEncryption);
-    for (const id of ["vm1", "vm2", "vm3"]) store.insertVm({ id, provider: "boxd", name: id, size: "medium", state: "ready", createdAt: 0 });
+    for (const id of ["vm1", "vm2", "vm3"]) store.insertVm({ id, provider: "boxd", name: id, size: "2x8", state: "ready", createdAt: 0 });
     store.insertProject({ id: "p1", url: "https://github.com/acme/app.git", branch: null, title: "app", createdAt: 0 });
     store.addProjectVm("p1", "vm1");
     store.setCheckout("p1", "vm1", "/workspace/app");
@@ -175,7 +175,7 @@ describe("machine name", () => {
     const traffic = { record: () => {} } as unknown as Traffic;
     const store = new Store(openDatabase(":memory:"), testEncryption);
     const settings = new Settings(store.db);
-    store.insertVm({ id: "vm1", provider: "boxd", name: "vm1", size: "medium", state: "ready", createdAt: 0 });
+    store.insertVm({ id: "vm1", provider: "boxd", name: "vm1", size: "2x8", state: "ready", createdAt: 0 });
     store.saveSnapshot("vm1", "config", { environment: { orchestrationProtocolVersion: 2 }, providers: [] });
     const fleet = Object.assign(new EventEmitter(), { backend: () => undefined }) as unknown as Fleet;
     const hub = new Hub(store, settings, fleet, traffic, unmeasured);
@@ -217,7 +217,7 @@ describe("rpc", () => {
     expect(hub.listenerCount("config")).toBe(0);
     expect(client.cancels.size).toBe(0);
 
-    store.insertVm({ id: "vm1", provider: "boxd", name: "vm1", size: "medium", state: "sleeping", createdAt: 0 });
+    store.insertVm({ id: "vm1", provider: "boxd", name: "vm1", size: "2x8", state: "sleeping", createdAt: 0 });
     store.saveSnapshot("vm1", "config", { environment: { orchestrationProtocolVersion: 2 }, providers: [] });
     const restarted = new Hub(store, new Settings(store.db), fleet, traffic, unmeasured);
     const live = new Rpc(restarted, {} as never, {} as never, traffic, () => false);
@@ -259,7 +259,7 @@ describe("rpc", () => {
     await rpc.handle(client, { _tag: "Request", id: 1, tag: "subscribeServerConfig", payload: {} });
     expect(sent).toEqual([]);
 
-    store.insertVm({ id: "vm1", provider: "boxd", name: "vm1", size: "medium", state: "starting", createdAt: 0 });
+    store.insertVm({ id: "vm1", provider: "boxd", name: "vm1", size: "2x8", state: "starting", createdAt: 0 });
     const backend = {
       call: async () => ({ environment: { orchestrationProtocolVersion: 2 }, providers: [] }),
       request: () => () => {},
@@ -298,7 +298,7 @@ describe("rpc", () => {
       },
     }) as unknown as Fleet;
     const busy = { environment: { orchestrationProtocolVersion: 2 }, providers: [{ instanceId: "codex", driver: "codex", enabled: true, models: [{ slug: "gpt" }] }] };
-    store.insertVm({ id: "vm1", provider: "boxd", name: "vm1", size: "medium", state: "busy", createdAt: 0 });
+    store.insertVm({ id: "vm1", provider: "boxd", name: "vm1", size: "2x8", state: "busy", createdAt: 0 });
     store.saveSnapshot("vm1", "config", busy);
     const hub = new Hub(store, settings, fleet, traffic, unmeasured);
     const rpc = new Rpc(hub, {} as never, {} as never, traffic, () => false);
@@ -320,7 +320,7 @@ describe("rpc", () => {
     expect(sent.at(-1)?.exit?._tag).toBe("Success");
 
     // The next VM to connect replaces it.
-    store.insertVm({ id: "vm2", provider: "boxd", name: "vm2", size: "medium", state: "starting", createdAt: 0 });
+    store.insertVm({ id: "vm2", provider: "boxd", name: "vm2", size: "2x8", state: "starting", createdAt: 0 });
     const fresh = { environment: { orchestrationProtocolVersion: 2, serverVersion: "2.0.0" }, providers: [] };
     const backend = { call: async () => fresh, request: () => () => {} };
     await fleet.onConnect("vm2", backend as never);
@@ -331,7 +331,7 @@ describe("rpc", () => {
   test("two retries of one launch racing through placement launch the same thread", async () => {
     const traffic = { record: () => {} } as unknown as Traffic;
     const store = new Store(openDatabase(":memory:"), testEncryption);
-    store.insertVm({ id: "vm1", provider: "boxd", name: "vm1", size: "medium", state: "ready", createdAt: 0 });
+    store.insertVm({ id: "vm1", provider: "boxd", name: "vm1", size: "2x8", state: "ready", createdAt: 0 });
     store.insertProject({ id: "p1", url: "https://github.com/acme/app.git", branch: null, title: "app", createdAt: 0 });
     const placeThread = async (_projectId: string, options: { placed: (vmId: string) => void }) => {
       await Bun.sleep(1);
@@ -351,7 +351,7 @@ describe("rpc", () => {
   test("a project's branch list adds the branches only its other VMs have, and a launch from one goes to a VM that has it", async () => {
     const traffic = { record: () => {} } as unknown as Traffic;
     const store = new Store(openDatabase(":memory:"), testEncryption);
-    for (const id of ["vm1", "vm2"]) store.insertVm({ id, provider: "boxd", name: id, size: "medium", state: "ready", createdAt: 0 });
+    for (const id of ["vm1", "vm2"]) store.insertVm({ id, provider: "boxd", name: id, size: "2x8", state: "ready", createdAt: 0 });
     store.updateVm("vm2", { state: "sleeping" });
     store.insertProject({ id: "p1", url: "https://github.com/acme/app.git", branch: null, title: "app", createdAt: 0 });
     store.addProjectVm("p1", "vm1");
@@ -411,7 +411,7 @@ describe("rpc", () => {
     test(`a retry that placement sent to another VM follows the VM and thread that won, and gives back its own reservation (${threadId ? "client" : "minted"} thread ID)`, async () => {
       const traffic = { record: () => {} } as unknown as Traffic;
       const store = new Store(openDatabase(":memory:"), testEncryption);
-      for (const id of ["vm1", "vm2"]) store.insertVm({ id, provider: "boxd", name: id, size: "medium", state: "ready", createdAt: 0 });
+      for (const id of ["vm1", "vm2"]) store.insertVm({ id, provider: "boxd", name: id, size: "2x8", state: "ready", createdAt: 0 });
       store.insertProject({ id: "p1", url: "https://github.com/acme/app.git", branch: null, title: "app", createdAt: 0 });
       store.addProjectVm("p1", "vm1");
       store.setCheckout("p1", "vm1", "/workspace/app");
@@ -464,7 +464,7 @@ describe("child threads a VM starts itself", () => {
   /** A project on two VMs, primary vm1, with the parent thread running on vm2 as vm2's shell reports it. */
   async function setup() {
     const store = new Store(openDatabase(":memory:"), testEncryption);
-    for (const id of ["vm1", "vm2"]) store.insertVm({ id, provider: "boxd", name: id, size: "medium", state: "ready", createdAt: 0 });
+    for (const id of ["vm1", "vm2"]) store.insertVm({ id, provider: "boxd", name: id, size: "2x8", state: "ready", createdAt: 0 });
     store.insertProject({ id: "p1", url: "https://github.com/acme/app.git", branch: null, title: "app", createdAt: 0 });
     for (const id of ["vm1", "vm2"]) {
       store.addProjectVm("p1", id);
@@ -555,7 +555,7 @@ describe("thread ownership", () => {
   /** Project p1 on vm1 (A) only; vm2 (B) is another connected VM whose shell lies about vm1's thread. */
   async function setup() {
     const store = new Store(openDatabase(":memory:"), testEncryption);
-    for (const id of ["vm1", "vm2"]) store.insertVm({ id, provider: "boxd", name: id, size: "medium", state: "ready", createdAt: 0 });
+    for (const id of ["vm1", "vm2"]) store.insertVm({ id, provider: "boxd", name: id, size: "2x8", state: "ready", createdAt: 0 });
     store.insertProject({ id: "p1", url: "https://github.com/acme/app.git", branch: null, title: "app", createdAt: 0 });
     store.addProjectVm("p1", "vm1");
     store.setCheckout("p1", "vm1", "/workspace/app");

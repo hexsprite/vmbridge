@@ -1,4 +1,60 @@
+import type { ProviderId, VmSize } from "@vmbridge/contracts";
 import type { Sql } from "./sql.ts";
+
+export type LegacySize = "small" | "medium" | "large";
+
+/**
+ * What each size was on each provider when sizes were small, medium and large everywhere, before each provider listed
+ * its own. The migration below and the settings (see settings.ts) move to these. Never change it.
+ */
+export const legacySizes: Readonly<Partial<Record<ProviderId, Record<LegacySize, VmSize>>>> = {
+  agent37: { small: "2x4", medium: "4x8", large: "4x16" },
+  aws: { small: "instance", medium: "instance", large: "instance" },
+  boat: { small: "2x4", medium: "4x8", large: "8x16" },
+  boxd: { small: "1x4", medium: "2x8", large: "4x16" },
+  daytona: { small: "1x1", medium: "2x4", large: "4x8" },
+  e2b: { small: "2x2", medium: "4x4", large: "8x8" },
+  freestyle: { small: "4x8", medium: "4x8", large: "4x8" },
+  instabox: { small: "2x4", medium: "4x8", large: "8x16" },
+  kubi: { small: "4x8", medium: "4x8", large: "4x8" },
+  railway: { small: "1x2", medium: "2x4", large: "4x8" },
+  superserve: { small: "2x4", medium: "2x4", large: "2x4" },
+  vast: { small: "4x8", medium: "8x16", large: "16x32" },
+};
+
+/**
+ * Moves every stored size to `legacySizes`. Where several became one, as all of Freestyle's were the same machine, the
+ * newest base snapshot among them stays and the others are retired, so the provider deletes them.
+ */
+function moveLegacySizes() {
+  const moves = Object.entries(legacySizes).flatMap(([provider, sizes]) =>
+    Object.entries(sizes).map(([old, size]) => `('${provider}', '${old}', '${size}')`),
+  );
+  const move = (table: string) => `
+  UPDATE ${table} SET size = (SELECT new FROM size_moves m WHERE m.provider = ${table}.provider AND m.old = ${table}.size)
+    WHERE EXISTS (SELECT 1 FROM size_moves m WHERE m.provider = ${table}.provider AND m.old = ${table}.size);`;
+  return `
+  CREATE TABLE size_moves (provider TEXT NOT NULL, old TEXT NOT NULL, new TEXT NOT NULL, PRIMARY KEY (provider, old));
+  INSERT INTO size_moves (provider, old, new) VALUES ${moves.join(", ")};
+  ${["vms", "vm_usage", "snapshot_usage", "vm_events"].map(move).join("")}
+  CREATE TABLE base_moves AS
+    SELECT b.rowid AS id, b.provider, b.snapshot, b.builder, m.new,
+      ROW_NUMBER() OVER (PARTITION BY b.provider, m.new ORDER BY b.snapshot IS NULL, b.created_at DESC) AS rank
+    FROM base_snapshots b JOIN size_moves m ON m.provider = b.provider AND m.old = b.size;
+  INSERT OR IGNORE INTO retired_snapshots (provider, snapshot)
+    SELECT provider, snapshot FROM base_moves WHERE rank > 1 AND snapshot IS NOT NULL;
+  -- A build VM a stop cut short stays on record on the row that stays, so \`reap\` deletes it.
+  UPDATE base_snapshots SET builder = (
+      SELECT o.builder FROM base_moves k JOIN base_moves o ON o.provider = k.provider AND o.new = k.new
+      WHERE k.id = base_snapshots.rowid AND o.builder IS NOT NULL ORDER BY o.rank LIMIT 1)
+    WHERE rowid IN (SELECT id FROM base_moves WHERE rank = 1);
+  DELETE FROM base_snapshots WHERE rowid IN (SELECT id FROM base_moves WHERE rank > 1);
+  UPDATE base_snapshots SET size = (SELECT new FROM base_moves WHERE id = base_snapshots.rowid)
+    WHERE rowid IN (SELECT id FROM base_moves);
+  DROP TABLE base_moves;
+  DROP TABLE size_moves;
+  `;
+}
 
 // Append only. Entry N (from 1) runs once, in its own transaction, and is then recorded in the migrations table.
 export const migrations = [
@@ -387,6 +443,39 @@ export const migrations = [
     PRIMARY KEY (image_id, seq)
   );
   `,
+  // Images a client sent inline for a thread whose VM was not connected (see gateway/chat-attachments.ts), under the
+  // IDs T3 gives them. `batch_id` is the request that sent them and `position` each one's place in it. The bytes are in
+  // 1 MB chunks and are dropped once the thread's VM has them (`vm_id`).
+  `
+  CREATE TABLE chat_attachments (
+    id TEXT PRIMARY KEY,
+    batch_id TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    thread_id TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    mime_type TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    vm_id TEXT,
+    vm_attachment_id TEXT,
+    expires_at INTEGER NOT NULL
+  );
+  CREATE INDEX chat_attachments_batch ON chat_attachments (batch_id, position);
+  CREATE TABLE chat_attachment_chunks (
+    attachment_id TEXT NOT NULL REFERENCES chat_attachments(id) ON DELETE CASCADE,
+    seq INTEGER NOT NULL,
+    data BLOB NOT NULL,
+    PRIMARY KEY (attachment_id, seq)
+  );
+  `,
+  // All existing devices and unused links start enabled. Only an explicit opt-out changes a pairing.
+  `
+  ALTER TABLE pairing_links ADD COLUMN manage_links INTEGER NOT NULL DEFAULT 1;
+  ALTER TABLE clients ADD COLUMN manage_links INTEGER NOT NULL DEFAULT 1;
+  DELETE FROM settings WHERE key = 'linkManagers';
+  `,
+  `ALTER TABLE vm_snapshots ADD COLUMN opencode_due TEXT;`,
+  moveLegacySizes(),
 ];
 
 /**

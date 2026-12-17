@@ -66,7 +66,7 @@ const branches = { branches: async () => ({ names: ["main", "feature/login"], de
 function setup() {
   const traffic = { record: () => {} } as unknown as Traffic;
   const store = new Store(openDatabase(":memory:"), testEncryption);
-  store.insertVm({ id: "vm1", provider: "boxd", name: "vm1", size: "medium", state: "sleeping", createdAt: 0 });
+  store.insertVm({ id: "vm1", provider: "boxd", name: "vm1", size: "2x8", state: "sleeping", createdAt: 0 });
   store.insertProject({ id: "p1", url: "https://github.com/acme/app.git", branch: null, title: "app", createdAt: 0 });
   store.addProjectVm("p1", "vm1");
   store.setCheckout("p1", "vm1", "/workspace/app");

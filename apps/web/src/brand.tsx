@@ -3,6 +3,7 @@ import { cn } from "@/lib/utils";
 import claude from "./assets/agents/claude.svg";
 import codex from "./assets/agents/codex.svg";
 import opencode from "./assets/agents/opencode.svg";
+import agent37 from "./assets/providers/agent37.svg";
 import aws from "./assets/providers/aws.svg";
 import boat from "./assets/providers/boat.svg";
 import boxd from "./assets/providers/boxd.svg";
@@ -32,6 +33,7 @@ export function Logo({ className }: { className?: string }) {
 
 /** Each provider's own mark, on the tile color its brand uses. */
 const providerLogos: Record<string, { src: string; tile: string; inset: string }> = {
+  agent37: { src: agent37, tile: "bg-white", inset: "p-[12%]" },
   aws: { src: aws, tile: "bg-[#232f3e]", inset: "p-[14%]" },
   boat: { src: boat, tile: "bg-white", inset: "p-[18%]" },
   boxd: { src: boxd, tile: "bg-black", inset: "p-[24%]" },

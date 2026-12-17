@@ -3,6 +3,7 @@ import { providerIds, type Estimate, type ProviderId, type SnapshotUsage, type U
 import { githubName } from "./gateway/repos.ts";
 import { mayBeAwake } from "./fleet.ts";
 import { cost, estimate, eurUsd, pricing } from "./pricing.ts";
+import { sizeOf } from "./providers/index.ts";
 import type { Store } from "./store.ts";
 
 /**
@@ -232,6 +233,7 @@ export class Usage {
     const vmUsage = [...vms].map(([vmId, { estimates, ...vm }]) => ({
       vmId,
       ...vm,
+      sizeLabel: vm.machine ?? sizeOf(vm.provider, vm.size).label,
       deleted: !this.store.vm(vmId),
       estimate: combine(estimates),
     }));

@@ -6,8 +6,9 @@ import { freestyle } from "@opencoredev/sandbox-sdk/freestyle";
 import { instabox } from "@opencoredev/sandbox-sdk/instabox";
 import { railway } from "@opencoredev/sandbox-sdk/railway";
 import { superserve } from "@opencoredev/sandbox-sdk/superserve";
-import type { ProviderId } from "@vmbridge/contracts";
+import type { ProviderId, VmShape, VmSize } from "@vmbridge/contracts";
 import { Sandbox } from "railway";
+import { agent37Provider } from "./agent37.ts";
 import { awsProvider } from "./aws.ts";
 import { boatProvider } from "./boat.ts";
 import { boxdWeb, useBoxdWeb } from "./boxd-web.ts";
@@ -17,7 +18,7 @@ import { kubiProvider } from "./kubi.ts";
 import { vastProvider } from "./vast.ts";
 import { sleep } from "../runtime.ts";
 import { notFound, retryNotFound, sdkDriver } from "./sdk.ts";
-import { required, type Box, type ProviderDefinition } from "./types.ts";
+import { bySize, required, shape, type Box, type ProviderDefinition } from "./types.ts";
 
 export type { Box, Driver, ProviderDefinition, ProviderState, ScreenStream } from "./types.ts";
 
@@ -137,12 +138,13 @@ const boxdProvider: ProviderDefinition = {
     keepsDisk: true,
     keepsMemory: true,
   },
-  sizes: { small: "1 vCPU, 4 GB", medium: "2 vCPU, 8 GB", large: "4 vCPU, 16 GB" },
-  defaultSize: "medium",
+  // Each with 100 GB of disk.
+  sizes: [shape(1, 4), shape(2, 8), shape(4, 16), shape(8, 32)],
+  defaultSize: "2x8",
   open(config) {
     const apiKey = required(config, "apiKey", "boxd API key");
     const driver = useBoxdWeb() ? boxdWebDriver(apiKey) : boxdGrpcDriver(apiKey);
-    return { ...driver, create: (input, from) => retryNotFound(() => driver.create(input, from)) };
+    return { ...driver, create: (input, from) => retryNotFound(() => driver.create(input, from), { signal: input.signal }) };
   },
 };
 
@@ -156,9 +158,10 @@ const instaboxProvider: ProviderDefinition = {
     keepsDisk: true,
     keepsMemory: true,
   },
-  sizes: { small: "2 vCPU, 4 GB", medium: "4 vCPU, 8 GB", large: "8 vCPU, 16 GB" },
-  // The free plan allows only 4 vCPU, 8 GB and refuses any other size.
-  defaultSize: "medium",
+  // Each plan allows some of these, and Instabox refuses the rest: Free only 4 vCPU, 8 GB, Pro up to 8 vCPU, 16 GB,
+  // Builder up to 16 vCPU, 32 GB.
+  sizes: [shape(2, 4), shape(4, 8), shape(8, 16), shape(16, 32), shape(32, 64)],
+  defaultSize: "4x8",
   open(config) {
     const driver = sdkDriver({
       id: "instabox",
@@ -192,12 +195,6 @@ export function instaboxError(error: unknown) {
   });
 }
 
-const railwayResources = {
-  small: { cpu: 1, memoryGB: 2 },
-  medium: { cpu: 2, memoryGB: 4 },
-  large: { cpu: 4, memoryGB: 8 },
-} as const;
-
 const railwayProvider: ProviderDefinition = {
   id: "railway",
   label: "Railway",
@@ -217,8 +214,9 @@ const railwayProvider: ProviderDefinition = {
     keepsDisk: true,
     keepsMemory: false,
   },
-  sizes: { small: "1 vCPU, 2 GB", medium: "2 vCPU, 4 GB", large: "4 vCPU, 8 GB" },
-  defaultSize: "medium",
+  // Railway takes any CPU and memory up to its plan's most for one sandbox: Hobby 8 vCPU, 8 GB, Pro 24 vCPU, 24 GB.
+  sizes: [shape(1, 2), shape(2, 4), shape(4, 8), shape(8, 8), shape(8, 16), shape(24, 24)],
+  defaultSize: "2x4",
   open(config) {
     // Railway has no pause, and its idle timeout destroys the VM, so VM Bridge never sets one.
     // Sleep is a checkpoint followed by destroy, and waking restores the checkpoint.
@@ -230,7 +228,7 @@ const railwayProvider: ProviderDefinition = {
       id: "railway",
       provider: railway(auth),
       // Railway sets CPU and memory per client, not per create.
-      sized: (size) => railway({ ...auth, resources: railwayResources[size] }),
+      sized: (size) => railway({ ...auth, resources: { cpu: size.vcpus, memoryGB: size.memoryGb } }),
       sleep: "checkpoint",
       // Railway keeps checkpoints until deleted, and deletes them by ID, not by the key the SDK returns.
       async deleteCheckpoint(key) {
@@ -243,6 +241,18 @@ const railwayProvider: ProviderDefinition = {
   },
 };
 
+/**
+ * Freestyle's own snapshots VMs of each size start from. Each plan allows VMs up to a size, and Freestyle refuses bigger
+ * ones: Free 4 vCPU, 8 GB, Hobby 8 vCPU, 16 GB.
+ */
+const freestyleImages = [
+  { size: shape(2, 4), snapshotId: "freestyle/ubuntu-sm" },
+  { size: shape(4, 8), snapshotId: "freestyle/ubuntu" },
+  { size: shape(8, 16), snapshotId: "freestyle/ubuntu-lg" },
+  { size: shape(16, 32), snapshotId: "freestyle/ubuntu-xl" },
+  { size: shape(32, 64), snapshotId: "freestyle/ubuntu-2xl" },
+];
+
 const freestyleProvider: ProviderDefinition = {
   id: "freestyle",
   label: "Freestyle",
@@ -253,18 +263,20 @@ const freestyleProvider: ProviderDefinition = {
     keepsDisk: true,
     keepsMemory: true,
   },
-  // The base snapshot fixes the machine. Freestyle can only grow a VM, never shrink it.
-  sizes: { small: "4 vCPU, 8 GB", medium: "4 vCPU, 8 GB", large: "4 vCPU, 8 GB" },
-  defaultSize: "medium",
+  sizes: freestyleImages.map((image) => image.size),
+  defaultSize: "4x8",
   open(config) {
-    const provider = freestyle({
+    const options = {
       apiKey: required(config, "apiKey", "Freestyle API key"),
       // The SDK's 30 s default cut off a delete of a VM that had just run T3 and an agent. Freestyle finished it anyway.
       requestTimeoutMs: 2 * 60_000,
-    });
+    };
+    const provider = freestyle(options);
     return sdkDriver({
       id: "freestyle",
       provider,
+      // A VM is the size of the snapshot it starts from, and a base snapshot keeps the size of the VM it was made from.
+      sized: (size) => freestyle({ ...options, snapshotId: bySize(freestyleImages, size).snapshotId }),
       sleep: "pause",
       // Freestyle pauses a VM after this long without network traffic, in case VM Bridge is down.
       create: { idleTimeoutMs: minutes(60) },
@@ -284,9 +296,9 @@ const superserveProvider: ProviderDefinition = {
     keepsDisk: true,
     keepsMemory: true,
   },
-  // Every Superserve template has the same machine.
-  sizes: { small: "2 vCPU, 4 GB", medium: "2 vCPU, 4 GB", large: "2 vCPU, 4 GB" },
-  defaultSize: "medium",
+  // Superserve's own templates all have this machine. Others would need a template built for each size.
+  sizes: [shape(2, 4)],
+  defaultSize: "2x4",
   open(config) {
     const provider = superserve({
       apiKey: required(config, "apiKey", "Superserve API key"),
@@ -306,6 +318,7 @@ const superserveProvider: ProviderDefinition = {
 };
 
 export const providers: Record<ProviderId, ProviderDefinition> = {
+  agent37: agent37Provider,
   aws: awsProvider,
   boat: boatProvider,
   boxd: boxdProvider,
@@ -324,6 +337,20 @@ export const providers: Record<ProviderId, ProviderDefinition> = {
  * `--enable-<id>-provider` (AWS: `--enable-aws-provider`), which sets this variable, or the variable set by hand.
  */
 export const providerEnabled = (provider: ProviderId) => !providers[provider].experimental || process.env[`VMBRIDGE_ENABLE_${provider.toUpperCase()}_PROVIDER`] === "1";
+
+/** Whether a provider offers this size. */
+export const hasSize = (provider: ProviderId, size: VmSize) => providers[provider].sizes.some((entry) => entry.id === size);
+
+/**
+ * One of a provider's sizes. IDs come from the database, where a migration should have moved any the provider no
+ * longer lists, so an unknown one is the provider's default.
+ */
+export function sizeOf(provider: ProviderId, size: VmSize): VmShape {
+  const { sizes, defaultSize } = providers[provider];
+  const found = sizes.find((entry) => entry.id === size) ?? sizes.find((entry) => entry.id === defaultSize);
+  if (!found) throw new Error(`${providers[provider].label} lists no ${defaultSize} size.`);
+  return found;
+}
 
 /** Whether VMs on this provider have a screen to watch (see watch/). */
 export const hasScreen = (provider: ProviderId) => providers[provider].screen === true;

@@ -50,7 +50,7 @@ afterAll(() => vm.stop(true));
 
 function setup() {
   const store = new Store(openDatabase(":memory:"), testEncryption);
-  store.insertVm({ id: "vm1", provider: "kubi", name: "vm1", size: "medium", state: "ready", createdAt: 0 });
+  store.insertVm({ id: "vm1", provider: "kubi", name: "vm1", size: "4x8", state: "ready", createdAt: 0 });
   store.insertProject({ id: "p1", url: "https://github.com/acme/acme.git", branch: null, title: "acme", createdAt: 0 });
   store.addProjectVm("p1", "vm1");
   store.setCheckout("p1", "vm1", checkout);

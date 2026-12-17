@@ -5,6 +5,7 @@ import { providers } from "../../src/providers/index.ts";
 /** One cheap authenticated call per provider driver, opened the way VM Bridge opens it, with a fake key. */
 
 const fakeValues: Record<ProviderId, Record<string, string>> = {
+  agent37: { apiKey: "sk_live_fake" },
   aws: { accessKeyId: "AKIAFAKE", secretAccessKey: "fake" },
   boat: { apiKey: "boat_fake" },
   boxd: { apiKey: "bxd_fake" },

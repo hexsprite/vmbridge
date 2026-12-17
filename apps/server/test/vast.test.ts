@@ -68,6 +68,9 @@ const localTransport: Transport = {
 
 const timing = { pollMs: 1, bootMs: 2_000, schedulingMs: 30, sshMs: 2_000, stopMs: 100 };
 const publicKey = async () => "ssh-ed25519 AAAAvmbridge vmbridge";
+/** The sizes VM Bridge asks for, as its driver passes them: 4 vCPU, 8 GB and 40 GB of disk, and twice that with 60 GB. */
+const small = { cpu: 4, memoryMb: 8_192, diskGb: 40 };
+const medium = { cpu: 8, memoryMb: 16_384, diskGb: 60 };
 
 const instance = (status: string | null, extra: Record<string, unknown> = {}) => ({
   id: 7,
@@ -99,7 +102,7 @@ describe("Vast.ai instances", () => {
     const { commands, transport } = recordingTransport();
     const provider = vast({ apiKey: "vast_secret", gpu: "A100", fetch, transport, publicKey, timing });
 
-    const info = await provider.create({ key: "vm-1", size: "medium", labels: { vmbridge: "b1" } });
+    const info = await provider.create({ key: "vm-1", size: medium, labels: { vmbridge: "b1" } });
 
     expect(info).toEqual({ id: "7", key: "vm-1", labels: { vmbridge: "b1" }, state: "running", createdAt: 1_700_000_000_000 });
     expect(calls.find((call) => call.method === "POST" && call.path === "/v0/ssh/")?.body).toEqual({ ssh_key: "ssh-ed25519 AAAAvmbridge vmbridge" });
@@ -132,7 +135,7 @@ describe("Vast.ai instances", () => {
     });
     const provider = vast({ apiKey: "vast_secret", fetch, transport: recordingTransport().transport, publicKey, timing });
 
-    const info = await provider.create({ key: "vm-1", size: "small", labels: { vmbridge: "b1" } });
+    const info = await provider.create({ key: "vm-1", size: small, labels: { vmbridge: "b1" } });
 
     expect(info.id).toBe("8");
     expect(calls.some((call) => call.method === "DELETE" && call.path === "/v0/instances/7/")).toBe(true);
@@ -157,7 +160,7 @@ describe("Vast.ai instances", () => {
     const provider = vast({ apiKey: "vast_secret", fetch, transport, publicKey, timing: { ...timing, bootMs: 60_000, sshMs: 50 } });
 
     const started = Date.now();
-    const info = await provider.create({ key: "vm-1", size: "small", labels: { vmbridge: "b1" } });
+    const info = await provider.create({ key: "vm-1", size: small, labels: { vmbridge: "b1" } });
 
     expect(info.id).toBe("8");
     expect(Date.now() - started).toBeLessThan(5_000);
@@ -241,8 +244,8 @@ describe("Vast.ai offer search", () => {
     });
     const provider = vast({ apiKey: "vast_secret", fetch, transport: recordingTransport().transport, publicKey, timing });
 
-    await provider.create({ key: "vm-1", size: "small", labels: { vmbridge: "b1" } });
-    await provider.create({ key: "vm-2", size: "small", labels: { vmbridge: "b1" } });
+    await provider.create({ key: "vm-1", size: small, labels: { vmbridge: "b1" } });
+    await provider.create({ key: "vm-2", size: small, labels: { vmbridge: "b1" } });
 
     expect((searches[1]!.machine_id as { notin: number[] }).notin).toContain(9001);
     expect((searches[1]!.machine_id as { notin: number[] }).notin).not.toContain(9002);
@@ -269,8 +272,8 @@ describe("Vast.ai offer search", () => {
     };
     const provider = vast({ apiKey: "vast_secret", fetch, transport, publicKey, timing });
 
-    expect((await provider.create({ key: "vm-1", size: "small", labels: { vmbridge: "b1" } })).id).toBe("8");
-    await provider.create({ key: "vm-2", size: "small", labels: { vmbridge: "b1" } });
+    expect((await provider.create({ key: "vm-1", size: small, labels: { vmbridge: "b1" } })).id).toBe("8");
+    await provider.create({ key: "vm-2", size: small, labels: { vmbridge: "b1" } });
 
     expect((searches[1]!.machine_id as { notin: number[] } | undefined)?.notin ?? []).not.toContain(9101);
   });
@@ -285,7 +288,7 @@ describe("Vast.ai offer search", () => {
     const { calls, fetch } = fakeApi((call) => (call.path === "/v0/bundles/" ? { json: { offers: [] } } : call.path === "/v0/ssh/" ? { json: [] } : undefined));
     const provider = vast({ apiKey: "vast_secret", maxPrice: "$0.50", fetch, transport: recordingTransport().transport, publicKey, timing });
 
-    const error = (await provider.create({ key: "vm-1", size: "small", labels: { vmbridge: "b1" } }).catch((caught: unknown) => caught)) as SandboxError;
+    const error = (await provider.create({ key: "vm-1", size: small, labels: { vmbridge: "b1" } }).catch((caught: unknown) => caught)) as SandboxError;
 
     expect(calls.find((call) => call.path === "/v0/bundles/")!.body).toMatchObject({ dph_total: { lte: 0.5 }, inet_down: { gte: 500 } });
     expect(error.code).toBe("quota");

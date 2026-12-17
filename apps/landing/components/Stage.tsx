@@ -22,11 +22,11 @@ export const steps: Step[] = [
     links: [false, false],
     paired: false,
     vm: "none",
-    log: () => ["$ vmbridge", "VM Bridge 1.1.33 is running.", "  This machine        http://127.0.0.1:3774/dashboard"],
+    log: () => ["$ vmbridge", "VM Bridge 1.1.37 is running.", "  This machine        http://127.0.0.1:3774/dashboard"],
   },
   {
     title: "Choose a provider",
-    body: "Paste a key for boxd, Instabox, Daytona, Boat, Railway, E2B, Freestyle, Superserve, Kubi or Vast.ai in the dashboard. Pick a VM size and how long a VM may sit idle.",
+    body: "Paste a key for boxd, Instabox, Daytona, Boat, Railway, E2B, Freestyle, Superserve, Kubi, Vast.ai or Agent37 in the dashboard. Pick a VM size and how long a VM may sit idle.",
     links: [false, false],
     paired: false,
     vm: "pick",

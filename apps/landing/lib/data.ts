@@ -1,4 +1,4 @@
-export type ProviderId = "boxd" | "instabox" | "daytona" | "boat" | "railway" | "e2b" | "freestyle" | "superserve" | "kubi" | "vast";
+export type ProviderId = "boxd" | "instabox" | "daytona" | "boat" | "railway" | "e2b" | "freestyle" | "superserve" | "kubi" | "vast" | "agent37";
 
 export interface Provider {
   id: ProviderId;
@@ -169,6 +169,21 @@ export const providers: Provider[] = [
     reach: "SSH tunnel",
     safetyNet: "None",
   },
+  {
+    id: "agent37",
+    name: "Agent37",
+    logo: "/providers/agent37.svg",
+    tile: "#fff",
+    inset: "12%",
+    color: "#c047d1",
+    sleep: "Pause, memory kept",
+    wake: "Resume",
+    sizes: ["2 vCPU, 4 GB", "4 vCPU, 8 GB", "4 vCPU, 16 GB"],
+    defaultSize: "medium",
+    reach: "Private preview with a key header",
+    safetyNet: "Sleeps after 60 min without traffic",
+    measured: { ready: "13 s", wakeSeconds: [6, 6], browseMs: 281 },
+  },
 ];
 
 export const github = "https://github.com/vkpdeveloper/vmbridge";
@@ -197,7 +212,7 @@ export type Agent = (typeof agents)[number];
 
 /** Real terminal output beside each step, index-matched to copy.steps.items. */
 export const stepLogs: string[][] = [
-  ["$ vmbridge", "VM Bridge 1.1.33 is running.", "  This machine         http://127.0.0.1:3774/dashboard"],
+  ["$ vmbridge", "VM Bridge 1.1.37 is running.", "  This machine         http://127.0.0.1:3774/dashboard"],
   ["Provider boxd connected", "Size: 2 vCPU, 8 GB", "Sleep after 5 idle minutes"],
   ['Pairing link "MacBook" created', "MacBook paired", "iPhone paired"],
   ["Using vm-df9bca", "Cloning the repository", "Registering the project with T3"],
@@ -211,7 +226,7 @@ export const stepLogs: string[][] = [
 export const cliScripts: string[][] = [
   [
     "$ vmbridge",
-    "VM Bridge 1.1.33 is running.",
+    "VM Bridge 1.1.37 is running.",
     "",
     "  This machine         http://127.0.0.1:3774/dashboard",
     "  Tailscale IP         http://100.101.102.103:3774/dashboard",
@@ -236,7 +251,7 @@ export const cliScripts: string[][] = [
     "Type it again: ********",
     "Password saved.",
   ],
-  ["$ vmbridge update", "VM Bridge 1.1.33 is up to date."],
+  ["$ vmbridge update", "VM Bridge 1.1.37 is up to date."],
   [
     "$ vmbridge opencode",
     "  ✓ Ready in 1.5s   opencode/18eb61dc from main on vm-df9bca",
@@ -305,7 +320,7 @@ export const faq = [
   {
     question: "Which cloud providers does VM Bridge support?",
     answer:
-      "VM Bridge supports boxd, Instabox, Daytona, Boat, Railway, E2B, Freestyle, Superserve, Kubi and Vast.ai. You can add several at once, pick a default for new VMs, and send a repository to a given provider.",
+      "VM Bridge supports boxd, Instabox, Daytona, Boat, Railway, E2B, Freestyle, Superserve, Kubi, Vast.ai and Agent37. You can add several at once, pick a default for new VMs, and send a repository to a given provider.",
   },
   {
     question: "Which coding agents can I use?",

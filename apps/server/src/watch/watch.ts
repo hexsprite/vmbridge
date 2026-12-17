@@ -12,6 +12,7 @@ import { watchUrlPath } from "./skill.ts";
 /** A watch page's socket, or a T3 client's preview stream: Bun's ServerWebSocket, or a Worker's WebSocket. */
 export interface ViewerSocket {
   send(data: string | Uint8Array): unknown;
+  sendText?(data: string): unknown;
   close(code?: number, reason?: string): void;
 }
 

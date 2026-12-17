@@ -1,6 +1,7 @@
 import { hashToken, newToken } from "../auth/tokens.ts";
 import type { Sql } from "../sql.ts";
 import type { Backend } from "../vm/backend.ts";
+import { ChatAttachments, storedId } from "./chat-attachments.ts";
 import { str, type Wire } from "./types.ts";
 
 /** Where T3 clients send an upload's bytes, on VM Bridge and on each VM's T3 server alike. */
@@ -20,6 +21,14 @@ const chunkBytes = 1024 * 1024;
 
 /** T3's pending attachment IDs (`createPendingAttachmentId`), which VM Bridge mints in the same form. */
 const pendingId = /^pending-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:-[a-z0-9]{1,10})?$/;
+
+function* pendingUploads(command: Wire) {
+  if (command.type !== "message.dispatch" || !Array.isArray(command.attachments)) return;
+  for (const attachment of command.attachments) {
+    const id = str(attachment?.id);
+    if (id && pendingId.test(id)) yield id;
+  }
+}
 
 /** T3's `attachmentFileExtension`, as an ID suffix. */
 function idSuffix(name: string) {
@@ -47,7 +56,12 @@ const columns =
  * under the ID that VM gives them. The bytes are dropped once the VM has them.
  */
 export class Attachments {
-  constructor(private readonly db: Sql) {}
+  /** Images sent inline rather than uploaded, held the same way. */
+  readonly chat: ChatAttachments;
+
+  constructor(private readonly db: Sql) {
+    this.chat = new ChatAttachments(db);
+  }
 
   /** `attachments.createUploadUrl`: an upload slot with a one-use URL. */
   mint(input: Wire, clientId: string) {
@@ -136,44 +150,94 @@ export class Attachments {
   /** Deletes uploads past their day. Minting an upload URL does too; this covers a VM Bridge where nobody uploads. */
   sweep() {
     this.db.run("DELETE FROM attachment_uploads WHERE expires_at <= ?", Date.now());
+    this.chat.sweep();
   }
 
-  /** `attachments.delete`. */
+  /** A handoff declares its destination project only at import. Keep its upload scoped
+   * to the caller until then and retain the native ID across interrupted imports. */
+  async sendBundle(id: string, owner: string, vmId: string, send: (input: Wire, file: Blob) => Promise<string>) {
+    const row = this.db.one<Upload>(
+      `SELECT ${columns} FROM attachment_uploads WHERE id = ? AND client_id = ? AND expires_at > ?`, id, owner, Date.now(),
+    );
+    if (!row || row.mimeType !== "application/x-git-bundle") return;
+    if (row.state === "sent") return row.vmId === vmId ? row.vmAttachmentId : undefined;
+    const file = this.file(id);
+    if (!file) return;
+    const { type, name, mimeType, sizeBytes } = row;
+    const native = await send({ type, name, mimeType, sizeBytes }, file.body);
+    return this.db.transaction(() => {
+      if (this.db.run("UPDATE attachment_uploads SET state = 'sent', vm_id = ?, vm_attachment_id = ? WHERE id = ? AND state = 'ready'", vmId, native, id) !== 1) return;
+      this.db.run("DELETE FROM attachment_chunks WHERE upload_id = ?", id);
+      return native;
+    });
+  }
+
+  /** A queued send is acknowledged before T3 can check the upload on the VM. */
+  checkQueuedUploads(command: Wire, vmId: string) {
+    for (const id of pendingUploads(command)) {
+      const upload = this.db.one(
+        `SELECT 1 FROM attachment_uploads WHERE id = ? AND expires_at > ? AND coalesce(client_id, '') NOT LIKE 'peer:%'
+         AND (state = 'ready' OR (state = 'sent' AND vm_id = ?))`, id, Date.now(), vmId,
+      );
+      if (!upload) throw new Error("An attachment is missing or expired. Attach it again before sending.");
+    }
+  }
+
+  /** T3 releases the draft as soon as we acknowledge a send. A queued message still needs the
+   * upload until handOver trades its bytes for the VM's ID, including across bridge restarts. */
   remove(attachmentId: string) {
+    if (pendingId.test(attachmentId)) {
+      const commands = this.db.all<{ payload: string }>("SELECT payload FROM held_commands WHERE instr(payload, ?) > 0", attachmentId);
+      for (const { payload } of commands) {
+        for (const id of pendingUploads(JSON.parse(payload))) if (id === attachmentId) return;
+      }
+    }
     this.db.run("DELETE FROM attachment_uploads WHERE id = ?", attachmentId);
   }
 
-  /** An upload that is complete and still held here, as T3 would answer for its own pending upload. */
+  /** An upload that is complete and still held here, as T3 would answer for its own pending upload, or a held image. */
   held(attachmentId: string) {
+    return this.heldUpload(attachmentId) ?? this.chat.held(attachmentId);
+  }
+
+  private heldUpload(attachmentId: string) {
     return this.db.one<Upload>(`SELECT ${columns} FROM attachment_uploads WHERE id = ? AND state = 'ready' AND expires_at > ?`, attachmentId, Date.now());
   }
 
-  /** A held upload's bytes. */
+  /** A held upload's or image's bytes. */
   file(attachmentId: string) {
-    const upload = this.held(attachmentId);
-    if (!upload) return undefined;
+    const upload = this.heldUpload(attachmentId);
+    if (!upload) return this.chat.file(attachmentId);
     // Durable Object SQL gives an ArrayBuffer for a BLOB, bun:sqlite a Uint8Array.
     const chunks = this.db.all<{ data: Uint8Array<ArrayBuffer> | ArrayBuffer }>("SELECT data FROM attachment_chunks WHERE upload_id = ? ORDER BY seq", attachmentId);
     return { upload, body: new Blob(chunks.map((chunk) => chunk.data), { type: upload.mimeType }) };
   }
 
   /**
-   * Gives the VM every upload `payload` names, and returns the payload with each one's ID replaced by the ID the VM
-   * gave it. An upload already given to this VM keeps its ID there, so a retried message does not send it again.
+   * Gives the VM every upload and held image `payload` names, and returns the payload with each one's ID replaced by
+   * the ID the VM gave it. One already given to this VM keeps its ID there, so a retried message does not send it again.
    */
-  async handOver<T>(payload: T, vmId: string, backend: Backend): Promise<T> {
+  async handOver<T>(payload: T, vmId: string, backend: Backend, signal?: AbortSignal): Promise<T> {
     const ids = new Set<string>();
+    const images = new Set<string>();
     const collect = (value: unknown) => {
       if (typeof value === "string" && pendingId.test(value)) ids.add(value);
+      else if (typeof value === "string" && storedId.test(value)) images.add(value);
       else if (Array.isArray(value)) value.forEach(collect);
       else if (value && typeof value === "object") Object.values(value).forEach(collect);
     };
     collect(payload);
     const replaced = new Map<string, string>();
     for (const id of ids) {
-      const upload = this.db.one<Upload>(`SELECT ${columns} FROM attachment_uploads WHERE id = ? AND expires_at > ?`, id, Date.now());
+      signal?.throwIfAborted();
+      const upload = this.db.one<Upload>(`SELECT ${columns} FROM attachment_uploads WHERE id = ? AND expires_at > ? AND coalesce(client_id, '') NOT LIKE 'peer:%'`, id, Date.now());
       // Not one of VM Bridge's: the VM answers for it as for any unknown attachment.
-      if (upload) replaced.set(id, await this.send(upload, vmId, backend));
+      if (upload) replaced.set(id, await this.send(upload, vmId, backend, signal));
+    }
+    // Only the message's own thread's: an image held for another thread is not this message's to send.
+    const threadId = str((payload as Wire | null)?.threadId);
+    if (threadId && images.size) {
+      for (const [id, vmAttachmentId] of await this.chat.handOver(threadId, images, vmId, backend, signal)) replaced.set(id, vmAttachmentId);
     }
     if (!replaced.size) return payload;
     const replace = (value: unknown): unknown => {
@@ -185,7 +249,7 @@ export class Attachments {
     return replace(payload) as T;
   }
 
-  private async send(upload: Upload, vmId: string, backend: Backend): Promise<string> {
+  private async send(upload: Upload, vmId: string, backend: Backend, signal?: AbortSignal): Promise<string> {
     if (upload.state === "sent") {
       if (upload.vmId === vmId && upload.vmAttachmentId) return upload.vmAttachmentId;
       throw new Error(`Attachment '${upload.name}' went to another VM. Attach it again.`);
@@ -196,7 +260,8 @@ export class Attachments {
       name: upload.name,
       mimeType: upload.mimeType,
       sizeBytes: upload.sizeBytes,
-    });
+    }, 60_000, signal);
+    signal?.throwIfAborted();
     const attachmentId = str(minted.attachmentId);
     const relativeUrl = str(minted.relativeUrl);
     // Only T3's upload route: the request carries VM Bridge's session.
@@ -205,13 +270,15 @@ export class Attachments {
     }
     const file = this.file(upload.id);
     if (!file) throw new Error(`Attachment '${upload.name}' expired. Attach it again.`);
+    const timeout = AbortSignal.timeout(5 * 60_000);
     const response = await backend.http(relativeUrl, {
       method: "POST",
       headers: { "content-type": upload.mimeType },
       body: file.body,
-      signal: AbortSignal.timeout(5 * 60_000),
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
     });
     if (!response.ok) throw new Error(`The T3 server on VM ${vmId} refused attachment '${upload.name}' (${response.status}).`);
+    signal?.throwIfAborted();
     this.db.transaction(() => {
       this.db.run("UPDATE attachment_uploads SET state = 'sent', vm_id = ?, vm_attachment_id = ? WHERE id = ?", vmId, attachmentId, upload.id);
       this.db.run("DELETE FROM attachment_chunks WHERE upload_id = ?", upload.id);
@@ -234,7 +301,10 @@ export function relayedAssetUrl(vmId: string, relativeUrl: unknown) {
   return `${assetPrefix}${vmId}.${match[1]}/${match[2]}`;
 }
 
-/** The URL of an upload VM Bridge holds, for a client checking its upload is still there. The ID is a random UUID. */
+/**
+ * The URL of an upload VM Bridge holds, for a client checking its upload is still there. The ID is a random UUID, or
+ * for an image sent inline a hash that covers its bytes: neither can be guessed without the file.
+ */
 export function heldAssetUrl(upload: { id: string; name: string }) {
   const name = encodeURIComponent(upload.name).replace(/^\.{1,2}$/, "file");
   return `${assetPrefix}${heldOwner}.${upload.id}/${name}`;

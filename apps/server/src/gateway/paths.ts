@@ -6,7 +6,8 @@ import type { ProjectRow } from "../store.ts";
  * Only fields that hold paths are rewritten; IDs pass through unchanged.
  */
 
-const pathKeys = new Set(["cwd", "path", "paths", "directory", "root", "baseDir"]);
+// `anchor` and `codeWorkspaceFile` are paths in T3's workspace folder answers.
+const pathKeys = new Set(["cwd", "path", "paths", "directory", "root", "baseDir", "anchor", "codeWorkspaceFile"]);
 export const isPathKey = (key: string) =>
   pathKeys.has(key) || /(?:Path|Paths|Root|Roots|Directory|Directories|Dir)$/.test(key);
 
@@ -25,6 +26,7 @@ export type Direction = "in" | "out";
 export interface Environments {
   vm: string;
   client: string;
+  localThread?: (environmentId: string, threadId: string) => boolean;
 }
 
 /**
@@ -58,7 +60,22 @@ export function translate(value: unknown, vmId: string, direction: Direction, pr
     if (typeof item === "string") return isPathKey(key) ? path(item) : link(item);
     if (Array.isArray(item)) return item.map((entry) => visit(entry, key));
     if (item && typeof item === "object") {
-      return Object.fromEntries(Object.entries(item).map(([name, entry]) => [name, visit(entry, name)]));
+      // A loop: `Object.fromEntries(Object.entries(...))` takes over twice as long, and every frame and shell row
+      // passes through here. A `__proto__` key is defined rather than assigned, so it stays a key as it was sent.
+      const copy: Record<string, unknown> = {};
+      for (const name of Object.keys(item)) {
+        const value = visit((item as Record<string, unknown>)[name], name);
+        if (name === "__proto__") Object.defineProperty(copy, name, { value, enumerable: true, writable: true, configurable: true });
+        else copy[name] = value;
+      }
+      // Only a confirmed fleet thread can be opened through the bridge. Options and
+      // pending moves still name the actual peer, as does every external handoff.
+      if (direction === "out" && (copy.state === "departed" || key === "linkedSender") &&
+        typeof copy.environmentId === "string" && typeof copy.threadId === "string" &&
+        environments?.localThread?.(copy.environmentId, copy.threadId)) {
+        copy.environmentId = environments.client;
+      }
+      return copy;
     }
     return item;
   };

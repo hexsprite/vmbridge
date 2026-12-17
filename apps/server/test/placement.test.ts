@@ -16,7 +16,7 @@ function setup() {
   const settings = new Settings(db);
   settings.set("providers", ["boxd", "railway"]);
   settings.set("defaultProvider", "boxd");
-  settings.set("vmSize", "medium");
+  settings.set("vmSizes", { boxd: "2x8" });
   const fleet = new Fleet(new Store(db, testEncryption), settings, new Secrets(db, testEncryption), { record: () => {} } as unknown as Traffic, {} as never, {} as never, openSocket);
   return { settings, fleet };
 }
@@ -24,25 +24,41 @@ function setup() {
 describe("where a new VM goes", () => {
   test("a repository rule picks the provider and size, matching any spelling of the repository", () => {
     const { settings, fleet } = setup();
-    settings.set("repoRules", [{ repo: "Acme/API", provider: "railway", size: "large" }]);
-    expect(fleet.placement("https://github.com/acme/api.git")).toEqual({ provider: "railway", size: "large" });
-    expect(fleet.placement("https://github.com/acme/web.git")).toEqual({ provider: "boxd", size: "medium" });
+    settings.set("repoRules", [{ repo: "Acme/API", provider: "railway", size: "8x16" }]);
+    expect(fleet.placement("https://github.com/acme/api.git")).toEqual({ provider: "railway", size: "8x16" });
+    expect(fleet.placement("https://github.com/acme/web.git")).toEqual({ provider: "boxd", size: "2x8" });
   });
 
   test("an unset rule field, or a provider removed since, falls back to the defaults", () => {
     const { settings, fleet } = setup();
     settings.set("repoRules", [{ repo: "acme/api", provider: "railway", size: null }]);
     settings.set("providers", ["boxd"]);
-    expect(fleet.placement("https://github.com/acme/api.git")).toEqual({ provider: "boxd", size: "medium" });
+    expect(fleet.placement("https://github.com/acme/api.git")).toEqual({ provider: "boxd", size: "2x8" });
   });
 
-  test("without a size setting, each provider's default applies, the closest it has to 2 vCPU and 8 GB", () => {
+  test("each provider has its own size for new VMs, and its default when none is set", () => {
     const { settings, fleet } = setup();
-    settings.set("vmSize", null);
     settings.set("providers", ["boxd", "boat"]);
-    expect(fleet.placement("https://github.com/acme/api.git")).toEqual({ provider: "boxd", size: "medium" });
+    settings.set("vmSizes", { boxd: "8x32" });
+    expect(fleet.placement("https://github.com/acme/api.git")).toEqual({ provider: "boxd", size: "8x32" });
     settings.set("defaultProvider", "boat");
-    expect(fleet.placement("https://github.com/acme/api.git")).toEqual({ provider: "boat", size: "small" });
+    expect(fleet.placement("https://github.com/acme/api.git")).toEqual({ provider: "boat", size: "2x4" });
+    settings.set("vmSizes", { boxd: "8x32", boat: "16x32" });
+    expect(fleet.placement("https://github.com/acme/api.git")).toEqual({ provider: "boat", size: "16x32" });
+  });
+
+  test("a rule's size the provider does not offer, as when the default provider changes, gives the provider's own size", () => {
+    const { settings, fleet } = setup();
+    settings.set("providers", ["boxd", "boat"]);
+    settings.set("repoRules", [{ repo: "acme/api", provider: null, size: "4x16" }]);
+    expect(fleet.placement("https://github.com/acme/api.git")).toEqual({ provider: "boxd", size: "4x16" });
+    settings.set("defaultProvider", "boat");
+    expect(fleet.placement("https://github.com/acme/api.git")).toEqual({ provider: "boat", size: "2x4" });
+  });
+
+  test("a size the provider does not offer is refused", async () => {
+    const { fleet } = setup();
+    await expect(fleet.create({ provider: "boxd", size: "3x7" })).rejects.toThrow("boxd has no 3x7 size.");
   });
 
   test("a VM can only be created on an added provider", async () => {
@@ -91,7 +107,7 @@ describe("upgrading a database from one VM per project", () => {
       const path = join(dir, "main.db");
       // Back to the schema before project_vms, tracked by user_version, with a project on a VM as that version stored it.
       const old = openDatabase(path);
-      old.exec("DROP TABLE kept_image_chunks; DROP TABLE kept_images; ALTER TABLE vms DROP COLUMN spot_capacity; ALTER TABLE vms DROP COLUMN machine; ALTER TABLE vms DROP COLUMN running_hourly; ALTER TABLE vms DROP COLUMN asleep_hourly; DROP TABLE opencode_worktrees; ALTER TABLE vms DROP COLUMN opencode_password; ALTER TABLE projects DROP COLUMN opencode_password; DROP TABLE project_icons; DROP TABLE vm_file_lists; DROP TABLE project_vms; DROP TABLE base_snapshots; DROP TABLE retired_snapshots; DROP TABLE errors; DROP TABLE vm_usage; DROP TABLE snapshot_usage; DROP TABLE vm_events; DROP TABLE turns; DROP TABLE agent_profiles; DROP TABLE instructions; DROP TABLE watch_links; DROP TABLE attachment_chunks; DROP TABLE attachment_uploads; DROP TABLE file_trees; ALTER TABLE clients DROP COLUMN last_connected_at; DROP TABLE projection_parts; ALTER TABLE projections DROP COLUMN stamp; DROP TABLE migrations; PRAGMA user_version = 5;");
+      old.exec("ALTER TABLE vm_snapshots DROP COLUMN opencode_due; ALTER TABLE clients DROP COLUMN manage_links; ALTER TABLE pairing_links DROP COLUMN manage_links; DROP TABLE chat_attachment_chunks; DROP TABLE chat_attachments; DROP TABLE kept_image_chunks; DROP TABLE kept_images; ALTER TABLE vms DROP COLUMN spot_capacity; ALTER TABLE vms DROP COLUMN machine; ALTER TABLE vms DROP COLUMN running_hourly; ALTER TABLE vms DROP COLUMN asleep_hourly; DROP TABLE opencode_worktrees; ALTER TABLE vms DROP COLUMN opencode_password; ALTER TABLE projects DROP COLUMN opencode_password; DROP TABLE project_icons; DROP TABLE vm_file_lists; DROP TABLE project_vms; DROP TABLE base_snapshots; DROP TABLE retired_snapshots; DROP TABLE errors; DROP TABLE vm_usage; DROP TABLE snapshot_usage; DROP TABLE vm_events; DROP TABLE turns; DROP TABLE agent_profiles; DROP TABLE instructions; DROP TABLE watch_links; DROP TABLE attachment_chunks; DROP TABLE attachment_uploads; DROP TABLE file_trees; ALTER TABLE clients DROP COLUMN last_connected_at; DROP TABLE projection_parts; ALTER TABLE projections DROP COLUMN stamp; DROP TABLE migrations; PRAGMA user_version = 5;");
       old.run("INSERT INTO vms (id, provider, name, size, state, created_at) VALUES ('vm1', 'boxd', 'vm1', 'medium', 'sleeping', 0)");
       old.run("INSERT INTO projects (id, url, title, vm_id, checkout_path, created_at) VALUES ('p1', 'https://github.com/acme/app.git', 'app', 'vm1', '/workspace/app', 0)");
       old.run("INSERT INTO projects (id, url, title, created_at) VALUES ('p2', 'https://github.com/acme/web.git', 'web', 1)");

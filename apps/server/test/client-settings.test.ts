@@ -62,7 +62,7 @@ function setup(backends: Record<string, Backend | undefined>, db = openDatabase(
   const store = new Store(db, testEncryption);
   const traffic = new Traffic(db);
   for (const vmId of ["vm1", "vm2"]) {
-    if (!store.vm(vmId)) store.insertVm({ id: vmId, provider: "kubi", name: vmId, size: "medium", state: "ready", createdAt: 0 });
+    if (!store.vm(vmId)) store.insertVm({ id: vmId, provider: "kubi", name: vmId, size: "4x8", state: "ready", createdAt: 0 });
   }
   const fleet = Object.assign(new EventEmitter(), {
     backend: (id: string) => backends[id],

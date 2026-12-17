@@ -140,10 +140,10 @@ export const copy = {
     },
   },
 
-  /** The ten providers on a ring around the bridge mark. */
+  /** The eleven providers on a ring around the bridge mark. */
   providers: {
     /** 40 */
-    title: "Ten supported sandbox providers",
+    title: "Eleven supported sandbox providers",
     /** 150 */
     body: "Use your own accounts and API keys, and add several providers at once.",
   },
@@ -202,7 +202,7 @@ export const copy = {
     run: "vb opencode",
     /** About the command. */
     runNotes: [
-      "Add an OpenCode API key in Accounts first. OpenCode on the VMs uses its models.",
+      "Add an OpenCode key in Accounts or connect a provider in OpenCode on the VM.",
       "It needs OpenCode 2 on this computer: npm install -g @opencode/cli.",
       "Each run gets its own worktree on a new opencode/ branch, from your current branch if origin has it, else the default branch. --branch picks another.",
       "OpenCode's sidebar shows the repository, the branch and how far it is from the default branch, its pull request with checks and review, and the VM with its state. Dev servers the agent starts on the VM open on localhost here.",
@@ -226,9 +226,9 @@ export const copy = {
       "A sleeping VM wakes on the first request, so a prompt in OpenCode wakes it.",
       "Agents keep running after OpenCode closes. The VM sleeps once no OpenCode agent is running and nothing has used it for the idle time.",
       "The dashboard lists each VM's OpenCode sessions beside its T3 Code threads.",
-      "Each QR code works once, for 10 minutes. The QR code appears only when VM Bridge has an address other devices can reach.",
+      "Each QR code works once, for 5 minutes. The QR code appears only when VM Bridge has an address other devices can reach.",
       "New password, in the same dialog, signs out every OpenCode client of that project.",
-      "OpenCode uses only the OpenCode key. Codex and Claude sign-ins stay with T3 Code.",
+      "Codex and Claude sign-ins in VM Bridge stay with T3 Code.",
     ],
   },
   faq: {
@@ -287,6 +287,8 @@ export const copy = {
     line: "VM Bridge runs T3 Code and OpenCode agents on cloud VMs.",
     /** 20. Before " · v{site.version}". */
     license: "MIT license",
+    /** 20. Label above the sponsor badges. */
+    supporters: "Supported by",
     /** The two link-column labels. */
     site: "Site",
     project: "Project",

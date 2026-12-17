@@ -7,7 +7,7 @@ import {
   type CreateOptions,
 } from "@opencoredev/sandbox-sdk";
 import type { Provider } from "@opencoredev/sandbox-sdk/provider";
-import type { ProviderId, SelectOption, VmSize } from "@vmbridge/contracts";
+import type { ProviderId, SelectOption, VmShape } from "@vmbridge/contracts";
 import { sleep } from "../runtime.ts";
 import type { Box, CreateVm, Driver, ProviderState, SleepResult, WakeVm } from "./types.ts";
 
@@ -18,7 +18,7 @@ export interface SdkDriverOptions {
   id: ProviderId;
   provider: Provider;
   /** A provider instance for one size, when the size is fixed per instance (Railway) or per template (E2B). */
-  sized?: (size: VmSize) => Provider | Promise<Provider>;
+  sized?: (size: VmShape) => Provider | Promise<Provider>;
   sleep: SleepStyle;
   /** Extra create options, such as a provider idle timeout used as a safety net. */
   create?: Partial<CreateOptions>;
@@ -35,11 +35,16 @@ export const notFound = (error: unknown) => error instanceof SandboxError && err
  * to the SDK's first command on a machine it has only just created; the SDK then deletes that machine and fails,
  * so another attempt under the same key starts clean. Any other failure is final.
  */
-export async function retryNotFound<T>(create: () => Promise<T>, tries = 3, delayMs = 2_000): Promise<T> {
+export async function retryNotFound<T>(
+  create: () => Promise<T>,
+  { tries = 3, delayMs = 2_000, signal }: { tries?: number; delayMs?: number; signal?: AbortSignal } = {},
+): Promise<T> {
   for (let attempt = 1; ; attempt++) {
+    signal?.throwIfAborted();
     try {
       return await create();
     } catch (error) {
+      signal?.throwIfAborted();
       if (attempt >= tries || !notFound(error)) throw error;
       await sleep(delayMs * attempt);
     }
@@ -55,12 +60,16 @@ export function sdkDriver(options: SdkDriverOptions): Driver {
 
   const create = async (input: CreateVm, from?: string): Promise<Box> => {
     const sized = await options.sized?.(input.size);
+    input.signal?.throwIfAborted();
     return createSandbox(sized ?? provider, {
       ...options.create,
       // A checkpoint restore is a new sandbox, so it needs a new key.
       key: from ? `${input.key}-${Date.now().toString(36)}` : input.key,
       // Providers whose image fixes the machine (Freestyle, Superserve) refuse any size, and a snapshot fixes it too.
-      size: from || sized || !provider.capabilities.has("size") ? undefined : input.size,
+      size:
+        from || sized || !provider.capabilities.has("size")
+          ? undefined
+          : { cpu: input.size.vcpus, memoryMb: input.size.memoryGb * 1024, diskGb: input.size.diskGb },
       labels: input.labels,
       ports: input.ports,
       from,

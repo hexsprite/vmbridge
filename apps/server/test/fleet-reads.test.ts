@@ -25,7 +25,7 @@ function setup(backends: Record<string, Backend | undefined>, asleep: Record<str
   const store = new Store(openDatabase(":memory:"), testEncryption);
   for (const [index, vmId] of ["vm1", "vm2", "vm3"].entries()) {
     const n = index + 1;
-    store.insertVm({ id: vmId, provider: "kubi", name: vmId, size: "medium", state: "ready", createdAt: 0 });
+    store.insertVm({ id: vmId, provider: "kubi", name: vmId, size: "4x8", state: "ready", createdAt: 0 });
     store.insertProject({ id: `p${n}`, url: `https://github.com/acme/app${n}.git`, branch: null, title: `app${n}`, createdAt: 0 });
     store.addProjectVm(`p${n}`, vmId);
     store.setCheckout(`p${n}`, vmId, `/workspace/app${n}`);
@@ -87,7 +87,7 @@ const exitOf = (sent: Wire[], id: number) => sent.find((frame) => frame.requestI
 const valueOf = (sent: Wire[], id: number) => exitOf(sent, id).value as Wire;
 
 describe("reads VM Bridge answers for the whole fleet", () => {
-  test("thread search ranks every awake VM's hits together, keeps each VM to its own threads, and wakes none", async () => {
+  test("thread search ranks every awake VM's hits together, one per thread, keeps each VM to its own threads, and wakes none", async () => {
     const match = (threadId: string, quality: number, source = "assistant") => ({ threadId, projectId: "p", source, snippet: threadId, messageCreatedAt: null, quality });
     // vm2 also claims vm1's thread, which must be dropped.
     const vm1 = fakeVm(() => ({ matches: [match("t1", 0.3)] }));
@@ -98,7 +98,7 @@ describe("reads VM Bridge answers for the whole fleet", () => {
     expect(vm1.requests[0]).toEqual({ tag: "orchestration.searchThreads", payload: { query: "deploy", limit: 2 } });
     expect((valueOf(sent, 1).matches as Wire[]).map((hit) => [hit.threadId, hit.quality, hit.source])).toEqual([
       ["t2", 1, "assistant"],
-      ["t2", 0.3, "user"],
+      ["t1", 0.3, "assistant"],
     ]);
     expect(woken).toEqual([]);
     hub.close();

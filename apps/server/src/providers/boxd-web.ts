@@ -1,7 +1,7 @@
 import type { ExecResult as BoxdExecResult, Machine, MachineCreateParams, Proxy, Snapshot } from "@boxd-sh/sdk/web";
 import { BoxdError, MachineFileNotFoundError } from "@boxd-sh/sdk/web";
 import { SandboxError, type ErrorCode } from "@opencoredev/sandbox-sdk";
-import type { ExecInput, ExecResult, FileInfo, Provider, SandboxInfo } from "@opencoredev/sandbox-sdk/provider";
+import type { CreateInput, ExecInput, ExecResult, FileInfo, Provider, SandboxInfo } from "@opencoredev/sandbox-sdk/provider";
 import type { ProviderState } from "./types.ts";
 
 /**
@@ -64,7 +64,6 @@ export type BoxdWebProvider = Provider<{ client: BoxdWebClient }, "pause" | "siz
 
 const metadataPath = "/var/lib/sandbox-sdk/metadata.json";
 const notFoundMarker = "SDK_FILE_NOT_FOUND";
-const vcpus = { small: 1, medium: 2, large: 4 } as const;
 
 // Same table as the SDK's own boxd adapter, so both drivers report the same codes.
 const grpcCodes = new Map<number, ErrorCode>([
@@ -84,6 +83,17 @@ const grpcCodes = new Map<number, ErrorCode>([
 const quote = (value: string) => `'${value.replaceAll("'", `'\\''`)}'`;
 
 const fail = (message: string, code: ErrorCode, sandboxId?: string) => new SandboxError(message, { code, provider: "boxd", sandboxId });
+
+/** boxd's machine for a size: 1, 2, 4 or 8 vCPU with 4 GiB each and 100 GB of disk. Same checks as the SDK's own boxd adapter. */
+function boxdVcpus(size: CreateInput["size"]): number | undefined {
+  if (size === undefined) return undefined;
+  if (typeof size === "string") return { small: 1, medium: 2, large: 4 }[size];
+  if (![1, 2, 4, 8].includes(size.cpu)) throw fail("boxd sizes are 1 vCPU / 4 GiB, 2 / 8, 4 / 16, or 8 / 32, each with 100 GB disk", "unsupported");
+  if (size.memoryMb !== size.cpu * 4096 || (size.diskGb ?? 100) !== 100) {
+    throw fail(`boxd gives ${size.cpu} vCPU / ${size.cpu * 4} GiB memory / 100 GB disk; CPU and memory cannot be selected independently`, "unsupported");
+  }
+  return size.cpu;
+}
 
 export function boxdWebError(error: unknown, apiKey: string, sandboxId?: string): SandboxError {
   if (error instanceof SandboxError) return error;
@@ -234,6 +244,7 @@ export function boxdWeb(client: BoxdWebClient, options: BoxdWebOptions): BoxdWeb
     let onAbort = () => {};
     try {
       if (stdinPath) await writeFile(id, stdinPath, new TextEncoder().encode(input.stdin), `umask 077 && mkdir -p -m 700 -- ${stdinDir}`);
+      if (input.signal?.aborted) return { exitCode: null, timedOut: true };
       const started = Date.now();
       const running = client.machines.exec(id, {
         command: execLine(input, stdinPath, tag),
@@ -243,7 +254,8 @@ export function boxdWeb(client: BoxdWebClient, options: BoxdWebOptions): BoxdWeb
       running.catch(() => {});
       const aborted = new Promise<"aborted">((resolve) => {
         onAbort = () => resolve("aborted");
-        input.signal?.addEventListener("abort", onAbort, { once: true });
+        if (input.signal?.aborted) onAbort();
+        else input.signal?.addEventListener("abort", onAbort, { once: true });
       });
       const outcome = await Promise.race([running, aborted]);
       if (outcome === "aborted") {
@@ -292,7 +304,6 @@ export function boxdWeb(client: BoxdWebClient, options: BoxdWebOptions): BoxdWeb
         if (input.from !== undefined && (input.size !== undefined || Object.keys(input.env ?? {}).length > 0)) {
           throw fail("boxd snapshot restore inherits size and environment; overrides are not supported", "unsupported");
         }
-        if (typeof input.size === "object") throw fail("boxd sizes are small, medium or large here", "unsupported");
         const autoSuspendTimeout = input.idleTimeoutMs === undefined ? 0 : Math.ceil(input.idleTimeoutMs / 1000);
         const name = `sbxsdk-${crypto.randomUUID()}`;
         const createdAt = Date.now();
@@ -303,7 +314,7 @@ export function boxdWeb(client: BoxdWebClient, options: BoxdWebOptions): BoxdWeb
                 name,
                 env: input.env,
                 isolated: true,
-                config: { autoSuspendTimeout, autoDestroyTimeout: 0, vcpu: input.size ? vcpus[input.size] : undefined },
+                config: { autoSuspendTimeout, autoDestroyTimeout: 0, vcpu: boxdVcpus(input.size) },
               });
         try {
           if (machine.status !== "running") machine = await client.machines.waitUntilReady(machine.id, { timeout: readyTimeoutMs });

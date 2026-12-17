@@ -16,7 +16,9 @@ import { OpenCodeGateway } from "./gateway/opencode.ts";
 import { BoatSignIn } from "./providers/boat-sign-in.ts";
 import { Hub } from "./gateway/hub.ts";
 import { RemoteBranches } from "./gateway/repos.ts";
+import type { PeerRoutes } from "./gateway/peer-links.ts";
 import { Rpc } from "./gateway/rpc.ts";
+import { Terminals } from "./gateway/terminals.ts";
 import type { OpenSocket } from "./runtime.ts";
 import { Secrets, Settings } from "./settings.ts";
 import { Skills, type Machine } from "./skills.ts";
@@ -38,8 +40,10 @@ export interface BridgeRuntime {
   resolve?: (hostname: string) => Promise<string[]>;
   /** Skills and instructions files on the machine VM Bridge runs on. Absent where there is none, such as on Workers. */
   machine?: Machine;
+  peers?: (hub: Hub) => PeerRoutes;
   /** Where VM Bridge can be reached now, for the watch links it gives out. Called only once the bridge is open. */
   addresses: () => Promise<Address[]>;
+  openCodeDomain?: string;
   /** The watch page (see watch/). */
   watchPage: () => Promise<Response>;
   /** Runs once encryption is open, before the fleet reads any saved value: moves older data in, seals or drops plain values. */
@@ -86,10 +90,15 @@ export function openBridge(runtime: BridgeRuntime) {
   fleet.on("offline", (vmId) => {
     if (store.vm(vmId)?.state === "sleeping") void files.refresh(store.projects().filter((project) => project.vms.some((entry) => entry.vmId === vmId)));
   });
-  const rpc = new Rpc(hub, clones, branches, traffic, () => secrets.has("github.token") || secrets.has("github.owners"), files);
-  const hasOpenCodeKey = () => Boolean(settings.get("agentProfiles").opencode);
-  const gateway = new T3Gateway(hub, rpc, clients, openCodeLauncher({ store, hub, clones, traffic, hasKey: hasOpenCodeKey, githubToken }));
-  const opencode = new OpenCodeGateway(store, fleet, traffic, hasOpenCodeKey, (repository, branch) => fetchPullRequestStatus(repository, branch, githubToken(repository)));
+  const rpc = new Rpc(hub, clones, branches, traffic, () => secrets.has("github.token") || secrets.has("github.owners"), files, new Terminals(hub), runtime.peers?.(hub));
+  const gateway = new T3Gateway(hub, rpc, clients, openCodeLauncher({ store, hub, clones, traffic, githubToken }));
+  const opencode = new OpenCodeGateway(
+    store,
+    fleet,
+    traffic,
+    (repository, branch) => fetchPullRequestStatus(repository, branch, githubToken(repository)),
+    runtime.openCodeDomain,
+  );
   const auth = new DashboardAuth(db, secrets, runtime.passwords);
   const watch = new Watch({
     links: new WatchLinks(db, encryption),

@@ -3,7 +3,7 @@ import { parseAsStringLiteral, useQueryState } from "nuqs";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { toast } from "sonner";
 import { Add01Icon, Cancel01Icon, CommandLineIcon, ComputerIcon, Delete02Icon, GitBranchIcon, GithubIcon, GlobalIcon, Key01Icon, LaptopIcon, Tick02Icon, UnfoldMoreIcon } from "@hugeicons/core-free-icons";
-import { agentFeedbackModes, machineNameMaxLength, vmSizes, type AddressTest, type AgentFeedbackMode, type BridgeNetworkInfo, type BridgeSettings, type CloudflareInfo, type Overview, type ProviderId, type RepoRule, type TrafficEvent, type VmSize } from "@vmbridge/contracts";
+import { agentFeedbackModes, machineNameMaxLength, type AddressTest, type AgentFeedbackMode, type BridgeNetworkInfo, type BridgeSettings, type CloudflareInfo, type Overview, type ProviderId, type RepoRule, type TrafficEvent } from "@vmbridge/contracts";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
@@ -72,9 +72,7 @@ function Notifications() {
 function VmSettings({ overview }: { overview: Overview }) {
   const [form, setForm] = useState<BridgeSettings>(overview.settings);
   const action = useAction();
-  const provider = overview.providers.find((entry) => entry.id === overview.defaultProvider);
-  const sizes = provider?.sizes;
-  const sized = sizesMatter(overview);
+  const sized = sizedProviders(overview);
   return (
     <Section title="VMs">
       <form
@@ -96,26 +94,32 @@ function VmSettings({ overview }: { overview: Overview }) {
               onChange={(event) => setForm({ ...form, machineName: event.target.value })}
             />
           </Field>
-          {sized && (
+          {sized.length > 0 && (
             <Field>
-              <FieldLabel htmlFor="vm-size">Size for new VMs</FieldLabel>
-              <Select value={form.vmSize ?? fallback} onValueChange={(value) => setForm({ ...form, vmSize: value === fallback ? null : (value as VmSize) })}>
-                <SelectTrigger id="vm-size" className="w-full data-[size=default]:h-9">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value={fallback}>
-                    Default
-                    {provider && <span className="text-muted-foreground">{provider.sizes[provider.defaultSize]}</span>}
-                  </SelectItem>
-                  {vmSizes.map((size) => (
-                    <SelectItem key={size} value={size}>
-                      <span className="capitalize">{size}</span>
-                      {sizes && <span className="text-muted-foreground">{sizes[size]}</span>}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+              <FieldLabel>Size for new VMs</FieldLabel>
+              {sized.map((provider) => (
+                <div key={provider.id} className="grid grid-cols-[8rem_minmax(0,1fr)] items-center gap-3">
+                  <span className="flex min-w-0 items-center gap-2 text-sm">
+                    <ProviderLogo id={provider.id} className="size-4 shrink-0 rounded" />
+                    <span className="truncate">{provider.label}</span>
+                  </span>
+                  <Select
+                    value={form.vmSizes[provider.id] ?? provider.defaultSize}
+                    onValueChange={(value) => setForm({ ...form, vmSizes: { ...form.vmSizes, [provider.id]: value } })}
+                  >
+                    <SelectTrigger aria-label={`${provider.label} size`} className="w-full data-[size=default]:h-9">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {provider.sizes.map((size) => (
+                        <SelectItem key={size.id} value={size.id}>
+                          {size.label}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+              ))}
             </Field>
           )}
           <Field>
@@ -166,11 +170,8 @@ function VmSettings({ overview }: { overview: Overview }) {
 
 const fallback = "default";
 
-/** Sizes mean nothing when every provider added runs VMs on the user's own machines (AWS). */
-function sizesMatter(overview: Overview) {
-  const added = overview.providers.filter((entry) => entry.added);
-  return !added.length || added.some((entry) => !entry.existingMachines);
-}
+/** Added providers with sizes to pick from. AWS VMs are the user's own machines, and some providers have one size. */
+const sizedProviders = (overview: Overview) => overview.providers.filter((entry) => entry.added && !entry.existingMachines && entry.sizes.length > 1);
 
 /** T3's own names for its agent feedback modes. */
 const feedbackLabels: Record<AgentFeedbackMode, string> = { off: "Off", "on-request": "When I ask", auto: "Automatic" };
@@ -183,14 +184,20 @@ const feedbackDescriptions: Record<AgentFeedbackMode, string> = {
 
 /**
  * Provider and size pickers for one repository rule. "Default" leaves the choice to the VM settings. A provider of the
- * user's own machines (AWS) gets no size picker: each VM is the machine it starts.
+ * user's own machines (AWS), or with one size, gets no size picker. A size the provider does not have, as after the
+ * default provider changed, shows as the default, which is what new VMs get.
  */
 function RuleChoices({ overview, rule, onChange }: { overview: Overview; rule: RepoRule; onChange: (change: Partial<RepoRule>) => void }) {
   const provider = overview.providers.find((entry) => entry.id === (rule.provider ?? overview.defaultProvider));
-  const sized = !provider?.existingMachines;
+  const sized = provider && !provider.existingMachines && provider.sizes.length > 1;
+  const size = provider?.sizes.some((entry) => entry.id === rule.size) ? rule.size : null;
   return (
     <>
-      <Select value={rule.provider ?? fallback} onValueChange={(value) => onChange({ provider: value === fallback ? null : (value as ProviderId) })}>
+      <Select
+        value={rule.provider ?? fallback}
+        // Sizes are each provider's own, so a new provider starts at its default.
+        onValueChange={(value) => onChange({ provider: value === fallback ? null : (value as ProviderId), size: null })}
+      >
         <SelectTrigger aria-label="Provider" size="sm" className={cn("w-full sm:w-40", !sized && "col-span-2")}>
           <SelectValue />
         </SelectTrigger>
@@ -205,16 +212,15 @@ function RuleChoices({ overview, rule, onChange }: { overview: Overview; rule: R
         </SelectContent>
       </Select>
       {sized && (
-        <Select value={rule.size ?? fallback} onValueChange={(value) => onChange({ size: value === fallback ? null : (value as VmSize) })}>
-          <SelectTrigger aria-label="Size" size="sm" className="w-full max-sm:[&_.spec]:hidden sm:w-48">
+        <Select value={size ?? fallback} onValueChange={(value) => onChange({ size: value === fallback ? null : value })}>
+          <SelectTrigger aria-label="Size" size="sm" className="w-full sm:w-48">
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
             <SelectItem value={fallback}>Default size</SelectItem>
-            {vmSizes.map((size) => (
-              <SelectItem key={size} value={size}>
-                <span className="capitalize">{size}</span>
-                {provider && <span className="spec text-muted-foreground">{provider.sizes[size]}</span>}
+            {provider.sizes.map((entry) => (
+              <SelectItem key={entry.id} value={entry.id}>
+                {entry.label}
               </SelectItem>
             ))}
           </SelectContent>
@@ -351,7 +357,7 @@ function RepoRules({ overview }: { overview: Overview }) {
           </form>
         </div>
         {action.error && <FieldError>{action.error}</FieldError>}
-        <p className="text-[13px] text-muted-foreground">New VMs for a repository use its provider{sizesMatter(overview) ? " and size" : ""}. When it is busy, its extra VMs match its first one.</p>
+        <p className="text-[13px] text-muted-foreground">New VMs for a repository use its provider{sizedProviders(overview).length ? " and size" : ""}. When it is busy, its extra VMs match its first one.</p>
       </div>
     </Section>
   );

@@ -6,6 +6,7 @@ import { AuthenticationError, ConflictError, MachineFileNotFoundError, NotFoundE
 import { connectSandbox, SandboxError } from "@opencoredev/sandbox-sdk";
 import type { ExecInput, OutputChunk } from "@opencoredev/sandbox-sdk/provider";
 import { boxdWeb, boxdWebError, useBoxdWeb, type BoxdWebClient } from "../src/providers/boxd-web.ts";
+import { sizeOf } from "../src/providers/index.ts";
 import { sdkDriver } from "../src/providers/sdk.ts";
 
 type FakeMachine = { id: string; name: string; status: Machine["status"]; createdAt: Date | null };
@@ -184,6 +185,21 @@ describe("commands over gRPC-web", () => {
     expect(existsSync(path)).toBe(false);
   });
 
+  test("aborting during upload removes stdin without starting the command", async () => {
+    const { provider, client, calls, commands } = await localBox();
+    const controller = new AbortController();
+    const upload = client.machines.files.upload;
+    client.machines.files.upload = async (...args) => {
+      const size = await upload(...args);
+      controller.abort();
+      return size;
+    };
+    const { input } = exec({ command: "cat", stdin: "private", signal: controller.signal });
+    expect(await provider.exec("vm-1", input)).toEqual({ exitCode: null, timedOut: true });
+    expect(commands.some((command) => command.includes("vmbridge-exec-"))).toBe(false);
+    expect(existsSync(String(calls.find((call) => call.method === "upload")?.args[1]))).toBe(false);
+  });
+
   test("a command without stdin reads nothing", async () => {
     const { provider, calls } = await localBox();
     const { input, chunks } = exec({ command: "cat; echo done" });
@@ -322,7 +338,7 @@ describe("VM Bridge's driver on the gRPC-web provider", () => {
     const provider = boxdWeb(client, { apiKey });
     const driver = sdkDriver({ id: "boxd", provider, sleep: "pause", listSleeping: provider.listSleeping });
 
-    const box = await driver.create({ key: "vm-a", size: "medium", labels: { vmbridge: "b1" }, ports: [3773] });
+    const box = await driver.create({ key: "vm-a", size: sizeOf("boxd", "2x8"), labels: { vmbridge: "b1" }, ports: [3773] });
     expect(box.id).toBe("vm-1");
     expect(calls.find((call) => call.method === "create")?.args[0]).toMatchObject({ config: { vcpu: 2 } });
 
@@ -333,7 +349,7 @@ describe("VM Bridge's driver on the gRPC-web provider", () => {
 
     expect(await driver.sleep(box)).toEqual({});
     expect(await driver.states({ vmbridge: "b1" })).toEqual(new Map([["vm-1", "paused"]]));
-    const woken = await driver.wake({ key: "vm-a", size: "medium", labels: {}, ports: [], sandboxId: "vm-1", checkpoint: null });
+    const woken = await driver.wake({ key: "vm-a", size: sizeOf("boxd", "2x8"), labels: {}, ports: [], sandboxId: "vm-1", checkpoint: null });
     expect(woken.id).toBe("vm-1");
     expect(calls.map((call) => call.method)).toContain("resume");
     expect(await driver.states({ vmbridge: "b1" })).toEqual(new Map([["vm-1", "running"]]));

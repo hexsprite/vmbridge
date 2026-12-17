@@ -37,7 +37,7 @@ function fakeT3() {
 /** VM Bridge with project p1 on VM vm1, which is asleep. */
 function setup() {
   const store = new Store(openDatabase(":memory:"), testEncryption);
-  store.insertVm({ id: "vm1", provider: "kubi", name: "vm1", size: "medium", state: "sleeping", createdAt: 0 });
+  store.insertVm({ id: "vm1", provider: "kubi", name: "vm1", size: "4x8", state: "sleeping", createdAt: 0 });
   store.insertProject({ id: projectId, url: "https://github.com/a/fikrabot", branch: null, title: "fikrabot", createdAt: 0 });
   store.addProjectVm(projectId, "vm1");
   const fleet = Object.assign(new EventEmitter(), { backend: () => undefined, connected: () => [] }) as unknown as Fleet;

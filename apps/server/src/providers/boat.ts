@@ -4,7 +4,7 @@ import { createHttpClient, type ExecInput, type ExecResult, type Fetch, type Fil
 import type { SelectOption } from "@vmbridge/contracts";
 import { sleep } from "../runtime.ts";
 import { notFound, sdkDriver } from "./sdk.ts";
-import { required, type Box, type Credentials, type ProviderConfig, type ProviderDefinition, type ProviderState } from "./types.ts";
+import { bySize, required, shape, type Box, type Credentials, type ProviderConfig, type ProviderDefinition, type ProviderState } from "./types.ts";
 
 /**
  * Boat (boat.dev) over its HTTP API (https://boat.dev/api/v1), as a sandbox-sdk provider, so the SDK builds the same
@@ -42,7 +42,13 @@ type CommandResult =
   | { kind: "unknown" };
 
 const apiUrl = "https://boat.dev/api/v1";
-const machines = { small: "small", medium: "default", large: "large" } as const;
+/** Boat's only machines. Its plans allow the bigger ones from $100 and $250 a month, and refuse them below. */
+const machines = [
+  { size: shape(2, 4), type: "small" },
+  { size: shape(4, 8), type: "default" },
+  { size: shape(8, 16), type: "large" },
+  { size: shape(16, 32), type: "xlarge" },
+];
 const running = new Set(["ready", "idle", "running"]);
 const settling = new Set(["stopping", "archiving", "securing", "provisioning", "starting", "resuming", "queued"]);
 const failed = new Set(["error", "failed", "deleted"]);
@@ -616,8 +622,8 @@ export const boatProvider: ProviderDefinition = {
     keepsDisk: true,
     keepsMemory: false,
   },
-  sizes: { small: "2 vCPU, 4 GB", medium: "4 vCPU, 8 GB", large: "8 vCPU, 16 GB" },
-  defaultSize: "small",
+  sizes: machines.map((machine) => machine.size),
+  defaultSize: "2x4",
 
   open(config) {
     const signedIn = () => config.signIn?.connected() === true;
@@ -680,7 +686,7 @@ export const boatProvider: ProviderDefinition = {
           idempotencyKey: from ? `${input.key}-base` : input.key,
           body: {
             ttlSeconds,
-            ...(from ? { from, noEnv: false } : { type: machines[input.size] }),
+            ...(from ? { from, noEnv: false } : { type: bySize(machines, input.size).type }),
             ...(environment ? { environment, noEnv: false } : {}),
           },
           timeoutMs: 90_000,

@@ -2,10 +2,12 @@
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
-import { compiled, dashboardKey, dataDir, defaultPort, start, version } from "@vmbridge/server";
+import { compiled, linkManager, dashboardKey, dataDir, defaultPort, start, version } from "@vmbridge/server";
 import { pidFile, restartSignal, runningPid, stopProcess } from "./process.ts";
 import { protectLog, service, serviceAddresses } from "./service.ts";
 import { login, openCode, resumeOpenCode } from "./opencode.ts";
+import { placementMcp } from "./placement-mcp.ts";
+import { prepareLink } from "./peer-runs.ts";
 import { update, updateFromDashboard } from "./update.ts";
 
 const help = `VM Bridge ${version}
@@ -16,6 +18,10 @@ Usage:
   vmbridge update [--check]                            Install the latest release and restart VM Bridge
   vmbridge service install [--host] [--port]           Run VM Bridge in the background at login
   vmbridge service uninstall                           Remove the background service
+  vmbridge mcp                                         Serve the VM preparation tool over stdio
+  vmbridge links [allow|remove <device>]                List or change who can approve T3 environment links
+  vmbridge links prepare [provider] <thread-id> [--create]  Reserve a VM for an active run. Creation may incur charges.
+    For an outside T3 thread add --from <environment-id> --project <project-id> --run <run-id>.
   vmbridge password                                    Set a new dashboard password
   vmbridge opencode [--branch <name>]                  Open OpenCode on a VM, in a new worktree of this repository
   vmbridge opencode resume [<id>]                      Open a worktree again, picked from a list
@@ -202,6 +208,10 @@ async function main() {
       host: { type: "string" },
       port: { type: "string" },
       check: { type: "boolean" },
+      create: { type: "boolean" },
+      from: { type: "string" },
+      project: { type: "string" },
+      run: { type: "string" },
       branch: { type: "string" },
       "enable-aws-provider": { type: "boolean" },
       help: { type: "boolean", short: "h" },
@@ -219,6 +229,13 @@ async function main() {
       return stop();
     case "update":
       return update({ check: values.check === true });
+    case "mcp":
+      return placementMcp();
+    case "links":
+      if (subcommand === "prepare") return prepareLink(positionals.slice(2), values.create === true, {
+        senderEnvironmentId: values.from, projectId: values.project, runId: values.run,
+      });
+      return console.log(linkManager(subcommand, positionals[2]));
     case "password":
       return ensureKey({ force: true });
     case "opencode":

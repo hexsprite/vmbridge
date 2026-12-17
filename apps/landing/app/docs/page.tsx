@@ -162,7 +162,7 @@ export default function Docs() {
                 items={[
                   "Repositories share VMs. A repository goes on a VM that has room, and VM Bridge makes a new VM only when none does. A busy repository spreads over up to 4 VMs.",
                   "A VM sleeps after it has been idle for a set time, and wakes when you send a message or an OpenCode prompt.",
-                  "Several providers at once: boxd, Instabox, Daytona, Boat, Railway, E2B, Freestyle, Superserve, Kubi and Vast.ai. Pick one per repository, or let new VMs use the default.",
+                  "Several providers at once: boxd, Instabox, Daytona, Boat, Railway, E2B, Freestyle, Superserve, Kubi, Vast.ai and Agent37. Pick one per repository, or let new VMs use the default.",
                   "Everything is set up from a web dashboard behind one password: provider keys, GitHub, agent sign-ins and device pairing.",
                   "T3 Code needs no changes. To the app, VM Bridge looks like a single T3 server.",
                   "vb opencode opens OpenCode in your terminal while the agent works in its own worktree on a VM.",
@@ -414,6 +414,10 @@ bun run compile        # dist/vmbridge
                     <strong>Vast.ai</strong> rents one NVIDIA GPU per VM from independent hosts, the cheapest verified on-demand machine that fits the size.
                     Sleep stops the VM and you pay only for its disk. A sleeping VM wakes only if its host&apos;s GPU is still free. VM Bridge reaches
                     it over SSH, so it needs the <Code>ssh</Code> command and does not run on Cloudflare Workers.
+                  </>,
+                  <>
+                    <strong>Agent37</strong> saves memory when a VM sleeps, so T3 keeps running through a wake. Its preview address carries your
+                    API key in a header that Agent37 removes before the request reaches the VM.
                   </>,
                   <>
                     <strong>Freestyle</strong>, <strong>Superserve</strong> and <strong>Kubi</strong> have one machine size, so small, medium and large are the same VM.

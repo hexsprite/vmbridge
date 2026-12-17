@@ -17,7 +17,7 @@ import {
 } from "@xyflow/react";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { Add01Icon, Alert02Icon, Cancel01Icon, CenterFocusIcon, Delete02Icon, InformationCircleIcon, LaptopIcon, Message01Icon, Moon02Icon, PowerIcon, ZoomInIcon, ZoomOutIcon } from "@hugeicons/core-free-icons";
-import { vmSizes, type BridgeUpdate, type ClientInfo, type GpuStats, type Overview, type ProjectInfo, type ProviderId, type SessionAgent, type TrafficEvent, type Usage, type VmInfo, type VmSize, type VmState, type VmStats } from "@vmbridge/contracts";
+import type { BridgeUpdate, ClientInfo, GpuStats, Overview, ProjectInfo, ProviderId, SessionAgent, TrafficEvent, Usage, VmInfo, VmSize, VmState, VmStats } from "@vmbridge/contracts";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -655,16 +655,17 @@ function CanvasMenu({
   );
 }
 
-/** Asks for the size first, and the provider too when there are several. */
+/** Asks for the provider when there are several, and the size when it has several. */
 function NewVm({ overview }: { overview: Overview }) {
   const create = useAction();
   const [picking, setPicking] = useState(false);
   const [provider, setProvider] = useState(overview.defaultProvider);
-  const [picked, setSize] = useState(overview.settings.vmSize);
+  const [picked, setSize] = useState<VmSize | null>(null);
   // No VM can be created on a provider while it sets up.
   const ready = overview.providers.filter((entry) => entry.setup.state !== "building");
   const chosen = ready.find((entry) => entry.id === provider) ?? ready[0];
-  const size = picked ?? chosen?.defaultSize;
+  // A size picked on another provider is not one of this one's.
+  const size = chosen?.sizes.some((entry) => entry.id === picked) ? picked : chosen && (overview.settings.vmSizes[chosen.id] ?? chosen.defaultSize);
   const make = (body: object) => void create.run(() => api("/vms", { body })).then((ok) => ok && setPicking(false));
   const blocked = !overview.setup.provider ? "Add a provider first" : ready.length ? undefined : "Setting up the provider";
   return (
@@ -701,18 +702,17 @@ function NewVm({ overview }: { overview: Overview }) {
               </Select>
             </Field>
           )}
-          {!chosen.existingMachines && (
+          {!chosen.existingMachines && chosen.sizes.length > 1 && (
             <Field>
               <FieldLabel htmlFor="new-vm-size">Size</FieldLabel>
-              <Select value={size} onValueChange={(value) => setSize(value as VmSize)}>
+              <Select value={size ?? undefined} onValueChange={(value) => setSize(value as VmSize)}>
                 <SelectTrigger id="new-vm-size" className="w-full">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  {vmSizes.map((entry) => (
-                    <SelectItem key={entry} value={entry}>
-                      <span className="capitalize">{entry}</span>
-                      <span className="text-muted-foreground">{chosen.sizes[entry]}</span>
+                  {chosen.sizes.map((entry) => (
+                    <SelectItem key={entry.id} value={entry.id}>
+                      {entry.label}
                     </SelectItem>
                   ))}
                 </SelectContent>

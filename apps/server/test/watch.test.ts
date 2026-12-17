@@ -6,7 +6,7 @@ import type { Address, ProviderId, VmState } from "@vmbridge/contracts";
 import { openSocket } from "../src/bun/socket.ts";
 import { openDatabase } from "../src/bun/sqlite.ts";
 import type { Fleet } from "../src/fleet.ts";
-import { hasScreen, type Box, type Driver, type ScreenStream } from "../src/providers/index.ts";
+import { hasScreen, providers, type Box, type Driver, type ScreenStream } from "../src/providers/index.ts";
 import { Skills } from "../src/skills.ts";
 import { Store } from "../src/store.ts";
 import { Traffic } from "../src/traffic.ts";
@@ -69,7 +69,7 @@ function setup(options: { addresses?: Address[] } = {}) {
     page: async () => new Response("<!doctype html><title>Live screen</title>"),
   });
   const addVm = (id: string, provider: ProviderId = "kubi", state: VmState = "ready") => {
-    store.insertVm({ id, provider, name: id, size: "medium", state, createdAt: 0 });
+    store.insertVm({ id, provider, name: id, size: providers[provider].defaultSize, state, createdAt: 0 });
     store.updateVm(id, { sandboxId: `scr_${id}` });
     fleet.emit("changed");
   };
@@ -84,7 +84,7 @@ const get = (watch: Watch, path: string, method = "GET") =>
 describe("watch links", () => {
   test("a link is 32 random bytes, found by its SHA-256 hash and stored sealed, never in plain", () => {
     const { db, links, store } = setup();
-    store.insertVm({ id: "vm1", provider: "kubi", name: "vm1", size: "medium", state: "ready", createdAt: 0 });
+    store.insertVm({ id: "vm1", provider: "kubi", name: "vm1", size: "4x8", state: "ready", createdAt: 0 });
     const token = links.create("vm1");
     expect(token).toMatch(/^[A-Za-z0-9_-]{43}$/);
     expect(links.vmFor(token)).toBe("vm1");

@@ -20,7 +20,7 @@ function setup(awakeHours: number, budget: { monthlyUsd: number | null; stopAtLi
   settings.set("budget", budget);
   const awake = new Set<string>();
   const usage = new Usage(store, () => awake);
-  store.insertVm({ id: "a", provider: "boat", name: "vm-a", size: "medium", state: "ready", createdAt: october });
+  store.insertVm({ id: "a", provider: "boat", name: "vm-a", size: "4x8", state: "ready", createdAt: october });
   awake.add("a");
   usage.sync(october);
   awake.delete("a");

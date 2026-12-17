@@ -1,23 +1,57 @@
 import { describe, expect, test } from "bun:test";
 import { SandboxError } from "@opencoredev/sandbox-sdk";
-import { instaboxError } from "../src/providers/index.ts";
+import { providerIds } from "@vmbridge/contracts";
+import { legacySizes } from "../src/db.ts";
+import { hasSize, instaboxError, providers } from "../src/providers/index.ts";
 import { retryNotFound } from "../src/providers/sdk.ts";
 
+describe("sizes", () => {
+  test("each provider lists its sizes smallest first, once each, with its default and every size an older version stored", () => {
+    for (const id of providerIds) {
+      const { sizes, defaultSize } = providers[id];
+      const ids = sizes.map((size) => size.id);
+      expect(new Set(ids).size).toBe(ids.length);
+      expect(ids).toContain(defaultSize);
+      const ordered = sizes.toSorted((a, b) => a.vcpus - b.vcpus || a.memoryGb - b.memoryGb);
+      expect(ids).toEqual(ordered.map((size) => size.id));
+      for (const size of Object.values(legacySizes[id] ?? {})) expect(hasSize(id, size)).toBe(true);
+    }
+  });
+
+  test("providers that need a disk size get one with every size", () => {
+    for (const id of ["agent37", "daytona", "vast"] as const) {
+      expect(providers[id].sizes.filter((size) => !size.diskGb)).toEqual([]);
+    }
+  });
+});
+
 describe("creating a boxd VM", () => {
+  test("a cancelled create never starts another attempt", async () => {
+    const controller = new AbortController();
+    let attempts = 0;
+    const create = async () => {
+      attempts++;
+      controller.abort();
+      throw new SandboxError("missing", { code: "not_found", provider: "boxd" });
+    };
+    await expect(retryNotFound(create, { signal: controller.signal, delayMs: 1 })).rejects.toBe(controller.signal.reason);
+    expect(attempts).toBe(1);
+  });
+
   test("tries again when boxd loses track of the machine it just made, and gives up on anything else", async () => {
     const missing = new SandboxError("boxd request failed: the sandbox does not exist", { code: "not_found", provider: "boxd" });
     let calls = 0;
     const flaky = () => (++calls < 3 ? Promise.reject(missing) : Promise.resolve("box"));
-    expect(await retryNotFound(flaky, 3, 1)).toBe("box");
+    expect(await retryNotFound(flaky, { delayMs: 1 })).toBe("box");
     expect(calls).toBe(3);
 
     calls = 0;
     const quota = new SandboxError("Quota exceeded", { code: "quota", provider: "boxd" });
-    await expect(retryNotFound(() => (calls++, Promise.reject(quota)), 3, 1)).rejects.toBe(quota);
+    await expect(retryNotFound(() => (calls++, Promise.reject(quota)), { delayMs: 1 })).rejects.toBe(quota);
     expect(calls).toBe(1);
 
     calls = 0;
-    await expect(retryNotFound(() => (calls++, Promise.reject(missing)), 3, 1)).rejects.toBe(missing);
+    await expect(retryNotFound(() => (calls++, Promise.reject(missing)), { delayMs: 1 })).rejects.toBe(missing);
     expect(calls).toBe(3);
   });
 });

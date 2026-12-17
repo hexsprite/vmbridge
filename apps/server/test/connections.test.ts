@@ -20,7 +20,16 @@ afterEach(() => {
 function bridge() {
   const traffic = new Traffic();
   const clients = new Clients(openDatabase(":memory:"));
-  const hub = { traffic, descriptor: () => ({ environmentId: "env" }), store: { vm: () => undefined }, fleet: { emit: () => {} }, attachments: { receive: async () => ({ status: 404 }) } } as unknown as Hub;
+  const managers = new Set<string>();
+  const hub = {
+    traffic,
+    previewProfiles: { disconnect: () => {} },
+    managesLinks: (id: string) => managers.has(id),
+    descriptor: () => ({ environmentId: "env" }),
+    store: { vm: () => undefined },
+    fleet: { emit: () => {} },
+    attachments: { receive: async () => ({ status: 404 }) },
+  } as unknown as Hub;
   const gateway = new T3Gateway(hub, {} as Rpc, clients);
   const pair = (name: string) => {
     const access = clients.exchange(clients.createLink(name).token)!;
@@ -29,12 +38,47 @@ function bridge() {
   const upgrade = () => undefined;
   const get = (path: string, headers: Record<string, string> = {}) => gateway.fetch(new Request(`http://bridge${path}`, { headers }), upgrade, upgrade);
   const logged = () => traffic.recent.map((event) => ({ operation: event.operation, reason: event.reason, clientId: event.clientId }));
-  return { traffic, clients, gateway, pair, get, logged };
+  return { traffic, clients, gateway, pair, get, logged, managers };
 }
 
 const socket = (clientId: string): ClientSocket => ({ data: { clientId, cancels: new Map() }, readyState: 1, send: () => {}, close: () => {} });
 
 describe("device connections", () => {
+  test("changing link access refreshes only that device's open T3 sessions", async () => {
+    const { gateway, pair, get, managers } = bridge();
+    const phone = pair("Phone");
+    const desk = pair("Desktop");
+    const refreshed: string[] = [];
+    const connect = (id: string) => {
+      const client = socket(id);
+      client.close = (code) => {
+        refreshed.push(id + ":" + code);
+        gateway.closed(client, code!, "");
+      };
+      gateway.opened(client);
+    };
+    const canAnswer = async () => {
+      const response = await get("/api/auth/session", { authorization: "Bearer " + phone.access });
+      const session = await response!.json() as { permissions: string[] };
+      return session.permissions.includes("access:write");
+    };
+    connect(desk.id);
+    connect(phone.id);
+    expect(await canAnswer()).toBe(false);
+    managers.add(phone.id);
+    jest.advanceTimersByTime(30_000);
+    expect(refreshed).toEqual([phone.id + ":1012"]);
+    connect(phone.id);
+    expect(await canAnswer()).toBe(true);
+    jest.advanceTimersByTime(30_000);
+    expect(refreshed).toHaveLength(1);
+    managers.delete(phone.id);
+    jest.advanceTimersByTime(30_000);
+    expect(refreshed).toEqual([phone.id + ":1012", phone.id + ":1012"]);
+    expect(await canAnswer()).toBe(false);
+    gateway.close();
+  });
+
   test("connecting and disconnecting are logged with the close code, and set when the device was last connected", () => {
     const { clients, gateway, pair, logged } = bridge();
     const desk = pair("Desk");
@@ -153,5 +197,23 @@ describe("clients that reach VM Bridge but cannot connect", () => {
     }
     jest.setSystemTime(start + 6 * 60_000);
     expect(gateway.connectTrouble()).toBeNull();
+  });
+
+  test("connected clients checking the host are not trouble, but another address still is", async () => {
+    const { gateway, pair } = bridge();
+    const read = (address: string) => gateway.fetch(new Request("http://bridge/.well-known/t3/environment"), () => null, () => null, { address });
+    const desk = socket(pair("Desk").id);
+    gateway.opened({ ...desk, data: { ...desk.data, address: "203.0.113.1" } });
+    const start = Date.now();
+    for (let check = 0; check < 10; check++) {
+      jest.setSystemTime(start + check * 20_000);
+      await read("203.0.113.1");
+    }
+    jest.setSystemTime(start + 10 * 60_000 - 1);
+    expect(gateway.connectTrouble()).toBeNull();
+
+    for (let attempt = 0; attempt < 5; attempt++) await read("198.51.100.7");
+    jest.setSystemTime(Date.now() + 30_000);
+    expect(gateway.connectTrouble()).toMatchObject({ reads: 5 });
   });
 });

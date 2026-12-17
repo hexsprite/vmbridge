@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { Coins01Icon } from "@hugeicons/core-free-icons";
-import { vmSizes, type Estimate, type ExchangeRate, type Overview, type ProviderPricing, type UsageReport } from "@vmbridge/contracts";
+import type { Estimate, ExchangeRate, Overview, ProviderPricing, UsageReport } from "@vmbridge/contracts";
 import { Badge } from "@/components/ui/badge";
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import { FieldError } from "@/components/ui/field";
@@ -59,7 +59,7 @@ function Report({ report, added }: { report: UsageReport; added: string[] }) {
   const asOf = report.prices[0]?.asOf;
   // Providers in use first, then the rest. One that prices each VM on its own (AWS) has nothing to show until added.
   const prices = [...report.prices]
-    .filter((price) => added.includes(price.provider) || vmSizes.some((size) => price.runningHourly[size] !== null))
+    .filter((price) => added.includes(price.provider) || price.sizes.some((size) => size.runningHourly !== null))
     .sort((a, b) => Number(added.includes(b.provider)) - Number(added.includes(a.provider)));
   const label = (id: string) => report.prices.find((price) => price.provider === id)?.label ?? id;
 
@@ -122,7 +122,7 @@ function Report({ report, added }: { report: UsageReport; added: string[] }) {
                       {vm.deleted && <Badge variant="secondary">Deleted</Badge>}
                     </>
                   ),
-                  detail: `${label(vm.provider)}, ${vm.machine ?? vm.size}, asleep ${hours(vm.asleepMs)}`,
+                  detail: `${label(vm.provider)}, ${vm.sizeLabel}, asleep ${hours(vm.asleepMs)}`,
                   value: vm.awakeMs,
                   figure: `${hours(vm.awakeMs)} awake`,
                   extra: money(vm.estimate),
@@ -264,19 +264,16 @@ function PriceCard({ price, eurUsd }: { price: ProviderPricing; eurUsd: Exchange
         </a>
       </div>
       {/* Providers that price each VM on its own (AWS) have no prices by size. */}
-      {vmSizes.some((size) => price.runningHourly[size] !== null) && (
+      {price.sizes.some((size) => size.runningHourly !== null) && (
         <div className="grid grid-cols-[minmax(0,1fr)_auto_auto] gap-x-4 gap-y-2 text-sm sm:gap-x-8">
           <span className="text-xs text-muted-foreground">Size</span>
           <span className="text-right text-xs text-muted-foreground">Running</span>
           <span className="text-right text-xs text-muted-foreground">Asleep</span>
-          {vmSizes.map((size) => (
-            <div key={size} className="contents">
-              <span className="flex min-w-0 flex-col sm:flex-row sm:items-baseline sm:gap-1.5">
-                <span className="capitalize">{size}</span>
-                <span className="text-xs whitespace-nowrap text-muted-foreground">{price.machines[size]}</span>
-              </span>
-              <span className="text-right tabular-nums">{rate(price.runningHourly[size])}</span>
-              <span className={cn("text-right tabular-nums", price.asleepHourly[size] === null && "text-muted-foreground")}>{rate(price.asleepHourly[size])}</span>
+          {price.sizes.map((size) => (
+            <div key={size.size} className="contents">
+              <span className="min-w-0">{size.label}</span>
+              <span className="text-right tabular-nums">{rate(size.runningHourly)}</span>
+              <span className={cn("text-right tabular-nums", size.asleepHourly === null && "text-muted-foreground")}>{rate(size.asleepHourly)}</span>
             </div>
           ))}
         </div>

@@ -3,8 +3,11 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { compactDatabase, compactEveryMs, openDatabase } from "../src/bun/sqlite.ts";
-import { migrations } from "../src/db.ts";
+import { Clients } from "../src/auth/clients.ts";
+import { migrate, migrations } from "../src/db.ts";
 import { Settings } from "../src/settings.ts";
+import { Store } from "../src/store.ts";
+import { testEncryption } from "./key.ts";
 
 // placement.test.ts covers a database from before some migrations, which then run.
 test("migrations an older version applied by PRAGMA user_version are recorded, not run again", () => {
@@ -56,4 +59,73 @@ test("the database file gives back the space deleted rows left, at most every 3 
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("the upgrade enables existing devices and pending links once, then preserves opt-outs", () => {
+  const db = openDatabase(":memory:");
+  const clients = new Clients(db);
+  const device = clients.exchange(clients.createLink("Laptop").token)!;
+  const pending = clients.createLink("Phone");
+  // Roll back the OpenCode timer and device permissions before replaying both migrations.
+  db.exec(
+    "ALTER TABLE vm_snapshots DROP COLUMN opencode_due; ALTER TABLE clients DROP COLUMN manage_links; ALTER TABLE pairing_links DROP COLUMN manage_links;",
+  );
+  db.run(
+    "DELETE FROM migrations WHERE version > ?",
+    migrations.findIndex((sql) => sql.includes("ADD COLUMN manage_links")),
+  );
+  db.run("INSERT INTO settings (key, value) VALUES ('linkManagers', '[]')");
+  migrate(db);
+  const id = clients.authenticate(device)!.id;
+  expect(clients.links().find((link) => link.id === pending.link.id)?.manageLinks).toBe(true);
+  expect(clients.exchange(pending.token)).toBeString();
+  expect(clients.list(new Set()).map((entry) => entry.manageLinks)).toEqual([true, true]);
+  clients.setManageLinks(id, false);
+  migrate(db);
+  expect(clients.list(new Set()).find((entry) => entry.id === id)?.manageLinks).toBe(false);
+  db.close();
+});
+
+test("the move to each provider's own sizes keeps every VM's machine, and one base snapshot where sizes merged", () => {
+  const db = openDatabase(":memory:");
+  const store = new Store(db, testEncryption);
+  db.run("DELETE FROM migrations WHERE version > ?", migrations.findIndex((sql) => sql.includes("CREATE TABLE size_moves")));
+  store.insertVm({ id: "a", provider: "boxd", name: "a", size: "large", state: "ready", createdAt: 0 });
+  store.insertVm({ id: "b", provider: "freestyle", name: "b", size: "small", state: "ready", createdAt: 0 });
+  store.recordVmEvent(store.vm("a")!, "create");
+  store.saveBase("boxd", "medium", { snapshot: "boxd-base", createdAt: 1 });
+  // Freestyle's three sizes were one machine: the newest snapshot stays, and an older one is deleted at Freestyle.
+  store.saveBase("freestyle", "small", { snapshot: "older", createdAt: 1 });
+  store.saveBase("freestyle", "medium", { builder: "build-vm" });
+  store.saveBase("freestyle", "large", { snapshot: "newest", createdAt: 2 });
+
+  migrate(db);
+
+  expect([store.vm("a")?.size, store.vm("b")?.size]).toEqual(["4x16", "4x8"]);
+  expect(db.all("SELECT size FROM vm_events")).toEqual([{ size: "4x16" }]);
+  expect(store.base("boxd", "2x8")?.snapshot).toBe("boxd-base");
+  expect(db.all("SELECT size, snapshot FROM base_snapshots WHERE provider = 'freestyle'")).toEqual([{ size: "4x8", snapshot: "newest" }]);
+  expect(store.retiredSnapshots("freestyle")).toEqual(["older"]);
+  // The build VM of a merged size is still deleted on start.
+  expect(store.builders("freestyle")).toEqual([{ provider: "freestyle", size: "4x8", builder: "build-vm" }]);
+  db.close();
+});
+
+test("the one size setting becomes each added provider's size, and rules get their provider's", () => {
+  const db = openDatabase(":memory:");
+  const old = new Settings(db);
+  old.set("providers", ["boxd", "freestyle"]);
+  old.set("defaultProvider", "boxd");
+  old.set("repoRules", [
+    { repo: "acme/api", provider: null, size: "small" },
+    { repo: "acme/web", provider: "freestyle", size: "large" },
+    { repo: "acme/docs", provider: "boxd", size: null },
+  ]);
+  db.run(`INSERT INTO settings (key, value) VALUES ('vmSize', '"large"')`);
+
+  const settings = new Settings(db);
+  expect(settings.get("vmSizes")).toEqual({ boxd: "4x16", freestyle: "4x8" });
+  expect(settings.get("repoRules").map((rule) => rule.size)).toEqual(["1x4", "4x8", null]);
+  expect(db.one("SELECT value FROM settings WHERE key = 'vmSize'")).toBeUndefined();
+  db.close();
 });

@@ -1,13 +1,16 @@
 import { describe, expect, test } from "bun:test";
-import { providerIds, vmSizes } from "@vmbridge/contracts";
+import { providerIds, type ProviderId, type VmSize } from "@vmbridge/contracts";
 import { openDatabase } from "../src/bun/sqlite.ts";
-import { estimate, eurUsd, machine, pricing } from "../src/pricing.ts";
+import { estimate, eurUsd, pricing } from "../src/pricing.ts";
 import { Store } from "../src/store.ts";
 import { Usage } from "../src/usage.ts";
 import { testEncryption } from "./key.ts";
 
 const minute = 60_000;
 const hour = 60 * minute;
+/** Each provider's mid size: the one test VMs get. */
+const sizes = { aws: "instance", boat: "4x8", boxd: "2x8", railway: "2x4" } as const;
+const hourly = (provider: ProviderId, size: VmSize) => pricing(provider).sizes.find((price) => price.size === size)?.runningHourly;
 
 function setup() {
   const db = openDatabase(":memory:");
@@ -17,7 +20,7 @@ function setup() {
   const waiting = new Set<string>();
   const usage = new Usage(store, () => awake, (id) => waiting.has(id));
   const addVm = (id: string, provider: "aws" | "boat" | "boxd" | "railway" = "boat") =>
-    store.insertVm({ id, provider, name: `vm-${id}`, size: "medium", state: "provisioning", createdAt: 0 });
+    store.insertVm({ id, provider, name: `vm-${id}`, size: sizes[provider], state: "provisioning", createdAt: 0 });
   // A fleet change: the VM connected, or VM Bridge put it to sleep.
   const wake = (id: string, at: number) => {
     store.updateVm(id, { state: "ready" });
@@ -169,9 +172,9 @@ describe("VM intervals", () => {
 describe("snapshots", () => {
   test("base snapshots stay open while replaced ones wait for deletion", () => {
     const { db, store, usage } = setup();
-    store.saveBase("boat", "medium", { snapshot: "s1", createdAt: 0 });
+    store.saveBase("boat", "4x8", { snapshot: "s1", createdAt: 0 });
     usage.sync(hour);
-    store.saveBase("boat", "medium", { snapshot: "s2", createdAt: 2 * hour });
+    store.saveBase("boat", "4x8", { snapshot: "s2", createdAt: 2 * hour });
     store.retireSnapshot("boat", "s1");
     usage.sync(2 * hour);
     store.forgetRetired("boat", "s1");
@@ -197,32 +200,32 @@ describe("snapshots", () => {
 });
 
 describe("costs", () => {
-  test("every size label of every provider is priced", () => {
+  test("every size of every provider is priced", () => {
     // AWS has no price per size: each VM is priced on its own.
-    for (const provider of providerIds.filter((id) => id !== "aws")) {
-      for (const size of vmSizes) {
-        expect(machine(provider, size).vcpu).toBeGreaterThan(0);
-        expect(pricing(provider).runningHourly[size]).toBeGreaterThan(0);
-      }
-    }
+    const unpriced = providerIds
+      .filter((id) => id !== "aws")
+      .flatMap((provider) => pricing(provider).sizes.filter((price) => !price.runningHourly).map((price) => `${provider} ${price.size}`));
+    expect(unpriced).toEqual([]);
   });
 
   test("hourly prices follow the published rates", () => {
-    // boxd medium: 2 vCPU, 8 GiB at €0.039 and €0.012.
-    expect(pricing("boxd").runningHourly.medium).toBeCloseTo(2 * 0.039 + 8 * 0.012, 6);
+    // boxd: 2 vCPU, 8 GiB at €0.039 and €0.012.
+    expect(hourly("boxd", "2x8")).toBeCloseTo(2 * 0.039 + 8 * 0.012, 6);
+    expect(hourly("boxd", "8x32")).toBeCloseTo(8 * 0.039 + 32 * 0.012, 6);
     // Boat prices machines flat.
-    expect(pricing("boat").runningHourly.large).toBe(0.072);
-    // Daytona medium: 2 vCPU, 4 GiB, and its 8 GiB reserved disk.
-    expect(pricing("daytona").runningHourly.medium).toBeCloseTo(2 * 0.0504 + 4 * 0.0162 + 8 * 0.000108, 6);
+    expect(hourly("boat", "8x16")).toBe(0.072);
+    expect(hourly("boat", "16x32")).toBe(0.2);
+    // Daytona: 2 vCPU, 4 GiB, and its 8 GiB reserved disk.
+    expect(hourly("daytona", "2x4")).toBeCloseTo(2 * 0.0504 + 4 * 0.0162 + 8 * 0.000108, 6);
   });
 
   test("estimates charge awake and asleep time in US dollars, and flag asleep time without a price", () => {
-    expect(estimate("boat", "medium", 10 * hour, 100 * hour)).toEqual({ amount: 0.36, partial: false });
+    expect(estimate("boat", "4x8", 10 * hour, 100 * hour)).toEqual({ amount: 0.36, partial: false });
     // boxd publishes euros.
     expect(pricing("boxd").currency).toBe("EUR");
-    expect(estimate("boxd", "medium", hour, 2 * hour).amount).toBeCloseTo((2 * 0.039 + 8 * 0.012 + 2 * 8 * 0.012) * eurUsd.rate, 6);
-    expect(estimate("railway", "medium", hour, hour).partial).toBe(true);
-    expect(estimate("railway", "medium", hour, 0).partial).toBe(false);
+    expect(estimate("boxd", "2x8", hour, 2 * hour).amount).toBeCloseTo((2 * 0.039 + 8 * 0.012 + 2 * 8 * 0.012) * eurUsd.rate, 6);
+    expect(estimate("railway", "2x4", hour, hour).partial).toBe(true);
+    expect(estimate("railway", "2x4", hour, 0).partial).toBe(false);
   });
 
   test("a VM priced on its own is billed at the price of each wake, and unknown until its price arrives", () => {
@@ -258,7 +261,7 @@ describe("costs", () => {
     sleep("a", hour);
     sleep("b", hour);
     const report = usage.report(0, hour, hour);
-    expect(report.total.amount).toBeCloseTo(0.036 + pricing("boxd").runningHourly.medium! * eurUsd.rate, 6);
+    expect(report.total.amount).toBeCloseTo(0.036 + hourly("boxd", "2x8")! * eurUsd.rate, 6);
     expect(report.total.partial).toBe(false);
     expect(report.eurUsd).toEqual(eurUsd);
   });

@@ -67,6 +67,3 @@ export function busyNotice(load: VmLoad) {
   }
   return "This VM is low on disk space, so this thread may fail to write files.";
 }
-
-/** The vCPU count a provider's size label states, such as "2 vCPU, 8 GB". */
-export const labelVcpus = (label: string) => Number(/(\d+(?:\.\d+)?) vCPU/.exec(label)?.[1] ?? 1);

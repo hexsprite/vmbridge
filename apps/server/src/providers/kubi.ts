@@ -12,7 +12,7 @@ import {
 } from "@opencoredev/sandbox-sdk/provider";
 import { execLine } from "./boxd-web.ts";
 import { sdkDriver } from "./sdk.ts";
-import { required, type ProviderDefinition } from "./types.ts";
+import { required, shape, type ProviderDefinition } from "./types.ts";
 
 /**
  * Kubi (trykubi.com) over its HTTP API, as a sandbox-sdk provider, so the SDK builds the same `Box` on top. Kubi's own
@@ -268,10 +268,11 @@ export function kubi(options: KubiOptions): KubiProvider {
   }
 
   /** Runs one command and waits for it, sending its output to `onChunk` as it arrives. */
-  async function run(id: string, command: string, timeoutS: number, onChunk?: ExecInput["onChunk"]) {
+  async function run(id: string, command: string, timeoutS: number, onChunk?: ExecInput["onChunk"], signal?: AbortSignal) {
     let stdoutFrom = 0;
     let stderrFrom = 0;
     const take = (exec: Exec) => {
+      if (signal?.aborted) return;
       stdoutFrom += Buffer.byteLength(exec.stdout);
       stderrFrom += Buffer.byteLength(exec.stderr);
       if (exec.stdout) onChunk?.({ stream: "stdout", text: exec.stdout });
@@ -284,7 +285,7 @@ export function kubi(options: KubiOptions): KubiProvider {
       max_bytes: 1_048_576,
     });
     take(exec);
-    while (exec.status === "running") {
+    while (exec.status === "running" && !signal?.aborted) {
       exec = await json<Exec>("GET", `/screens/${encodeURIComponent(id)}/exec/${encodeURIComponent(exec.id)}`, id, {
         wait_s: longPollS,
         stdout_from: stdoutFrom,
@@ -335,6 +336,7 @@ export function kubi(options: KubiOptions): KubiProvider {
     try {
       const stdin = input.stdin;
       const stdinPath = stdin ? await upload(() => stdin) : undefined;
+      if (input.signal?.aborted) return { exitCode: null, timedOut: true };
       let line = execLine(input, stdinPath, tag);
       if (line.length > commandLimit) {
         // `sh` keeps reading the script it opened after the script removes itself.
@@ -342,13 +344,15 @@ export function kubi(options: KubiOptions): KubiProvider {
         const script = await upload((path) => `rm -f -- ${quote(path)}\n${long}\n`);
         line = `exec sh ${quote(script)}`;
       }
+      if (input.signal?.aborted) return { exitCode: null, timedOut: true };
       const started = Date.now();
       // Kubi's own limit only backs up `timeout` in the guest, which ends the command and its children first.
-      const running = run(id, line, Math.ceil(input.timeoutMs / 1000) + 15, input.onChunk);
+      const running = run(id, line, Math.ceil(input.timeoutMs / 1000) + 15, input.onChunk, input.signal);
       running.catch(() => {});
       const aborted = new Promise<"aborted">((resolve) => {
         onAbort = () => resolve("aborted");
-        input.signal?.addEventListener("abort", onAbort, { once: true });
+        if (input.signal?.aborted) onAbort();
+        else input.signal?.addEventListener("abort", onAbort, { once: true });
       });
       const outcome = await Promise.race([running, aborted]);
       if (outcome === "aborted") {
@@ -560,8 +564,8 @@ export const kubiProvider: ProviderDefinition = {
     keepsMemory: false,
   },
   // Kubi sells one machine.
-  sizes: { small: "4 vCPU, 8 GB", medium: "4 vCPU, 8 GB", large: "4 vCPU, 8 GB" },
-  defaultSize: "medium",
+  sizes: [shape(4, 8)],
+  defaultSize: "4x8",
   screen: true,
 
   open(config) {

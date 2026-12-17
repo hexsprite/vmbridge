@@ -3,7 +3,6 @@ import {
   agentKinds,
   machineNameMaxLength,
   providerIds,
-  vmSizes,
   type LiveMessage,
   type BridgeNetworkInfo,
   type Overview,
@@ -26,13 +25,14 @@ import { message, providerValues, type Fleet, type Notice } from "./fleet.ts";
 import type { Hub } from "./gateway/hub.ts";
 import { keptIconHeaders, projectIcon } from "./gateway/icons.ts";
 import type { T3Gateway } from "./gateway/http.ts";
+import { projectHost } from "./gateway/opencode-auth.ts";
 import { openCodePrefix, type OpenCodeGateway } from "./gateway/opencode.ts";
 import { newToken } from "./auth/tokens.ts";
 import { githubName } from "./gateway/repos.ts";
 import { agentKind, agentName } from "./gateway/agents.ts";
 import { str, threadActivity } from "./gateway/types.ts";
 import { BoatSignInError, type BoatSignIn } from "./providers/boat-sign-in.ts";
-import { hasScreen, providerEnabled, providers } from "./providers/index.ts";
+import { hasScreen, hasSize, providerEnabled, providers, sizeOf } from "./providers/index.ts";
 import { envVars, machineName, saveEnvVars, type Secrets, type Settings } from "./settings.ts";
 import { InstructionsError, isInstructionName } from "./instructions.ts";
 import { SkillError, type Skills } from "./skills.ts";
@@ -100,7 +100,6 @@ export class BadRequest extends Error {}
 const json = (value: unknown, status = 200) => Response.json(value, { status, headers: { "cache-control": "no-store" } });
 const loggedIn = (cookie: string) => new Response(JSON.stringify({ ok: true }), { headers: { "content-type": "application/json", "set-cookie": cookie } });
 const isProvider = (id: unknown): id is ProviderId => (providerIds as readonly unknown[]).includes(id);
-const isSize = (size: unknown): size is VmSize => (vmSizes as readonly unknown[]).includes(size);
 
 /** Whether a browser sent this from a page on the address it was sent to. Browsers send Origin with every POST. */
 function sameOrigin(request: Request) {
@@ -287,14 +286,18 @@ export class Admin {
       if (!password || renew) {
         password = newToken();
         store.setOpenCodePassword(id, password);
-        if (renew) this.deps.opencode.disconnect(id);
       }
       const { addresses } = await this.deps.network.info(request);
       const urls = addresses.map((address) => ({ ...address, url: `${address.url}${openCodePrefix}${id}` }));
       // OpenCode's phone app takes only an address without a path, so the QR code carries VM Bridge's own: the code says
-      // which project, and the password it trades for routes each request after. A phone cannot reach this machine's
+      // which project, and the session token it trades for routes each request after. A phone cannot reach this machine's
       // loopback address. The one most devices can reach goes first, as clients keep it.
       const reachable = addressPreference.flatMap((kind) => (kind === "local" ? [] : addresses.filter((address) => address.kind === kind)));
+      if (this.deps.opencode.domain) {
+        const dedicated = { kind: "worker" as const, label: "OpenCode", url: "https://" + projectHost(id, this.deps.opencode.domain) };
+        urls.unshift(dedicated);
+        reachable.unshift(dedicated);
+      }
       const pairing = reachable.length > 0 ? { ...this.deps.opencode.pairingCode(id), urls: reachable.map((address) => address.url) } : null;
       return json({ urls, password, pairing } satisfies OpenCodeConnection);
     }
@@ -414,7 +417,11 @@ export class Admin {
         if (seen.has(repo.toLowerCase())) throw new BadRequest(`${repo} is listed twice.`);
         seen.add(repo.toLowerCase());
         if (rule.provider !== null && !isProvider(rule.provider)) throw new BadRequest("Unknown provider.");
-        if (rule.size !== null && !isSize(rule.size)) throw new BadRequest("Pick small, medium or large.");
+        // A rule that names no provider keeps its size when the default provider changes, as it applies again on one
+        // that has it (see Fleet.placement).
+        const size = rule.size;
+        const known = typeof size === "string" && (rule.provider ? hasSize(rule.provider, size) : providerIds.some((id) => hasSize(id, size)));
+        if (size !== null && !known) throw new BadRequest("Pick one of the provider's sizes.");
         return { repo, provider: rule.provider, size: rule.size };
       });
       settings.set("repoRules", parsed);
@@ -525,9 +532,15 @@ export class Admin {
 
     if (path === "/settings" && method === "PUT") {
       const input = await body(request);
-      if (input.vmSize !== undefined) {
-        if (input.vmSize !== null && !isSize(input.vmSize)) throw new BadRequest("Pick default, small, medium or large.");
-        settings.set("vmSize", input.vmSize);
+      if (input.vmSizes !== undefined) {
+        if (typeof input.vmSizes !== "object" || input.vmSizes === null) throw new BadRequest("Send a size for each provider.");
+        const sizes: Partial<Record<ProviderId, VmSize>> = {};
+        for (const [provider, size] of Object.entries(input.vmSizes)) {
+          if (!isProvider(provider)) throw new BadRequest("Unknown provider.");
+          if (typeof size !== "string" || !hasSize(provider, size)) throw new BadRequest(`Pick one of ${providers[provider].label}'s sizes.`);
+          sizes[provider] = size;
+        }
+        settings.set("vmSizes", sizes);
       }
       if (input.idleMinutes !== undefined) {
         const minutes = Number(input.idleMinutes);
@@ -552,7 +565,7 @@ export class Admin {
         hub.emit("config");
       }
       // A new default size needs its own base snapshot, and a new T3 version an updated one. Either may fix a failed build.
-      if (input.vmSize !== undefined || input.t3Version !== undefined) fleet.prepareBases(true);
+      if (input.vmSizes !== undefined || input.t3Version !== undefined) fleet.prepareBases(true);
       fleet.emit("changed");
       return json(this.overview().settings);
     }
@@ -562,7 +575,9 @@ export class Admin {
       if (!id && method === "POST") {
         let link;
         try {
-          link = clients.createLink(text((await body(request)).name, "The name"));
+          const input = await body(request);
+          if (input.manageLinks !== undefined && typeof input.manageLinks !== "boolean") throw new BadRequest("Choose whether this device can manage links.");
+          link = clients.createLink(text(input.name, "The name"), input.manageLinks);
         } catch (error) {
           throw new BadRequest(message(error));
         }
@@ -578,7 +593,14 @@ export class Admin {
         return json({ ok: true });
       }
     }
-    if (section === "clients" && id && method === "DELETE") {
+    if (section === "clients" && id && !action && method === "PUT") {
+      const { manageLinks } = await body(request);
+      if (typeof manageLinks !== "boolean") throw new BadRequest("Choose whether this device can manage links.");
+      if (!clients.setManageLinks(id, manageLinks)) return json({ error: "This device is no longer paired." }, 404);
+      fleet.emit("changed");
+      return json({ ok: true });
+    }
+    if (section === "clients" && id && !action && method === "DELETE") {
       clients.revoke(id);
       gateway.disconnect(id);
       fleet.emit("changed");
@@ -657,7 +679,7 @@ export class Admin {
     if (section === "vms" && !id && method === "POST") {
       const { provider, size } = await body(request);
       if (provider !== undefined && !isProvider(provider)) throw new BadRequest("Unknown provider.");
-      if (size !== undefined && !isSize(size)) throw new BadRequest("Pick small, medium or large.");
+      if (size !== undefined && typeof size !== "string") throw new BadRequest("Pick a size.");
       const vm = await fleet.create({ provider, size });
       void fleet.ensure(vm.id).catch(() => {});
       return json({ id: vm.id });
@@ -811,7 +833,7 @@ export class Admin {
           providerLabel: providers[vm.provider].label,
           sandboxId: vm.sandboxId,
           size: vm.size,
-          sizeLabel: vm.machine ?? providers[vm.provider].sizes[vm.size],
+          sizeLabel: vm.machine ?? sizeOf(vm.provider, vm.size).label,
           existingMachine: providers[vm.provider].existingMachines === true,
           state: vm.state === "ready" && openCodeWorking ? "busy" : vm.state,
           error: vm.error,
@@ -873,7 +895,7 @@ export class Admin {
       env: Object.keys(envVars(secrets)),
       settings: {
         machineName: settings.get("machineName"),
-        vmSize: settings.get("vmSize"),
+        vmSizes: settings.get("vmSizes"),
         idleMinutes: settings.get("idleMinutes"),
         t3Version: settings.get("t3Version"),
         agentFeedback: settings.get("agentFeedback"),

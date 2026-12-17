@@ -12,6 +12,7 @@ import { Section } from "./Page.tsx";
 
 /** One fixed color per provider, so a provider keeps its color in every chart and range. */
 const providerColors: Record<ProviderId, string> = {
+  agent37: "#c047d1",
   aws: "#1aa3c9",
   boat: "#3987e5",
   boxd: "#d95926",
@@ -138,7 +139,7 @@ function Report({ report, label }: { report: AnalyticsReport; label: (id: Provid
                   <span className="flex min-w-0 items-center gap-2">
                     <ProviderLogo id={size.provider} className="size-5" />
                     <span className="truncate">
-                      {label(size.provider)} <span className="text-muted-foreground capitalize">{size.size}</span>
+                      {label(size.provider)} <span className="text-muted-foreground">{size.label}</span>
                     </span>
                   </span>,
                   String(size.vms),

@@ -2,7 +2,7 @@ import { connectSandbox } from "@opencoredev/sandbox-sdk";
 import { daytona } from "@opencoredev/sandbox-sdk/daytona";
 import { sleep } from "../runtime.ts";
 import { notFound, sdkDriver } from "./sdk.ts";
-import { required, type Box, type ProviderDefinition } from "./types.ts";
+import { bySize, required, shape, type Box, type ProviderDefinition } from "./types.ts";
 
 interface DaytonaSandbox {
   id: string;
@@ -10,8 +10,15 @@ interface DaytonaSandbox {
   errorReason?: string | null;
 }
 
-/** Daytona's built-in container snapshots, sized so no resize is needed after create. */
-const snapshots = { small: "daytona-small", medium: "daytona-medium", large: "daytona-large" } as const;
+/**
+ * Daytona's built-in container snapshots, sized so no resize is needed after create, with the disk each reserves, which
+ * Daytona bills running or stopped. The largest is the most Daytona allows one sandbox.
+ */
+const snapshots = [
+  { size: shape(1, 1, { diskGb: 3 }), name: "daytona-small" },
+  { size: shape(2, 4, { diskGb: 8 }), name: "daytona-medium" },
+  { size: shape(4, 8, { diskGb: 10 }), name: "daytona-large" },
+];
 
 /** Daytona stops a sandbox after this many minutes without preview or toolbox traffic, in case VM Bridge is down. */
 const autoStopMinutes = 60;
@@ -31,8 +38,8 @@ export const daytonaProvider: ProviderDefinition = {
     keepsMemory: false,
     // Daytona secrets only swap API keys into outbound HTTPS headers. There are no agent sign-ins or GitHub link.
   },
-  sizes: { small: "1 vCPU, 1 GB", medium: "2 vCPU, 4 GB", large: "4 vCPU, 8 GB" },
-  defaultSize: "medium",
+  sizes: snapshots.map((snapshot) => snapshot.size),
+  defaultSize: "2x4",
 
   open(config) {
     const provider = daytona({ apiKey: required(config, "apiKey", "Daytona API key") });
@@ -72,7 +79,7 @@ export const daytonaProvider: ProviderDefinition = {
       async create(input, from) {
         const sandbox = await api.request<DaytonaSandbox>("POST", "/sandbox", {
           body: {
-            snapshot: from ?? snapshots[input.size],
+            snapshot: from ?? bySize(snapshots, input.size).name,
             // The SDK's label encoding, so `connectSandbox` and `listSandboxes` treat it as its own.
             labels: { ...input.labels, "sandbox-sdk": "1", "sandbox-sdk-key": input.key },
             public: false,

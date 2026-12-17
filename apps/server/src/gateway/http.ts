@@ -5,16 +5,42 @@ import type { Frame } from "../vm/backend.ts";
 import type { WatchUpgrade } from "../watch/watch.ts";
 import { assetPrefix, bridgeAssetUrl, heldOwner, relayedAsset, uploadPrefix } from "./attachments.ts";
 import { bridgeAuth, bridgeScopes, type Hub } from "./hub.ts";
+import { mcpUpPrefix, mcpUpstream } from "./mcp-upstream.ts";
+import { InboundPeers, managerPath, peerPath } from "./inbound-peers.ts";
 import { iconOwner, keptIconHeaders } from "./icons.ts";
 import { keptOwner } from "./kept-images.ts";
-import { previewQuery, previewRelay, previewStreamPath } from "./preview.ts";
+import { prepareRunRequest } from "./peer-runs.ts";
+import {
+  downloadPreview,
+  pickerGone,
+  previewDownloadPath,
+  previewInput,
+  previewOutput,
+  previewQuery,
+  previewRelay,
+  previewStreamPath,
+  previewTunnelPath,
+  previewUploadPath,
+  tunnelRelay,
+  tunnelScope,
+  uploadPreview,
+} from "./preview.ts";
 import type { Rpc, RpcClient } from "./rpc.ts";
+import { frameText } from "./rpc.ts";
 import { historyPage, latestOrdinal } from "./saved.ts";
 import type { Projection, Wire } from "./types.ts";
 
 export interface SocketData {
   clientId: string;
   cancels: Map<string, () => void>;
+  /** The address the socket came from (see `requestOrigin`), when known. */
+  address?: string;
+}
+
+/** Who sent a request: `secure` when it arrived over HTTPS, and the address it came from, when known. */
+export interface RequestOrigin {
+  secure?: boolean;
+  address?: string;
 }
 
 /** A connected T3 client: Bun's ServerWebSocket, or a Worker's WebSocket with its data beside it. */
@@ -56,7 +82,19 @@ interface Seen {
 }
 
 const pullRequestDiffPath = "/api/pull-requests/diff";
-const knownPaths = new Set(["/ws", "/oauth/token", "/.well-known/t3/environment", "/api/auth/session", "/api/orchestration/shell", "/api/projects", pullRequestDiffPath, previewStreamPath]);
+const knownPaths = new Set([
+  "/ws",
+  "/oauth/token",
+  "/.well-known/t3/environment",
+  "/api/auth/session",
+  "/api/orchestration/shell",
+  "/api/projects",
+  "/api/projects/mutate",
+  pullRequestDiffPath,
+  previewStreamPath,
+  previewUploadPath,
+  previewDownloadPath,
+]);
 
 /**
  * A path as the log shows it. Ids are folded, and an upload or asset URL's token, which is what lets anyone send or
@@ -67,7 +105,7 @@ export function logPath(path: string, known = false) {
   if (bridgeAssetUrl.test(path)) return `${assetPrefix}:file`;
   const shown = path.replace(/\/threads\/[^/]+/, "/threads/:id");
   if (!known) return shown;
-  if (knownPaths.has(shown) || /^\/api\/auth\/websocket-ticket(?:\/(rpc|media))?$/.test(shown)) return shown;
+  if (shown === previewTunnelPath || knownPaths.has(shown) || /^\/api\/auth\/websocket-ticket(?:\/(rpc|media))?$/.test(shown)) return shown;
   return /^\/api\/orchestration\/threads\/:id(?:\/(bounded|history|transcript))?$/.test(shown) ? shown : "an unknown path";
 }
 
@@ -86,7 +124,7 @@ const connectTroubleReads = 5;
 const connectTroubleWindowMs = 10 * 60_000;
 
 /** Paths a T3 client uses. Everything else belongs to the dashboard. */
-export const isT3Path = (path: string) => path === "/ws" || path === "/oauth/token" || path.startsWith("/api/") || path.startsWith("/.well-known/t3/");
+export const isT3Path = (path: string) => peerPath(path) || path.startsWith(mcpUpPrefix) || path === "/ws" || path === "/oauth/token" || path.startsWith("/api/") || path.startsWith("/.well-known/t3/");
 
 /**
  * The T3 server surface VM Bridge exposes: pairing, bearer sessions, the RPC WebSocket, and the
@@ -94,14 +132,18 @@ export const isT3Path = (path: string) => path === "/ws" || path === "/oauth/tok
  * origin may call them; the hosted and desktop T3 apps come from origins VM Bridge cannot list.
  */
 export class T3Gateway {
-  private readonly sockets = new Set<ClientSocket>();
-  /** Open preview streams, which end with their device's access like its RPC sockets. */
+  /** T3 reads its permissions when a transport connects. Keep the grant it opened with. */
+  private readonly sockets = new Map<ClientSocket, boolean>();
+  /** Open preview streams and loopback tunnels, which end with their device's access like its RPC sockets. */
   private readonly streams = new Set<{ clientId: string; end: (code: number, reason: string) => void }>();
+  private readonly peers: InboundPeers;
   private readonly expiry: ReturnType<typeof setInterval>;
   /**
    * When T3 clients read the environment since a WebSocket last opened. A client reads it before every connect, so
    * reads that no WebSocket follows are clients that reach VM Bridge but fail to connect, as when a browser refuses
    * the answers. Such a client sends no credential before failing, so this cannot say which device it is.
+   * Connected clients also read it to check the host still answers, so reads from an address with an open socket
+   * do not count. A failing device behind the same address as a connected one goes unnoticed.
    */
   private unfollowedReads: number[] = [];
   private troubleCheck?: ReturnType<typeof setTimeout>;
@@ -113,8 +155,16 @@ export class T3Gateway {
     /** `vmbridge opencode`, which opens OpenCode in a new worktree and removes it after (see opencode-launch.ts). */
     private readonly openCodeWorktrees?: (request: Request) => Promise<Response>,
   ) {
+    this.peers = new InboundPeers(hub);
     this.expiry = setInterval(() => {
-      for (const socket of this.sockets) if (!clients.valid(socket.data.clientId)) socket.close(1008, "Session expired");
+      this.peers.expire();
+      for (const [socket, managedLinks] of this.sockets) {
+        const { clientId } = socket.data;
+        if (!clients.valid(clientId)) socket.close(1008, "Session expired");
+        // The CLI writes grants in a separate process. Reconnect only the affected device so
+        // its permission checks refresh even if it keeps the same thread open indefinitely.
+        else if (managedLinks !== hub.managesLinks(clientId)) socket.close(1012, "Link permissions changed");
+      }
       for (const stream of this.streams) if (!clients.valid(stream.clientId)) stream.end(1008, "Session expired");
     }, 30_000);
   }
@@ -125,7 +175,8 @@ export class T3Gateway {
     return failed.length >= connectTroubleReads ? { since: failed[0]!, reads: failed.length } : null;
   }
 
-  private noteEnvironmentRead() {
+  private noteEnvironmentRead(address: string | undefined) {
+    if (address && [...this.sockets.keys()].some((socket) => socket.data.address === address)) return;
     const now = Date.now();
     this.unfollowedReads = [...this.unfollowedReads.filter((at) => now - at <= connectTroubleWindowMs), now];
     // The dashboard follows fleet changes; it hears once the read has had its time to be followed.
@@ -138,22 +189,23 @@ export class T3Gateway {
   }
 
   connected(): Set<string> {
-    return new Set([...this.sockets].map((socket) => socket.data.clientId));
+    return new Set([...this.sockets.keys()].map((socket) => socket.data.clientId));
   }
 
   /** Ends a revoked device's open connections. */
   disconnect(clientId: string) {
-    for (const socket of this.sockets) if (socket.data.clientId === clientId) socket.close(1008, "Device removed");
+    for (const socket of this.sockets.keys()) if (socket.data.clientId === clientId) socket.close(1008, "Device removed");
     for (const stream of this.streams) if (stream.clientId === clientId) stream.end(1008, "Device removed");
   }
 
   /** `upgrade` accepts the RPC WebSocket, and `relay` a preview tab's stream. */
-  async fetch(request: Request, upgrade: Upgrade, relay: WatchUpgrade): Promise<Response | undefined> {
+  async fetch(request: Request, upgrade: Upgrade, relay: WatchUpgrade, from: RequestOrigin = {}): Promise<Response | undefined> {
     const origin = request.headers.get("origin");
     const started = performance.now();
     const path = new URL(request.url).pathname;
+    if (path.startsWith(mcpUpPrefix)) return mcpUpstream(this.hub, request, path.slice(mcpUpPrefix.length));
     const seen: Seen = {};
-    const response = await this.route(request, upgrade, relay, seen).catch((error) => {
+    const response = await this.route(request, upgrade, relay, seen, from).catch((error) => {
       seen.failure = message(error);
       return json({ error: "bridge_unavailable", message: seen.failure }, 503);
     });
@@ -164,6 +216,9 @@ export class T3Gateway {
     response.headers.set("vary", "Origin");
     // Assets keep the caching T3 gives them: their URLs are signed anew for each new copy.
     if (!response.headers.has("cache-control")) response.headers.set("cache-control", "no-store");
+    // T3 desktop probes a random loopback port. A negative answer is expected on a remote
+    // machine and must not flag the authenticated device as failing on the dashboard.
+    if (path === previewTunnelPath && response.headers.has("x-t3-tunnel-port-refused")) return response;
     if (!seen.clientId) {
       // Anyone can send these, so failures are only counted, by path and reason. Pairing logs itself; discovery and
       // preflights are not worth a line. A session check with a bad token answers 200 but is still a refusal.
@@ -184,8 +239,9 @@ export class T3Gateway {
     return response;
   }
 
-  private async route(request: Request, upgrade: Upgrade, relay: WatchUpgrade, seen: Seen): Promise<Response | undefined> {
+  private async route(request: Request, upgrade: Upgrade, relay: WatchUpgrade, seen: Seen, from: RequestOrigin): Promise<Response | undefined> {
     const url = new URL(request.url);
+    if (from.secure) url.protocol = "https:";
     const path = url.pathname;
     if (request.method === "OPTIONS") {
       return new Response(null, {
@@ -197,9 +253,10 @@ export class T3Gateway {
       });
     }
     if (path === "/.well-known/t3/environment" && request.method === "GET") {
-      if (!request.headers.has(connectionTestHeader)) this.noteEnvironmentRead();
+      if (!request.headers.has(connectionTestHeader)) this.noteEnvironmentRead(from.address);
       return json(this.hub.descriptor());
     }
+    if (peerPath(path)) return this.peers.handle(request, url).catch(() => json({ error: "peer_unavailable" }, 502));
     if (path === "/oauth/token" && request.method === "POST") return this.exchange(request, seen);
     if (path === "/ws") {
       if (url.searchParams.get("orchestrationProtocol") !== "2") {
@@ -211,12 +268,25 @@ export class T3Gateway {
         seen.refusal = redeemed.refused;
         return unauthenticated();
       }
-      const upgraded = upgrade(request, { clientId: redeemed.clientId, cancels: new Map() });
+      const upgraded = upgrade(request, { clientId: redeemed.clientId, cancels: new Map(), ...(from.address ? { address: from.address } : {}) });
       if (upgraded !== null) return upgraded;
       seen.refusal = { reason: "not a WebSocket upgrade", clientId: redeemed.clientId };
       return json({ error: "websocket_required" }, 400);
     }
+    if (path === previewUploadPath || path === previewDownloadPath) {
+      if (request.method !== (path === previewUploadPath ? "POST" : "GET")) return new Response("Method Not Allowed", { status: 405 });
+      if (url.searchParams.has("wsTicket")) {
+        const redeemed = this.clients.redeemTicket(url.searchParams.get("wsTicket")!, "media", true);
+        if ("refused" in redeemed) {
+          seen.refusal = redeemed.refused;
+          return unauthenticated();
+        }
+        seen.clientId = redeemed.clientId;
+        return this.previewFile(request, url, redeemed.clientId);
+      }
+    }
     if (path === previewStreamPath) return this.previewStream(request, url, relay, seen);
+    if (path === previewTunnelPath) return this.previewTunnel(request, url, relay, seen);
     // Signed URLs, as on T3: the token in the path is the credential, and clients send no bearer with them.
     if (path.startsWith(uploadPrefix) && request.method === "POST") return this.upload(request, path.slice(uploadPrefix.length), seen);
     const asset = bridgeAssetUrl.exec(path);
@@ -230,13 +300,14 @@ export class T3Gateway {
     const client = bearer ? this.clients.authenticate(bearer) : null;
     if (bearer && !client) seen.refusal = this.clients.refusal(bearer);
     if (path === "/api/auth/session") {
+      const scopes = client ? this.scopes(client.id) : [];
       return json({
         authenticated: Boolean(client),
         auth: bridgeAuth,
         ...(client
           ? {
-              scopes: bridgeScopes,
-              permissions: bridgeScopes,
+              scopes,
+              permissions: scopes,
               sessionMethod: "bearer-access-token",
               expiresAt: new Date(client.expiresAt).toISOString(),
             }
@@ -249,17 +320,21 @@ export class T3Gateway {
     }
     seen.clientId = client.id;
 
+    if (path === previewUploadPath || path === previewDownloadPath) return this.previewFile(request, url, client.id);
+    if (managerPath(path)) return this.peers.manage(request, path, client.id).catch(() => json({ error: "pairing_failed" }, 400));
     const ticketFor = /^\/api\/auth\/websocket-ticket(?:\/(rpc|media))?$/.exec(path);
     if (ticketFor && request.method === "POST") {
       const { ticket, expiresAt } = this.clients.ticket(client.id, ticketFor[1] === "media" ? "media" : "rpc");
       return json({ ticket, expiresAt: new Date(expiresAt).toISOString() });
     }
+    if (path === "/api/vmbridge/links/prepare" && (request.method === "POST" || request.method === "GET")) return prepareRunRequest(this.hub, client.id, request);
     if (path === "/api/vmbridge/opencode" && this.openCodeWorktrees) return this.openCodeWorktrees(request);
     if (path === "/api/orchestration/shell" && request.method === "GET") return json(this.hub.shell());
     if (path === "/api/projects" && request.method === "GET") {
       const projects = (this.hub.shell().projects ?? []).map((project) => ({ ...project, deletedAt: null }));
       return json({ projects, updatedAt: new Date().toISOString() });
     }
+    if (path === "/api/projects/mutate" && request.method === "POST") return this.mutateProject(request, client.id);
     const thread = /^\/api\/orchestration\/threads\/([^/]+)(?:\/(bounded|history|transcript))?$/.exec(path);
     if (thread && request.method === "GET") return this.thread(client.id, decodeURIComponent(thread[1]!), thread[2], url);
     if (path === pullRequestDiffPath && request.method === "POST") return this.pullRequestDiff(request);
@@ -267,33 +342,159 @@ export class T3Gateway {
     return json({ error: "unsupported_bridge_route" }, 404);
   }
 
-  /**
-   * A preview tab's stream, relayed to the T3 server on the VM that owns the tab's thread and no other: a tab exists
-   * only on its thread's VM. A VM that is not awake has no tabs, which the client hears as a closed tab.
-   */
+  private async previewFile(request: Request, url: URL, clientId: string) {
+    const download = url.pathname === previewDownloadPath;
+    const scope = download ? "orchestration:read" : "preview:operate";
+    if (!bridgeScopes.includes(scope)) {
+      return json({ code: "insufficient_scope", requiredScope: scope, requiredPermission: scope, traceId: crypto.randomUUID() }, 403);
+    }
+    const target = this.rpc.previews.resolve(url.searchParams.get("threadId"), url.searchParams.get("tabId"));
+    if (!target?.tabId) return download ? new Response(null, { status: 404 }) : pickerGone();
+    const { backend, vmId, threadId, tabId } = target;
+    const query = new URLSearchParams({ threadId, tabId });
+    const release = this.hub.fleet.lease(vmId);
+    const controller = new AbortController();
+    const transfer = { clientId, end: () => controller.abort() };
+    const offline = (id: string) => {
+      if (id === vmId) transfer.end();
+    };
+    const moved = () => {
+      if (!this.rpc.previews.active(target)) transfer.end();
+    };
+    this.streams.add(transfer);
+    this.hub.on("offline", offline);
+    this.hub.on("shell", moved);
+    const finish = () => {
+      release();
+      this.streams.delete(transfer);
+      this.hub.off("offline", offline);
+      this.hub.off("shell", moved);
+    };
+    const signal = AbortSignal.any([request.signal, controller.signal, AbortSignal.timeout(5 * 60_000)]);
+    if (download) {
+      query.set("id", url.searchParams.get("id") ?? "");
+      return downloadPreview(backend, query, signal, finish);
+    }
+    query.set("chooser", url.searchParams.get("chooser") ?? "");
+    return uploadPreview(backend, request, query, signal).finally(finish);
+  }
+
   private previewStream(request: Request, url: URL, relay: WatchUpgrade, seen: Seen) {
-    const redeemed = this.clients.redeemTicket(url.searchParams.get("wsTicket") ?? "", "media");
+    const redeemed = this.clients.redeemTicket(url.searchParams.get("wsTicket") ?? "", "media", true);
     if ("refused" in redeemed) {
       seen.refusal = redeemed.refused;
       return unauthenticated();
     }
     const { clientId } = redeemed;
     const query = previewQuery(url);
+    if (!bridgeScopes.includes("orchestration:read")) return json({ code: "insufficient_scope", requiredScope: "orchestration:read" }, 403);
+    const threadId = query.get("threadId");
+    const tabId = query.get("tabId");
+    const target = this.rpc.previews.resolve(threadId, tabId);
+    const reconnecting = () => this.rpc.previews.reconnecting(threadId, tabId);
+    if (target?.tabId) {
+      query.set("threadId", target.threadId);
+      query.set("tabId", target.tabId);
+    }
+    if (!bridgeScopes.includes("preview:operate")) query.set("interactive", "false");
+    const offline = (id: string) => {
+      if (id !== target?.vmId) return;
+      if (reconnecting()) stream.end(1011, "reconnect");
+      else stream.end(4404, "tab closed");
+    };
+    const moved = () => {
+      if (target && !this.rpc.previews.active(target)) offline(target.vmId);
+    };
+    const cleanup = () => {
+      this.hub.off("shell", moved);
+      this.streams.delete(stream);
+      this.hub.off("offline", offline);
+    };
     const stream = {
       clientId,
-      ...previewRelay(
-        async () => {
-          const vmId = this.hub.store.threadVm(query.get("threadId") ?? "");
-          const backend = vmId ? this.hub.fleet.backend(vmId) : undefined;
-          return backend ? backend.media(previewStreamPath, query) : null;
-        },
-        () => this.streams.delete(stream),
-      ),
+      ...previewRelay(async () => {
+        if (!target?.tabId || !this.rpc.previews.active(target)) {
+          if (reconnecting()) throw new Error("Reconnecting");
+          return null;
+        }
+        return target.backend.media(previewStreamPath, query);
+      }, cleanup),
     };
     this.streams.add(stream);
-    const upgraded = relay(request, stream.viewer);
+    this.hub.on("shell", moved);
+    this.hub.on("offline", offline);
+    const upgraded = relay(request, {
+      ...stream.viewer,
+      opened: (socket) => {
+        const visit = target?.visit;
+        stream.viewer.opened(visit ? {
+          send: (data) => socket.send(previewOutput(data, (id) => this.rpc.previews.popup(visit, id))),
+          close: (code, reason) => socket.close(code, reason),
+        } : socket);
+      },
+      received: (data) => {
+        if (!target) return;
+        const input = previewInput(data, (url) => this.rpc.localServers.navigate(target.vmId, url));
+        if (input !== undefined) stream.viewer.received(input);
+      },
+    });
     if (upgraded !== null) return upgraded;
-    this.streams.delete(stream);
+    cleanup();
+    seen.refusal = { reason: "not a WebSocket upgrade", clientId };
+    return json({ error: "websocket_required" }, 400);
+  }
+
+  /**
+   * One TCP connection from T3's desktop app to a server on a VM, named by the port clients see it on (see
+   * `LocalServers`), through that VM's own tunnel and no other. Refused as T3 refuses: 400 without an upgrade or a
+   * port, 403 without the scope, and 404 marked as a refused port for any port no awake VM lists now, which is also
+   * how the desktop app learns VM Bridge is not on its own machine. The VM's side opens before the upgrade, so a
+   * server that is gone fails the handshake rather than an open socket.
+   */
+  private async previewTunnel(request: Request, url: URL, relay: WatchUpgrade, seen: Seen) {
+    const port = Number(url.searchParams.get("port") ?? Number.NaN);
+    if (request.headers.get("upgrade")?.toLowerCase() !== "websocket" || !Number.isInteger(port) || port < 1 || port > 65_535) {
+      seen.refusal = { reason: "not a tunnel request" };
+      return new Response("Bad Request", { status: 400 });
+    }
+    // Reusable until it expires: the desktop app opens a page's connections with one ticket.
+    const redeemed = this.clients.redeemTicket(url.searchParams.get("wsTicket") ?? "", "media", true);
+    if ("refused" in redeemed) {
+      seen.refusal = redeemed.refused;
+      return unauthenticated();
+    }
+    const { clientId } = redeemed;
+    if (!this.hub.canOperateLocalServers()) {
+      seen.refusal = { reason: `no ${tunnelScope} scope`, clientId };
+      return json({ code: "insufficient_scope", requiredScope: tunnelScope, requiredPermission: tunnelScope, traceId: crypto.randomUUID() }, 403);
+    }
+    const target = await this.rpc.localServers.target(port);
+    if (!target) {
+      return new Response(`Nothing accepted a connection on loopback port ${port}.`, { status: 404, headers: { "x-t3-tunnel-port-refused": "1" } });
+    }
+    const vm = await target.backend.media(previewTunnelPath, new URLSearchParams({ port: String(target.vmPort) }));
+    // The device may have been removed while the VM's side opened.
+    if (!this.clients.valid(clientId)) {
+      vm.close();
+      seen.refusal = { reason: "device removed or its session expired", clientId };
+      return unauthenticated();
+    }
+    // A VM that is no longer awake lists no servers, so its tunnels end with it.
+    const offline = (vmId: string) => {
+      if (vmId === target.vmId) tunnel.end(1001, "The VM went to sleep");
+    };
+    const tunnel = {
+      clientId,
+      ...tunnelRelay(vm, () => {
+        this.streams.delete(tunnel);
+        this.hub.off("offline", offline);
+      }),
+    };
+    this.streams.add(tunnel);
+    this.hub.on("offline", offline);
+    const upgraded = relay(request, tunnel.viewer);
+    if (upgraded !== null) return upgraded;
+    tunnel.end(1011, "");
     seen.refusal = { reason: "not a WebSocket upgrade", clientId };
     return json({ error: "websocket_required" }, 400);
   }
@@ -368,6 +569,12 @@ export class T3Gateway {
     return new Response(upstream.body, { status: upstream.status, headers: { "content-type": upstream.headers.get("content-type") ?? "application/json" } });
   }
 
+  private scopes(clientId: string) {
+    return this.hub.managesLinks(clientId)
+      ? [...bridgeScopes, "access:write"]
+      : bridgeScopes.filter((scope) => scope !== "access:read");
+  }
+
   private async exchange(request: Request, seen: Seen) {
     const body = new URLSearchParams(await request.text());
     if (
@@ -379,7 +586,8 @@ export class T3Gateway {
       return json({ error: "unsupported_grant_type" }, 400);
     }
     const access = this.clients.exchange(body.get("subject_token") ?? "");
-    if (!access) {
+    const client = access && this.clients.authenticate(access);
+    if (!client) {
       seen.refusal = { reason: "unknown, used or expired pairing link" };
       return json({ error: "invalid_grant" }, 400);
     }
@@ -391,8 +599,36 @@ export class T3Gateway {
       issued_token_type: tokenExchange.requested,
       token_type: "Bearer",
       expires_in: clientSessionMs / 1000,
-      scope: bridgeScopes.join(" "),
+      scope: this.scopes(client.id).join(" "),
     });
+  }
+
+  /**
+   * T3's `POST /api/projects/mutate`, which the T3 CLI's `project` commands use: answered as the socket's
+   * `projects.mutate` is, with T3's HTTP errors.
+   */
+  private async mutateProject(request: Request, clientId: string) {
+    const traceId = crypto.randomUUID();
+    const invalid = (reason: string) => json({ _tag: "EnvironmentRequestInvalidError", code: "invalid_request", reason, traceId }, 400);
+    const mutation = (await request.json().catch(() => null)) as Wire | null;
+    if (!mutation || typeof mutation.type !== "string") return invalid("invalid_command");
+    const exit = await new Promise<Wire>((resolve) => {
+      const client: RpcClient = {
+        clientId,
+        cancels: new Map(),
+        open: () => true,
+        send: (frame) => frame._tag === "Exit" && resolve(frame.exit as Wire),
+      };
+      void this.rpc.handle(client, { _tag: "Request", id: traceId, tag: "projects.mutate", payload: mutation });
+    });
+    if (exit._tag === "Success") return json(exit.value);
+    const cause = (Array.isArray(exit.cause) ? exit.cause[0] : undefined) as Wire | undefined;
+    const error = cause?.error as Wire | undefined;
+    const detail = String(error?.message ?? cause?.defect ?? "");
+    if (/ is not empty\b/.test(detail)) return invalid("project_not_empty");
+    // T3 names what was wrong with the command, as VM Bridge does when it refuses one. Anything else failed.
+    if (error?._tag === "ProjectMutationError" && detail !== "Failed to mutate project.") return invalid("invalid_command");
+    return json({ _tag: "EnvironmentInternalError", code: "internal_error", reason: "project_mutation_failed", detail, traceId }, 500);
   }
 
   /**
@@ -430,7 +666,7 @@ export class T3Gateway {
   }
 
   opened(socket: ClientSocket) {
-    this.sockets.add(socket);
+    this.sockets.set(socket, this.hub.managesLinks(socket.data.clientId));
     this.unfollowedReads = [];
     this.clients.markConnected(socket.data.clientId, true);
     this.hub.traffic.record({ kind: "system", operation: "Device connected", clientId: socket.data.clientId });
@@ -451,7 +687,7 @@ export class T3Gateway {
       cancels: socket.data.cancels,
       send: (frame) => {
         if (socket.readyState !== open) return;
-        const text = JSON.stringify(frame);
+        const text = frameText(frame);
         socket.send(text, text.length >= compressFrom);
       },
       open: () => socket.readyState === open && this.clients.valid(socket.data.clientId),
@@ -464,6 +700,7 @@ export class T3Gateway {
   /** `code` and `reason` are the WebSocket close frame's, or 1006 and nothing when the connection just dropped. */
   closed(socket: ClientSocket, code: number, reason: string) {
     this.sockets.delete(socket);
+    this.hub.previewProfiles.disconnect(socket.data.cancels);
     this.clients.markConnected(socket.data.clientId, true);
     this.hub.traffic.record({ kind: "system", operation: "Device disconnected", clientId: socket.data.clientId, reason: closeText(code, reason) });
     for (const cancel of socket.data.cancels.values()) cancel();
@@ -473,11 +710,12 @@ export class T3Gateway {
 
   /** Ends every connection as VM Bridge stops: 1012 (service restart) when another VM Bridge starts right after, 1001 (going away) otherwise. */
   close(restarting = false) {
+    this.peers.close();
     clearInterval(this.expiry);
     clearTimeout(this.troubleCheck);
     const [code, reason] = restarting ? [1012, "VM Bridge is restarting"] : [1001, "VM Bridge stopped"];
     // Written now: the sockets' close events may not run before the process ends.
-    for (const socket of this.sockets) {
+    for (const socket of this.sockets.keys()) {
       this.clients.markConnected(socket.data.clientId, true);
       socket.close(code, reason);
     }

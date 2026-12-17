@@ -13,6 +13,7 @@ import {
 } from "@vmbridge/contracts";
 import { agentName } from "./gateway/agents.ts";
 import { githubName } from "./gateway/repos.ts";
+import { sizeOf } from "./providers/index.ts";
 import type { Store, VmEvent } from "./store.ts";
 import { intervalCost, type Usage } from "./usage.ts";
 
@@ -192,7 +193,7 @@ export function analyticsReport(store: Store, usage: Usage, from: number, until:
     })),
     providers,
     sizes: [...sizes.values()]
-      .map(({ vms, ...size }): SizeActivity => ({ ...size, vms: vms.size }))
+      .map(({ vms, ...size }): SizeActivity => ({ ...size, label: sizeOf(size.provider, size.size).label, vms: vms.size }))
       .sort((a, b) => b.awakeMs - a.awakeMs),
     repos: [...repos.values()].sort((a, b) => b.awakeMs - a.awakeMs || b.turns - a.turns),
     agents: [...agentTurns.values()].map(({ threadIds, ...entry }) => ({ ...entry, threads: threadIds.size })).sort((a, b) => b.turns - a.turns),
