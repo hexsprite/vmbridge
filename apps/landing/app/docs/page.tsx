@@ -450,7 +450,13 @@ bun run compile        # dist/vmbridge
                 VM Bridge and Git match the owner without regard to case. The default applies only to owners without a rule.
                 Removing a rule restores that default. All tokens go to every VM, so only connect accounts you trust together.
                 For <Code>gh</Code>, use <Code>--repo owner/repo</Code> to override <Code>GH_REPO</Code> or the current origin.
+                PR and issue links and full GitHub API repository URLs also select the target owner.
                 Other tools reading <Code>GH_TOKEN</Code> directly get the default token.
+              </p>
+              <p>
+                Before downgrading to a version without owner rules, disconnect each owner in Accounts, wake sleeping VMs
+                and wait for pending credential updates to finish. Revoke the tokens on GitHub to invalidate any copies,
+                including those on unreachable VMs. Older releases replace or remove the VM credential file on reconnect.
               </p>
               <p>
                 Git commits use the default account&apos;s private noreply email when connected.

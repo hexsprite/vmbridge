@@ -504,6 +504,7 @@ function GitHubToken({ selection, overview, action, onSelect }: {
   const selected = overview.githubOwners.find((item) => item.owner === owner);
   const account = isDefault ? overview.github : adding ? null : selected?.account;
   const duplicate = adding && Boolean(selected);
+  const endpoint = isDefault ? "/github" : "/github/owner";
   const query = isDefault ? "" : `?owner=${encodeURIComponent(owner)}`;
   const [token, setToken] = useState("");
   const now = Date.now();
@@ -521,7 +522,7 @@ function GitHubToken({ selection, overview, action, onSelect }: {
               <ItemDescription>@{account.login}</ItemDescription>
             </ItemContent>
             <ItemActions>
-              <Button variant="outline" size="sm" disabled={action.busy} onClick={() => void action.run(() => api(`/github/check${query}`, { body: {} }))}>
+              <Button variant="outline" size="sm" disabled={action.busy} onClick={() => void action.run(() => api(`${endpoint}/check${query}`, { body: {} }))}>
                 Check again
               </Button>
               <Button
@@ -531,7 +532,7 @@ function GitHubToken({ selection, overview, action, onSelect }: {
                 disabled={action.busy}
                 onClick={() =>
                   void action
-                    .run(() => api(`/github${query}`, { method: "DELETE" }))
+                    .run(() => api(`${endpoint}${query}`, { method: "DELETE" }))
                     .then((ok) => {
                       if (!ok) return;
                       onSelect(":default");
@@ -562,7 +563,7 @@ function GitHubToken({ selection, overview, action, onSelect }: {
         onSubmit={(event) => {
           event.preventDefault();
           if (duplicate) return;
-          void action.run(() => api(`/github${query}`, { method: "PUT", body: { token } })).then((ok) => {
+          void action.run(() => api(`${endpoint}${query}`, { method: "PUT", body: { token } })).then((ok) => {
             if (!ok) return;
             setToken("");
             if (adding) onSelect(owner);

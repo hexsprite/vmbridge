@@ -44,20 +44,25 @@ test("owner tokens stay encrypted, override only that owner and can be checked, 
   }) as typeof fetch);
   try {
     expect((await request("PUT", "", "personal")).ok).toBe(true);
-    expect((await request("PUT", "?owner=Acme", "work-token")).ok).toBe(true);
-    expect((await request("PUT", "?owner=acme%2Fapp", "bad")).status).toBe(400);
-    expect((await request("PUT", "?owner=", "bad")).status).toBe(400);
+    expect((await request("PUT", "/owner?owner=Acme", "work-token")).ok).toBe(true);
+    expect((await request("PUT", "/owner?owner=acme%2Fapp", "bad")).status).toBe(400);
+    expect((await request("PUT", "/owner?owner=", "bad")).status).toBe(400);
+    for (const method of ["PUT", "DELETE"]) {
+      expect((await request(method, "?owner=acme", "wrong")).status).toBe(400);
+      expect((await request(method, "/owner", "wrong")).status).toBe(400);
+    }
+    expect(secrets.get("github.token")).toBe("personal");
     expect(githubTokenFor(secrets, "ACME/app")).toBe("work-token");
     expect(githubTokenFor(secrets, "acme-tools/app")).toBe("personal");
     expect(JSON.stringify(db.all("SELECT value FROM secrets"))).not.toContain("work-token");
-    expect(await (await request("POST", "/check?owner=acme")).text()).not.toContain("work-token");
+    expect(await (await request("POST", "/owner/check?owner=acme")).text()).not.toContain("work-token");
     expect(seen.at(-1)).toBe("Bearer work-token");
     expect(await (await request("GET", "/repos")).json()).toEqual(["ACME/repo", "octo/app"]);
-    expect((await request("PUT", "?owner=acme", "rejected")).status).toBe(400);
+    expect((await request("PUT", "/owner?owner=acme", "rejected")).status).toBe(400);
     expect(githubTokenFor(secrets, "acme/repo")).toBe("work-token");
-    expect((await request("PUT", "?owner=ACME", "rotated")).ok).toBe(true);
+    expect((await request("PUT", "/owner?owner=ACME", "rotated")).ok).toBe(true);
     expect(githubTokenFor(secrets, "acme/repo")).toBe("rotated");
-    expect((await request("DELETE", "?owner=acme")).ok).toBe(true);
+    expect((await request("DELETE", "/owner?owner=acme")).ok).toBe(true);
     expect(githubTokenFor(secrets, "acme/repo")).toBe("personal");
     expect(secrets.has("github.owners")).toBe(false);
   } finally {

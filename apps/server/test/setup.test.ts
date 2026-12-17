@@ -273,6 +273,16 @@ describe("VM setup", () => {
     expect(run("gh api /repos/octo/app/pulls")).toBe("personal");
     expect(run("gh api repos/ACME/app/pulls")).toBe("work");
     expect(run("gh api -X GET repos/octo/private/issues")).toBe("personal");
+    expect(run("gh api https://api.github.com/repos/octo/private/issues")).toBe("personal");
+    expect(run("GH_REPO=octo/app gh api -X GET https://api.github.com/repos/ACME/app/issues")).toBe("work");
+    expect(run("gh api https://api.github.com.example/repos/octo/private/issues")).toBe("work");
+    expect(run("gh pr view https://github.com/octo/private/pull/1")).toBe("personal");
+    expect(run("gh issue view -c https://github.com/octo/private/issues/2#comment")).toBe("personal");
+    expect(run("GH_REPO=octo/app gh pr view --json title https://github.com/AcMe/app/pull/3")).toBe("work");
+    expect(run("gh issue comment --body https://github.com/octo/private/issues/2 123")).toBe("work");
+    expect(run("gh pr edit --title https://github.com/octo/private/pull/1 topic/branch")).toBe("work");
+    expect(run("gh pr view topic/branch -R octo/app")).toBe("personal");
+    expect(run("gh pr view https://github.com.example/octo/private/pull/1")).toBe("work");
     expect(run("gh api --paginate --jq 'repos/acme/ignore' /repos/octo/private/issues")).toBe("personal");
     expect(run("gh api 'repos/{owner}/{repo}/issues'")).toBe("work");
     expect(run("GH_REPO=octo/app gh api 'repos/{owner}/{repo}/issues'")).toBe("personal");
@@ -295,12 +305,31 @@ describe("VM setup", () => {
     expect(existsSync(vmFile("github-owners"))).toBe(false);
   });
 
+  test("a running agent sees its first owner rule without reloading its environment, and rollback drops the token", async () => {
+    const github = { login: "octo", name: "Octo", email: "octo@example.test", token: "personal" };
+    env.GH_DOWNLOADS = "1";
+    await prepareVm(box, "1.0.0", { github }, "first");
+    writeFileSync(vmFile("gh/bin/gh"), '#!/bin/sh\necho "$GH_TOKEN"\n');
+    const originalEnv = readFileSync(vmFile("env"), "utf8");
+    const run = (command: string) => Bun.spawnSync(["bash", "-c", originalEnv + command], { env, cwd: dir }).stdout.toString().trim();
+    expect(run("gh pr list -R acme/app")).toBe("personal");
+    await writeCredentials(box, { github, githubOwners: [{ owner: "acme", login: "octo", token: "work-secret" }] }, "second");
+    expect(run("gh pr list -R acme/app")).toBe("work-secret");
+    expect(run("printf 'url=https://github.com/acme/app\\n\\n' | git credential fill")).toContain("password=work-secret");
+    for (const path of ["github-owners", "github-bin/gh", "env", "gitconfig"]) {
+      expect(readFileSync(vmFile(path), "utf8")).not.toContain("work-secret");
+    }
+    // A pre-owner release knows only git-credentials. Its reconnect replaces or removes that file.
+    writeFileSync(vmFile("git-credentials"), "https://octo:personal@github.com\n");
+    expect(run("gh pr list -R acme/app")).toBe("personal");
+  });
+
   test("the gh wrapper is executable at rename time, while credentials stay private", async () => {
     // Observe the temporary file immediately before publication, including on a live credential refresh.
     writeFileSync(join(dir, "bin", "mv"), `#!/bin/bash
 case "$3" in
   */github-bin/gh) [ -x "$2" ] || exit 1 ;;
-  */github-owners) [ ! -x "$2" ] || exit 1 ;;
+  */git-credentials) [ ! -x "$2" ] || exit 1 ;;
 esac
 exec /bin/mv "$@"
 `, { mode: 0o755 });
@@ -308,7 +337,7 @@ exec /bin/mv "$@"
     await prepareVm(box, "1.0.0", credentials, "first");
     await writeCredentials(box, credentials, "second");
     expect(statSync(vmFile("github-bin/gh")).mode & 0o777).toBe(0o700);
-    expect(statSync(vmFile("github-owners")).mode & 0o777).toBe(0o600);
+    expect(statSync(vmFile("git-credentials")).mode & 0o777).toBe(0o600);
   });
 
   test("switches OpenCode on in T3 with an OpenCode sign-in, keeping what the user set", async () => {

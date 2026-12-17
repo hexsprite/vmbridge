@@ -204,6 +204,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
   private bootstrapping?: Promise<string>;
   /** Fingerprint of the sign-ins and variables VM Bridge last gave out on each provider's VMs, once it has. */
   private readonly latest = new Map<ProviderId, string>();
+  /** A live file update can succeed or fail independently of the credentials T3 started with. */
+  private readonly installed = new WeakMap<Box, string>();
   /** VMs whose T3 server could not be restarted for these sign-ins, so the idle sweep stops trying. */
   private readonly unrestartable = new Map<string, string>();
   /** When adding a VM to each project last failed. */
@@ -760,6 +762,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
     const previewing = box.preview(t3Port);
     previewing.catch(() => {});
     const setup = await preparing;
+    this.installed.set(box, fingerprint);
     signal?.throwIfAborted();
     const preview = await previewing;
     signal?.throwIfAborted();
@@ -844,7 +847,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
   /** True when a VM, awake or asleep, has yet to start T3 with the current sign-ins and variables. */
   behind(vm: VmRow) {
     const latest = this.latest.get(vm.provider);
-    return Boolean(latest && vm.t3Credentials !== null && vm.t3Credentials !== latest);
+    const box = this.boxes.get(vm.id);
+    return Boolean(latest && ((vm.t3Credentials !== null && vm.t3Credentials !== latest) || (box && this.installed.get(box) !== latest)));
   }
 
   /**
@@ -879,9 +883,13 @@ export class Fleet extends EventEmitter<FleetEvents> {
   }
 
   /** Writes the current sign-ins to every awake VM now. Git uses them at once; agents once T3 restarts. */
-  async shareCredentials() {
+  async shareCredentials(retryOnly = false) {
     const awake = this.connected().flatMap((vmId) => {
       const box = this.boxes.get(vmId);
+      if (box && retryOnly) {
+        const vm = this.store.vm(vmId);
+        if (!vm || this.installed.get(box) === this.latest.get(vm.provider)) return [];
+      }
       return box ? [{ vmId, box }] : [];
     });
     // A VM's Codex may have refreshed its tokens since VM Bridge last saw them. Keep the newest before overwriting.
@@ -900,10 +908,15 @@ export class Fleet extends EventEmitter<FleetEvents> {
         this.exclusive(vmId, async () => {
           const vm = this.store.vm(vmId);
           const given = vm && byProvider.get(vm.provider);
-          if (given && this.backend(vmId)) await writeCredentials(box, given.credentials, given.fingerprint);
+          if (!vm || !given || this.boxes.get(vmId) !== box || !this.backend(vmId) || given.fingerprint !== this.latest.get(vm.provider)) return;
+          // A failed program may already have replaced some files, even if the next edit restores the old settings.
+          this.installed.delete(box);
+          await writeCredentials(box, given.credentials, given.fingerprint);
+          this.installed.set(box, given.fingerprint);
         }).catch(() => this.traffic.record({ kind: "provider", operation: "write sign-ins", vmId, status: "error" })),
       ),
     );
+    if (awake.length) this.emit("changed");
   }
 
   /**
@@ -1920,6 +1933,7 @@ printf '%s' "$base"`,
 
   /** What VM Bridge gives a VM on `provider`. Kubi VMs also get the agents' screen tools, and Kubi's key for agents when set. */
   private async credentials(provider: ProviderId): Promise<VmCredentials> {
+    const agents = await this.agents.vmSecrets();
     const token = this.secrets.get("github.token");
     const account = this.settings.get("github");
     const github = token && account ? { token, login: account.login, name: account.name ?? account.login, email: account.email } : undefined;
@@ -1927,7 +1941,7 @@ printf '%s' "$base"`,
     const env = envVars(this.secrets);
     const kubiKey = provider === "kubi" ? providerValues(this.settings, this.secrets, provider).agentKey : undefined;
     const credentials: VmCredentials = {
-      ...(await this.agents.vmSecrets()),
+      ...agents,
       github,
       ...(owners.length ? { githubOwners: owners } : {}),
       ...(Object.keys(env).length ? { env } : {}),

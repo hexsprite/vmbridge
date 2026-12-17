@@ -136,7 +136,7 @@ export function envValueProblem(value: string) {
 function envFile(credentials: VmCredentials, fingerprint: string) {
   const lines = [
     `unset ${providerVars.join(" ")}`,
-    `export PATH="${credentials.githubOwners?.length ? `${root}/github-bin:` : ""}${root}/node/bin:${root}/npm/bin:${root}/gh/bin:$PATH"`,
+    `export PATH="${root}/github-bin:${root}/node/bin:${root}/npm/bin:${root}/gh/bin:$PATH"`,
     // Every VM is a sandbox. Some providers (Vast.ai) only give root, and Claude Code refuses to skip its permission
     // prompts as root unless this says it is in one.
     "export IS_SANDBOX=1",
@@ -179,14 +179,20 @@ function gitConfig({ github, githubOwners }: VmCredentials) {
   return `${lines.join("\n")}\n`;
 }
 
-// Git asks on each fetch/push, including clones outside a checkout. Never let "store" overwrite another owner's token.
-function githubHelper({ github, githubOwners = [] }: VmCredentials) {
-  const pair = ({ login, token }: { login: string; token: string }) => `login=${quote(login)}; password=${quote(token)}`;
-  return `select_token() {
-  case "$(printf '%s' "$1" | LC_ALL=C tr 'A-Z' 'a-z')" in
-${githubOwners.map((entry) => `    ${quote(entry.owner)}) ${pair(entry)} ;;`).join("\n")}
-    *) ${github ? pair(github) : "return 1"} ;;
-  esac
+// Keep the secrets in the file older releases replace or remove on reconnect. Never source that file.
+function ownerCredentials({ github, githubOwners = [] }: VmCredentials) {
+  const rows = githubOwners.map(({ owner, login, token }) => `${owner}\t${login}\t${token}`);
+  if (github) rows.push(`*\t${github.login}\t${github.token}`);
+  return rows.join("\n") + "\n";
+}
+
+const githubHelper = `select_token() {
+  local owner target
+  target=$(printf '%s' "$1" | LC_ALL=C tr 'A-Z' 'a-z')
+  while IFS=$'\\t' read -r owner login password; do
+    if [[ "$owner" = "$target" || "$owner" = "*" ]]; then return 0; fi
+  done < ${gitCredentialsPath}
+  return 1
 }
 if [ "$1" = get ]; then
   protocol= host= path=
@@ -198,19 +204,26 @@ if [ "$1" = get ]; then
   printf 'username=%s\\npassword=%s\\n' "$login" "$password"
 fi
 `;
-}
 
 // gh uses a process-wide token. Pick it per invocation, leaving the shared T3 environment alone.
 const ghWrapperPath = `${root}/github-bin/gh`;
 const ghWrapper = `#!/bin/bash
+# Keep this wrapper on PATH even before the first rule, including in long-running agent shells.
+wrapper=${root}/github-bin:
+export PATH="\${PATH//\${wrapper}/}"
+[ -f ${root}/github-owners ] || exec gh "$@"
 . ${root}/github-owners gh || exit 1
 repo="\${GH_REPO:-}"
 # Parse a copy of the arguments. Only commands that take a repository or endpoint
 # accept positional targets; a PR title, branch or clone directory can look like owner/repo.
 target_repo() {
-  local target=
+  local target= selector= command="$2"
   case "$1" in
     api) target=api; shift ;;
+    pr|issue)
+      case "$2" in
+        view|checkout|checks|close|comment|diff|edit|lock|merge|ready|reopen|review|revert|unlock|update-branch|delete|develop|pin|transfer|unpin) target="$1"; shift 2 ;;
+      esac ;;
     repo)
       case "$2" in
         view|clone|fork|create|edit|archive|unarchive|delete|sync|set-default) target="$2"; shift 2 ;;
@@ -218,12 +231,21 @@ target_repo() {
   esac
   while (( $# )); do
     case "$1" in
-      -R|--repo) repo="$2"; return ;;
-      --repo=*|-R=*) repo="\${1#*=}"; return ;;
-      -R?*) repo="\${1#-R}"; return ;;
-      --) shift; break ;;
+      -R|--repo) repo="$2"; shift ;;
+      --repo=*|-R=*) repo="\${1#*=}" ;;
+      -R?*) repo="\${1#-R}" ;;
+      --) shift; selector="\${selector:-$1}"; break ;;
       -*)
         [ -n "$target" ] || { shift; continue; }
+        if [[ "$target" = pr || "$target" = issue ]]; then
+          case "$1" in
+            --body|--body-file|--title|--reason|--comment|--add-*|--remove-*|--milestone|--base|--match-head-commit|--subject|--strategy|--name|--branch|--json|--jq|--template|--author-email|--format|--type|-b|-F|-t|-q|-B) shift ;;
+            -c) if [ "$command" = close ]; then shift; fi ;;
+            -m) if [ "$command" = edit ]; then shift; fi ;;
+          esac
+          shift
+          continue
+        fi
         case "$1" in
           -X|--method|-H|--header|-F|--field|-f|--raw-field|-p|--preview|--cache|--hostname|--input|-q|--jq|-t) shift ;;
           -b|--branch|--json|-s|--source|-u|--upstream-remote-name|--org|--fork-name|--remote-name) shift ;;
@@ -232,13 +254,18 @@ target_repo() {
           --remote) if [ "$target" = create ]; then shift; fi ;;
           --template) if [ "$target" != edit ]; then shift; fi ;;
         esac ;;
-      *) if [ -n "$target" ]; then break; fi ;;
+      *)
+        if [[ "$target" = pr || "$target" = issue ]]; then
+          selector="\${selector:-$1}"
+        elif [ -n "$target" ]; then break; fi ;;
     esac
     shift
   done
   # gh expands {owner} from GH_REPO or the checkout. Only a literal owner overrides that context.
   if [ "$target" = api ]; then
-    if [[ "$1" =~ ^/?repos/([a-zA-Z0-9-]+/[^/?]+) ]]; then repo="\${BASH_REMATCH[1]}"; fi
+    if [[ "$1" =~ ^(https://api[.]github[.]com/|/)?repos/([a-zA-Z0-9-]+/[^/?]+) ]]; then repo="\${BASH_REMATCH[2]}"; fi
+  elif [ "$target" = pr ] || [ "$target" = issue ]; then
+    if [[ "$selector" =~ ^https://github[.]com/([a-zA-Z0-9-]+/[^/?#]+)/(pull|issues)/[0-9]+([/?#].*)?$ ]]; then repo="\${BASH_REMATCH[1]}"; fi
   elif [[ -n "$target" && "$1" = */* ]]; then
     repo="$1"
   fi
@@ -252,9 +279,6 @@ esac
 if [[ "$repo" =~ ^([a-zA-Z0-9-]+)/[^/]+/?$ ]] && select_token "\${BASH_REMATCH[1]}"; then
   export GH_TOKEN="$password" GITHUB_TOKEN="$password"
 fi
-# Remove our directory before calling the pinned gh or the system fallback.
-wrapper=${root}/github-bin:
-export PATH="\${PATH//\${wrapper}/}"
 exec gh "$@"
 `;
 
@@ -474,7 +498,8 @@ export async function check(box: Box, command: string, what: string, timeoutMs =
  */
 export function credentialsFingerprint(credentials: VmCredentials, encryption: Encryption) {
   const { codexAuthJson: _refreshes, ...rest } = credentials;
-  return encryption.fingerprint(JSON.stringify(rest));
+  // Older agents need one idle restart to inherit the permanent gh wrapper on PATH.
+  return encryption.fingerprint(JSON.stringify({ ghWrapper: 1, ...rest }));
 }
 
 /** Installs the OpenCode CLI unless the VM has it. Its output goes to stderr, as stdout is for reports. */
@@ -547,14 +572,15 @@ export async function runProgram(box: Box, body: string, what: string, timeoutMs
 function signIns(credentials: VmCredentials, fingerprint: string) {
   const { github, githubOwners, codexAuthJson } = credentials;
   const files: Record<string, string> = { [`${root}/env`]: envFile(credentials, fingerprint), [gitConfigPath]: gitConfig(credentials) };
+  files[ghWrapperPath] = ghWrapper;
   if (githubOwners?.length) {
-    files[`${root}/github-owners`] = githubHelper(credentials);
-    files[ghWrapperPath] = ghWrapper;
+    files[`${root}/github-owners`] = githubHelper;
+    files[gitCredentialsPath] = ownerCredentials(credentials);
   } else if (github) files[gitCredentialsPath] = `https://${encodeURIComponent(github.login)}:${encodeURIComponent(github.token)}@github.com\n`;
   // Older versions kept the GitHub token in `github` too.
   const removed = [`${root}/github`];
   if (!files[gitCredentialsPath]) removed.push(gitCredentialsPath);
-  if (!githubOwners?.length) removed.push(`${root}/github-owners`, ghWrapperPath);
+  if (!githubOwners?.length) removed.push(`${root}/github-owners`);
   if (!codexAuthJson) removed.push(codexAuthPath);
   return { files, cleanup: `rm -f ${removed.join(" ")}` };
 }

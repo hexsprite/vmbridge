@@ -429,10 +429,13 @@ export class Admin {
       return json(parsed);
     }
 
-    const checkGitHub = path === "/github/check" && method === "POST";
-    if (checkGitHub || (path === "/github" && (method === "PUT" || method === "DELETE"))) {
+    // Older servers ignore query parameters on /github. Keep owner writes on a separate route.
+    const ownerRoute = path === "/github/owner" || path === "/github/owner/check";
+    const checkGitHub = (path === "/github/check" || path === "/github/owner/check") && method === "POST";
+    if (checkGitHub || ((path === "/github" || path === "/github/owner") && (method === "PUT" || method === "DELETE"))) {
       const target = new URL(request.url).searchParams.get("owner");
-      const owner = target === null ? null : githubOwner(target);
+      if (!ownerRoute && target !== null) throw new BadRequest("Reload Accounts to manage owner tokens.");
+      const owner = ownerRoute ? githubOwner(target ?? "") : null;
       const current = () => owner ? githubOwners(secrets).find((item) => item.owner === owner)?.token : secrets.get("github.token");
       const token = method === "DELETE" ? null : checkGitHub ? current() : text((await body(request)).token, "The token");
       if (!token && method !== "DELETE") throw new BadRequest(checkGitHub ? "Connect GitHub first." : "Paste a personal access token.");

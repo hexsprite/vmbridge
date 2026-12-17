@@ -2059,6 +2059,31 @@ describe("sign-in changes", () => {
     expect(server.env).toContain("export OPENCODE_API_KEY='oc-new'");
   });
 
+  test("a missed owner removal retries while busy even when T3 already has the desired startup credentials", async () => {
+    const { fleet, hub, t3, files, secrets, server, box, store } = idleFleet();
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    t3.state.shell = working;
+    const path = "/workspace/.vmbridge/git-credentials";
+    secrets.set("github.owners", JSON.stringify([{ owner: "acme", account: { login: "octo" }, token: "work-secret" }]));
+    await hub.credentialsChanged();
+    expect(files[path]).toContain("work-secret");
+
+    const run = box.run;
+    box.run = () => { throw new Error("Provider unavailable"); };
+    secrets.set("github.owners", null);
+    await hub.credentialsChanged();
+    expect(files[path]).toContain("work-secret");
+    expect(fleet.stale(vm.id)).toBe(false);
+    expect(fleet.behind(store.vm(vm.id)!)).toBe(true);
+
+    box.run = run;
+    await hub.sweep();
+    expect(files[path]).toBeUndefined();
+    expect(fleet.behind(store.vm(vm.id)!)).toBe(false);
+    expect(server.restarts).toBe(0);
+  });
+
   test("a removed GitHub token leaves the VM at once, even mid-turn", async () => {
     const { fleet, hub, t3, files, secrets, settings, server } = idleFleet();
     secrets.set("github.token", "github_pat_old");
