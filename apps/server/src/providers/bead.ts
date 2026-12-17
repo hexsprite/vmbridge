@@ -14,8 +14,11 @@ export const beadProvider: ProviderDefinition = {
   defaultSize: "4x8",
 
   open(config) {
+    const opened = required(config, "apiKey", "bead API key");
     const provider = e2b({
-      apiKey: required(config, "apiKey", "bead API key"),
+      get apiKey() {
+        return config.latest?.().apiKey || opened;
+      },
       domain: "bead.run",
       apiUrl: "https://api.bead.run",
       public: false,
@@ -58,7 +61,12 @@ export const beadProvider: ProviderDefinition = {
       ...base,
       async wake(vm) {
         const box = await base.wake(vm);
-        await setTimeout(box.id);
+        try {
+          await setTimeout(box.id);
+        } catch (error) {
+          await base.sleep(box).catch(() => {});
+          throw error;
+        }
         return box;
       },
       async keepAlive(box) {
