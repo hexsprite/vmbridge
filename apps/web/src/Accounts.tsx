@@ -23,6 +23,10 @@ type AccountsTab = "provider" | "github" | "agents";
 
 const sleepModes = { pause: "Pauses: memory and disk kept", stop: "Stops: disk kept", checkpoint: "Checkpoints: disk kept, new sandbox on wake" };
 
+/** Listed first and marked as recommended, with a sign-up link through VM Bridge's referral. */
+const recommendedProvider: ProviderId = "instabox";
+const instaboxSignUpUrl = "https://go.instabox.sh/vmbridge";
+
 
 export function Accounts({ overview }: { overview: Overview }) {
   const tabs: Tab<AccountsTab>[] = [
@@ -102,7 +106,7 @@ export function Providers({ overview, bare }: { overview: Overview; bare?: boole
   const added = overview.providers.map((provider) => provider.id).join();
   useEffect(() => {
     void load.run(async () => {
-      const providers = await api<ProviderInfo[]>("/providers");
+      const providers = (await api<ProviderInfo[]>("/providers")).sort((a, b) => Number(b.id === recommendedProvider) - Number(a.id === recommendedProvider));
       setList(providers);
       setChosen((current) => current ?? providers[0]?.id ?? null);
     });
@@ -135,7 +139,10 @@ export function Providers({ overview, bare }: { overview: Overview; bare?: boole
             <Field orientation="horizontal" className="items-center">
               <ProviderLogo id={entry.id} className="size-9 rounded-lg" />
               <FieldContent>
-                <FieldTitle>{entry.label}</FieldTitle>
+                <FieldTitle>
+                  {entry.label}
+                  {entry.id === recommendedProvider && <Badge variant="secondary">Recommended</Badge>}
+                </FieldTitle>
                 <FieldDescription>
                   <ProviderStatus provider={entry} />
                 </FieldDescription>
@@ -325,6 +332,14 @@ function ProviderForm({ provider, onSaved }: { provider: ProviderInfo; onSaved: 
         <div className="flex flex-wrap gap-1.5">
           <Badge variant="secondary">{sleepModes[provider.features.sleep]}</Badge>
         </div>
+        {provider.id === "instabox" && !provider.added && (
+          <Button asChild variant="outline" size="lg" className="h-10 self-start px-4">
+            <a href={instaboxSignUpUrl} target="_blank" rel="noreferrer">
+              Sign up for Instabox
+              <HugeiconsIcon icon={LinkSquare02Icon} data-icon="inline-end" strokeWidth={1.75} />
+            </a>
+          </Button>
+        )}
         {provider.added && <ProviderSetup provider={provider} busy={save.busy} onRetry={() => void retry()} />}
         {provider.problem && <p className="break-words text-sm text-destructive">{provider.problem}</p>}
         <FieldGroup>
