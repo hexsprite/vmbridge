@@ -10,7 +10,7 @@ import { Block, Code, List, Table } from "@/components/Prose";
 import { type DocsGroup, DocsNav } from "@/components/DocsNav";
 import { Topology } from "@/components/Topology";
 import { copy } from "@/lib/copy";
-import { commands, deployToCloudflare, github, install, providers, vmLatency } from "@/lib/data";
+import { commands, deployToCloudflare, github, install, instaboxSignUpUrl, providers, vmLatency } from "@/lib/data";
 import { agentPrompt } from "@/lib/prompt";
 import { openGraph, site } from "@/lib/site";
 import { cloudflareButton, innerPad, primaryButton, railShell, secondaryButton } from "@/lib/styles";
@@ -162,7 +162,7 @@ export default function Docs() {
                 items={[
                   "Repositories share VMs. A repository goes on a VM that has room, and VM Bridge makes a new VM only when none does. A busy repository spreads over up to 4 VMs.",
                   "A VM sleeps after it has been idle for a set time, and wakes when you send a message or an OpenCode prompt.",
-                  "Several providers at once: boxd, Instabox, Daytona, Boat, Railway, E2B, Freestyle, Superserve, Kubi, Vast.ai and Agent37. Pick one per repository, or let new VMs use the default.",
+                  "Several providers at once: Instabox (recommended), boxd, Daytona, Boat, Railway, E2B, Freestyle, Superserve, Kubi, Vast.ai and Agent37. Pick one per repository, or let new VMs use the default.",
                   "Everything is set up from a web dashboard behind one password: provider keys, GitHub, agent sign-ins and device pairing.",
                   "T3 Code needs no changes. To the app, VM Bridge looks like a single T3 server.",
                   "vb opencode opens OpenCode in your terminal while the agent works in its own worktree on a VM.",
@@ -172,7 +172,11 @@ export default function Docs() {
 
             <Section id="install" title="Install">
               <p>
-                VM Bridge runs on macOS and Linux. You need an account with one of the supported providers, and T3 Code on the devices you want to
+                VM Bridge runs on macOS and Linux. You need an account with one of the supported providers (we recommend{" "}
+                <a href={instaboxSignUpUrl} target="_blank" rel="noreferrer" className="text-foreground underline underline-offset-4">
+                  Instabox
+                </a>
+                ), and T3 Code on the devices you want to
                 pair, or OpenCode 2 on the computers you run <Code>vb opencode</Code> from. One command installs the server, the dashboard and the
                 command line, as one file in <Code>~/.local/bin</Code> with <Code>vb</Code> as a short name:
               </p>
@@ -375,10 +379,18 @@ bun run compile        # dist/vmbridge
                   <div key={p.id} className="flex items-start gap-3 rounded-md border bg-card p-3">
                     <ProviderLogo provider={p} className="size-9 rounded-md ring-white/10" />
                     <div className="min-w-0 text-sm">
-                      <div className="font-medium text-foreground">{p.name}</div>
+                      <div className="flex items-center gap-2 font-medium text-foreground">
+                        {p.name}
+                        {p.id === "instabox" && <span className="rounded-full bg-muted px-2 py-0.5 text-xs font-normal">Recommended</span>}
+                      </div>
                       <div>{p.sizes.join(" · ")}</div>
                       <div className="text-faint">Default size: {p.defaultSize}</div>
                       <div className="text-faint">Reached through: {p.reach}</div>
+                      {p.id === "instabox" && (
+                        <a href={instaboxSignUpUrl} target="_blank" rel="noreferrer" className={`${secondaryButton} mt-3 h-8`}>
+                          Sign up for Instabox
+                        </a>
+                      )}
                     </div>
                   </div>
                 ))}
@@ -399,7 +411,7 @@ bun run compile        # dist/vmbridge
                     an account or workspace API token and an environment ID.
                   </>,
                   <>
-                    <strong>Instabox</strong> uses the agent-browser template.
+                    <strong>Instabox</strong> is the one we recommend. It uses the agent-browser template.
                   </>,
                   <>
                     <strong>E2B</strong> fixes CPU and memory per template. VM Bridge builds one template per size in your account the first time

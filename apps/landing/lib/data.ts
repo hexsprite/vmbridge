@@ -21,22 +21,10 @@ export interface Provider {
   measured?: { ready: string; wakeSeconds: [number, number]; browseMs: number };
 }
 
+/** Instabox is the recommended provider: listed first, with a sign-up link through VM Bridge's referral. */
+export const instaboxSignUpUrl = "https://go.instabox.sh/vmbridge";
+
 export const providers: Provider[] = [
-  {
-    id: "boxd",
-    name: "boxd",
-    logo: "/providers/boxd.svg",
-    tile: "#000",
-    inset: "24%",
-    color: "#f4f4f5",
-    sleep: "Pause, memory kept",
-    wake: "Resume",
-    sizes: ["1 vCPU, 4 GB", "2 vCPU, 8 GB", "4 vCPU, 16 GB", "8 vCPU, 32 GB"],
-    defaultSize: "2 vCPU, 8 GB",
-    reach: "Public proxy",
-    safetyNet: "Suspends after 60 min idle",
-    measured: { ready: "22 to 24 s", wakeSeconds: [6, 11], browseMs: 160 },
-  },
   {
     id: "instabox",
     name: "Instabox",
@@ -51,6 +39,21 @@ export const providers: Provider[] = [
     reach: "Published port",
     safetyNet: "Suspends after 30 min idle",
     measured: { ready: "22 s", wakeSeconds: [10.5, 10.5], browseMs: 229 },
+  },
+  {
+    id: "boxd",
+    name: "boxd",
+    logo: "/providers/boxd.svg",
+    tile: "#000",
+    inset: "24%",
+    color: "#f4f4f5",
+    sleep: "Pause, memory kept",
+    wake: "Resume",
+    sizes: ["1 vCPU, 4 GB", "2 vCPU, 8 GB", "4 vCPU, 16 GB", "8 vCPU, 32 GB"],
+    defaultSize: "2 vCPU, 8 GB",
+    reach: "Public proxy",
+    safetyNet: "Suspends after 60 min idle",
+    measured: { ready: "22 to 24 s", wakeSeconds: [6, 11], browseMs: 160 },
   },
   {
     id: "daytona",
@@ -320,7 +323,7 @@ export const faq = [
   {
     question: "Which cloud providers does VM Bridge support?",
     answer:
-      "VM Bridge supports boxd, Instabox, Daytona, Boat, Railway, E2B, Freestyle, Superserve, Kubi, Vast.ai and Agent37. You can add several at once, pick a default for new VMs, and send a repository to a given provider.",
+      "VM Bridge supports Instabox (recommended), boxd, Daytona, Boat, Railway, E2B, Freestyle, Superserve, Kubi, Vast.ai and Agent37. You can add several at once, pick a default for new VMs, and send a repository to a given provider.",
   },
   {
     question: "Which coding agents can I use?",
