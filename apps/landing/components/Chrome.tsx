@@ -1,4 +1,4 @@
-import { GithubIcon } from "@hugeicons/core-free-icons";
+import { GithubIcon, StarIcon } from "@hugeicons/core-free-icons";
 import { HugeiconsIcon } from "@hugeicons/react";
 import Link from "next/link";
 import { copy } from "@/lib/copy";
@@ -12,8 +12,23 @@ const linkClass = "font-mono text-[13px] text-muted-foreground transition-colors
 /** A 1px underline that grows in from the left on hover, for the text nav links. */
 const underline = "relative after:absolute after:-bottom-0.5 after:left-0 after:h-px after:w-full after:origin-left after:scale-x-0 after:bg-foreground after:transition-transform after:duration-200 hover:after:scale-x-100";
 
-/** The site header: a solid bar, brand on the left, mono links and GitHub on the right. The page rails run through it. */
-export function Nav() {
+/** The repository's star count, refreshed every 10 minutes. Null when GitHub can't be reached, so the header shows only the icon. */
+async function stars() {
+  try {
+    const response = await fetch("https://api.github.com/repos/vkpdeveloper/vmbridge", { next: { revalidate: 600 } });
+    if (!response.ok) return null;
+    const { stargazers_count }: { stargazers_count: number } = await response.json();
+    return stargazers_count;
+  } catch {
+    return null;
+  }
+}
+
+const starFormat = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 });
+
+/** The site header: a solid bar, brand on the left, mono links and GitHub with its stars on the right. The page rails run through it. */
+export async function Nav() {
+  const count = await stars();
   return (
     <header className="sticky top-0 z-40 border-b border-white/10 bg-background">
       {/* A soft fade so scrolling content does not cut hard against the bar. */}
@@ -36,8 +51,18 @@ export function Nav() {
           <Link href="/docs" className={`${linkClass} ${underline}`}>
             {copy.nav.docs}
           </Link>
-          <a href={github} aria-label={copy.nav.github} className={linkClass}>
+          <a
+            href={github}
+            aria-label={count === null ? copy.nav.github : `${copy.nav.github}, ${count} stars`}
+            className={`flex items-center gap-2 ${linkClass} ${count === null ? "" : "h-8 rounded-md border border-white/10 px-2.5 hover:border-white/20"}`}
+          >
             <HugeiconsIcon icon={GithubIcon} size={18} />
+            {count !== null && (
+              <span className="flex items-center gap-1 tabular-nums">
+                <HugeiconsIcon icon={StarIcon} size={14} />
+                {starFormat.format(count)}
+              </span>
+            )}
           </a>
         </nav>
       </div>
