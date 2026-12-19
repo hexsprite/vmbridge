@@ -154,7 +154,7 @@ const published: Record<ProviderId, Published> = {
     storageGibMonth: 0.08,
     sleeping: "Stopped sandboxes pay for their retained NVMe root disk only ($0.0000625/GiB-hour).",
     snapshots: "$0.08 per GiB a month until deleted.",
-    plans: "Free tier with $10 one-time credit. Pro is $20 a month and Teams $200, fully applied to usage.",
+    plans: "Free trial with $10 one-time credit. Builder is $20 a month and Teams $200, fully applied to usage.",
     caveat: "The estimate is for Shared compute. Performance compute (dedicated CPU), picked in microsandbox settings, costs $0.048/vCPU-hour and $0.003/GiB-hour.",
   },
   railway: {
