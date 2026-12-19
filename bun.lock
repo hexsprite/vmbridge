@@ -52,7 +52,7 @@
       "name": "@vmbridge/server",
       "dependencies": {
         "@boxd-sh/sdk": "0.3.3",
-        "@microsandbox/agent-client": "0.8.6",
+        "@microsandbox/agent-client": "0.8.7",
         "@opencoredev/sandbox-sdk": "1.6.0",
         "@vmbridge/contracts": "workspace:*",
         "@vmbridge/web": "workspace:*",
@@ -211,9 +211,9 @@
 
     "@mediapipe/tasks-vision": ["@mediapipe/tasks-vision@0.10.17", "", {}, "sha512-CZWV/q6TTe8ta61cZXjfnnHsfWIdFhms03M9T7Cnd5y2mdpylJM0rF1qRq+wsQVRMLz1OYPVEBU9ph2Bx8cxrg=="],
 
-    "@microsandbox/agent-client": ["@microsandbox/agent-client@0.8.6", "", { "dependencies": { "@microsandbox/protocol-client": "0.8.6", "cbor-x": "^1.6.0" } }, "sha512-XAqXI7B31/iEBSlxeS59inoDkW5t+yOOAcrTQw2rs1sicLkfN23xSeABqtm8lv1c5kLlHg/EqxG5hNw6oxdigQ=="],
+    "@microsandbox/agent-client": ["@microsandbox/agent-client@0.8.7", "", { "dependencies": { "@microsandbox/protocol-client": "0.8.7", "cbor-x": "^1.6.0" } }, "sha512-ByKKuu/3coDwJo0LQe8g43jUEwBE7q/VhhUItb4hDCRqIzdpPLjrs7rX0VXx/eBIRtUPns+y3DMfm9L9ohbtzA=="],
 
-    "@microsandbox/protocol-client": ["@microsandbox/protocol-client@0.8.6", "", { "dependencies": { "cbor-x": "^1.6.0" } }, "sha512-htugRSitDFy+DoTtdmBR7uNbR3d/+GBqRrpIKE/Imq3iVZXGQ5w6TZCfVQ0xaQCp2pUEW5GTNWLyVUY0+1VFUQ=="],
+    "@microsandbox/protocol-client": ["@microsandbox/protocol-client@0.8.7", "", { "dependencies": { "cbor-x": "^1.6.0" } }, "sha512-UKYPOci3TWtFTl+U5Kv1gfpUJqH2HV4ox7ohXzdMTYhOSQCerGIQV2PmTF+wCmm3ajIe8iBHgCLA+Z802MAbTg=="],
 
     "@monogrid/gainmap-js": ["@monogrid/gainmap-js@3.7.3", "", { "dependencies": { "promise-worker-transferable": "^1.0.4" }, "peerDependencies": { "three": ">= 0.159.0" } }, "sha512-YjgdH65wZ9lQnzkVWerrR9FJR0JYhn3ahV7DJqDZVtIvR/kWv7XzFbMSIOFS/47+nWbZ5zFTRxsFhq0OX//SuA=="],
 

@@ -37,10 +37,12 @@ export const microsandboxRates = {
 
 function microsandboxHourly(
   tier: MicrosandboxComputeType | null,
-  resources: { vcpus: number; memoryGb: number; diskGb: number | null },
+  resources: { vcpus: number | null; memoryGb: number | null; diskGb: number | null },
 ): { runningHourly: number | null; asleepHourly: number | null } {
   const diskHourly = resources.diskGb === null ? null : resources.diskGb * microsandboxRates.shared.diskGibHour;
-  if (tier === null || diskHourly === null) return { runningHourly: null, asleepHourly: diskHourly };
+  if (tier === null || resources.vcpus === null || resources.memoryGb === null || diskHourly === null) {
+    return { runningHourly: null, asleepHourly: diskHourly };
+  }
   const rate = microsandboxRates[tier];
   return {
     runningHourly: resources.vcpus * rate.vcpuHour + resources.memoryGb * rate.gibHour + diskHourly,
@@ -566,10 +568,10 @@ export function microsandbox(options: MicrosandboxOptions): Provider<{ client: H
     const rawTier = sandbox.compute?.type ?? sandbox.spec?.labels?.[computeTierLabel];
     const tier: MicrosandboxComputeType | null = rawTier === "performance" || rawTier === "shared" ? rawTier : null;
     const resources = sandbox.spec?.resources;
-    const vcpus = typeof resources?.vcpus === "number" ? resources.vcpus : undefined;
-    const memoryGb = typeof resources?.memory_mib === "number" ? resources.memory_mib / 1024 : undefined;
+    const vcpus = typeof resources?.vcpus === "number" ? resources.vcpus : null;
+    const memoryGb = typeof resources?.memory_mib === "number" ? resources.memory_mib / 1024 : null;
     const knownShape =
-      vcpus !== undefined && memoryGb !== undefined
+      vcpus !== null && memoryGb !== null
         ? microsandboxProvider.sizes.find((s) => s.vcpus === vcpus && s.memoryGb === memoryGb)
         : undefined;
     const diskGb =
@@ -578,11 +580,8 @@ export function microsandbox(options: MicrosandboxOptions): Provider<{ client: H
         : resources?.disk_size_mib === null
           ? null
           : (knownShape?.diskGb ?? null);
-    const rates =
-      vcpus !== undefined && memoryGb !== undefined
-        ? microsandboxHourly(tier, { vcpus, memoryGb, diskGb })
-        : { runningHourly: null, asleepHourly: null };
-    const sizeText = vcpus !== undefined && memoryGb !== undefined ? `${vcpus} vCPU, ${memoryGb} GB` : null;
+    const rates = microsandboxHourly(tier, { vcpus, memoryGb, diskGb });
+    const sizeText = vcpus !== null && memoryGb !== null ? `${vcpus} vCPU, ${memoryGb} GB` : null;
     const tierText = tier === "performance" ? "Performance" : tier === "shared" ? "Shared" : null;
     const label = sizeText && tierText ? `${sizeText}, ${tierText}` : (tierText ?? sizeText ?? "microsandbox");
     return {

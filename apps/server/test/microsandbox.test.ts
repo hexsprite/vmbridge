@@ -929,6 +929,14 @@ describe("microsandbox VMs", () => {
           spec: { labels: { "vmbridge-compute-tier": "performance" }, resources: { vcpus: 4, memory_mib: 8192, disk_size_mib: null } },
         };
       }
+      if (call.method === "GET" && call.url.pathname === "/v1/sandboxes/sbx-null-cpu") {
+        return {
+          id: "sbx-null-cpu",
+          name: "sbx-null-cpu",
+          status: "running",
+          spec: { labels: { "vmbridge-compute-tier": "performance" }, resources: { vcpus: null, memory_mib: 8192, disk_size_mib: 40960 } },
+        };
+      }
       return { data: [] };
     });
 
@@ -953,6 +961,10 @@ describe("microsandbox VMs", () => {
       const nullDiskInfo = await driver.machine!("sbx-null-disk");
       expect(nullDiskInfo.runningHourly).toBeNull();
       expect(nullDiskInfo.asleepHourly).toBeNull();
+
+      const nullCpuInfo = await driver.machine!("sbx-null-cpu");
+      expect(nullCpuInfo.runningHourly).toBeNull();
+      expect(nullCpuInfo.asleepHourly).toBeCloseTo(40 * 0.0000625, 6);
     } finally {
       globalThis.fetch = originalFetch;
     }
