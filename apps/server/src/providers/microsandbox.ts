@@ -14,7 +14,7 @@ import {
 } from "@opencoredev/sandbox-sdk/provider";
 import { sleep } from "../runtime.ts";
 import { notFound, sdkDriver } from "./sdk.ts";
-import { required, shape, type Box, type ProviderDefinition } from "./types.ts";
+import { required, shape, type Box, type MachineInfo, type ProviderDefinition } from "./types.ts";
 
 /**
  * microsandbox Cloud (microsandbox.dev) over its REST control plane (`https://api.microsandbox.dev/v1`) and
@@ -29,12 +29,34 @@ import { required, shape, type Box, type ProviderDefinition } from "./types.ts";
 
 export type MicrosandboxComputeType = "shared" | "performance";
 
+/** microsandbox Cloud hourly rates by compute tier (https://microsandbox.dev/pricing, 2026-12-17). */
+export const microsandboxRates = {
+  shared: { vcpuHour: 0.007, gibHour: 0.000375, diskGibHour: 0.0000625 },
+  performance: { vcpuHour: 0.048, gibHour: 0.003, diskGibHour: 0.0000625 },
+} as const;
+
+function microsandboxHourly(
+  tier: MicrosandboxComputeType | null,
+  resources: { vcpus: number; memoryGb: number; diskGb: number | null },
+): { runningHourly: number | null; asleepHourly: number | null } {
+  const diskHourly = resources.diskGb === null ? null : resources.diskGb * microsandboxRates.shared.diskGibHour;
+  if (tier === null || diskHourly === null) return { runningHourly: null, asleepHourly: diskHourly };
+  const rate = microsandboxRates[tier];
+  return {
+    runningHourly: resources.vcpus * rate.vcpuHour + resources.memoryGb * rate.gibHour + diskHourly,
+    asleepHourly: diskHourly,
+  };
+}
+
 interface CloudSandbox {
   id: string;
   name: string;
   status: string;
   compute?: { type?: string } | null;
-  spec?: { labels?: Record<string, string> } | null;
+  spec?: {
+    labels?: Record<string, string>;
+    resources?: { vcpus?: number; memory_mib?: number; disk_size_mib?: number } | null;
+  } | null;
   created_at?: string;
 }
 
@@ -88,6 +110,8 @@ export interface MicrosandboxOptions {
   image?: string;
   /** Per-request control-plane deadline. Default: 60 s. */
   requestTimeoutMs?: number;
+  /** How long destroy polls for the sandbox to disappear. Default: 60 s. */
+  destroyTimeoutMs?: number;
   /** For tests. */
   fetch?: Fetch;
   /** For tests: opens the byte transport for `/v1/sandboxes/{id}/agent` instead of dialing a real WebSocket. */
@@ -98,6 +122,7 @@ const defaultBaseUrl = "https://api.microsandbox.dev";
 const defaultImage = "node:22-bookworm";
 const keyLabel = "sandbox-sdk-key";
 const sourceLabel = "sandbox-sdk-source";
+const computeTierLabel = "vmbridge-compute-tier";
 /** microsandbox stops an idle sandbox after this long if VM Bridge is down. */
 const idleTimeoutSecs = 60 * 60;
 /** Hard lifetime backstop per boot; microsandbox allows up to 30 days. */
@@ -245,9 +270,11 @@ export function microsandbox(options: MicrosandboxOptions): Provider<{ client: H
   readonly api: HttpClient<"control">;
   stopSandbox(id: string): Promise<void>;
   startSandbox(id: string): Promise<void>;
+  machine(id: string): Promise<MachineInfo>;
 } {
   const root = (options.baseUrl ?? defaultBaseUrl).trim().replace(/\/+$/, "");
   const requestTimeoutMs = options.requestTimeoutMs ?? 60_000;
+  const destroyTimeoutMs = options.destroyTimeoutMs ?? 60_000;
   const image = options.image ?? defaultImage;
   const computeType = options.computeType;
   const readKey = () => (typeof options.apiKey === "function" ? options.apiKey() : options.apiKey).trim();
@@ -278,6 +305,7 @@ export function microsandbox(options: MicrosandboxOptions): Provider<{ client: H
 
   const names = new Map<string, string>();
   const clients = new Map<string, Promise<AgentClient>>();
+  const invalidated = new WeakSet<Promise<AgentClient>>();
   const previews = new Map<string, string>();
   const json = async <T>(request: Parameters<typeof http.json>[0]): Promise<T> => (await http.json(request)) as unknown as T;
 
@@ -297,6 +325,7 @@ export function microsandbox(options: MicrosandboxOptions): Provider<{ client: H
     const existing = clients.get(id);
     clients.delete(id);
     if (!existing) return;
+    invalidated.add(existing);
     const client = await existing.catch(() => undefined);
     await client?.close().catch(() => {});
   }
@@ -315,6 +344,9 @@ export function microsandbox(options: MicrosandboxOptions): Provider<{ client: H
     const existing = clients.get(id);
     if (existing) {
       const resolved = await existing.catch(() => undefined);
+      if (invalidated.has(existing)) {
+        throw fail("the guest agent connection was closed while opening", "unavailable", id);
+      }
       if (resolved && !resolved.isClosed()) return resolved;
       // Re-check after awaiting: if a concurrent caller already opened a replacement, share it.
       const current = clients.get(id);
@@ -487,25 +519,91 @@ export function microsandbox(options: MicrosandboxOptions): Provider<{ client: H
   async function deleteServicesFor(_id: string, sandboxName: string | undefined) {
     if (!sandboxName) return;
     const services = await listServicesFor(sandboxName);
+    let firstError: unknown;
     for (const svc of services) {
-      await http.request({ method: "DELETE", path: "/services/{slug}", params: { slug: svc.slug } }).catch((error: unknown) => {
-        if (!notFound(error)) throw error;
-      });
+      try {
+        await http.request({ method: "DELETE", path: "/services/{slug}", params: { slug: svc.slug } });
+      } catch (error) {
+        if (!notFound(error) && firstError === undefined) firstError = error;
+      }
     }
+    if (firstError !== undefined) throw firstError;
+  }
+
+  async function deleteSnapshot(snapshotId: string): Promise<boolean> {
+    const path = uuidPattern.test(snapshotId) ? "/snapshots/{id}" : "/snapshots/by-name/{name}";
+    const params: Record<string, string> = uuidPattern.test(snapshotId) ? { id: snapshotId } : { name: snapshotId };
+    try {
+      await http.request({ method: "DELETE", path, params });
+      return true;
+    } catch (error) {
+      if (notFound(error)) return false;
+      throw error;
+    }
+  }
+
+  async function machine(id: string): Promise<MachineInfo> {
+    const sandbox = await readSandbox(id);
+    const rawTier = sandbox.compute?.type ?? sandbox.spec?.labels?.[computeTierLabel];
+    const tier: MicrosandboxComputeType | null = rawTier === "performance" || rawTier === "shared" ? rawTier : null;
+    const resources = sandbox.spec?.resources;
+    const vcpus = resources?.vcpus;
+    const memoryGb = resources?.memory_mib !== undefined ? resources.memory_mib / 1024 : undefined;
+    const knownShape =
+      vcpus !== undefined && memoryGb !== undefined
+        ? microsandboxProvider.sizes.find((s) => s.vcpus === vcpus && s.memoryGb === memoryGb)
+        : undefined;
+    const diskGb = resources?.disk_size_mib !== undefined ? resources.disk_size_mib / 1024 : (knownShape?.diskGb ?? null);
+    const rates =
+      vcpus !== undefined && memoryGb !== undefined
+        ? microsandboxHourly(tier, { vcpus, memoryGb, diskGb })
+        : { runningHourly: null, asleepHourly: null };
+    const sizeText = vcpus !== undefined && memoryGb !== undefined ? `${vcpus} vCPU, ${memoryGb} GB` : null;
+    const tierText = tier === "performance" ? "Performance" : tier === "shared" ? "Shared" : null;
+    const label = sizeText && tierText ? `${sizeText}, ${tierText}` : (tierText ?? sizeText ?? "microsandbox");
+    return {
+      name: null,
+      machine: label,
+      runningHourly: rates.runningHourly,
+      asleepHourly: rates.asleepHourly,
+      spotCapacity: null,
+    };
   }
 
   async function exec(id: string, input: ExecInput): Promise<ExecResult> {
     if (input.signal?.aborted) return { exitCode: null, timedOut: true };
-    const client = await agentFor(id);
+    const timeoutMs = Math.min(input.timeoutMs, 2 ** 31 - 1);
+    const deadline = Date.now() + timeoutMs;
     const stop = new AbortController();
-    const timer = setTimeout(() => stop.abort(), Math.min(input.timeoutMs, 2 ** 31 - 1));
+    const timer = setTimeout(() => stop.abort(), timeoutMs);
     const onAbort = () => stop.abort();
     input.signal?.addEventListener("abort", onAbort, { once: true });
 
-    let stream: AgentStream;
+    const raceStop = <T>(promise: Promise<T>): Promise<T | "stop"> => {
+      if (stop.signal.aborted) {
+        promise.catch(() => {});
+        return Promise.resolve("stop");
+      }
+      return new Promise<T | "stop">((resolve, reject) => {
+        const onStop = () => {
+          promise.catch(() => {});
+          resolve("stop");
+        };
+        stop.signal.addEventListener("abort", onStop, { once: true });
+        promise.then(resolve, reject).finally(() => stop.signal.removeEventListener("abort", onStop));
+      });
+    };
+
+    const remainingTimeoutMs = () => Math.max(1, Math.min(requestTimeoutMs, deadline - Date.now()));
+
+    let stream: AgentStream | undefined;
     try {
+      const acquired = await raceStop(agentFor(id));
+      if (acquired === "stop" || stop.signal.aborted) return { exitCode: null, timedOut: true };
+      const client = acquired;
+
       const env = Object.entries(input.env).map(([k, v]) => `${k}=${v}`);
-      stream = await client.openStream(
+      const opening = client.openStream(
         typedMessage("core.exec.request", {
           cmd: "sh",
           args: ["-c", input.command],
@@ -513,17 +611,14 @@ export function microsandbox(options: MicrosandboxOptions): Provider<{ client: H
           env,
           tty: false,
         }),
-        { requestTimeoutMs },
+        { requestTimeoutMs: remainingTimeoutMs() },
       );
-
-      if (input.stdin !== undefined && input.stdin.length > 0) {
-        const bytes = new TextEncoder().encode(input.stdin);
-        for (let offset = 0; offset < bytes.byteLength; offset += stdinChunkSize) {
-          await stream.send(typedMessage("core.exec.stdin", { data: bytes.subarray(offset, offset + stdinChunkSize) }));
-        }
+      const opened = await raceStop(opening);
+      if (opened === "stop") {
+        void opening.then((late) => late.close(), () => {});
+        return { exitCode: null, timedOut: true };
       }
-      // Empty stdin chunk signals EOF so commands reading stdin never hang.
-      await stream.send(typedMessage("core.exec.stdin", { data: new Uint8Array(0) }));
+      stream = opened;
 
       const decoders = {
         stdout: new TextDecoder("utf-8", { fatal: false, ignoreBOM: true }),
@@ -538,21 +633,31 @@ export function microsandbox(options: MicrosandboxOptions): Provider<{ client: H
 
       const cancel = async (): Promise<ExecResult> => {
         flush();
-        await stream.send(typedMessage("core.exec.signal", { signal: 9 })).catch(() => {});
-        stream.close();
+        await Promise.race([
+          stream!.send(typedMessage("core.exec.signal", { signal: 9 })).catch(() => {}),
+          sleep(1_000),
+        ]);
+        stream!.close();
         return { exitCode: null, timedOut: true };
       };
 
+      if (stop.signal.aborted) return await cancel();
+
+      if (input.stdin !== undefined && input.stdin.length > 0) {
+        const bytes = new TextEncoder().encode(input.stdin);
+        for (let offset = 0; offset < bytes.byteLength; offset += stdinChunkSize) {
+          const sent = await raceStop(stream.send(typedMessage("core.exec.stdin", { data: bytes.subarray(offset, offset + stdinChunkSize) })));
+          if (sent === "stop") return await cancel();
+        }
+      }
+      // Empty stdin chunk signals EOF so commands reading stdin never hang.
+      if ((await raceStop(stream.send(typedMessage("core.exec.stdin", { data: new Uint8Array(0) })))) === "stop") {
+        return await cancel();
+      }
+
       for (;;) {
         if (stop.signal.aborted) return await cancel();
-        const frame = await new Promise<Awaited<ReturnType<typeof stream.next>> | "stop">((resolve, reject) => {
-          const onStop = () => resolve("stop");
-          stop.signal.addEventListener("abort", onStop, { once: true });
-          stream
-            .next()
-            .then(resolve, reject)
-            .finally(() => stop.signal.removeEventListener("abort", onStop));
-        });
+        const frame = await raceStop(stream.next());
         if (frame === "stop") return await cancel();
         if (frame === null) {
           flush();
@@ -584,6 +689,7 @@ export function microsandbox(options: MicrosandboxOptions): Provider<{ client: H
         }
       }
     } finally {
+      stream?.close();
       clearTimeout(timer);
       input.signal?.removeEventListener("abort", onAbort);
     }
@@ -675,10 +781,13 @@ export function microsandbox(options: MicrosandboxOptions): Provider<{ client: H
     api: http,
     stopSandbox,
     startSandbox,
+    machine,
 
     async create(input) {
+      input.signal?.throwIfAborted();
       const labels: Record<string, string> = { ...input.labels };
       if (input.key !== undefined) labels[keyLabel] = input.key;
+      if (computeType !== undefined) labels[computeTierLabel] = computeType;
       const lifecycle: Record<string, unknown> = {
         ephemeral: false,
         max_duration_secs: Math.ceil((input.timeoutMs ?? maxDurationSecs * 1000) / 1000),
@@ -766,7 +875,7 @@ export function microsandbox(options: MicrosandboxOptions): Provider<{ client: H
           throw error;
         }
       }
-      await deleteServicesFor(id, sandboxName).catch(() => {});
+      await deleteServicesFor(id, sandboxName);
       await dropAgent(id);
       try {
         await http.request({ method: "DELETE", ...sandboxPath(id) });
@@ -776,7 +885,7 @@ export function microsandbox(options: MicrosandboxOptions): Provider<{ client: H
         forget(id);
       }
       // Wait briefly for the sandbox to disappear so callers can reuse limits cleanly.
-      const deadline = Date.now() + 60_000;
+      const deadline = Date.now() + destroyTimeoutMs;
       for (let attempt = 0; Date.now() < deadline; attempt++) {
         try {
           await http.json({ method: "GET", ...sandboxPath(id) });
@@ -784,8 +893,11 @@ export function microsandbox(options: MicrosandboxOptions): Provider<{ client: H
           if (notFound(error)) return;
           throw error;
         }
-        await sleep(Math.min(2000, 250 * 2 ** attempt));
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) break;
+        await sleep(Math.min(2000, 250 * 2 ** attempt, remaining));
       }
+      throw fail("the sandbox did not finish deleting in time", "timeout", id);
     },
 
     async close(id) {
@@ -869,6 +981,7 @@ export function microsandbox(options: MicrosandboxOptions): Provider<{ client: H
       }
 
       const snapshotName = `vmbridge-base-${crypto.randomUUID().replaceAll("-", "").slice(0, 16)}`;
+      let snapshotId: string;
       try {
         let op = await json<CloudSnapshotOperation>({
           method: "POST",
@@ -888,26 +1001,28 @@ export function microsandbox(options: MicrosandboxOptions): Provider<{ client: H
         if (!snap) {
           snap = await json<CloudSnapshot>({ method: "GET", path: "/snapshots/by-name/{name}", params: { name: snapshotName } });
         }
-        const snapshotId = snap.location.type === "managed" && snap.location.id ? snap.location.id : snapshotName;
-        if (wasRunning) await startSandbox(id);
-        return { id: snapshotId };
+        snapshotId = snap.location.type === "managed" && snap.location.id ? snap.location.id : snapshotName;
       } catch (error) {
         if (wasRunning) await startSandbox(id).catch(() => {});
         throw error;
       }
+
+      if (wasRunning) {
+        try {
+          await startSandbox(id);
+        } catch {
+          try {
+            await startSandbox(id);
+          } catch (restartError) {
+            await deleteSnapshot(snapshotId).catch(() => {});
+            throw restartError;
+          }
+        }
+      }
+      return { id: snapshotId };
     },
 
-    async deleteSnapshot(snapshotId) {
-      const path = uuidPattern.test(snapshotId) ? "/snapshots/{id}" : "/snapshots/by-name/{name}";
-      const params: Record<string, string> = uuidPattern.test(snapshotId) ? { id: snapshotId } : { name: snapshotId };
-      try {
-        await http.request({ method: "DELETE", path, params });
-        return true;
-      } catch (error) {
-        if (notFound(error)) return false;
-        throw error;
-      }
-    },
+    deleteSnapshot,
 
     native: () => ({ client: http }),
   };
@@ -961,7 +1076,19 @@ export const microsandboxProvider: ProviderDefinition = {
 
       // Fresh creates request CPU, memory and root disk. Snapshot restores keep the snapshot's disk, so diskGb is omitted while keeping CPU and memory.
       create(input, from) {
-        return createSandbox(provider, {
+        input.signal?.throwIfAborted();
+        // Check cancellation up to the final moment before submitting POST /sandboxes, but never abort
+        // the submitted POST or readiness polling so Fleet still receives the handle for late-result cleanup.
+        const guarded = input.signal
+          ? {
+              ...provider,
+              create(createInput: Parameters<typeof provider.create>[0]) {
+                input.signal?.throwIfAborted();
+                return provider.create(createInput);
+              },
+            }
+          : provider;
+        return createSandbox(guarded, {
           key: from ? `${input.key}-${Date.now().toString(36)}` : input.key,
           size: {
             cpu: input.size.vcpus,
@@ -975,6 +1102,8 @@ export const microsandboxProvider: ProviderDefinition = {
           timeoutMs: maxDurationSecs * 1000,
         });
       },
+
+      machine: provider.machine,
 
       async sleep(box) {
         await provider.stopSandbox(box.id);

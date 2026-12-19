@@ -536,16 +536,213 @@ describe("microsandbox VMs", () => {
     expect(b.stdout).toContain("echo two");
     expect(agents.length).toBe(2);
 
-    // Dropping the agent while a reconnect is mid-dial closes the displaced transport instead of leaking it.
+    // Dropping the agent while a reconnect is mid-dial closes the displaced transport AND stops
+    // all waiters on that invalidated dial from opening a new connection.
     await provider.close!(sandboxId);
-    const pending = box.run("echo three").catch((error: unknown) => error);
+    const runRaw = (command: string) =>
+      provider
+        .exec(sandboxId, { command, cwd: "/workspace", env: {}, timeoutMs: 30_000, onChunk: () => {} })
+        .catch((error: unknown) => error);
+    const pending1 = runRaw("echo three");
+    const pending2 = runRaw("echo four");
     await Bun.sleep(10);
     expect(agents.length).toBe(3);
     const closing = provider.close!(sandboxId);
     releaseConnect!();
     await closing;
-    const err = await pending;
-    expect(err).toMatchObject({ code: "unavailable" });
+    const [err1, err2] = await Promise.all([pending1, pending2]);
+    expect(err1).toMatchObject({ code: "unavailable" });
+    expect(err2).toMatchObject({ code: "unavailable" });
     expect(agents[2]!.isClosed()).toBe(true);
+    expect(agents.length).toBe(3);
+  });
+
+  test("exec cancellation during agent acquisition returns timedOut without closing the shared agent", async () => {
+    let releaseConnect: (() => void) | undefined;
+    let dialCount = 0;
+    const api = fakeApi((call) => {
+      if (call.method === "GET" && call.url.pathname === `/v1/sandboxes/${sandboxId}`) {
+        return { id: sandboxId, name: "sbx-cancel", status: "running" };
+      }
+      return { data: [] };
+    });
+
+    const provider = microsandbox({
+      apiKey: "msb_secret",
+      fetch: api.fetch,
+      connectTransport: async () => {
+        dialCount++;
+        const agent = fakeAgentTransport();
+        await new Promise<void>((resolve) => {
+          releaseConnect = resolve;
+        });
+        return agent.transport;
+      },
+    });
+
+    const controller = new AbortController();
+    const cancelled = provider.exec(sandboxId, {
+      command: "echo never",
+      cwd: "/workspace",
+      env: {},
+      timeoutMs: 30_000,
+      signal: controller.signal,
+      onChunk: () => {},
+    });
+    const peer = provider.exec(sandboxId, {
+      command: "echo peer",
+      cwd: "/workspace",
+      env: {},
+      timeoutMs: 30_000,
+      onChunk: () => {},
+    });
+    await Bun.sleep(10);
+    controller.abort();
+    expect(await cancelled).toEqual({ exitCode: null, timedOut: true });
+    releaseConnect!();
+    expect(await peer).toEqual({ exitCode: 0, timedOut: false });
+    expect(dialCount).toBe(1);
+  });
+
+  test("destroy propagates non-404 Service cleanup errors and times out if sandbox never disappears", async () => {
+    const deletedServices: string[] = [];
+    let sandboxDeleted = false;
+    let failServiceDelete = true;
+    const api = fakeApi((call) => {
+      if (call.method === "GET" && call.url.pathname === `/v1/sandboxes/${sandboxId}`) {
+        return { id: sandboxId, name: "sbx-destroy", status: "running" };
+      }
+      if (call.method === "GET" && call.url.pathname === "/v1/services") {
+        return {
+          data: [
+            { slug: "svc-a", url: "https://svc-a.microsandbox.app", status: "enabled", target: { sandbox: "sbx-destroy", port: 3773 } },
+            { slug: "svc-b", url: "https://svc-b.microsandbox.app", status: "enabled", target: { sandbox: "sbx-destroy", port: 4096 } },
+          ],
+        };
+      }
+      if (call.method === "DELETE" && call.url.pathname.startsWith("/v1/services/")) {
+        const slug = call.url.pathname.slice("/v1/services/".length);
+        deletedServices.push(slug);
+        if (failServiceDelete && slug === "svc-a") return { status: 500, body: { error: "service delete failed" } };
+        return { status: 204 };
+      }
+      if (call.method === "DELETE" && call.url.pathname === `/v1/sandboxes/${sandboxId}`) {
+        sandboxDeleted = true;
+        return { status: 204 };
+      }
+      return { data: [] };
+    });
+
+    const provider = microsandbox({ apiKey: "msb_secret", fetch: api.fetch, destroyTimeoutMs: 40 });
+    await expect(provider.destroy(sandboxId)).rejects.toThrow("DELETE /services/{slug} failed");
+    // Attempted all Services and kept the sandbox intact for retry.
+    expect(deletedServices).toEqual(["svc-a", "svc-b"]);
+    expect(sandboxDeleted).toBe(false);
+
+    // Once Services clean up, if the sandbox still answers GET past destroyTimeoutMs, fail with timeout.
+    failServiceDelete = false;
+    await expect(provider.destroy(sandboxId)).rejects.toMatchObject({ code: "timeout" });
+    expect(sandboxDeleted).toBe(true);
+  });
+
+  test("snapshot returns the ID when restart retry succeeds and deletes the capture if restart keeps failing", async () => {
+    let status = "running";
+    let startAttempts = 0;
+    let failAllStarts = false;
+    const deletedSnapshots: string[] = [];
+    const api = fakeApi((call) => {
+      if (call.method === "GET" && call.url.pathname === `/v1/sandboxes/${sandboxId}`) {
+        return { id: sandboxId, name: "sbx-snap", status };
+      }
+      if (call.method === "POST" && call.url.pathname === `/v1/sandboxes/${sandboxId}/stop`) {
+        status = "stopped";
+        return { id: sandboxId, name: "sbx-snap", status };
+      }
+      if (call.method === "POST" && call.url.pathname === `/v1/sandboxes/${sandboxId}/start`) {
+        startAttempts++;
+        if (failAllStarts || startAttempts === 1) return { status: 500, body: { error: "transient start failure" } };
+        status = "running";
+        return { id: sandboxId, name: "sbx-snap", status };
+      }
+      if (call.method === "POST" && call.url.pathname === "/v1/snapshots") {
+        return { id: "op-1", status: "succeeded", result: { name: "snap", location: { type: "managed", id: snapshotId } } };
+      }
+      if (call.method === "DELETE" && call.url.pathname === `/v1/snapshots/${snapshotId}`) {
+        deletedSnapshots.push(snapshotId);
+        return { status: 204 };
+      }
+      return { data: [] };
+    });
+
+    const provider = microsandbox({ apiKey: "msb_secret", fetch: api.fetch });
+    // First start fails, retry succeeds -> returns captured snapshotId without deleting it.
+    expect(await provider.snapshot!(sandboxId)).toEqual({ id: snapshotId });
+    expect(startAttempts).toBe(2);
+    expect(deletedSnapshots).toEqual([]);
+
+    // Both start attempts fail -> deletes orphaned snapshot before throwing.
+    failAllStarts = true;
+    await expect(provider.snapshot!(sandboxId)).rejects.toThrow("POST /sandboxes/{id}/start failed");
+    expect(deletedSnapshots).toEqual([snapshotId]);
+  });
+
+  test("driver.create checks CreateVm.signal before submitting POST and reports per-VM compute tier pricing", async () => {
+    let createPosts = 0;
+    const controller = new AbortController();
+    const api = fakeApi((call) => {
+      if (call.method === "GET" && call.url.pathname === "/v1/sandboxes") {
+        // Abort while find(key) is in flight to verify cancellation stops before POST /sandboxes.
+        controller.abort(new Error("cancelled during find"));
+        return { data: [] };
+      }
+      if (call.method === "POST" && call.url.pathname === "/v1/sandboxes") {
+        createPosts++;
+        return {
+          id: sandboxId,
+          name: "sbx-perf",
+          status: "running",
+          compute: { type: "performance" },
+          spec: { labels: { "vmbridge-compute-tier": "performance" }, resources: { vcpus: 4, memory_mib: 8192, disk_size_mib: 40960 } },
+        };
+      }
+      if (call.method === "GET" && call.url.pathname === `/v1/sandboxes/${sandboxId}`) {
+        return {
+          id: sandboxId,
+          name: "sbx-perf",
+          status: "running",
+          spec: { labels: { "vmbridge-compute-tier": "performance" }, resources: { vcpus: 4, memory_mib: 8192, disk_size_mib: 40960 } },
+        };
+      }
+      if (call.method === "GET" && call.url.pathname === "/v1/sandboxes/sbx-unknown-tier") {
+        return {
+          id: "sbx-unknown-tier",
+          name: "sbx-unknown",
+          status: "running",
+          spec: { labels: {}, resources: { vcpus: 4, memory_mib: 8192, disk_size_mib: 40960 } },
+        };
+      }
+      return { data: [] };
+    });
+
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = api.fetch as unknown as typeof fetch;
+    try {
+      const driver = providers.microsandbox.open({ values: { apiKey: "msb_secret", computeType: "performance" } });
+      await expect(
+        driver.create({ key: "vm-cancel", size: sizeOf("microsandbox", "4x8"), labels: {}, ports: [3773], signal: controller.signal }),
+      ).rejects.toThrow("cancelled during find");
+      expect(createPosts).toBe(0);
+
+      const perfInfo = await driver.machine!(sandboxId);
+      expect(perfInfo.machine).toBe("4 vCPU, 8 GB, Performance");
+      expect(perfInfo.runningHourly).toBeCloseTo(4 * 0.048 + 8 * 0.003 + 40 * 0.0000625, 6);
+      expect(perfInfo.asleepHourly).toBeCloseTo(40 * 0.0000625, 6);
+
+      const unknownInfo = await driver.machine!("sbx-unknown-tier");
+      expect(unknownInfo.runningHourly).toBeNull();
+      expect(unknownInfo.asleepHourly).toBeCloseTo(40 * 0.0000625, 6);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 });
