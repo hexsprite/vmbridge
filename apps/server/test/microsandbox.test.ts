@@ -37,6 +37,7 @@ function fakeAgentTransport() {
   const handles = new Map<number, { path: string; chunks: Uint8Array[] }>();
   let nextHandle = 1;
   const execRequests: Array<{ cmd: string; args: string[]; cwd?: string; env?: string[]; stdin: string }> = [];
+  const receivedExecFrames: Array<{ cmd: string; args: string[] }> = [];
   const pendingExec = new Map<number, { req: { cmd: string; args: string[]; cwd?: string; env?: string[] }; stdin: Uint8Array[] }>();
   const pendingWrite = new Map<number, { handle: number; chunks: Uint8Array[] }>();
 
@@ -178,6 +179,7 @@ function fakeAgentTransport() {
 
     if (frame.type === "core.exec.request") {
       const req = frame.decodePayload<{ cmd: string; args: string[]; cwd?: string; env?: string[] }>();
+      receivedExecFrames.push({ cmd: req.cmd, args: req.args });
       pendingExec.set(id, { req, stdin: [] });
       push(encodeFrame(id, 0, "core.exec.started", { pid: 42 }));
       return;
@@ -246,7 +248,7 @@ function fakeAgentTransport() {
     },
   };
 
-  return { transport, files, dirs, execRequests, isClosed: () => closed };
+  return { transport, files, dirs, execRequests, receivedExecFrames, isClosed: () => closed };
 }
 
 function fakeApi(route: (call: Call) => { status?: number; body?: unknown } | unknown) {
@@ -780,13 +782,15 @@ describe("microsandbox VMs", () => {
       timedOut: false,
     });
 
-    // Stall the transport writer on command 1, queue command 2, cancel command 2 before admission.
+    // Stall the transport writer on command 1, queue command 2 (admitted to protocol-client's write queue),
+    // and cancel command 2 while transport.write is stalled: delivery is "unknown", so exec must fail with
+    // outcome_unknown instead of silently returning timedOut: true.
     stallNextWrite = true;
     const first = provider.exec(sandboxId, { command: "echo first", cwd: "/workspace", env: {}, timeoutMs: 30_000, onChunk: () => {} });
     await Bun.sleep(10);
     const controller = new AbortController();
     const cancelled = provider.exec(sandboxId, {
-      command: "echo never-admitted",
+      command: "echo admitted-then-cancelled",
       cwd: "/workspace",
       env: {},
       timeoutMs: 30_000,
@@ -795,14 +799,30 @@ describe("microsandbox VMs", () => {
     });
     await Bun.sleep(10);
     controller.abort();
-    expect(await cancelled).toEqual({ exitCode: null, timedOut: true });
+    await expect(cancelled).rejects.toMatchObject({ code: "outcome_unknown" });
     releaseWrite!();
     expect(await first).toEqual({ exitCode: 0, timedOut: false });
-    expect(agent.execRequests.map((r) => r.args[1])).toEqual(["echo warm", "echo first"]);
+    expect(agent.receivedExecFrames.map((r) => r.args[1])).toContain("echo first");
 
-    // Truncated readFile / unacknowledged writeFile streams must throw outcome_unknown instead of succeeding.
+    // Pre-aborted signal returns timedOut without ever admitting or sending a command frame.
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const beforeCount = agent.receivedExecFrames.length;
+    expect(
+      await provider.exec(sandboxId, {
+        command: "echo never-sent",
+        cwd: "/workspace",
+        env: {},
+        timeoutMs: 30_000,
+        signal: preAborted.signal,
+        onChunk: () => {},
+      }),
+    ).toEqual({ exitCode: null, timedOut: true });
+    expect(agent.receivedExecFrames.length).toBe(beforeCount);
+
+    // Truncated / disconnected readFile & writeFile streams must throw outcome_unknown instead of succeeding.
     const codec = new AgentEnvelopeCodec();
-    let mode: "truncate-read" | "drop-write-ack" = "truncate-read";
+    let mode: "truncate-read" | "disconnect-read" | "drop-write-ack" | "disconnect-write" = "truncate-read";
     const brokenTransport = (): ByteTransport => {
       const queue: Uint8Array[] = [];
       let off = 0;
@@ -861,12 +881,23 @@ describe("microsandbox VMs", () => {
               } else if ("Read" in op && mode === "truncate-read") {
                 // Terminal flag on partial data frame without core.fs.response -> stream.next() returns null.
                 send(encodeFrame(id, 0x01, "core.fs.data", { data: new TextEncoder().encode("partial") }));
+              } else if ("Read" in op && mode === "disconnect-read") {
+                // Non-terminal partial data frame followed by disconnect -> stream.next() rejects with delivery: "unknown".
+                send(encodeFrame(id, 0, "core.fs.data", { data: new TextEncoder().encode("partial") }));
+                closed = true;
+                wake?.();
               }
             } else if (frame.type === "core.fs.data" && mode === "drop-write-ack") {
               const { data } = frame.decodePayload<{ data: Uint8Array }>();
               if (data.byteLength === 0) {
                 // Unexpected terminal frame instead of core.fs.response -> writeFile must reject.
                 send(encodeFrame(id, 0x01, "core.fs.data", { data: new Uint8Array(0) }));
+              }
+            } else if (frame.type === "core.fs.data" && mode === "disconnect-write") {
+              const { data } = frame.decodePayload<{ data: Uint8Array }>();
+              if (data.byteLength === 0) {
+                closed = true;
+                wake?.();
               }
             }
           }
@@ -880,7 +911,14 @@ describe("microsandbox VMs", () => {
 
     const brokenProvider = microsandbox({ apiKey: "msb_secret", fetch: api.fetch, connectTransport: async () => brokenTransport() });
     await expect(brokenProvider.files.read(sandboxId, "/workspace/a.txt")).rejects.toMatchObject({ code: "outcome_unknown" });
+    mode = "disconnect-read";
+    await expect(brokenProvider.files.read(sandboxId, "/workspace/a.txt")).rejects.toMatchObject({ code: "outcome_unknown" });
+    await brokenProvider.close!(sandboxId);
     mode = "drop-write-ack";
+    await expect(brokenProvider.files.write(sandboxId, "/workspace/b.txt", new TextEncoder().encode("hi"))).rejects.toMatchObject({
+      code: "outcome_unknown",
+    });
+    mode = "disconnect-write";
     await expect(brokenProvider.files.write(sandboxId, "/workspace/b.txt", new TextEncoder().encode("hi"))).rejects.toMatchObject({
       code: "outcome_unknown",
     });
@@ -937,6 +975,14 @@ describe("microsandbox VMs", () => {
           spec: { labels: { "vmbridge-compute-tier": "performance" }, resources: { vcpus: null, memory_mib: 8192, disk_size_mib: 40960 } },
         };
       }
+      if (call.method === "GET" && call.url.pathname === "/v1/sandboxes/sbx-bad-disk") {
+        return {
+          id: "sbx-bad-disk",
+          name: "sbx-bad-disk",
+          status: "running",
+          spec: { labels: { "vmbridge-compute-tier": "performance" }, resources: { vcpus: 4, memory_mib: 8192, disk_size_mib: "unknown" } },
+        };
+      }
       return { data: [] };
     });
 
@@ -965,6 +1011,10 @@ describe("microsandbox VMs", () => {
       const nullCpuInfo = await driver.machine!("sbx-null-cpu");
       expect(nullCpuInfo.runningHourly).toBeNull();
       expect(nullCpuInfo.asleepHourly).toBeCloseTo(40 * 0.0000625, 6);
+
+      const badDiskInfo = await driver.machine!("sbx-bad-disk");
+      expect(badDiskInfo.runningHourly).toBeNull();
+      expect(badDiskInfo.asleepHourly).toBeNull();
     } finally {
       globalThis.fetch = originalFetch;
     }

@@ -577,9 +577,9 @@ export function microsandbox(options: MicrosandboxOptions): Provider<{ client: H
     const diskGb =
       typeof resources?.disk_size_mib === "number"
         ? resources.disk_size_mib / 1024
-        : resources?.disk_size_mib === null
-          ? null
-          : (knownShape?.diskGb ?? null);
+        : resources?.disk_size_mib === undefined
+          ? (knownShape?.diskGb ?? null)
+          : null;
     const rates = microsandboxHourly(tier, { vcpus, memoryGb, diskGb });
     const sizeText = vcpus !== null && memoryGb !== null ? `${vcpus} vCPU, ${memoryGb} GB` : null;
     const tierText = tier === "performance" ? "Performance" : tier === "shared" ? "Shared" : null;
@@ -626,35 +626,23 @@ export function microsandbox(options: MicrosandboxOptions): Provider<{ client: H
       const client = acquired;
 
       const env = Object.entries(input.env).map(([k, v]) => `${k}=${v}`);
-      const opening = client.openStream(
-        typedMessage("core.exec.request", {
-          cmd: "sh",
-          args: ["-c", input.command],
-          cwd: input.cwd,
-          env,
-          tty: false,
-        }),
-        { requestTimeoutMs: remainingTimeoutMs(), signal: stop.signal },
-      );
       try {
-        const opened = await raceStop(opening);
-        if (opened === "stop") {
-          void opening.then(
-            async (late) => {
-              // Already admitted before cancellation settled: send best-effort SIGKILL and close.
-              await Promise.race([
-                late.send(typedMessage("core.exec.signal", { signal: 9 }), { requestTimeoutMs: 1_000 }).catch(() => {}),
-                sleep(1_000),
-              ]);
-              late.close();
-            },
-            () => {},
-          );
-          return { exitCode: null, timedOut: true };
-        }
-        stream = opened;
+        stream = await client.openStream(
+          typedMessage("core.exec.request", {
+            cmd: "sh",
+            args: ["-c", input.command],
+            cwd: input.cwd,
+            env,
+            tty: false,
+          }),
+          { requestTimeoutMs: remainingTimeoutMs(), signal: stop.signal },
+        );
       } catch (error) {
-        if (stop.signal.aborted) return { exitCode: null, timedOut: true };
+        const delivery = typeof error === "object" && error !== null && "delivery" in error ? (error as { delivery?: unknown }).delivery : undefined;
+        if (stop.signal.aborted) {
+          if (delivery === "not_sent") return { exitCode: null, timedOut: true };
+          throw fail("command cancelled while delivery was in flight", "outcome_unknown", id);
+        }
         throw error;
       }
 
@@ -742,6 +730,17 @@ export function microsandbox(options: MicrosandboxOptions): Provider<{ client: H
     }
   }
 
+  async function nextFsFrame(stream: AgentStream, id: string, what: string) {
+    try {
+      return await stream.next(requestTimeoutMs);
+    } catch (error) {
+      if (error instanceof SandboxError) throw error;
+      const delivery = typeof error === "object" && error !== null && "delivery" in error ? (error as { delivery?: unknown }).delivery : undefined;
+      const message = redact(error instanceof Error ? error.message : String(error));
+      throw fail(`${what}: ${message}`, delivery === "unknown" ? "outcome_unknown" : "unavailable", id);
+    }
+  }
+
   async function readFile(id: string, path: string): Promise<Uint8Array> {
     const client = await agentFor(id);
     const handle = await openFileHandle(id, path, { read: true, write: false, append: false, create: false, truncate: false, create_new: false, mode: null });
@@ -754,7 +753,7 @@ export function microsandbox(options: MicrosandboxOptions): Provider<{ client: H
       let total = 0;
       let responded = false;
       for (;;) {
-        const frame = await stream.next(requestTimeoutMs);
+        const frame = await nextFsFrame(stream, id, "file read failed");
         if (frame === null) break;
         if (frame.type === "core.fs.data") {
           const { data } = frame.decodePayload<{ data?: Uint8Array }>();
@@ -811,7 +810,7 @@ export function microsandbox(options: MicrosandboxOptions): Provider<{ client: H
         await stream.send(typedMessage("core.fs.data", { data: data.subarray(offset, offset + fsChunkSize) }));
       }
       await stream.send(typedMessage("core.fs.data", { data: new Uint8Array(0) }));
-      const frame = await stream.next(requestTimeoutMs);
+      const frame = await nextFsFrame(stream, id, "file write failed");
       if (frame?.type === "core.fs.response") {
         const resp = frame.decodePayload<FsResponse>();
         if (!resp.ok) throw fail(redact(resp.error ?? "file write failed"), "provider", id);
