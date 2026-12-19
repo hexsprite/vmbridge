@@ -626,25 +626,34 @@ export function microsandbox(options: MicrosandboxOptions): Provider<{ client: H
       const client = acquired;
 
       const env = Object.entries(input.env).map(([k, v]) => `${k}=${v}`);
-      try {
-        stream = await client.openStream(
-          typedMessage("core.exec.request", {
-            cmd: "sh",
-            args: ["-c", input.command],
-            cwd: input.cwd,
-            env,
-            tty: false,
-          }),
-          { requestTimeoutMs: remainingTimeoutMs(), signal: stop.signal },
+      // Do not pass stop.signal to openStream: once protocol-client admits a packet to its writer queue,
+      // aborting openStream would reject without returning the stream handle while still delivering the packet.
+      // Racing without signal keeps the stream handle alive so we can send SIGKILL if the write finishes later.
+      const opening = client.openStream(
+        typedMessage("core.exec.request", {
+          cmd: "sh",
+          args: ["-c", input.command],
+          cwd: input.cwd,
+          env,
+          tty: false,
+        }),
+        { requestTimeoutMs: remainingTimeoutMs() },
+      );
+      const opened = await raceStop(opening);
+      if (opened === "stop") {
+        void opening.then(
+          async (late) => {
+            await Promise.race([
+              late.send(typedMessage("core.exec.signal", { signal: 9 }), { requestTimeoutMs: 1_000 }).catch(() => {}),
+              sleep(1_000),
+            ]);
+            late.close();
+          },
+          () => {},
         );
-      } catch (error) {
-        const delivery = typeof error === "object" && error !== null && "delivery" in error ? (error as { delivery?: unknown }).delivery : undefined;
-        if (stop.signal.aborted) {
-          if (delivery === "not_sent") return { exitCode: null, timedOut: true };
-          throw fail("command cancelled while delivery was in flight", "outcome_unknown", id);
-        }
-        throw error;
+        return { exitCode: null, timedOut: true };
       }
+      stream = opened;
 
       const decoders = {
         stdout: new TextDecoder("utf-8", { fatal: false, ignoreBOM: true }),

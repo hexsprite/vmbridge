@@ -37,7 +37,8 @@ function fakeAgentTransport() {
   const handles = new Map<number, { path: string; chunks: Uint8Array[] }>();
   let nextHandle = 1;
   const execRequests: Array<{ cmd: string; args: string[]; cwd?: string; env?: string[]; stdin: string }> = [];
-  const receivedExecFrames: Array<{ cmd: string; args: string[] }> = [];
+  const receivedExecFrames: Array<{ id: number; cmd: string; args: string[] }> = [];
+  const receivedSignals: Array<{ id: number; signal: number }> = [];
   const pendingExec = new Map<number, { req: { cmd: string; args: string[]; cwd?: string; env?: string[] }; stdin: Uint8Array[] }>();
   const pendingWrite = new Map<number, { handle: number; chunks: Uint8Array[] }>();
 
@@ -179,9 +180,17 @@ function fakeAgentTransport() {
 
     if (frame.type === "core.exec.request") {
       const req = frame.decodePayload<{ cmd: string; args: string[]; cwd?: string; env?: string[] }>();
-      receivedExecFrames.push({ cmd: req.cmd, args: req.args });
+      receivedExecFrames.push({ id, cmd: req.cmd, args: req.args });
       pendingExec.set(id, { req, stdin: [] });
       push(encodeFrame(id, 0, "core.exec.started", { pid: 42 }));
+      return;
+    }
+
+    if (frame.type === "core.exec.signal") {
+      const { signal } = frame.decodePayload<{ signal: number }>();
+      receivedSignals.push({ id, signal });
+      pendingExec.delete(id);
+      push(encodeFrame(id, 0x01, "core.exec.exited", { code: 137 }));
       return;
     }
 
@@ -248,7 +257,7 @@ function fakeAgentTransport() {
     },
   };
 
-  return { transport, files, dirs, execRequests, receivedExecFrames, isClosed: () => closed };
+  return { transport, files, dirs, execRequests, receivedExecFrames, receivedSignals, isClosed: () => closed };
 }
 
 function fakeApi(route: (call: Call) => { status?: number; body?: unknown } | unknown) {
@@ -783,8 +792,8 @@ describe("microsandbox VMs", () => {
     });
 
     // Stall the transport writer on command 1, queue command 2 (admitted to protocol-client's write queue),
-    // and cancel command 2 while transport.write is stalled: delivery is "unknown", so exec must fail with
-    // outcome_unknown instead of silently returning timedOut: true.
+    // and cancel command 2 while transport.write is stalled: exec returns timedOut immediately, and once
+    // the writer resumes and delivers command 2, the late-stream cleanup sends SIGKILL (signal 9) on its stream.
     stallNextWrite = true;
     const first = provider.exec(sandboxId, { command: "echo first", cwd: "/workspace", env: {}, timeoutMs: 30_000, onChunk: () => {} });
     await Bun.sleep(10);
@@ -799,10 +808,13 @@ describe("microsandbox VMs", () => {
     });
     await Bun.sleep(10);
     controller.abort();
-    await expect(cancelled).rejects.toMatchObject({ code: "outcome_unknown" });
+    expect(await cancelled).toEqual({ exitCode: null, timedOut: true });
     releaseWrite!();
     expect(await first).toEqual({ exitCode: 0, timedOut: false });
-    expect(agent.receivedExecFrames.map((r) => r.args[1])).toContain("echo first");
+    await Bun.sleep(20);
+    const admittedFrame = agent.receivedExecFrames.find((r) => r.args[1] === "echo admitted-then-cancelled");
+    expect(admittedFrame).toBeDefined();
+    expect(agent.receivedSignals).toContainEqual({ id: admittedFrame!.id, signal: 9 });
 
     // Pre-aborted signal returns timedOut without ever admitting or sending a command frame.
     const preAborted = new AbortController();
