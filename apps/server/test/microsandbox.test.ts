@@ -681,9 +681,209 @@ describe("microsandbox VMs", () => {
     expect(deletedSnapshots).toEqual([]);
 
     // Both start attempts fail -> deletes orphaned snapshot before throwing.
+    // Also test failed rollback DELETE: retained and retried on the next destroy/snapshot.
     failAllStarts = true;
-    await expect(provider.snapshot!(sandboxId)).rejects.toThrow("POST /sandboxes/{id}/start failed");
+    let failDelete = true;
+    let retryDeleted = false;
+    const retryApi = fakeApi((call) => {
+      if (call.method === "GET" && call.url.pathname === `/v1/sandboxes/${sandboxId}`) {
+        if (retryDeleted) return { status: 404, body: { error: "gone" } };
+        return { id: sandboxId, name: "sbx-snap", status };
+      }
+      if (call.method === "POST" && call.url.pathname === `/v1/sandboxes/${sandboxId}/stop`) {
+        status = "stopped";
+        return { id: sandboxId, name: "sbx-snap", status };
+      }
+      if (call.method === "POST" && call.url.pathname === `/v1/sandboxes/${sandboxId}/start`) {
+        return { status: 500, body: { error: "persistent start failure" } };
+      }
+      if (call.method === "POST" && call.url.pathname === "/v1/snapshots") {
+        return { id: "op-2", status: "succeeded", result: { name: "snap", location: { type: "managed", id: snapshotId } } };
+      }
+      if (call.method === "DELETE" && call.url.pathname === `/v1/snapshots/${snapshotId}`) {
+        deletedSnapshots.push(snapshotId);
+        if (failDelete) return { status: 500, body: { error: "delete busy" } };
+        return { status: 204 };
+      }
+      if (call.method === "DELETE" && call.url.pathname === `/v1/sandboxes/${sandboxId}`) {
+        retryDeleted = true;
+        return { status: 204 };
+      }
+      return { data: [] };
+    });
+    const retryProvider = microsandbox({ apiKey: "msb_secret", fetch: retryApi.fetch });
+    status = "running";
+    await expect(retryProvider.snapshot!(sandboxId)).rejects.toThrow("POST /sandboxes/{id}/start failed");
     expect(deletedSnapshots).toEqual([snapshotId]);
+    // Rollback DELETE failed; subsequent destroy sweeps the retained orphaned snapshot.
+    failDelete = false;
+    status = "stopped";
+    await retryProvider.destroy(sandboxId);
+    expect(deletedSnapshots).toEqual([snapshotId, snapshotId]);
+
+    // Metadata lookup failure after op succeeds without result -> deletes by snapshotName.
+    const deletedByName: string[] = [];
+    const lookupApi = fakeApi((call) => {
+      if (call.method === "GET" && call.url.pathname === `/v1/sandboxes/${sandboxId}`) {
+        return { id: sandboxId, name: "sbx-snap", status: "stopped" };
+      }
+      if (call.method === "POST" && call.url.pathname === "/v1/snapshots") {
+        return { id: "op-3", status: "succeeded", result: null };
+      }
+      if (call.method === "GET" && call.url.pathname.startsWith("/v1/snapshots/by-name/")) {
+        return { status: 500, body: { error: "lookup failed" } };
+      }
+      if (call.method === "DELETE" && call.url.pathname.startsWith("/v1/snapshots/by-name/")) {
+        deletedByName.push(call.url.pathname.slice("/v1/snapshots/by-name/".length));
+        return { status: 204 };
+      }
+      return { data: [] };
+    });
+    const lookupProvider = microsandbox({ apiKey: "msb_secret", fetch: lookupApi.fetch });
+    await expect(lookupProvider.snapshot!(sandboxId)).rejects.toThrow("GET /snapshots/by-name/{name} failed");
+    expect(deletedByName).toHaveLength(1);
+    expect(deletedByName[0]).toMatch(/^vmbridge-base-/);
+  });
+
+  test("exec cancels before writer admission without sending the command, and file I/O rejects truncated streams", async () => {
+    const agent = fakeAgentTransport();
+    let stallNextWrite = false;
+    let releaseWrite: (() => void) | undefined;
+    const stalledTransport: ByteTransport = {
+      read: (max) => agent.transport.read(max),
+      async write(bytes) {
+        if (stallNextWrite) {
+          stallNextWrite = false;
+          await new Promise<void>((resolve) => {
+            releaseWrite = resolve;
+          });
+        }
+        await agent.transport.write(bytes);
+      },
+      close: () => agent.transport.close(),
+    };
+    const api = fakeApi((call) => {
+      if (call.method === "GET" && call.url.pathname === `/v1/sandboxes/${sandboxId}`) {
+        return { id: sandboxId, name: "sbx-writer", status: "running" };
+      }
+      return { data: [] };
+    });
+    const provider = microsandbox({
+      apiKey: "msb_secret",
+      fetch: api.fetch,
+      connectTransport: async () => stalledTransport,
+    });
+
+    // Warm the connection first.
+    expect(await provider.exec(sandboxId, { command: "echo warm", cwd: "/workspace", env: {}, timeoutMs: 30_000, onChunk: () => {} })).toEqual({
+      exitCode: 0,
+      timedOut: false,
+    });
+
+    // Stall the transport writer on command 1, queue command 2, cancel command 2 before admission.
+    stallNextWrite = true;
+    const first = provider.exec(sandboxId, { command: "echo first", cwd: "/workspace", env: {}, timeoutMs: 30_000, onChunk: () => {} });
+    await Bun.sleep(10);
+    const controller = new AbortController();
+    const cancelled = provider.exec(sandboxId, {
+      command: "echo never-admitted",
+      cwd: "/workspace",
+      env: {},
+      timeoutMs: 30_000,
+      signal: controller.signal,
+      onChunk: () => {},
+    });
+    await Bun.sleep(10);
+    controller.abort();
+    expect(await cancelled).toEqual({ exitCode: null, timedOut: true });
+    releaseWrite!();
+    expect(await first).toEqual({ exitCode: 0, timedOut: false });
+    expect(agent.execRequests.map((r) => r.args[1])).toEqual(["echo warm", "echo first"]);
+
+    // Truncated readFile / unacknowledged writeFile streams must throw outcome_unknown instead of succeeding.
+    const codec = new AgentEnvelopeCodec();
+    let mode: "truncate-read" | "drop-write-ack" = "truncate-read";
+    const brokenTransport = (): ByteTransport => {
+      const queue: Uint8Array[] = [];
+      let off = 0;
+      let closed = false;
+      let wake: (() => void) | undefined;
+      const send = (b: Uint8Array) => {
+        queue.push(b);
+        wake?.();
+        wake = undefined;
+      };
+      const pro = new Uint8Array(8);
+      new DataView(pro.buffer).setUint32(0, 1, false);
+      new DataView(pro.buffer).setUint32(4, 1000, false);
+      send(pro);
+      send(encodeFrame(0, 0, "core.ready", { agent_version: "0.8.6" }));
+      let buf = new Uint8Array(0);
+      return {
+        async read(max) {
+          for (;;) {
+            if (queue.length > 0) {
+              const h = queue[0]!;
+              const end = Math.min(h.byteLength, off + max);
+              const slice = h.subarray(off, end);
+              off = end;
+              if (off >= h.byteLength) {
+                queue.shift();
+                off = 0;
+              }
+              return slice;
+            }
+            if (closed) return null;
+            await new Promise<void>((r) => {
+              wake = r;
+            });
+          }
+        },
+        async write(bytes) {
+          const merged = new Uint8Array(buf.byteLength + bytes.byteLength);
+          merged.set(buf, 0);
+          merged.set(bytes, buf.byteLength);
+          buf = merged;
+          while (buf.byteLength >= 4) {
+            const len = new DataView(buf.buffer, buf.byteOffset, 4).getUint32(0, false);
+            if (buf.byteLength < 4 + len) break;
+            const id = new DataView(buf.buffer, buf.byteOffset + 4, 4).getUint32(0, false);
+            const flags = buf[8]!;
+            const body = buf.slice(9, 4 + len);
+            buf = buf.slice(4 + len);
+            const frame = codec.decode({ id, flags, body });
+            if (frame.type === "core.fs.request") {
+              const { op } = frame.decodePayload<{ op: Record<string, unknown> }>();
+              if ("OpenFile" in op) {
+                send(encodeFrame(id, 0x01, "core.fs.response", { ok: true, data: { Handle: 1 } }));
+              } else if ("Mkdir" in op || "CloseHandle" in op) {
+                send(encodeFrame(id, 0x01, "core.fs.response", { ok: true, data: null }));
+              } else if ("Read" in op && mode === "truncate-read") {
+                // Terminal flag on partial data frame without core.fs.response -> stream.next() returns null.
+                send(encodeFrame(id, 0x01, "core.fs.data", { data: new TextEncoder().encode("partial") }));
+              }
+            } else if (frame.type === "core.fs.data" && mode === "drop-write-ack") {
+              const { data } = frame.decodePayload<{ data: Uint8Array }>();
+              if (data.byteLength === 0) {
+                // Unexpected terminal frame instead of core.fs.response -> writeFile must reject.
+                send(encodeFrame(id, 0x01, "core.fs.data", { data: new Uint8Array(0) }));
+              }
+            }
+          }
+        },
+        async close() {
+          closed = true;
+          wake?.();
+        },
+      };
+    };
+
+    const brokenProvider = microsandbox({ apiKey: "msb_secret", fetch: api.fetch, connectTransport: async () => brokenTransport() });
+    await expect(brokenProvider.files.read(sandboxId, "/workspace/a.txt")).rejects.toMatchObject({ code: "outcome_unknown" });
+    mode = "drop-write-ack";
+    await expect(brokenProvider.files.write(sandboxId, "/workspace/b.txt", new TextEncoder().encode("hi"))).rejects.toMatchObject({
+      code: "outcome_unknown",
+    });
   });
 
   test("driver.create checks CreateVm.signal before submitting POST and reports per-VM compute tier pricing", async () => {
@@ -721,6 +921,14 @@ describe("microsandbox VMs", () => {
           spec: { labels: {}, resources: { vcpus: 4, memory_mib: 8192, disk_size_mib: 40960 } },
         };
       }
+      if (call.method === "GET" && call.url.pathname === "/v1/sandboxes/sbx-null-disk") {
+        return {
+          id: "sbx-null-disk",
+          name: "sbx-null-disk",
+          status: "running",
+          spec: { labels: { "vmbridge-compute-tier": "performance" }, resources: { vcpus: 4, memory_mib: 8192, disk_size_mib: null } },
+        };
+      }
       return { data: [] };
     });
 
@@ -741,6 +949,10 @@ describe("microsandbox VMs", () => {
       const unknownInfo = await driver.machine!("sbx-unknown-tier");
       expect(unknownInfo.runningHourly).toBeNull();
       expect(unknownInfo.asleepHourly).toBeCloseTo(40 * 0.0000625, 6);
+
+      const nullDiskInfo = await driver.machine!("sbx-null-disk");
+      expect(nullDiskInfo.runningHourly).toBeNull();
+      expect(nullDiskInfo.asleepHourly).toBeNull();
     } finally {
       globalThis.fetch = originalFetch;
     }

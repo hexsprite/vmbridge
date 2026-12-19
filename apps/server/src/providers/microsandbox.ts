@@ -55,7 +55,7 @@ interface CloudSandbox {
   compute?: { type?: string } | null;
   spec?: {
     labels?: Record<string, string>;
-    resources?: { vcpus?: number; memory_mib?: number; disk_size_mib?: number } | null;
+    resources?: { vcpus?: number | null; memory_mib?: number | null; disk_size_mib?: number | null } | null;
   } | null;
   created_at?: string;
 }
@@ -307,6 +307,7 @@ export function microsandbox(options: MicrosandboxOptions): Provider<{ client: H
   const clients = new Map<string, Promise<AgentClient>>();
   const invalidated = new WeakSet<Promise<AgentClient>>();
   const previews = new Map<string, string>();
+  const orphanedSnapshots = new Set<string>();
   const json = async <T>(request: Parameters<typeof http.json>[0]): Promise<T> => (await http.json(request)) as unknown as T;
 
   const sandboxPath = (id: string, suffix = "") => ({ path: `/sandboxes/{id}${suffix}`, params: { id }, sandboxId: id });
@@ -535,10 +536,28 @@ export function microsandbox(options: MicrosandboxOptions): Provider<{ client: H
     const params: Record<string, string> = uuidPattern.test(snapshotId) ? { id: snapshotId } : { name: snapshotId };
     try {
       await http.request({ method: "DELETE", path, params });
+      orphanedSnapshots.delete(snapshotId);
       return true;
     } catch (error) {
-      if (notFound(error)) return false;
+      if (notFound(error)) {
+        orphanedSnapshots.delete(snapshotId);
+        return false;
+      }
       throw error;
+    }
+  }
+
+  async function cleanupSnapshot(snapshotId: string) {
+    try {
+      await deleteSnapshot(snapshotId);
+    } catch {
+      orphanedSnapshots.add(snapshotId);
+    }
+  }
+
+  async function sweepOrphanedSnapshots() {
+    for (const snapshotId of [...orphanedSnapshots]) {
+      await deleteSnapshot(snapshotId).catch(() => {});
     }
   }
 
@@ -547,13 +566,18 @@ export function microsandbox(options: MicrosandboxOptions): Provider<{ client: H
     const rawTier = sandbox.compute?.type ?? sandbox.spec?.labels?.[computeTierLabel];
     const tier: MicrosandboxComputeType | null = rawTier === "performance" || rawTier === "shared" ? rawTier : null;
     const resources = sandbox.spec?.resources;
-    const vcpus = resources?.vcpus;
-    const memoryGb = resources?.memory_mib !== undefined ? resources.memory_mib / 1024 : undefined;
+    const vcpus = typeof resources?.vcpus === "number" ? resources.vcpus : undefined;
+    const memoryGb = typeof resources?.memory_mib === "number" ? resources.memory_mib / 1024 : undefined;
     const knownShape =
       vcpus !== undefined && memoryGb !== undefined
         ? microsandboxProvider.sizes.find((s) => s.vcpus === vcpus && s.memoryGb === memoryGb)
         : undefined;
-    const diskGb = resources?.disk_size_mib !== undefined ? resources.disk_size_mib / 1024 : (knownShape?.diskGb ?? null);
+    const diskGb =
+      typeof resources?.disk_size_mib === "number"
+        ? resources.disk_size_mib / 1024
+        : resources?.disk_size_mib === null
+          ? null
+          : (knownShape?.diskGb ?? null);
     const rates =
       vcpus !== undefined && memoryGb !== undefined
         ? microsandboxHourly(tier, { vcpus, memoryGb, diskGb })
@@ -611,14 +635,29 @@ export function microsandbox(options: MicrosandboxOptions): Provider<{ client: H
           env,
           tty: false,
         }),
-        { requestTimeoutMs: remainingTimeoutMs() },
+        { requestTimeoutMs: remainingTimeoutMs(), signal: stop.signal },
       );
-      const opened = await raceStop(opening);
-      if (opened === "stop") {
-        void opening.then((late) => late.close(), () => {});
-        return { exitCode: null, timedOut: true };
+      try {
+        const opened = await raceStop(opening);
+        if (opened === "stop") {
+          void opening.then(
+            async (late) => {
+              // Already admitted before cancellation settled: send best-effort SIGKILL and close.
+              await Promise.race([
+                late.send(typedMessage("core.exec.signal", { signal: 9 }), { requestTimeoutMs: 1_000 }).catch(() => {}),
+                sleep(1_000),
+              ]);
+              late.close();
+            },
+            () => {},
+          );
+          return { exitCode: null, timedOut: true };
+        }
+        stream = opened;
+      } catch (error) {
+        if (stop.signal.aborted) return { exitCode: null, timedOut: true };
+        throw error;
       }
-      stream = opened;
 
       const decoders = {
         stdout: new TextDecoder("utf-8", { fatal: false, ignoreBOM: true }),
@@ -634,7 +673,7 @@ export function microsandbox(options: MicrosandboxOptions): Provider<{ client: H
       const cancel = async (): Promise<ExecResult> => {
         flush();
         await Promise.race([
-          stream!.send(typedMessage("core.exec.signal", { signal: 9 })).catch(() => {}),
+          stream!.send(typedMessage("core.exec.signal", { signal: 9 }), { requestTimeoutMs: 1_000 }).catch(() => {}),
           sleep(1_000),
         ]);
         stream!.close();
@@ -643,17 +682,26 @@ export function microsandbox(options: MicrosandboxOptions): Provider<{ client: H
 
       if (stop.signal.aborted) return await cancel();
 
+      const sendStdin = async (data: Uint8Array): Promise<boolean> => {
+        try {
+          const sent = await raceStop(
+            stream!.send(typedMessage("core.exec.stdin", { data }), { requestTimeoutMs: remainingTimeoutMs(), signal: stop.signal }),
+          );
+          return sent !== "stop";
+        } catch (error) {
+          if (stop.signal.aborted) return false;
+          throw error;
+        }
+      };
+
       if (input.stdin !== undefined && input.stdin.length > 0) {
         const bytes = new TextEncoder().encode(input.stdin);
         for (let offset = 0; offset < bytes.byteLength; offset += stdinChunkSize) {
-          const sent = await raceStop(stream.send(typedMessage("core.exec.stdin", { data: bytes.subarray(offset, offset + stdinChunkSize) })));
-          if (sent === "stop") return await cancel();
+          if (!(await sendStdin(bytes.subarray(offset, offset + stdinChunkSize)))) return await cancel();
         }
       }
       // Empty stdin chunk signals EOF so commands reading stdin never hang.
-      if ((await raceStop(stream.send(typedMessage("core.exec.stdin", { data: new Uint8Array(0) })))) === "stop") {
-        return await cancel();
-      }
+      if (!(await sendStdin(new Uint8Array(0)))) return await cancel();
 
       for (;;) {
         if (stop.signal.aborted) return await cancel();
@@ -698,12 +746,14 @@ export function microsandbox(options: MicrosandboxOptions): Provider<{ client: H
   async function readFile(id: string, path: string): Promise<Uint8Array> {
     const client = await agentFor(id);
     const handle = await openFileHandle(id, path, { read: true, write: false, append: false, create: false, truncate: false, create_new: false, mode: null });
+    let stream: AgentStream | undefined;
     try {
-      const stream = await client.openStream(typedMessage("core.fs.request", { op: { Read: { handle, offset: 0, len: null } } }), {
+      stream = await client.openStream(typedMessage("core.fs.request", { op: { Read: { handle, offset: 0, len: null } } }), {
         requestTimeoutMs,
       });
       const chunks: Uint8Array[] = [];
       let total = 0;
+      let responded = false;
       for (;;) {
         const frame = await stream.next(requestTimeoutMs);
         if (frame === null) break;
@@ -719,12 +769,14 @@ export function microsandbox(options: MicrosandboxOptions): Provider<{ client: H
             const message = redact(resp.error ?? "file read failed");
             throw fail(message, missingFile.test(message) ? "file_not_found" : "provider", id);
           }
+          responded = true;
           break;
         } else if (frame.type === "core.error") {
           const err = frame.decodePayload<{ message?: string }>();
           throw fail(redact(err.message ?? "file read error"), "provider", id);
         }
       }
+      if (!responded) throw fail("file read ended before the guest agent responded", "outcome_unknown", id);
       const out = new Uint8Array(total);
       let pos = 0;
       for (const chunk of chunks) {
@@ -733,6 +785,7 @@ export function microsandbox(options: MicrosandboxOptions): Provider<{ client: H
       }
       return out;
     } finally {
+      stream?.close();
       await closeFileHandle(id, handle);
     }
   }
@@ -750,8 +803,9 @@ export function microsandbox(options: MicrosandboxOptions): Provider<{ client: H
       create_new: false,
       mode: mode ?? null,
     });
+    let stream: AgentStream | undefined;
     try {
-      const stream = await client.openStream(typedMessage("core.fs.request", { op: { Write: { handle, offset: 0, len: data.byteLength } } }), {
+      stream = await client.openStream(typedMessage("core.fs.request", { op: { Write: { handle, offset: 0, len: data.byteLength } } }), {
         requestTimeoutMs,
       });
       for (let offset = 0; offset < data.byteLength; offset += fsChunkSize) {
@@ -765,11 +819,14 @@ export function microsandbox(options: MicrosandboxOptions): Provider<{ client: H
       } else if (frame?.type === "core.error") {
         const err = frame.decodePayload<{ message?: string }>();
         throw fail(redact(err.message ?? "file write error"), "provider", id);
+      } else {
+        throw fail("file write ended before the guest agent acknowledged it", "outcome_unknown", id);
       }
       if (mode !== undefined) {
         await fsRequest(id, { SetStat: { path, follow_symlink: true, attrs: { mode, uid: null, gid: null, size: null, atime: null, mtime: null } } });
       }
     } finally {
+      stream?.close();
       await closeFileHandle(id, handle);
     }
   }
@@ -863,6 +920,7 @@ export function microsandbox(options: MicrosandboxOptions): Provider<{ client: H
     },
 
     async destroy(id) {
+      await sweepOrphanedSnapshots();
       let sandboxName = names.get(id);
       if (!sandboxName) {
         try {
@@ -973,6 +1031,7 @@ export function microsandbox(options: MicrosandboxOptions): Provider<{ client: H
     },
 
     async snapshot(id) {
+      await sweepOrphanedSnapshots();
       const current = await readSandbox(id);
       const wasRunning = current.status === "running" || current.status === "starting";
       if (wasRunning) {
@@ -981,6 +1040,7 @@ export function microsandbox(options: MicrosandboxOptions): Provider<{ client: H
       }
 
       const snapshotName = `vmbridge-base-${crypto.randomUUID().replaceAll("-", "").slice(0, 16)}`;
+      let captured = false;
       let snapshotId: string;
       try {
         let op = await json<CloudSnapshotOperation>({
@@ -996,6 +1056,7 @@ export function microsandbox(options: MicrosandboxOptions): Provider<{ client: H
           op = await json<CloudSnapshotOperation>({ method: "GET", path: "/snapshot-operations/{op}", params: { op: op.id } });
         }
         if (op.status === "failed") throw fail("the snapshot capture failed", "provider", id);
+        captured = true;
 
         let snap = op.result ?? undefined;
         if (!snap) {
@@ -1003,6 +1064,7 @@ export function microsandbox(options: MicrosandboxOptions): Provider<{ client: H
         }
         snapshotId = snap.location.type === "managed" && snap.location.id ? snap.location.id : snapshotName;
       } catch (error) {
+        if (captured) await cleanupSnapshot(snapshotName);
         if (wasRunning) await startSandbox(id).catch(() => {});
         throw error;
       }
@@ -1014,7 +1076,7 @@ export function microsandbox(options: MicrosandboxOptions): Provider<{ client: H
           try {
             await startSandbox(id);
           } catch (restartError) {
-            await deleteSnapshot(snapshotId).catch(() => {});
+            await cleanupSnapshot(snapshotId);
             throw restartError;
           }
         }
