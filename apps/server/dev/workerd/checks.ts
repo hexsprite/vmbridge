@@ -14,6 +14,7 @@ const fakeValues: Record<ProviderId, Record<string, string>> = {
   freestyle: { apiKey: "fs_fake" },
   instabox: { apiKey: "ib_fake" },
   kubi: { apiKey: "kubi_fake" },
+  microsandbox: { apiKey: "msb_fake" },
   railway: { token: "00000000-0000-0000-0000-000000000000", environmentId: "00000000-0000-0000-0000-000000000000" },
   superserve: { apiKey: "ss_live_fake" },
   vast: { apiKey: "vast_fake" },

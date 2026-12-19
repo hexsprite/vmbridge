@@ -8,6 +8,7 @@
     "@vmbridge/web": "workspace:*",
     "@opencoredev/sandbox-sdk": "1.6.0",
     "@boxd-sh/sdk": "0.3.3",
+    "@microsandbox/agent-client": "0.8.6",
     "aws4fetch": "1.0.20",
     "railway": "3.17.0"
   }
