@@ -316,24 +316,39 @@ export function microsandbox(options: MicrosandboxOptions): Provider<{ client: H
     if (existing) {
       const resolved = await existing.catch(() => undefined);
       if (resolved && !resolved.isClosed()) return resolved;
-      if (clients.get(id) === existing) clients.delete(id);
+      // Re-check after awaiting: if a concurrent caller already opened a replacement, share it.
+      const current = clients.get(id);
+      if (current && current !== existing) return current;
+      if (current === existing) clients.delete(id);
     }
-    const connecting = (async () => {
+    let connecting: Promise<AgentClient> | undefined;
+    const pending = (async () => {
       const transport = options.connectTransport
         ? await options.connectTransport(id, readKey())
         : await dialAgentTransport(root, id, readKey(), requestTimeoutMs);
+      if (clients.get(id) !== connecting) {
+        await transport.close().catch(() => {});
+        throw fail("the guest agent connection was closed while opening", "unavailable", id);
+      }
       try {
-        return await AgentClient.connectTransport(transport, { setupTimeoutMs: requestTimeoutMs });
+        const client = await AgentClient.connectTransport(transport, { setupTimeoutMs: requestTimeoutMs });
+        if (clients.get(id) !== connecting) {
+          await client.close().catch(() => {});
+          throw fail("the guest agent connection was closed while opening", "unavailable", id);
+        }
+        return client;
       } catch (error) {
         await transport.close().catch(() => {});
+        if (error instanceof SandboxError) throw error;
         throw fail(`guest agent handshake failed: ${redact(error instanceof Error ? error.message : String(error))}`, "unavailable", id);
       }
     })();
-    clients.set(id, connecting);
-    connecting.catch(() => {
-      if (clients.get(id) === connecting) clients.delete(id);
+    connecting = pending;
+    clients.set(id, pending);
+    pending.catch(() => {
+      if (clients.get(id) === pending) clients.delete(id);
     });
-    return connecting;
+    return pending;
   }
 
   async function fsRequest(id: string, op: Record<string, unknown>): Promise<FsResponse> {

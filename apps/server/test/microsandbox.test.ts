@@ -246,7 +246,7 @@ function fakeAgentTransport() {
     },
   };
 
-  return { transport, files, dirs, execRequests };
+  return { transport, files, dirs, execRequests, isClosed: () => closed };
 }
 
 function fakeApi(route: (call: Call) => { status?: number; body?: unknown } | unknown) {
@@ -494,5 +494,58 @@ describe("microsandbox VMs", () => {
     await driver.destroy(sandboxId);
     expect(services.size).toBe(0);
     expect(deleted).toBe(true);
+  });
+
+  test("concurrent reconnects share one guest agent socket and displaced connects close cleanly", async () => {
+    const agents: Array<ReturnType<typeof fakeAgentTransport>> = [];
+    let releaseConnect: (() => void) | undefined;
+    const api = fakeApi((call) => {
+      if (call.method === "POST" && call.url.pathname === "/v1/sandboxes") {
+        const spec = call.body.spec as { name: string; labels: Record<string, string> };
+        return { id: sandboxId, name: spec.name, status: "running", spec: { labels: spec.labels } };
+      }
+      if (call.method === "GET" && call.url.pathname === `/v1/sandboxes/${sandboxId}`) {
+        return { id: sandboxId, name: "sbx-race", status: "running", spec: { labels: { "sandbox-sdk-key": "vm-race" } } };
+      }
+      return { data: [] };
+    });
+
+    const provider = microsandbox({
+      apiKey: "msb_secret",
+      fetch: api.fetch,
+      connectTransport: async () => {
+        const agent = fakeAgentTransport();
+        agents.push(agent);
+        if (agents.length === 3) {
+          await new Promise<void>((resolve) => {
+            releaseConnect = resolve;
+          });
+        }
+        return agent.transport;
+      },
+    });
+
+    const box = await createSandbox(provider, { key: "vm-race", size: { cpu: 2, memoryMb: 4096, diskGb: 20 } });
+    expect(agents.length).toBe(1);
+
+    // Simulate a dropped agent socket, then fire two concurrent RPCs: only one reconnect should be dialed.
+    await agents[0]!.transport.close();
+    await Bun.sleep(10);
+    const [a, b] = await Promise.all([box.run("echo one"), box.run("echo two")]);
+    expect(a.stdout).toContain("echo one");
+    expect(b.stdout).toContain("echo two");
+    expect(agents.length).toBe(2);
+
+    // Dropping the agent while a reconnect is mid-dial closes the displaced transport instead of leaking it.
+    await provider.close!(sandboxId);
+    const pending = box.run("echo three").catch((error: unknown) => error);
+    await Bun.sleep(10);
+    expect(agents.length).toBe(3);
+    const closing = provider.close!(sandboxId);
+    releaseConnect!();
+    await closing;
+    const err = await pending;
+    expect(err).toMatchObject({ code: "unavailable" });
+    expect(agents[2]!.isClosed()).toBe(true);
   });
 });
