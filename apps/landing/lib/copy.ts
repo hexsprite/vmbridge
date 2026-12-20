@@ -52,7 +52,7 @@ export const copy = {
       },
       {
         title: "Choose a provider",
-        body: "Add a key for boxd, Instabox, Daytona or eight more. Then connect GitHub, sign in your agents, and set the VM size and idle timeout.",
+        body: "Add a key for Instabox (recommended), boxd, Daytona or eight more. Then connect GitHub, sign in your agents, and set the VM size and idle timeout.",
       },
       {
         title: "Pair T3 Code or OpenCode",

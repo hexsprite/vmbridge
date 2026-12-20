@@ -21,22 +21,10 @@ export interface Provider {
   measured?: { ready: string; wakeSeconds: [number, number]; browseMs: number };
 }
 
+/** Instabox is the recommended provider: listed first, with a sign-up link through VM Bridge's referral. */
+export const instaboxSignUpUrl = "https://go.instabox.sh/vmbridge";
+
 export const providers: Provider[] = [
-  {
-    id: "boxd",
-    name: "boxd",
-    logo: "/providers/boxd.svg",
-    tile: "#000",
-    inset: "24%",
-    color: "#f4f4f5",
-    sleep: "Pause, memory kept",
-    wake: "Resume",
-    sizes: ["1 vCPU, 4 GB", "2 vCPU, 8 GB", "4 vCPU, 16 GB", "8 vCPU, 32 GB"],
-    defaultSize: "2 vCPU, 8 GB",
-    reach: "Public proxy",
-    safetyNet: "Suspends after 60 min idle",
-    measured: { ready: "22 to 24 s", wakeSeconds: [6, 11], browseMs: 160 },
-  },
   {
     id: "instabox",
     name: "Instabox",
@@ -51,6 +39,21 @@ export const providers: Provider[] = [
     reach: "Published port",
     safetyNet: "Suspends after 30 min idle",
     measured: { ready: "22 s", wakeSeconds: [10.5, 10.5], browseMs: 229 },
+  },
+  {
+    id: "boxd",
+    name: "boxd",
+    logo: "/providers/boxd.svg",
+    tile: "#000",
+    inset: "24%",
+    color: "#f4f4f5",
+    sleep: "Pause, memory kept",
+    wake: "Resume",
+    sizes: ["1 vCPU, 4 GB", "2 vCPU, 8 GB", "4 vCPU, 16 GB", "8 vCPU, 32 GB"],
+    defaultSize: "2 vCPU, 8 GB",
+    reach: "Public proxy",
+    safetyNet: "Suspends after 60 min idle",
+    measured: { ready: "22 to 24 s", wakeSeconds: [6, 11], browseMs: 160 },
   },
   {
     id: "daytona",
@@ -226,7 +229,7 @@ export type Agent = (typeof agents)[number];
 
 /** Real terminal output beside each step, index-matched to copy.steps.items. */
 export const stepLogs: string[][] = [
-  ["$ vmbridge", "VM Bridge 1.1.38 is running.", "  This machine         http://127.0.0.1:3774/dashboard"],
+  ["$ vmbridge", "VM Bridge 1.1.40 is running.", "  This machine         http://127.0.0.1:3774/dashboard"],
   ["Provider boxd connected", "Size: 2 vCPU, 8 GB", "Sleep after 5 idle minutes"],
   ['Pairing link "MacBook" created', "MacBook paired", "iPhone paired"],
   ["Using vm-df9bca", "Cloning the repository", "Registering the project with T3"],
@@ -240,7 +243,7 @@ export const stepLogs: string[][] = [
 export const cliScripts: string[][] = [
   [
     "$ vmbridge",
-    "VM Bridge 1.1.38 is running.",
+    "VM Bridge 1.1.40 is running.",
     "",
     "  This machine         http://127.0.0.1:3774/dashboard",
     "  Tailscale IP         http://100.101.102.103:3774/dashboard",
@@ -265,7 +268,7 @@ export const cliScripts: string[][] = [
     "Type it again: ********",
     "Password saved.",
   ],
-  ["$ vmbridge update", "VM Bridge 1.1.38 is up to date."],
+  ["$ vmbridge update", "VM Bridge 1.1.40 is up to date."],
   [
     "$ vmbridge opencode",
     "  ✓ Ready in 1.5s   opencode/18eb61dc from main on vm-df9bca",
@@ -334,7 +337,7 @@ export const faq = [
   {
     question: "Which cloud providers does VM Bridge support?",
     answer:
-      "VM Bridge supports boxd, Instabox, Daytona, Boat, Railway, E2B, Freestyle, Superserve, Kubi, Vast.ai and Agent37. You can add several at once, pick a default for new VMs, and send a repository to a given provider.",
+      "VM Bridge supports Instabox (recommended), boxd, Daytona, Boat, Railway, E2B, Freestyle, Superserve, Kubi, Vast.ai and Agent37. You can add several at once, pick a default for new VMs, and send a repository to a given provider.",
   },
   {
     question: "Which coding agents can I use?",
