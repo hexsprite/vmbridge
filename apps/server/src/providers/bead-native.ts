@@ -120,12 +120,12 @@ export function beadNative(apiKey: () => string) {
     return pending;
   };
   const info = (id: string) => call(id, () => bead.getInfo(id, options()).then(sandboxInfo));
-  const list = async (labels: Record<string, string>) => {
+  const list = async (labels: Record<string, string>) => call(undefined, async () => {
     const paginator = bead.list({ ...options(), query: { metadata: { ...labels, "sandbox-sdk": "1" } } });
     const result: SandboxInfo[] = [];
     while (paginator.hasNext) result.push(...(await paginator.nextItems(options())).map(sandboxInfo));
     return result;
-  };
+  });
 
   return {
     name: "bead",
