@@ -60,14 +60,12 @@ export const beadProvider: ProviderDefinition = {
     return {
       ...base,
       async wake(vm) {
-        const box = await base.wake(vm);
-        try {
-          await setTimeout(box.id);
-        } catch (error) {
-          await base.sleep(box).catch(() => {});
-          throw error;
-        }
-        return box;
+        if (vm.checkpoint) return base.wake(vm);
+        await provider.api.request("POST", "/sandboxes/{sandboxId}/connect", {
+          params: { sandboxId: vm.sandboxId },
+          body: { timeout: timeoutSeconds },
+        });
+        return base.connect(vm.sandboxId);
       },
       async keepAlive(box) {
         await setTimeout(box.id);
