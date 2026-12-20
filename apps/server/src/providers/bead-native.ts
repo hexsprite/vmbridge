@@ -40,13 +40,17 @@ function sandboxInfo(info: Awaited<ReturnType<typeof bead.getInfo>>): SandboxInf
 }
 
 async function execute(box: BeadBox, input: ExecInput): Promise<ExecResult> {
+  const deadline = input.stdin !== undefined && input.timeoutMs > 0
+    ? AbortSignal.timeout(Math.ceil(input.timeoutMs))
+    : undefined;
+  const signal = deadline && input.signal ? AbortSignal.any([input.signal, deadline]) : deadline ?? input.signal;
   try {
     if (input.stdin === undefined) {
       const result = await box.commands.run(input.command, {
         cwd: input.cwd,
         envs: input.env,
         timeoutMs: input.timeoutMs,
-        signal: input.signal,
+        signal,
         onStdout: (text) => input.onChunk({ stream: "stdout", text }),
         onStderr: (text) => input.onChunk({ stream: "stderr", text }),
         background: false,
@@ -59,18 +63,25 @@ async function execute(box: BeadBox, input: ExecInput): Promise<ExecResult> {
       envs: input.env,
       stdin: true,
       timeoutMs: input.timeoutMs,
-      signal: input.signal,
+      signal,
       onStdout: (text) => input.onChunk({ stream: "stdout", text }),
       onStderr: (text) => input.onChunk({ stream: "stderr", text }),
       background: true,
       retainOutput: false,
     });
-    await command.sendStdin(input.stdin);
-    await command.closeStdin();
-    const result = await command.wait();
-    return { exitCode: result.exitCode ?? null, timedOut: false };
+    try {
+      await command.sendStdin(input.stdin, { signal });
+      await command.closeStdin({ signal });
+      const result = await command.wait();
+      return { exitCode: result.exitCode ?? null, timedOut: false };
+    } catch (cause) {
+      if (!(cause instanceof CommandExitError)) await command.kill().catch(() => {});
+      throw cause;
+    }
   } catch (cause) {
-    if (cause instanceof TimeoutError) return { exitCode: null, timedOut: true };
+    if ((input.stdin !== undefined && signal?.aborted) || cause instanceof TimeoutError) {
+      return { exitCode: null, timedOut: true };
+    }
     if (cause instanceof CommandExitError) return { exitCode: cause.exitCode, timedOut: false };
     throw mapError(cause, box.sandboxId);
   }
