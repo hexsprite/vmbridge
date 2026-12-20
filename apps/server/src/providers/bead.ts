@@ -13,8 +13,7 @@ export const beadProvider: ProviderDefinition = {
   sizes: [shape(1, 2), shape(2, 4), shape(4, 8), shape(8, 16), shape(16, 32)],
   defaultSize: "4x8",
   open(config) {
-    const opened = required(config, "apiKey", "bead API key");
-    const apiKey = () => config.latest?.().apiKey || opened;
+    const apiKey = () => required({ values: config.latest?.() ?? config.values }, "apiKey", "bead API key");
     const provider = beadNative(apiKey);
     const base = sdkDriver({ id: "bead", provider, sleep: "pause", create: { timeoutMs } });
     return {

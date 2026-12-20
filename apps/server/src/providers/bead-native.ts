@@ -75,7 +75,7 @@ async function execute(box: BeadBox, input: ExecInput): Promise<ExecResult> {
       const result = await command.wait();
       return { exitCode: result.exitCode ?? null, timedOut: false };
     } catch (cause) {
-      if (!(cause instanceof CommandExitError)) await command.kill().catch(() => {});
+      if (!(cause instanceof CommandExitError)) void command.kill().catch(() => {});
       throw cause;
     }
   } catch (cause) {
