@@ -21,8 +21,9 @@ export const beadProvider: ProviderDefinition = {
       ...base,
       async wake(vm) {
         if (vm.checkpoint) return base.wake(vm);
+        const box = await base.connect(vm.sandboxId);
         await provider.resume(vm.sandboxId);
-        return base.connect(vm.sandboxId);
+        return box;
       },
       async keepAlive(box) {
         await beadSetTimeout(apiKey, box.id, timeoutMs);
