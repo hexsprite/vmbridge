@@ -192,6 +192,8 @@ export const providers: Provider[] = [
 export const github = "https://github.com/vkpdeveloper/vmbridge";
 /** Cloudflare's deploy flow for this repository; docs/cloudflare.md walks through it. */
 export const deployToCloudflare = `https://deploy.workers.cloudflare.com/?url=${github}`;
+/** VM Bridge's template on Railway; docs/railway.md walks through it. */
+export const deployToRailway = "https://railway.com/deploy/vm-bridge?utm_medium=integration&utm_source=button&utm_campaign=vm-bridge";
 export const install = `curl -fsSL https://raw.githubusercontent.com/vkpdeveloper/vmbridge/main/install.sh | sh`;
 
 export const commands = [

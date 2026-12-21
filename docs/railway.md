@@ -6,7 +6,9 @@ your VM providers, as they do anywhere else, and Railway can be one of them.
 
 ## Deploy
 
-1. Find **VM Bridge** in Railway's template marketplace and click **Deploy**.
+[![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/deploy/vm-bridge?utm_medium=integration&utm_source=button&utm_campaign=vm-bridge)
+
+1. Click **Deploy on Railway** above, or find **VM Bridge** in Railway's template marketplace, and click **Deploy Now**.
 2. Railway shows the template's variables. The dashboard password and the encryption key are generated for you.
    Keep them, or type your own password (at least 8 characters).
 3. Railway builds the [Dockerfile](../Dockerfile), which takes a few minutes, and starts VM Bridge with a volume at
