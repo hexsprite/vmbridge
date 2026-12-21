@@ -1,7 +1,9 @@
 import { useEffect, useState } from "react";
 import { HugeiconsIcon } from "@hugeicons/react";
+import { QRCodeSVG } from "qrcode.react";
+import { toast } from "sonner";
 import { LaptopIcon, Link01Icon } from "@hugeicons/core-free-icons";
-import type { ClientInfo, CreatedPairing, Overview, PairingLink, TrafficEvent } from "@vmbridge/contracts";
+import type { AddressKind, ClientInfo, CreatedPairing, Overview, PairingLink, TrafficEvent } from "@vmbridge/contracts";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -18,6 +20,7 @@ import { Button } from "@/components/ui/button";
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import { Field, FieldContent, FieldDescription, FieldError, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
+import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { Switch } from "@/components/ui/switch";
 import { Item, ItemActions, ItemContent, ItemDescription, ItemGroup, ItemMedia, ItemTitle } from "@/components/ui/item";
 import { useAction } from "@/hooks/use-action";
@@ -38,7 +41,7 @@ export function Devices({ overview, traffic }: { overview: Overview; traffic: Tr
 
   return (
     <>
-      <Pair onCreated={refresh} />
+      <Pair clients={overview.clients} onCreated={refresh} />
 
       <Section title="Paired devices" actions={overview.clients.length > 0 && <Badge variant="secondary">{overview.clients.length}</Badge>}>
         {overview.clients.length === 0 ? (
@@ -95,11 +98,18 @@ export function Devices({ overview, traffic }: { overview: Overview; traffic: Tr
   );
 }
 
-function Pair({ onCreated }: { onCreated: () => Promise<void> }) {
+function Pair({ clients, onCreated }: { clients: ClientInfo[]; onCreated: () => Promise<void> }) {
   const [name, setName] = useState("");
   const [manageLinks, setManageLinks] = useState(true);
   const [created, setCreated] = useState<CreatedPairing | null>(null);
   const create = useAction();
+  // A device paired from a link takes the link's name, so the link is done once a device by that name, paired after it, connects.
+  const joined = created && clients.find((client) => client.connected && client.name === created.link.name && client.createdAt >= created.link.createdAt);
+  useEffect(() => {
+    if (!joined) return;
+    toast.success(`${joined.name} connected`);
+    setCreated(null);
+  }, [joined]);
   return (
     <Section title="Pair a device">
       <form
@@ -132,30 +142,56 @@ function Pair({ onCreated }: { onCreated: () => Promise<void> }) {
           </Button>
         </div>
       </form>
-      {created && (
-        <div className="flex flex-col gap-3">
-          <FieldDescription>
-            Link for <span className="text-foreground">{created.link.name}</span>. Works once, for 15 minutes. In T3 Code, add a remote environment and paste the link from an address the
-            device can reach.
-          </FieldDescription>
-          <ItemGroup className="gap-2">
-            {created.urls.map((url) => (
-              <Item key={url.url} variant="outline" size="sm">
-                <ItemContent className="min-w-0">
-                  <ItemTitle>{url.label}</ItemTitle>
-                  <ItemDescription className="truncate font-mono text-xs">
-                    {url.url}
-                  </ItemDescription>
-                </ItemContent>
-                <ItemActions>
-                  <CopyButton value={url.url} label="Copy link" />
-                </ItemActions>
-              </Item>
-            ))}
-          </ItemGroup>
+      {created && <PairingLinks key={created.link.id} created={created} />}
+    </Section>
+  );
+}
+
+// Addresses that reach this machine from anywhere come first, so the QR a phone scans works off the local network too.
+const reach: AddressKind[] = ["cloudflare", "worker", "tailscale-https", "tailscale-dns", "tailscale", "lan", "local"];
+
+function PairingLinks({ created }: { created: CreatedPairing }) {
+  const [selected, setSelected] = useState(() => created.urls.toSorted((a, b) => reach.indexOf(a.kind) - reach.indexOf(b.kind))[0]?.url ?? "");
+  const url = created.urls.find((option) => option.url === selected);
+  return (
+    <div className="flex flex-col gap-4 rounded-xl border p-4">
+      <FieldDescription>
+        Link for <span className="text-foreground">{created.link.name}</span>. Works once, for 15 minutes. Scan it with T3 Code, or copy it into a remote environment.
+      </FieldDescription>
+      <div className="flex flex-col gap-5 sm:flex-row">
+        <RadioGroup value={selected} onValueChange={setSelected} aria-label="Address" className="min-w-0 flex-1 gap-1.5">
+          {created.urls.map((option) => (
+            <label
+              key={option.url}
+              className="flex min-w-0 cursor-pointer items-center gap-3 rounded-lg border px-3 py-2 has-data-checked:border-primary has-data-checked:bg-primary/5"
+            >
+              <RadioGroupItem value={option.url} />
+              <span className="shrink-0 text-sm">{option.label}</span>
+              <span className="ml-auto min-w-0 truncate font-mono text-xs text-muted-foreground">{new URL(option.url).host}</span>
+            </label>
+          ))}
+        </RadioGroup>
+        {url && (
+          <div className="flex shrink-0 flex-col items-center gap-2 sm:w-48">
+            {url.kind === "local" ? (
+              <div className="flex size-48 items-center justify-center rounded-lg border border-dashed p-4 text-center text-sm text-muted-foreground">
+                Only this machine can open this address
+              </div>
+            ) : (
+              <div className="rounded-lg bg-white p-3">
+                <QRCodeSVG value={url.url} size={168} level="M" title={`Pairing link for ${created.link.name}`} />
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+      {url && (
+        <div className="flex items-center gap-2 rounded-lg border bg-muted/30 py-1 pr-1 pl-3">
+          <code className="min-w-0 flex-1 truncate font-mono text-xs text-muted-foreground">{url.url}</code>
+          <CopyButton value={url.url} label="Copy link" />
         </div>
       )}
-    </Section>
+    </div>
   );
 }
 
