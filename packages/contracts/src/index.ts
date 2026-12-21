@@ -106,7 +106,8 @@ export type ProviderSetup =
   | { state: "unsupported" }
   | { state: "none" }
   | { state: "building"; startedAt: number }
-  | { state: "ready" }
+  /** `updatingSince`: a newer snapshot builds; new VMs start from this one until it is done. */
+  | { state: "ready"; updatingSince: number | null }
   | { state: "failed"; reason: string };
 
 /** Where new VMs for one GitHub repository go. Null fields fall back to the defaults. */
@@ -385,6 +386,8 @@ export interface VmInfo {
   t3Version: string | null;
   /** T3 on the VM has not started with the current sign-ins and environment variables yet. */
   updatePending: boolean;
+  /** The T3 version the VM moves to once nothing runs on it, or when it wakes. Null when it runs the current one. */
+  t3Update: { version: string; installing: boolean } | null;
   /** The latest resource reading while the VM is awake. */
   stats: VmStats | null;
   /** The VM has not got the installed skills or synced instructions yet. A sleeping VM gets them when it wakes. */

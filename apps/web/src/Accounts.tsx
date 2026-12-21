@@ -47,6 +47,7 @@ export function Accounts({ overview }: { overview: Overview }) {
 export function ProviderStatus({ provider }: { provider: ProviderInfo }) {
   const { setup } = provider;
   if (provider.added && setup.state === "building") return <SettingUp startedAt={setup.startedAt} />;
+  if (provider.added && setup.state === "ready" && setup.updatingSince) return "Updating snapshot";
   if (provider.added && setup.state === "failed") return "Setup failed";
   if (provider.problem) return <span className="text-destructive">Needs attention</span>;
   if (provider.isDefault) return "Default";
@@ -60,6 +61,12 @@ function SettingUp({ startedAt }: { startedAt: number }) {
   return <>Setting up, {elapsed(startedAt, now)}</>;
 }
 
+/** Ticks once a second while shown. */
+function UpdatingSnapshot({ startedAt }: { startedAt: number }) {
+  const now = useTick(1000);
+  return <>Updating snapshot, {elapsed(startedAt, now)}</>;
+}
+
 /** The base snapshot new VMs start from: shown once a provider is added, while it builds and after. */
 function ProviderSetup({ provider, busy, onRetry }: { provider: ProviderInfo; busy: boolean; onRetry: () => void }) {
   const { setup } = provider;
@@ -69,6 +76,14 @@ function ProviderSetup({ provider, busy, onRetry }: { provider: ProviderInfo; bu
       <p className="flex items-center gap-2 text-sm text-primary">
         {dot("bg-primary")}
         <SettingUp startedAt={setup.startedAt} />
+      </p>
+    );
+  }
+  if (setup.state === "ready" && setup.updatingSince) {
+    return (
+      <p className="flex items-center gap-2 text-sm text-primary" title="New VMs start from the previous snapshot until this one is done.">
+        {dot("bg-primary")}
+        <UpdatingSnapshot startedAt={setup.updatingSince} />
       </p>
     );
   }

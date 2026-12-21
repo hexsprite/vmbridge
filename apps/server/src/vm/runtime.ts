@@ -35,6 +35,8 @@ const gitConfigPath = `${root}/gitconfig`;
 const gitCredentialsPath = `${root}/git-credentials`;
 /** The fingerprint of the sign-ins the running T3 server read from the env file when it started. */
 const startedCredentialsPath = `${t3DataDir}/credentials`;
+/** The npm `t3` version the running T3 server started as. */
+const startedVersionPath = `${t3DataDir}/version`;
 
 /** Credentials VM Bridge passes into a VM. Agents and git use only these, never the provider's. */
 export interface VmCredentials extends AgentSecrets {
@@ -318,6 +320,7 @@ set -euo pipefail
 . ${root}/env
 mkdir -p ${t3DataDir}
 printf '%s' "$VMBRIDGE_CREDENTIALS" > ${startedCredentialsPath}
+node -p 'require(process.argv[1]).version' ${root}/npm/lib/node_modules/t3/package.json > ${startedVersionPath} 2>/dev/null || rm -f ${startedVersionPath}
 # T3 refuses to start when a runtime record from before a VM stop names a dead or reused PID.
 VMBRIDGE_RUNTIME=${t3DataDir}/userdata/server-runtime.json
 if [ -f "$VMBRIDGE_RUNTIME" ]; then
@@ -365,10 +368,10 @@ const newerScript = `const at=(p)=>Date.parse(JSON.parse(require("fs").readFileS
 
 let latest: { version: string; at: number } | undefined;
 
-/** Resolves the npm `t3` version to install: the pinned one, or the latest release. */
-export async function resolveT3Version(pinned: string | null) {
+/** Resolves the npm `t3` version to install: the pinned one, or the latest release. `fresh` skips the cached answer. */
+export async function resolveT3Version(pinned: string | null, fresh = false) {
   if (pinned) return pinned;
-  if (latest && Date.now() - latest.at < 10 * 60_000) return latest.version;
+  if (!fresh && latest && Date.now() - latest.at < 10 * 60_000) return latest.version;
   const response = await fetch("https://registry.npmjs.org/t3/latest", { signal: AbortSignal.timeout(15_000) });
   if (!response.ok) throw new Error(`npm registry answered ${response.status} for t3.`);
   const { version } = (await response.json()) as { version: string };
@@ -478,6 +481,8 @@ export interface T3Status {
   descriptor: string | null;
   /** The fingerprint of the sign-ins the server started with, or null when it never recorded one. */
   credentials: string | null;
+  /** The npm `t3` version the server started as, or null when it never recorded one. */
+  version: string | null;
 }
 
 export interface PreparedVm {
@@ -528,6 +533,7 @@ export async function prepareVm(box: Box, t3Version: string, credentials: VmCred
     `[ ! -f ${root}/skills.json ] || echo "skills $(base64 < ${root}/skills.json | tr -d '\\n')"`,
     `if answer="$(node -e ${quote(probeScript)})"; then echo "t3 $(printf '%s' "$answer" | base64 | tr -d '\\n')"; fi`,
     `[ ! -f ${startedCredentialsPath} ] || echo "started $(cat ${startedCredentialsPath})"`,
+    `[ ! -f ${startedVersionPath} ] || echo "version $(cat ${startedVersionPath})"`,
   );
   const stdout = await runProgram(box, lines.join("\n"), "VM setup", 10 * 60_000, signal);
   const report = new Map<string, string>();
@@ -542,7 +548,7 @@ export async function prepareVm(box: Box, t3Version: string, credentials: VmCred
   return {
     codexAuth: decoded("codex"),
     skillsManifest: decoded("skills"),
-    t3: { descriptor: decoded("t3"), credentials: report.get("started") ?? null },
+    t3: { descriptor: decoded("t3"), credentials: report.get("started") ?? null, version: report.get("version") ?? null },
   };
 }
 
@@ -570,6 +576,8 @@ export interface T3Server {
    * of relaunching the server.
    */
   credentials: string | null;
+  /** The npm `t3` version the running server started as, read back like `credentials`. */
+  version: string | null;
 }
 
 /**
@@ -579,13 +587,15 @@ export interface T3Server {
  */
 export async function startT3(box: Box, token: string | null, restart = false, found?: T3Status): Promise<T3Server> {
   let descriptor = found ? found.descriptor : await probeT3(box);
-  // What the VM recorded holds until the server starts again here. Undefined: read it below.
+  // What the VM recorded holds until the server starts again here. Undefined: read them below.
   let credentials = found?.credentials;
+  let version = found?.version;
   if (descriptor && restart) {
     // A failed restart leaves the old server answering, or none, which the start below handles.
     await box.process("t3").restart().catch(() => {});
     descriptor = await probeT3(box);
     credentials = undefined;
+    version = undefined;
   }
   if (!descriptor) {
     const options = {
@@ -603,6 +613,7 @@ export async function startT3(box: Box, token: string | null, restart = false, f
     descriptor = await probeT3(box);
     if (!descriptor) throw new Error("The T3 server started but does not answer. See its log in the VM.");
     credentials = undefined;
+    version = undefined;
   }
   token ??= (
     await check(
@@ -612,7 +623,8 @@ export async function startT3(box: Box, token: string | null, restart = false, f
     )
   ).trim();
   if (credentials === undefined) credentials = await box.files.read(startedCredentialsPath).catch(() => null);
-  return { descriptor: JSON.parse(descriptor) as T3Server["descriptor"], token, credentials };
+  if (version === undefined) version = (await box.files.read(startedVersionPath).catch(() => "")).trim() || null;
+  return { descriptor: JSON.parse(descriptor) as T3Server["descriptor"], token, credentials, version };
 }
 
 async function probeT3(box: Box) {

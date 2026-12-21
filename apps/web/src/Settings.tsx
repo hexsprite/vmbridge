@@ -137,7 +137,7 @@ function VmSettings({ overview }: { overview: Overview }) {
           <Field>
             <FieldLabel htmlFor="t3-version">T3 version</FieldLabel>
             <Input id="t3-version" className="h-9" value={form.t3Version ?? ""} placeholder="Latest" onChange={(event) => setForm({ ...form, t3Version: event.target.value || null })} />
-            <FieldDescription>New VMs install this version.</FieldDescription>
+            <FieldDescription>Latest is checked every hour. Running VMs update once their threads stop.</FieldDescription>
           </Field>
           <Field>
             <FieldLabel htmlFor="agent-feedback">Feedback cards</FieldLabel>
