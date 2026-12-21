@@ -1,28 +1,34 @@
 import {
   AuthenticationError, CommandExitError, FileNotFoundError, InvalidArgumentError,
-  Sandbox as BeadSandbox, SandboxNotFoundError, TimeoutError,
+  NotEnoughSpaceError, RateLimitError, Sandbox as BeadSandbox, SandboxError as BeadError,
+  SandboxNotFoundError, ServiceBusyError, TemplateNotFoundError, TimeoutError,
 } from "@beadrun/sdk/sandbox";
 import { SandboxError } from "@opencoredev/sandbox-sdk";
 import type { ExecInput, ExecResult, FileInfo, Provider, SandboxInfo } from "@opencoredev/sandbox-sdk/provider";
 
 const timeoutMs = 60 * 60_000;
-const bead = BeadSandbox.forBeadDomain("bead.run");
-type BeadBox = InstanceType<typeof bead>;
+type BeadBox = InstanceType<typeof BeadSandbox>;
+let bound: typeof BeadSandbox | undefined;
+const client = () => bound ??= BeadSandbox.forBeadDomain("bead.run");
 
 function mapError(cause: unknown, sandboxId?: string): SandboxError {
   if (cause instanceof SandboxError) return cause;
+  const status = cause instanceof BeadError ? cause.statusCode : undefined;
   const code =
     cause instanceof SandboxNotFoundError ? "not_found" :
     cause instanceof FileNotFoundError ? "file_not_found" :
+    cause instanceof TemplateNotFoundError || status === 404 ? "not_found" :
+    cause instanceof RateLimitError || cause instanceof NotEnoughSpaceError || status === 402 || status === 429 ? "quota" :
+    cause instanceof ServiceBusyError || (status !== undefined && status >= 500) ? "unavailable" :
     cause instanceof AuthenticationError ? "auth" :
     cause instanceof InvalidArgumentError ? "invalid_argument" :
     cause instanceof TimeoutError ? "timeout" :
     cause instanceof Error && cause.name === "AbortError" ? "aborted" : "provider";
-  return new SandboxError(`bead request failed: ${cause instanceof Error ? cause.name : "unknown error"}.`, {
+  return new SandboxError(`bead request failed: ${cause instanceof Error ? cause.message : "unknown error"}`, {
     code,
     provider: "bead",
     sandboxId,
-    retryable: false,
+    retryable: code === "unavailable" || code === "quota",
   });
 }
 
@@ -34,57 +40,81 @@ async function call<T>(sandboxId: string | undefined, action: () => Promise<T>):
   }
 }
 
-function sandboxInfo(info: Awaited<ReturnType<typeof bead.getInfo>>): SandboxInfo {
-  const { ["sandbox-sdk"]: _, ["sandbox-sdk-key"]: key, ...labels } = info.metadata ?? {};
+function sandboxInfo(info: Awaited<ReturnType<typeof BeadSandbox.getInfo>>): SandboxInfo {
+  const { ["sandbox-sdk-key"]: key, ...labels } = info.metadata ?? {};
   return { id: info.sandboxId, key, labels, state: info.state, createdAt: info.startedAt.getTime() };
 }
 
 async function execute(box: BeadBox, input: ExecInput): Promise<ExecResult> {
-  const deadline = input.stdin !== undefined && input.timeoutMs > 0
-    ? AbortSignal.timeout(Math.ceil(input.timeoutMs))
-    : undefined;
+  const deadline = input.timeoutMs > 0 ? AbortSignal.timeout(Math.ceil(input.timeoutMs)) : undefined;
   const signal = deadline && input.signal ? AbortSignal.any([input.signal, deadline]) : deadline ?? input.signal;
-  try {
-    if (input.stdin === undefined) {
-      const result = await box.commands.run(input.command, {
-        cwd: input.cwd,
-        envs: input.env,
-        timeoutMs: input.timeoutMs,
-        signal,
-        onStdout: (text) => input.onChunk({ stream: "stdout", text }),
-        onStderr: (text) => input.onChunk({ stream: "stderr", text }),
-        background: false,
-        retainOutput: false,
-      });
-      return { exitCode: result.exitCode ?? null, timedOut: false };
-    }
-    const command = await box.commands.run(input.command, {
-      cwd: input.cwd,
-      envs: input.env,
-      stdin: true,
-      timeoutMs: input.timeoutMs,
-      signal,
-      onStdout: (text) => input.onChunk({ stream: "stdout", text }),
+  const stopped = { exitCode: null, timedOut: true };
+  if (signal?.aborted) return stopped;
+
+  // Read the new session leader before forwarding stdout. setsid may fork, so
+  // the SDK command handle's PID need not be the guest process group ID.
+  const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
+  const script = 'printf "%s\\n" "$$"; exec bash -c "$1"';
+  let header = "";
+  let group = "";
+  let reportGroup!: () => void;
+  const ready = new Promise<void>((resolve) => { reportGroup = resolve; });
+  const handle = await call(box.sandboxId, () => box.commands.run(
+    `exec setsid --wait bash -c ${quote(script)} bash ${quote(input.command)}`,
+    {
+      cwd: input.cwd, envs: input.env, stdin: input.stdin !== undefined,
+      background: true, timeoutMs: 0, retainOutput: false,
+      onStdout(text) {
+        if (!group) {
+          header += text;
+          const end = header.indexOf("\n");
+          if (end === -1) return;
+          group = header.slice(0, end);
+          text = header.slice(end + 1);
+          header = "";
+          reportGroup();
+        }
+        if (text) input.onChunk({ stream: "stdout", text });
+      },
       onStderr: (text) => input.onChunk({ stream: "stderr", text }),
-      background: true,
-      retainOutput: false,
-    });
-    try {
-      await command.sendStdin(input.stdin, { signal });
-      await command.closeStdin({ signal });
-      const result = await command.wait();
-      return { exitCode: result.exitCode ?? null, timedOut: false };
-    } catch (cause) {
-      if (!(cause instanceof CommandExitError)) void command.kill().catch(() => {});
-      throw cause;
-    }
+    },
+  ));
+  const finished = handle.wait();
+  let interrupt!: () => void;
+  const interrupted = new Promise<typeof stopped>((resolve) => { interrupt = () => resolve(stopped); });
+  signal?.addEventListener("abort", interrupt, { once: true });
+  if (signal?.aborted) interrupt();
+  let failure: SandboxError | undefined;
+  try {
+    const run = async () => {
+      if (input.stdin !== undefined) {
+        await handle.sendStdin(input.stdin, { signal });
+        await handle.closeStdin({ signal });
+      }
+      return { exitCode: (await finished).exitCode ?? null, timedOut: false };
+    };
+    // Observe an early process exit even while writing stdin.
+    void finished.catch(() => {});
+    const result = await Promise.race([interrupted, run()]);
+    if (!result.timedOut) return result;
   } catch (cause) {
-    if ((input.stdin !== undefined && signal?.aborted) || cause instanceof TimeoutError) {
-      return { exitCode: null, timedOut: true };
-    }
-    if (cause instanceof CommandExitError) return { exitCode: cause.exitCode, timedOut: false };
-    throw mapError(cause, box.sandboxId);
+    if (!signal?.aborted && cause instanceof CommandExitError) return { exitCode: cause.exitCode, timedOut: false };
+    if (!signal?.aborted) failure = mapError(cause, box.sandboxId);
+  } finally {
+    signal?.removeEventListener("abort", interrupt);
   }
+
+  await Promise.race([ready, finished.catch((cause) => {
+    if (!(cause instanceof CommandExitError)) throw mapError(cause, box.sandboxId);
+  })]);
+  if (group) {
+    if (!/^[1-9][0-9]*$/.test(group)) throw new SandboxError("Invalid bead command group.", { code: "provider" });
+    await call(box.sandboxId, () => box.commands.run(
+      `kill -KILL -- -${group} 2>/dev/null || ! kill -0 -- -${group} 2>/dev/null`,
+    ));
+  }
+  if (failure) throw failure;
+  return stopped;
 }
 
 function fileInfo(entry: Awaited<ReturnType<BeadBox["files"]["getInfo"]>>): FileInfo {
@@ -99,6 +129,7 @@ function fileInfo(entry: Awaited<ReturnType<BeadBox["files"]["getInfo"]>>): File
 
 export function beadNative(apiKey: () => string) {
   let currentKey = apiKey();
+  const bead = client();
   const boxes = new Map<string, Promise<BeadBox>>();
   const options = () => {
     const key = apiKey();
@@ -213,5 +244,7 @@ export function beadNative(apiKey: () => string) {
 }
 
 export async function beadSetTimeout(apiKey: () => string, sandboxId: string, timeout: number) {
-  await call(sandboxId, async () => bead.setTimeout(sandboxId, timeout, { apiKey: apiKey() }));
+  const key = apiKey();
+  const bead = client();
+  await call(sandboxId, () => bead.setTimeout(sandboxId, timeout, { apiKey: key }));
 }
