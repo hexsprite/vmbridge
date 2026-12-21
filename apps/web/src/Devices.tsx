@@ -41,7 +41,7 @@ export function Devices({ overview, traffic }: { overview: Overview; traffic: Tr
 
   return (
     <>
-      <Pair clients={overview.clients} onCreated={refresh} />
+      <Pair clients={overview.clients} links={links} onCreated={refresh} />
 
       <Section title="Paired devices" actions={overview.clients.length > 0 && <Badge variant="secondary">{overview.clients.length}</Badge>}>
         {overview.clients.length === 0 ? (
@@ -98,13 +98,14 @@ export function Devices({ overview, traffic }: { overview: Overview; traffic: Tr
   );
 }
 
-function Pair({ clients, onCreated }: { clients: ClientInfo[]; onCreated: () => Promise<void> }) {
+function Pair({ clients, links, onCreated }: { clients: ClientInfo[]; links: PairingLink[]; onCreated: () => Promise<void> }) {
   const [name, setName] = useState("");
   const [manageLinks, setManageLinks] = useState(true);
   const [created, setCreated] = useState<CreatedPairing | null>(null);
   const create = useAction();
-  // A device paired from a link takes the link's name, so the link is done once a device by that name, paired after it, connects.
-  const joined = created && clients.find((client) => client.connected && client.name === created.link.name && client.createdAt >= created.link.createdAt);
+  // The server creates a device in the same instant it marks its link used, so that time ties the device to this link.
+  const redeemedAt = created && links.find((link) => link.id === created.link.id)?.redeemedAt;
+  const joined = redeemedAt && clients.find((client) => client.connected && client.createdAt === redeemedAt);
   useEffect(() => {
     if (!joined) return;
     toast.success(`${joined.name} connected`);
