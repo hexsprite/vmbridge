@@ -196,7 +196,7 @@ export const providers: Provider[] = [
     color: "#bf84fe",
     sleep: "Stop, disk kept",
     wake: "Start",
-    sizes: ["2 vCPU, 4 GB", "4 vCPU, 8 GB", "8 vCPU, 16 GB", "16 vCPU, 32 GB"],
+    sizes: ["2 vCPU, 4 GB", "4 vCPU, 8 GB", "8 vCPU, 16 GB", "16 vCPU, 16 GB"],
     defaultSize: "4 vCPU, 8 GB",
     reach: "Public Service URL",
     safetyNet: "Stops after 60 min idle (12 h max)",
