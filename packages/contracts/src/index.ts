@@ -171,8 +171,11 @@ export interface SpotRisk {
   reasons: string[];
 }
 
-/** `worker`: the address a Cloudflare Workers deploy is reached on, its workers.dev name or a custom domain. */
-export type AddressKind = "local" | "lan" | "tailscale" | "tailscale-dns" | "tailscale-https" | "cloudflare" | "worker";
+/**
+ * `worker`: the address a Cloudflare Workers deploy is reached on, its workers.dev name or a custom domain. `public`:
+ * the address a proxy in front of VM Bridge serves it on, such as Railway's domain, from `VMBRIDGE_PUBLIC_URL`.
+ */
+export type AddressKind = "public" | "local" | "lan" | "tailscale" | "tailscale-dns" | "tailscale-https" | "cloudflare" | "worker";
 
 export interface Address {
   kind: AddressKind;
