@@ -112,8 +112,12 @@ export function namedTunnelConfig(options: { id: string; credentials: string; ho
  * Proxy headers are only believed from loopback: `cf-connecting-ip` on the listener only cloudflared is told about
  * (Cloudflare's edge sets it, replacing any the client sent), and `x-forwarded-proto` and `tailscale-user-login` from a
  * local proxy such as `tailscale serve` on the main listener. Anyone else could send them to dodge throttling.
+ *
+ * `publicUrl` is `VMBRIDGE_PUBLIC_URL`. When it is HTTPS, a request for its name came through the proxy that serves
+ * it, which only takes HTTPS, so it counts as secure. Nothing else is believed from that proxy: its address stays
+ * the one throttled, since its headers cannot be told apart from ones a client sent.
  */
-export function requestOrigin(request: Request, peer: string | undefined, viaTunnel: boolean): { address: string; secure: boolean } {
+export function requestOrigin(request: Request, peer: string | undefined, viaTunnel: boolean, publicUrl: string | null = null): { address: string; secure: boolean } {
   const address = peer ?? "unknown";
   const local = isLoopback(address);
   const forwardedHttps = local && request.headers.get("x-forwarded-proto") === "https";
@@ -121,8 +125,12 @@ export function requestOrigin(request: Request, peer: string | undefined, viaTun
   // Every tailnet user arrives from loopback through `tailscale serve`, which names them (replacing any the client
   // sent), so each gets their own throttle instead of sharing one. Tagged devices and Funnel get no name.
   const login = local ? request.headers.get("tailscale-user-login") : null;
-  return { address: login ? `tailscale:${login}` : address, secure: new URL(request.url).protocol === "https:" || forwardedHttps };
+  const viaPublic = publicUrl !== null && publicUrl.startsWith("https:") && hostName(request.headers.get("host")) === new URL(publicUrl).hostname;
+  return { address: login ? `tailscale:${login}` : address, secure: new URL(request.url).protocol === "https:" || forwardedHttps || viaPublic };
 }
+
+/** The name in a Host header, lowercased, without its port. */
+const hostName = (host: string | null) => (host ? (URL.parse(`http://${host}`)?.hostname ?? null) : null);
 
 export interface TunnelListener {
   port: number | undefined;

@@ -137,6 +137,28 @@ export interface Served {
   fixed: boolean;
   /** The saved local network switch. */
   localNetwork: boolean;
+  /** The address a proxy in front of VM Bridge serves it on (see `publicOrigin`), or null. */
+  publicUrl: string | null;
+}
+
+const publicUrlVariable = "VMBRIDGE_PUBLIC_URL";
+
+/**
+ * The origin of `VMBRIDGE_PUBLIC_URL`: the address a proxy in front of VM Bridge serves it on, such as the domain
+ * Railway gives a service. VM Bridge cannot find that address from this machine, so it lists it first among its own,
+ * where pairing links and the dashboard's API take their names from. A bare name means HTTPS. Null when unset; throws
+ * when it is not an address, so a deploy that got it wrong says so instead of handing out links that do not work.
+ */
+export function publicOrigin(value: string | undefined): string | null {
+  const text = value?.trim();
+  if (!text) return null;
+  const url = URL.parse(/^[a-z][a-z0-9+.-]*:\/\//i.test(text) ? text : `https://${text}`);
+  // URL takes characters no DNS name has, such as a Railway reference left unresolved: `${{RAILWAY_PUBLIC_DOMAIN}}`.
+  const named = url && /^(?:[a-z0-9-]+\.)*[a-z0-9-]+$|^\[[0-9a-f:.]+\]$/.test(url.hostname);
+  if (!url || !named || (url.protocol !== "https:" && url.protocol !== "http:") || url.username || url.password) {
+    throw new Error(`${publicUrlVariable} must be an address such as https://bridge.example.com, not "${text}".`);
+  }
+  return url.origin;
 }
 
 /** Only addresses VM Bridge actually answers on, so links never point at one that does not work. */
@@ -145,7 +167,8 @@ export async function networkInfo(served: Served, cloudflare: CloudflareInfo, ht
   const wildcard = hosts.some((host) => host === "0.0.0.0" || host === "::");
   const serves = (ip: string) => wildcard || hosts.includes(ip);
   const loopback = serves("127.0.0.1") || hosts.includes("localhost");
-  const addresses: Address[] = loopback ? [{ kind: "local", label: "This machine", url: `http://127.0.0.1:${port}` }] : [];
+  const addresses: Address[] = served.publicUrl ? [{ kind: "public", label: "Public address", url: served.publicUrl }] : [];
+  if (loopback) addresses.push({ kind: "local", label: "This machine", url: `http://127.0.0.1:${port}` });
   const installed = tailscaleBinary() !== null;
   const status = installed ? await readJson<TailscaleStatus>(["status", "--json"]) : null;
   const running = status?.BackendState === "Running";

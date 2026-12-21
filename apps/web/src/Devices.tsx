@@ -149,7 +149,7 @@ function Pair({ clients, links, onCreated }: { clients: ClientInfo[]; links: Pai
 }
 
 // Addresses that reach this machine from anywhere come first, so the QR a phone scans works off the local network too.
-const reach: AddressKind[] = ["cloudflare", "worker", "tailscale-https", "tailscale-dns", "tailscale", "lan", "local"];
+const reach: AddressKind[] = ["public", "cloudflare", "worker", "tailscale-https", "tailscale-dns", "tailscale", "lan", "local"];
 
 function PairingLinks({ created }: { created: CreatedPairing }) {
   const [selected, setSelected] = useState(() => created.urls.toSorted((a, b) => reach.indexOf(a.kind) - reach.indexOf(b.kind))[0]?.url ?? "");

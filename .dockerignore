@@ -1,0 +1,17 @@
+# Only what `bun install` and `bun run compile` need. Workspaces keep their package.json for the lockfile.
+.git
+.github
+**/node_modules
+**/dist
+**/.next
+**/.wrangler
+**/.vercel
+.env
+.env.*
+.dev.vars
+*.log
+docs
+apps/*/test
+apps/server/dev
+apps/landing/*
+!apps/landing/package.json

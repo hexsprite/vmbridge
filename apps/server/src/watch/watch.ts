@@ -41,7 +41,7 @@ export const isWatchPath = (path: string) => path === "/watch" || path.startsWit
 const notFound = () => new Response("Not found", { status: 404 });
 
 /** The address links handed out use: the one most devices can reach. */
-export const addressPreference: AddressKind[] = ["cloudflare", "worker", "tailscale-https", "tailscale-dns", "tailscale", "lan", "local"];
+export const addressPreference: AddressKind[] = ["public", "cloudflare", "worker", "tailscale-https", "tailscale-dns", "tailscale", "lan", "local"];
 
 /**
  * The page's own headers. Its token is in the URL, so nothing it loads may send a referrer, and no cache or index may

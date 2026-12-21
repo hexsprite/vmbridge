@@ -22,7 +22,7 @@ Supported by [Instabox](https://go.instabox.sh/vmbridge), our recommended VM pro
 - Monthly spending budget with a warning at 80%.
 - Secrets are encrypted at rest.
 - Reach it over Tailscale, Cloudflare Tunnel or your local network, or deploy it to Cloudflare
-  Workers.
+  Workers or Railway.
 
 ## Install
 
@@ -40,6 +40,9 @@ Or run it on Cloudflare with no machine of your own:
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/vkpdeveloper/vmbridge)
 
 See [docs/cloudflare.md](docs/cloudflare.md).
+
+Or run it on Railway, with its own HTTPS address, from the VM Bridge template. See
+[docs/railway.md](docs/railway.md).
 
 ## Get started
 
@@ -91,6 +94,7 @@ scheduled OpenCode automations when the budget allows. Active event triggers kee
   more
 - [docs/PROVIDERS.md](docs/PROVIDERS.md): sizes and notes for each provider
 - [docs/cloudflare.md](docs/cloudflare.md): running on Cloudflare Workers
+- [docs/railway.md](docs/railway.md): running on Railway
 - [docs/T3-COMPATIBILITY.md](docs/T3-COMPATIBILITY.md): which T3 Code methods and routes VM Bridge supports
 
 ## Sponsors and supporters
