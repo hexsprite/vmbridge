@@ -56,6 +56,8 @@ jobs:
           }
           healthy
           login
+          # Not root, so a bug in VM Bridge cannot replace the program it runs.
+          test "$(docker exec vmbridge ps -o user= -C vmbridge)" = vmbridge
           docker stop --time 30 vmbridge
           test "$(docker inspect -f '{{.State.ExitCode}}' vmbridge)" = 0
           docker start vmbridge

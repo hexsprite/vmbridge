@@ -15,16 +15,19 @@ FROM debian:trixie-slim
 RUN apt-get update \
   && apt-get install -y --no-install-recommends ca-certificates openssh-client procps tini \
   && rm -rf /var/lib/apt/lists/*
+# VM Bridge runs as this user, which cannot change the program it runs. The start script hands it the data folder.
+RUN useradd --system --create-home --home-dir /home/vmbridge --shell /usr/sbin/nologin vmbridge
 COPY --from=build /src/dist/vmbridge /usr/local/bin/vmbridge
+COPY scripts/docker-start.sh /usr/local/bin/vmbridge-start
 COPY LICENSE THIRD_PARTY_NOTICES.md /usr/share/doc/vmbridge/
 RUN ln -s vmbridge /usr/local/bin/vb
 
 # Everything VM Bridge saves: the database, SSH keys and, without VMBRIDGE_ENCRYPTION_KEY, the encryption key. Mount
-# a volume here, or it is lost on every redeploy. Volumes are owned by root, so VM Bridge runs as root.
+# a volume here, or it is lost on every redeploy.
 ENV VMBRIDGE_HOME=/data
 # Every network in the container, since the host's proxy forwards to it. VM Bridge listens on PORT when the host sets it.
 ENV VMBRIDGE_HOST=0.0.0.0
 EXPOSE 3774
 
 ENTRYPOINT ["/usr/bin/tini", "--"]
-CMD ["sh", "-c", "exec vmbridge run --port \"${PORT:-3774}\""]
+CMD ["vmbridge-start"]
