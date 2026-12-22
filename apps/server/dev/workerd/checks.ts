@@ -7,7 +7,6 @@ import { providers } from "../../src/providers/index.ts";
 const fakeValues: Record<ProviderId, Record<string, string>> = {
   agent37: { apiKey: "sk_live_fake" },
   aws: { accessKeyId: "AKIAFAKE", secretAccessKey: "fake" },
-  bead: { apiKey: "bead_fake" },
   boat: { apiKey: "boat_fake" },
   boxd: { apiKey: "bxd_fake" },
   daytona: { apiKey: "dtn_fake" },
@@ -18,6 +17,7 @@ const fakeValues: Record<ProviderId, Record<string, string>> = {
   railway: { token: "00000000-0000-0000-0000-000000000000", environmentId: "00000000-0000-0000-0000-000000000000" },
   superserve: { apiKey: "ss_live_fake" },
   vast: { apiKey: "vast_fake" },
+  bead: { apiKey: "bead_fake" },
 };
 
 export interface Result {

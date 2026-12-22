@@ -36,7 +36,6 @@ export function Logo({ className }: { className?: string }) {
 const providerLogos: Record<string, { src: string; tile: string; inset: string }> = {
   agent37: { src: agent37, tile: "bg-white", inset: "p-[12%]" },
   aws: { src: aws, tile: "bg-[#232f3e]", inset: "p-[14%]" },
-  bead: { src: bead, tile: "bg-white", inset: "" },
   boat: { src: boat, tile: "bg-white", inset: "p-[18%]" },
   boxd: { src: boxd, tile: "bg-black", inset: "p-[24%]" },
   instabox: { src: instabox, tile: "bg-black", inset: "" },
@@ -47,6 +46,7 @@ const providerLogos: Record<string, { src: string; tile: string; inset: string }
   freestyle: { src: freestyle, tile: "bg-white", inset: "p-[18%]" },
   superserve: { src: superserve, tile: "bg-[#141414]", inset: "" },
   vast: { src: vast, tile: "bg-black", inset: "p-[22%]" },
+  bead: { src: bead, tile: "bg-white", inset: "" },
 };
 
 export function ProviderLogo({ id, className }: { id: ProviderId | string; className?: string }) {
