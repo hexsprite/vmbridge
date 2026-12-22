@@ -25,6 +25,7 @@ const providerColors: Record<ProviderId, string> = {
   railway: "#9085e9",
   superserve: "#e66767",
   vast: "#315fff",
+  bead: "#2f5bea",
 };
 const otherColor = "#5c5c5c";
 

@@ -101,6 +101,9 @@ const connectSaveMs = 5 * 60_000;
 /** A stored attachment's ID (T3's `ATTACHMENT_ID_PATTERN`): its thread's segment, a UUID, and maybe an extension. */
 const attachmentSegment = /^([a-z0-9_]+(?:-[a-z0-9_]+)*)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:-[a-z0-9]{1,10})?$/i;
 
+/** When a VM's T3 last checked an agent. */
+const checkedAt = (entry: ProviderEntry) => Date.parse(str(entry.checkedAt) ?? "") || 0;
+
 const attachmentThreadSegment = (threadId: string) =>
   threadId
     .trim()
@@ -170,6 +173,8 @@ export class Hub extends EventEmitter<HubEvents> {
   private readonly agentUpdates = new Map<string, Wire>();
   /** VMs an agent update woke, so they go back to sleep after it, even when updates overlap. */
   private readonly wokenForUpdate = new Set<string>();
+  /** The release `updateForModels` last installed or tried to, by VM and agent instance, so each is tried once. */
+  private readonly triedReleases = new Map<string, string>();
   /** Threads a VM reported that belong to another VM, logged once each. */
   private readonly refusedClaims = new Set<string>();
   /** The merged shell as last built, with what it was built from (see `shell`). */
@@ -334,9 +339,25 @@ export class Hub extends EventEmitter<HubEvents> {
       this.emit("scheduledTasks");
     });
     // A VM may have slept through agent releases. T3 checks for them when its agents refresh
-    // and reports the result on the config stream above.
-    void backend.call("server.refreshProviders", { omitProviders: true }, 5 * 60_000).catch(() => {});
+    // and reports the result on the config stream above. New models come first: a plain refresh
+    // fetches T3's model list in the background, so it would still report the old one.
+    void this.refreshModels(backend).then(() => backend.call("server.refreshProviders", { omitProviders: true }, 5 * 60_000).catch(() => {}));
     this.emit("config");
+  }
+
+  /** Has T3 on a VM fetch its model list again, as opening its model picker does. The config stream carries what changed. */
+  private async refreshModels(backend: Backend) {
+    await backend.call("server.refreshProviders", { modelCatalogOnly: true }, 5 * 60_000).catch(() => {});
+  }
+
+  /** Hourly, so a VM that stays awake lists new models too. Sleeping ones look as they wake. */
+  async checkModels() {
+    await Promise.all(
+      this.fleet.connected().map(async (vmId) => {
+        const backend = this.fleet.backend(vmId);
+        if (backend) await this.refreshModels(backend);
+      }),
+    );
   }
 
   private applyShell(vmId: string, item: ShellItem) {
@@ -1043,13 +1064,20 @@ export class Hub extends EventEmitter<HubEvents> {
     }
   }
 
-  /** Agents across the fleet, preferring what a connected VM (or the given one) reports. */
+  /**
+   * Agents across the fleet, preferring what a connected VM (or the given one) reports, then the latest report: a VM
+   * asleep for days does not know the models released since.
+   */
   agents(preferredVm?: string): AgentReport[] {
     const byId = new Map<string, { vmId: string | null; entry: ProviderEntry }>();
     const rank = (vmId: string) => (vmId === preferredVm ? 2 : this.fleet.backend(vmId) ? 1 : 0);
     const entries = [...this.configs].sort(([a], [b]) => rank(a) - rank(b));
     for (const [vmId, config] of entries) {
-      for (const entry of config.providers ?? []) byId.set(entry.instanceId, { vmId, entry });
+      for (const entry of config.providers ?? []) {
+        const other = byId.get(entry.instanceId);
+        if (other?.vmId && rank(other.vmId) === rank(vmId) && checkedAt(other.entry) > checkedAt(entry)) continue;
+        byId.set(entry.instanceId, { vmId, entry });
+      }
     }
     for (const driver of defaultAgents) if (!byId.has(driver)) byId.set(driver, { vmId: null, entry: pendingAgent(driver) });
     const preferences = this.settings.get("agentPreferences");
@@ -1082,14 +1110,31 @@ export class Hub extends EventEmitter<HubEvents> {
   }
 
   /**
-   * Runs T3's own agent update on every VM that reported the agent out of date. A sleeping VM is
+   * Updates the agents on an idle awake VM that are too old for a model T3 now offers, such as a new Claude model that
+   * needs a newer Claude Code. T3 lists the model once it is done. Other agent releases wait for someone to ask.
+   */
+  private updateForModels(vmId: string) {
+    const preferences = this.settings.get("agentPreferences");
+    for (const { instanceId, driver, enabled, updateRequiredModels, versionAdvisory } of this.configs.get(vmId)?.providers ?? []) {
+      if (!enabled || preferences[instanceId]?.enabled === false || !Array.isArray(updateRequiredModels) || !updateRequiredModels.length) continue;
+      if (!this.outdated(instanceId).some((outdated) => outdated.vmId === vmId) || this.agentUpdates.get(instanceId)?.status === "running") continue;
+      const key = `${vmId} ${instanceId}`;
+      const release = str((versionAdvisory as Wire).latestVersion);
+      if (!release || this.triedReleases.get(key) === release) continue;
+      this.triedReleases.set(key, release);
+      void this.updateAgent({ provider: driver, instanceId }, vmId).catch(() => {});
+    }
+  }
+
+  /**
+   * Runs T3's own agent update on every VM that reported the agent out of date, or only on `onlyVm`. A sleeping VM is
    * woken for it and put back to sleep once its update is done.
    */
-  async updateAgent(input: Wire) {
+  async updateAgent(input: Wire, onlyVm?: string) {
     const instanceId = str(input.instanceId) ?? str(input.provider);
     if (!instanceId) throw new Error("Name the agent to update.");
     if (this.agentUpdates.get(instanceId)?.status === "running") throw new Error("An update is already running for this agent.");
-    const targets = this.outdated(instanceId).map(({ vmId }) => vmId);
+    const targets = this.outdated(instanceId).flatMap(({ vmId }) => (!onlyVm || vmId === onlyVm ? [vmId] : []));
     const startedAt = new Date().toISOString();
     const state = (status: string, message: string) => {
       this.agentUpdates.set(instanceId, { status, startedAt, finishedAt: status === "running" ? null : new Date().toISOString(), message, output: null });
@@ -1130,7 +1175,7 @@ export class Hub extends EventEmitter<HubEvents> {
       state("failed", failures.join("; "));
       throw new Error(failures.join("; "));
     }
-    state(targets.length ? "succeeded" : "unchanged", targets.length ? "Updated on every VM" : "Every VM is up to date");
+    state(targets.length ? "succeeded" : "unchanged", targets.length ? (onlyVm ? "Updated on 1 VM" : "Updated on every VM") : "Every VM is up to date");
     return this.agents();
   }
 
@@ -1940,7 +1985,9 @@ export class Hub extends EventEmitter<HubEvents> {
         continue;
       }
       this.setBusy(vmId, false);
-      if (now - (vm.lastActivityAt ?? vm.createdAt) < idleMs) continue;
+      this.updateForModels(vmId);
+      // An update holds the VM awake until it is done.
+      if (this.fleet.leased(vmId) || now - (vm.lastActivityAt ?? vm.createdAt) < idleMs) continue;
       this.traffic.record({ kind: "system", operation: `Idle ${this.settings.get("idleMinutes")} min, sleeping VM`, vmId });
       await this.sleepVm(vmId, shell);
     }

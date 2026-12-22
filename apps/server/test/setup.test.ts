@@ -235,6 +235,7 @@ describe("VM setup", () => {
     t3Up = true;
     mkdirSync(vmFile("t3"));
     writeFileSync(vmFile("t3/credentials"), "fingerprint");
+    writeFileSync(vmFile("t3/version"), "1.0.0\n");
     writeFileSync(vmFile("skills.json"), '{"fingerprint":"f1","skills":{}}');
     runs = [];
 
@@ -247,7 +248,7 @@ describe("VM setup", () => {
     expect(prepared).toEqual({
       codexAuth: null,
       skillsManifest: '{"fingerprint":"f1","skills":{}}',
-      t3: { descriptor: '{"orchestrationProtocolVersion":2}', credentials: "fingerprint" },
+      t3: { descriptor: '{"orchestrationProtocolVersion":2}', credentials: "fingerprint", version: "1.0.0" },
     });
   });
 

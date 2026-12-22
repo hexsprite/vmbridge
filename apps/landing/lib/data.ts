@@ -1,4 +1,4 @@
-export type ProviderId = "boxd" | "instabox" | "daytona" | "boat" | "railway" | "e2b" | "freestyle" | "superserve" | "kubi" | "vast" | "agent37" | "microsandbox";
+export type ProviderId = "boxd" | "instabox" | "daytona" | "boat" | "railway" | "e2b" | "freestyle" | "superserve" | "kubi" | "vast" | "agent37" | "bead" | "microsandbox";
 
 export interface Provider {
   id: ProviderId;
@@ -188,6 +188,20 @@ export const providers: Provider[] = [
     measured: { ready: "13 s", wakeSeconds: [6, 6], browseMs: 281 },
   },
   {
+    id: "bead",
+    name: "bead",
+    logo: "/providers/bead.svg",
+    tile: "#fff",
+    inset: "0%",
+    color: "#2f5bea",
+    sleep: "Pause, memory kept",
+    wake: "Resume",
+    sizes: ["1 vCPU, 2 GB", "2 vCPU, 4 GB", "4 vCPU, 8 GB", "8 vCPU, 16 GB", "16 vCPU, 32 GB"],
+    defaultSize: "4 vCPU, 8 GB",
+    reach: "Private preview with a token header",
+    safetyNet: "Pauses 60 min after start, pushed back while agents work",
+  },
+  {
     id: "microsandbox",
     name: "microsandbox",
     logo: "/providers/microsandbox.svg",
@@ -199,7 +213,7 @@ export const providers: Provider[] = [
     sizes: ["2 vCPU, 4 GB", "4 vCPU, 8 GB", "8 vCPU, 16 GB", "16 vCPU, 16 GB"],
     defaultSize: "4 vCPU, 8 GB",
     reach: "Public Service URL",
-    safetyNet: "Stops after 60 min idle (12 h max)",
+    safetyNet: "Stops after 60 min idle",
     measured: { ready: "24 s", wakeSeconds: [35, 35], browseMs: 113 },
   },
 ];
@@ -207,6 +221,8 @@ export const providers: Provider[] = [
 export const github = "https://github.com/vkpdeveloper/vmbridge";
 /** Cloudflare's deploy flow for this repository; docs/cloudflare.md walks through it. */
 export const deployToCloudflare = `https://deploy.workers.cloudflare.com/?url=${github}`;
+/** VM Bridge's template on Railway; /docs/railway and docs/railway.md walk through it. */
+export const deployToRailway = "https://railway.com/deploy/vm-bridge?utm_medium=integration&utm_source=button&utm_campaign=vm-bridge";
 export const install = `curl -fsSL https://raw.githubusercontent.com/vkpdeveloper/vmbridge/main/install.sh | sh`;
 
 export const commands = [
@@ -230,7 +246,7 @@ export type Agent = (typeof agents)[number];
 
 /** Real terminal output beside each step, index-matched to copy.steps.items. */
 export const stepLogs: string[][] = [
-  ["$ vmbridge", "VM Bridge 1.1.40 is running.", "  This machine         http://127.0.0.1:3774/dashboard"],
+  ["$ vmbridge", "VM Bridge 1.1.47 is running.", "  This machine         http://127.0.0.1:3774/dashboard"],
   ["Provider boxd connected", "Size: 2 vCPU, 8 GB", "Sleep after 5 idle minutes"],
   ['Pairing link "MacBook" created', "MacBook paired", "iPhone paired"],
   ["Using vm-df9bca", "Cloning the repository", "Registering the project with T3"],
@@ -244,7 +260,7 @@ export const stepLogs: string[][] = [
 export const cliScripts: string[][] = [
   [
     "$ vmbridge",
-    "VM Bridge 1.1.40 is running.",
+    "VM Bridge 1.1.47 is running.",
     "",
     "  This machine         http://127.0.0.1:3774/dashboard",
     "  Tailscale IP         http://100.101.102.103:3774/dashboard",
@@ -269,7 +285,7 @@ export const cliScripts: string[][] = [
     "Type it again: ********",
     "Password saved.",
   ],
-  ["$ vmbridge update", "VM Bridge 1.1.40 is up to date."],
+  ["$ vmbridge update", "VM Bridge 1.1.47 is up to date."],
   [
     "$ vmbridge opencode",
     "  ✓ Ready in 1.5s   opencode/18eb61dc from main on vm-df9bca",

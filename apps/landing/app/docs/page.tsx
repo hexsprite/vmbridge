@@ -1,4 +1,4 @@
-import { ArrowDown01Icon, ArrowRight01Icon, CloudUploadIcon, GithubIcon } from "@hugeicons/core-free-icons";
+import { ArrowRight01Icon, CloudUploadIcon, GithubIcon } from "@hugeicons/core-free-icons";
 import { HugeiconsIcon } from "@hugeicons/react";
 import type { Metadata } from "next";
 import Link from "next/link";
@@ -7,13 +7,14 @@ import { Footer, Nav } from "@/components/Chrome";
 import { ProviderLogo } from "@/components/brand";
 import { Command, CopyPrompt } from "@/components/CopyButton";
 import { Block, Code, List, Table } from "@/components/Prose";
-import { type DocsGroup, DocsNav } from "@/components/DocsNav";
+import type { DocsGroup } from "@/components/DocsNav";
+import { DocsAside, DocsContents, DocsSection, sectionNumbers } from "@/components/DocsPage";
 import { Topology } from "@/components/Topology";
 import { copy } from "@/lib/copy";
-import { commands, deployToCloudflare, github, install, instaboxSignUpUrl, providers, vmLatency } from "@/lib/data";
+import { commands, deployToCloudflare, deployToRailway, github, install, instaboxSignUpUrl, providers, vmLatency } from "@/lib/data";
 import { agentPrompt } from "@/lib/prompt";
 import { openGraph, site } from "@/lib/site";
-import { cloudflareButton, innerPad, primaryButton, railShell, secondaryButton } from "@/lib/styles";
+import { cloudflareButton, innerPad, primaryButton, railShell, railwayButton, secondaryButton } from "@/lib/styles";
 
 const title = "VM Bridge docs: install, providers, sleep and wake";
 const description =
@@ -33,6 +34,7 @@ const groups: DocsGroup[] = [
       { id: "overview", title: "Overview" },
       { id: "install", title: "Install" },
       { id: "deploy-cloudflare", title: "Deploy to Cloudflare" },
+      { id: "deploy-railway", title: "Deploy on Railway" },
       { id: "run", title: "Run" },
       { id: "setup", title: "Set up the dashboard" },
       { id: "pair", title: "Pair T3 Code" },
@@ -80,28 +82,13 @@ const groups: DocsGroup[] = [
   },
 ];
 
-const numbers = new Map(groups.flatMap((g) => g.sections).map((s, i) => [s.id, String(i + 1).padStart(2, "0")]));
+const numbers = sectionNumbers(groups);
 
-/**
- * One docs section on the plane, separated from the next by a hairline that spans
- * the content column. From xl the number and heading stick on the left while the
- * text runs on the right, the same split as the landing sections.
- */
 function Section({ id, title, children }: { id: string; title: string; children: React.ReactNode }) {
   return (
-    <section id={id} className={`scroll-mt-14 ${innerPad} py-12 lg:py-14 xl:grid xl:grid-cols-[minmax(0,15rem)_minmax(0,46rem)] xl:items-start xl:gap-x-12`}>
-      <div className="xl:sticky xl:top-24">
-        <div className="font-mono text-[13px] text-primary">{numbers.get(id)}</div>
-        <h2 className="title mt-3 xl:text-[1.75rem]">
-          <a href={`#${id}`} className="transition-colors duration-150 hover:text-foreground/80">
-            {title}
-          </a>
-        </h2>
-      </div>
-      <div className="mt-6 min-w-0 space-y-4 leading-7 text-pretty text-muted-foreground xl:mt-1 [&_strong]:font-medium [&_strong]:text-foreground">
-        {children}
-      </div>
-    </section>
+    <DocsSection id={id} number={numbers.get(id)} title={title}>
+      {children}
+    </DocsSection>
   );
 }
 
@@ -135,22 +122,10 @@ export default function Docs() {
         </header>
 
         <div className="border-t border-white/10 lg:grid lg:grid-cols-[15rem_minmax(0,1fr)]">
-          <aside className="hidden border-r border-white/10 lg:block">
-            <div className="scrollbar-quiet sticky top-14 max-h-[calc(100vh-3.5rem)] overflow-y-auto px-6 py-10">
-              <DocsNav groups={groups} />
-            </div>
-          </aside>
+          <DocsAside groups={groups} />
 
           <main className="min-w-0 divide-y divide-white/10">
-            <details className={`group/toc ${innerPad} py-4 lg:hidden`}>
-              <summary className="flex cursor-pointer list-none items-center justify-between font-mono text-[13px] text-muted-foreground [&::-webkit-details-marker]:hidden">
-                On this page
-                <HugeiconsIcon icon={ArrowDown01Icon} size={15} className="transition-transform duration-150 group-open/toc:rotate-180" />
-              </summary>
-              <div className="pt-6 pb-2">
-                <DocsNav groups={groups} />
-              </div>
-            </details>
+            <DocsContents groups={groups} />
 
             <Section id="overview" title="Overview">
               <p>
@@ -162,7 +137,7 @@ export default function Docs() {
                 items={[
                   "Repositories share VMs. A repository goes on a VM that has room, and VM Bridge makes a new VM only when none does. A busy repository spreads over up to 4 VMs.",
                   "A VM sleeps after it has been idle for a set time, and wakes when you send a message or an OpenCode prompt.",
-                  "Several providers at once: Instabox (recommended), boxd, Daytona, Boat, Railway, E2B, Freestyle, Superserve, Kubi, Vast.ai, Agent37 and microsandbox. Pick one per repository, or let new VMs use the default.",
+                  "Several providers at once: Instabox (recommended), boxd, Daytona, Boat, Railway, E2B, Freestyle, Superserve, Kubi, Vast.ai, Agent37, bead and microsandbox. Pick one per repository, or let new VMs use the default.",
                   "Everything is set up from a web dashboard behind one password: provider keys, GitHub, agent sign-ins and device pairing.",
                   "T3 Code needs no changes. To the app, VM Bridge looks like a single T3 server.",
                   "vb opencode opens OpenCode in your terminal while the agent works in its own worktree on a VM.",
@@ -206,6 +181,24 @@ bun run compile        # dist/vmbridge
                   The Cloudflare guide
                 </a>{" "}
                 covers the secrets, what gets deployed, limits and cost.
+              </p>
+            </Section>
+
+            <Section id="deploy-railway" title="Deploy on Railway">
+              <p>
+                Or run VM Bridge on Railway, as one always-on service with its own HTTPS address. The template generates the dashboard password
+                and the encryption key, and keeps VM Bridge&apos;s data on a volume. Railway bills the service for what it uses.
+              </p>
+              <a href={deployToRailway} target="_blank" rel="noopener noreferrer" className={railwayButton}>
+                {/* eslint-disable-next-line @next/next/no-img-element -- tiny static mark */}
+                <img src="/providers/railway.svg" alt="" className="size-4" draggable={false} />
+                Deploy on Railway
+              </a>
+              <p>
+                <Link href="/docs/railway" className="text-foreground underline underline-offset-4">
+                  The Railway guide
+                </Link>{" "}
+                has the setup steps, the variables, updates and how it differs from running VM Bridge on your own computer.
               </p>
             </Section>
 
@@ -261,7 +254,10 @@ bun run compile        # dist/vmbridge
               />
               <p>
                 Under <strong>Settings</strong>, <strong>VMs</strong> you choose the size for new VMs (by default each provider&apos;s own default,
-                listed under Providers below), how many idle minutes before a VM sleeps (5 by default), and the T3 version to install on VMs. Under{" "}
+                listed under Providers below), how many idle minutes before a VM sleeps (5 by default), and the T3 version to install on VMs. Left on
+                Latest, VM Bridge checks for a new T3 release every hour and rebuilds its base snapshots, while new VMs keep starting from the previous
+                ones. Running VMs update once their threads stop, and sleeping ones when they wake. When a new model needs a newer
+                Claude Code or Codex, VMs update that once their threads stop too. Under{" "}
                 <strong>Repositories</strong> you can send a repository to a given provider and VM size.
               </p>
             </Section>
