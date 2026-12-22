@@ -41,8 +41,8 @@ const published: Record<ProviderId, Published> = {
   // Default (gVisor) instances. Agent37 publishes monthly rates and meters them per minute over 730 hours.
   agent37: {
     currency: "USD",
-    source: "https://www.agent37.com/docs/agents-api/billing",
-    asOf: "2026-12-17",
+    source: "https://www.agent37.com/pricing?ref=vmbridge",
+    asOf: "2026-12-23",
     running: { vcpuHour: 0.8 / hoursPerMonth, gibHour: 0.7 / hoursPerMonth, diskGibHour: agent37DiskGibHour },
     asleep: { diskGibHour: agent37DiskGibHour },
     storageGibMonth: 0.08,

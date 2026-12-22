@@ -23,6 +23,8 @@ export interface Provider {
 
 /** Instabox is the recommended provider: listed first, with a sign-up link through VM Bridge's referral. */
 export const instaboxSignUpUrl = "https://go.instabox.sh/vmbridge";
+/** Agent37 has the lowest hourly prices (see apps/server/src/pricing.ts): listed second, with its pricing page through VM Bridge's referral. */
+export const agent37PricingUrl = "https://www.agent37.com/pricing?ref=vmbridge";
 
 export const providers: Provider[] = [
   {
@@ -39,6 +41,21 @@ export const providers: Provider[] = [
     reach: "Published port",
     safetyNet: "Suspends after 30 min idle",
     measured: { ready: "22 s", wakeSeconds: [10.5, 10.5], browseMs: 229 },
+  },
+  {
+    id: "agent37",
+    name: "Agent37",
+    logo: "/providers/agent37.svg",
+    tile: "#fff",
+    inset: "12%",
+    color: "#c047d1",
+    sleep: "Pause, memory kept",
+    wake: "Resume",
+    sizes: ["2 vCPU, 4 GB", "4 vCPU, 8 GB", "4 vCPU, 16 GB", "4 vCPU, 32 GB"],
+    defaultSize: "4 vCPU, 8 GB",
+    reach: "Private preview with a key header",
+    safetyNet: "Sleeps after 60 min without traffic",
+    measured: { ready: "13 s", wakeSeconds: [6, 6], browseMs: 281 },
   },
   {
     id: "boxd",
@@ -171,21 +188,6 @@ export const providers: Provider[] = [
     defaultSize: "1 GPU, 4+ vCPU, 8+ GB",
     reach: "SSH tunnel",
     safetyNet: "None",
-  },
-  {
-    id: "agent37",
-    name: "Agent37",
-    logo: "/providers/agent37.svg",
-    tile: "#fff",
-    inset: "12%",
-    color: "#c047d1",
-    sleep: "Pause, memory kept",
-    wake: "Resume",
-    sizes: ["2 vCPU, 4 GB", "4 vCPU, 8 GB", "4 vCPU, 16 GB", "4 vCPU, 32 GB"],
-    defaultSize: "4 vCPU, 8 GB",
-    reach: "Private preview with a key header",
-    safetyNet: "Sleeps after 60 min without traffic",
-    measured: { ready: "13 s", wakeSeconds: [6, 6], browseMs: 281 },
   },
   {
     id: "microsandbox",
@@ -354,7 +356,7 @@ export const faq = [
   {
     question: "Which cloud providers does VM Bridge support?",
     answer:
-      "VM Bridge supports Instabox (recommended), boxd, Daytona, Boat, Railway, E2B, Freestyle, Superserve, Kubi, Vast.ai, Agent37 and microsandbox. You can add several at once, pick a default for new VMs, and send a repository to a given provider.",
+      "VM Bridge supports Instabox (recommended), Agent37 (cheapest), boxd, Daytona, Boat, Railway, E2B, Freestyle, Superserve, Kubi, Vast.ai, microsandbox and bead. You can add several at once, pick a default for new VMs, and send a repository to a given provider.",
   },
   {
     question: "Which coding agents can I use?",

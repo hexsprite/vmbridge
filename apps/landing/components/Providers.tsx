@@ -35,7 +35,7 @@ export function Providers() {
 
   return (
     <Section id="providers" title={copy.providers.title} body={copy.providers.body}>
-      <div ref={orbit} data-provider-ring className="relative mx-auto aspect-square w-full max-w-[19rem] sm:max-w-[24rem] xl:max-w-[30rem] xl:short:max-w-[26rem]">
+      <div ref={orbit} data-provider-ring className="relative mx-auto aspect-square w-full max-w-[22rem] sm:max-w-[24rem] xl:max-w-[30rem] xl:short:max-w-[26rem]">
         <svg viewBox="0 0 100 100" className="absolute inset-0 size-full" aria-hidden>
           <circle
             cx={50}
@@ -82,11 +82,11 @@ export function Providers() {
             className={`reveal-scale absolute -translate-x-1/2 -translate-y-1/2 rounded-md bg-background ${shown ? "reveal-in" : ""}`}
             style={{ left: `${spot.x}%`, top: `${spot.y}%`, transitionDelay: shown ? `${Math.min(i, 8) * 60}ms` : "0ms" }}
           >
-            <div className="flex flex-col items-center gap-1 p-1.5 opacity-90 transition-[transform,opacity] duration-150 hover:-translate-y-0.5 hover:opacity-100">
+            <div className="flex flex-col items-center gap-0.5 p-0.5 opacity-90 transition-[transform,opacity] duration-150 hover:-translate-y-0.5 hover:opacity-100 sm:gap-1 sm:p-1.5">
               <span className="bg-background transition-transform duration-150 hover:scale-[1.06]">
-                <ProviderLogo provider={spot.provider} className="size-9 rounded-md ring-white/10 sm:size-11" />
+                <ProviderLogo provider={spot.provider} className="size-8 rounded-md ring-white/10 sm:size-11" />
               </span>
-              <span className="text-[12px] font-medium sm:text-[13px]">{spot.provider.name}</span>
+              <span className="text-[11px] leading-4 font-medium sm:text-[13px] sm:leading-normal">{spot.provider.name}</span>
             </div>
           </div>
         ))}
