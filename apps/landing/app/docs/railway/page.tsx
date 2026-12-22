@@ -61,6 +61,25 @@ function Steps({ children }: { children: React.ReactNode }) {
   return <ol className="list-decimal space-y-2 pl-5">{children}</ol>;
 }
 
+/** A variable's name. The longest ones break on the narrowest phones instead of running out of the table. */
+function Name({ children }: { children: string }) {
+  return (
+    <span className="max-sm:[overflow-wrap:anywhere]">
+      <Code>{children}</Code>
+    </span>
+  );
+}
+
+/** What a variable does, with the template's value under it: a column of its own would leave the text too narrow. */
+function Value({ value, children }: { value: React.ReactNode; children: React.ReactNode }) {
+  return (
+    <>
+      <div>{children}</div>
+      <div className="mt-1 text-faint [overflow-wrap:anywhere]">In the template: {value}</div>
+    </>
+  );
+}
+
 function DeployButton() {
   return (
     <a href={deployToRailway} target="_blank" rel="noopener noreferrer" className={railwayButton}>
@@ -205,31 +224,39 @@ vb opencode`}</Block>
             <Section id="variables" title="Environment variables">
               <p>The template fills in all five, so you don&apos;t have to type any of them.</p>
               <Table
-                head={["Variable", "Template value", "What it does"]}
+                head={["Variable", "What it does"]}
                 rows={[
                   [
-                    <Code key="n">VMBRIDGE_PASSWORD</Code>,
-                    "Generated",
-                    <>
+                    <Name key="n">VMBRIDGE_PASSWORD</Name>,
+                    <Value key="v" value="generated">
                       The first dashboard password, at least 8 characters. VM Bridge saves it on its first start, and changing the variable later
                       does nothing. Change the password in the dashboard, under <strong>Settings</strong>, <strong>Password</strong>.
-                    </>,
+                    </Value>,
                   ],
                   [
-                    <Code key="n">VMBRIDGE_ENCRYPTION_KEY</Code>,
-                    "Generated",
-                    "Encrypts provider keys, the GitHub token, agent sign-ins and environment variables. Don't change it: VM Bridge will not start with a different key.",
+                    <Name key="n">VMBRIDGE_ENCRYPTION_KEY</Name>,
+                    <Value key="v" value="generated">
+                      Encrypts provider keys, the GitHub token, agent sign-ins and environment variables. Don&apos;t change it: VM Bridge will not
+                      start with a different key.
+                    </Value>,
                   ],
                   [
-                    <Code key="n">VMBRIDGE_PUBLIC_URL</Code>,
-                    <Code key="v">{"https://${{RAILWAY_PUBLIC_DOMAIN}}"}</Code>,
-                    "The address VM Bridge puts in pairing links and answers the dashboard on.",
+                    <Name key="n">VMBRIDGE_PUBLIC_URL</Name>,
+                    <Value key="v" value={<Code>{"https://${{RAILWAY_PUBLIC_DOMAIN}}"}</Code>}>
+                      The address VM Bridge puts in pairing links and answers the dashboard on.
+                    </Value>,
                   ],
-                  [<Code key="n">PORT</Code>, <Code key="v">3774</Code>, "The port VM Bridge listens on. The service's domain forwards to it."],
                   [
-                    <Code key="n">RAILWAY_DEPLOYMENT_DRAINING_SECONDS</Code>,
-                    <Code key="v">30</Code>,
-                    "How long Railway waits before it ends a service it asked to stop. VM Bridge uses the time to put idle VMs to sleep.",
+                    <Name key="n">PORT</Name>,
+                    <Value key="v" value={<Code>3774</Code>}>
+                      The port VM Bridge listens on. The service&apos;s domain forwards to it.
+                    </Value>,
+                  ],
+                  [
+                    <Name key="n">RAILWAY_DEPLOYMENT_DRAINING_SECONDS</Name>,
+                    <Value key="v" value={<Code>30</Code>}>
+                      How long Railway waits before it ends a service it asked to stop. VM Bridge uses the time to put idle VMs to sleep.
+                    </Value>,
                   ],
                 ]}
               />
