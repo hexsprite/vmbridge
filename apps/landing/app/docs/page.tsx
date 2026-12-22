@@ -280,7 +280,9 @@ bun run compile        # dist/vmbridge
               />
               <p>
                 Under <strong>Settings</strong>, <strong>VMs</strong> you choose the size for new VMs (by default each provider&apos;s own default,
-                listed under Providers below), how many idle minutes before a VM sleeps (5 by default), and the T3 version to install on VMs. Under{" "}
+                listed under Providers below), how many idle minutes before a VM sleeps (5 by default), and the T3 version to install on VMs. Left on
+                Latest, VM Bridge checks for a new T3 release every hour and rebuilds its base snapshots, while new VMs keep starting from the previous
+                ones. Running VMs update once their threads stop, and sleeping ones when they wake. Under{" "}
                 <strong>Repositories</strong> you can send a repository to a given provider and VM size.
               </p>
             </Section>

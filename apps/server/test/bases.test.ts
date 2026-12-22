@@ -28,12 +28,16 @@ describe("choosing a base snapshot for a new VM", () => {
     expect(chooseBase(base, stamp, now)).toEqual({ from: "snap1", rebuild: false });
   });
 
-  test("creates the plain way and rebuilds when there is none, it is out of date, or it is a week old", () => {
+  test("creates the plain way and builds one when there is none", () => {
     const plain = { from: null, rebuild: true };
     expect(chooseBase(null, stamp, now)).toEqual(plain);
     expect(chooseBase({ ...base, snapshot: null }, stamp, now)).toEqual(plain);
-    expect(chooseBase(base, setupStamp("1.0.1"), now)).toEqual(plain);
-    expect(chooseBase({ ...base, createdAt: now - baseMaxAgeMs }, stamp, now)).toEqual(plain);
+  });
+
+  test("keeps using an out of date or week old snapshot while a new one builds", () => {
+    const previous = { from: "snap1", rebuild: true };
+    expect(chooseBase(base, setupStamp("1.0.1"), now)).toEqual(previous);
+    expect(chooseBase({ ...base, createdAt: now - baseMaxAgeMs }, stamp, now)).toEqual(previous);
   });
 });
 
@@ -118,14 +122,31 @@ describe("base snapshots", () => {
     expect(events[2]).toBe("snapshot sb2 as snap1");
   });
 
-  test("a new t3 version rebuilds, and the old snapshot is deleted once the new one is saved", async () => {
+  test("a new t3 version rebuilds while new VMs start from the old snapshot, which is deleted once the new one is saved", async () => {
     const { fleet, store, settings, events } = setup();
     store.saveBase("boxd", "2x8", { snapshot: "old", stamp, createdAt: Date.now() });
     settings.set("t3Version", "1.0.1");
     await fleet.create();
+    expect(events[0]).toBe("create sb1 from old");
+    // The provider stays usable, and says it is updating.
+    expect(fleet.setup("boxd")).toEqual({ state: "ready", updatingSince: expect.any(Number) });
     await fleet.bases.settled();
+    expect(fleet.setup("boxd")).toEqual({ state: "ready", updatingSince: null });
     expect(events.at(-1)).toBe("delete old");
     expect(store.base("boxd", "2x8")).toMatchObject({ snapshot: "snap1", stamp: setupStamp("1.0.1") });
+  });
+
+  test("the hourly T3 check rebuilds an out of date snapshot without waiting for a new VM", async () => {
+    const { fleet, store, settings, events } = setup();
+    store.saveBase("boxd", "2x8", { snapshot: "old", stamp, createdAt: Date.now() });
+    await fleet.checkT3();
+    await fleet.bases.settled();
+    expect(events).toEqual([]);
+
+    settings.set("t3Version", "1.0.1");
+    await fleet.checkT3();
+    await until(() => fleet.setup("boxd").state === "ready" && store.base("boxd", "2x8")?.snapshot === "snap1");
+    expect(events).toContain("delete old");
   });
 
   test("a replaced snapshot the provider will not delete yet is deleted once the VMs made from it are", async () => {
@@ -262,7 +283,7 @@ describe("setting up a provider", () => {
     await expect(fleet.create()).rejects.toBeInstanceOf(SettingUp);
     await expect(fleet.create({ provider: "boxd", size: "4x16" })).rejects.toBeInstanceOf(SettingUp);
     await fleet.bases.settled();
-    expect(fleet.setup("boxd")).toEqual({ state: "ready" });
+    expect(fleet.setup("boxd")).toEqual({ state: "ready", updatingSince: null });
     events.length = 0;
     await fleet.create();
     expect(events).toEqual(["create sb2 from snap1"]);
@@ -325,7 +346,7 @@ describe("setting up a provider", () => {
     fleet.prepareBase("boxd", true);
     expect(fleet.setup("boxd").state).toBe("building");
     await fleet.bases.settled();
-    expect(fleet.setup("boxd")).toEqual({ state: "ready" });
+    expect(fleet.setup("boxd")).toEqual({ state: "ready", updatingSince: null });
     expect(store.base("boxd", "2x8")?.snapshot).toBe("snap1");
   });
 
@@ -387,7 +408,7 @@ describe("setting up a provider", () => {
     release();
     await until(() => store.retiredSnapshots("boxd").includes("snap2"));
     expect(store.base("boxd", "2x8")?.snapshot).toBe("snap1");
-    expect(fleet.setup("boxd")).toEqual({ state: "ready" });
+    expect(fleet.setup("boxd")).toEqual({ state: "ready", updatingSince: null });
   });
 
   test("removing a provider does not wait for a build that was given up", async () => {
