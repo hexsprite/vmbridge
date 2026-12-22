@@ -1,4 +1,5 @@
 # Typechecks and tests every push to main and every pull request.
+# Jobs run on Instabox (https://instabox.sh/docs/use-cases/ci), so its GitHub App must be connected to this repository.
 name: CI
 
 on:
@@ -15,7 +16,7 @@ concurrency:
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    runs-on: instabox-medium
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -30,7 +31,7 @@ jobs:
   # Runs the image the way the template does, then checks what Railway's healthcheck and a browser get, and that a
   # restart keeps the data and stops cleanly.
   docker:
-    runs-on: ubuntu-latest
+    runs-on: instabox-medium
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
