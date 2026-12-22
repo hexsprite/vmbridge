@@ -363,7 +363,7 @@ describe("microsandbox VMs", () => {
       compute: { type: "performance" },
       spec: {
         source: "oci",
-        reference: "ghcr.io/superradcompany/debian-base:12",
+        reference: "ghcr.io/superradcompany/debian:12",
         resources: { vcpus: 4, memory_mib: 8192, disk_size_mib: 40 * 1024 },
         lifecycle: { ephemeral: false, idle_timeout_secs: 3600 },
         labels: { vmbridge: "b1", "sandbox-sdk-key": "vm-1" },
