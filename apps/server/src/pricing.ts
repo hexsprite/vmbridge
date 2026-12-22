@@ -1,5 +1,6 @@
 import type { Currency, Estimate, ProviderId, ProviderPricing, VmShape, VmSize } from "@vmbridge/contracts";
 import { providers, sizeOf } from "./providers/index.ts";
+import { microsandboxRates } from "./providers/microsandbox.ts";
 
 /**
  * Each provider's published prices for the machines VM Bridge creates, read from its pricing page on `asOf`.
@@ -143,6 +144,19 @@ const published: Record<ProviderId, Published> = {
     snapshots: "Not used by VM Bridge.",
     plans: "Persistent: $20 a month per VM, running or asleep. Disposable: $0.035 an hour running, paid from usage credit.",
     caveat: "The estimate is for persistent VMs. Disposable VMs, picked in the Kubi settings, cost $0.035 an hour running.",
+  },
+  // Shared compute, VM Bridge's default. Performance compute (dedicated CPU) is selectable in microsandbox settings.
+  microsandbox: {
+    currency: "USD",
+    source: "https://microsandbox.dev/pricing",
+    asOf: "2026-12-17",
+    running: microsandboxRates.shared,
+    asleep: { diskGibHour: microsandboxRates.shared.diskGibHour },
+    storageGibMonth: 0.08,
+    sleeping: "Stopped sandboxes pay for their retained NVMe root disk only ($0.0000625/GiB-hour).",
+    snapshots: "$0.08 per GiB a month until deleted.",
+    plans: "Free trial with $10 one-time credit. Builder is $20 a month and Teams $200, fully applied to usage.",
+    caveat: "Table shows Shared compute. Performance compute (dedicated CPU), picked in microsandbox settings, costs $0.048/vCPU-hour and $0.003/GiB-hour; usage and budget estimates use each VM's compute tier.",
   },
   railway: {
     currency: "USD",

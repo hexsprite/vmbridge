@@ -31,8 +31,14 @@ export interface VmInterval {
 
 /** The cost of part of an interval: at the VM's own price when it has one, else at the provider's published prices. */
 export function intervalCost(interval: Pick<VmInterval, "provider" | "size" | "hourly">, awakeMs: number, asleepMs: number) {
-  if (interval.hourly === null) return estimate(interval.provider, interval.size, awakeMs, asleepMs);
-  return cost(interval.provider, awakeMs, interval.hourly, asleepMs, interval.hourly);
+  if (interval.hourly !== null) return cost(interval.provider, awakeMs, interval.hourly, asleepMs, interval.hourly);
+  // microsandbox bills awake time by each VM's compute tier (Shared vs Performance), recorded via Driver.machine.
+  // When the tier is unknown, keep asleep disk pricing exact and mark awake time partial rather than assuming Shared.
+  if (interval.provider === "microsandbox" && awakeMs > 0) {
+    const asleep = estimate(interval.provider, interval.size, 0, asleepMs);
+    return { amount: asleep.amount, partial: true };
+  }
+  return estimate(interval.provider, interval.size, awakeMs, asleepMs);
 }
 
 /** How long a base snapshot or sleep checkpoint was kept at its provider. */

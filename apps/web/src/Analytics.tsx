@@ -21,6 +21,7 @@ const providerColors: Record<ProviderId, string> = {
   freestyle: "#d55181",
   instabox: "#0ca30c",
   kubi: "#4ca464",
+  microsandbox: "#bf84fe",
   railway: "#9085e9",
   superserve: "#e66767",
   vast: "#315fff",
