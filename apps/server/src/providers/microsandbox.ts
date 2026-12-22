@@ -108,7 +108,7 @@ export interface MicrosandboxOptions {
   computeType?: MicrosandboxComputeType;
   /** API host. Default: `https://api.microsandbox.dev`. */
   baseUrl?: string;
-  /** OCI image for fresh sandboxes. Default: `node:22-bookworm`. */
+  /** OCI image for fresh sandboxes. Default: `ghcr.io/superradcompany/debian-base:12`. */
   image?: string;
   /** Per-request control-plane deadline. Default: 60 s. */
   requestTimeoutMs?: number;
@@ -121,7 +121,7 @@ export interface MicrosandboxOptions {
 }
 
 const defaultBaseUrl = "https://api.microsandbox.dev";
-const defaultImage = "node:22-bookworm";
+const defaultImage = "ghcr.io/superradcompany/debian-base:12";
 const keyLabel = "sandbox-sdk-key";
 const sourceLabel = "sandbox-sdk-source";
 const computeTierLabel = "vmbridge-compute-tier";
