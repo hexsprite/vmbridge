@@ -16,7 +16,8 @@ your VM providers, as they do anywhere else, and Railway can be one of them.
 4. Open that address and log in with the password from the service's **Variables** tab. Add a provider and sign in
    an agent. Under **Settings**, **Devices**, make a pairing link and paste it into T3 Code as a remote environment.
 
-For OpenCode, run `vb login <pairing link>` once on each computer, then `vb opencode` in a repository.
+For OpenCode, [install VM Bridge](../README.md#install) on each computer too, which adds the `vb` command. Run
+`vb login <pairing link>` there once, then `vb opencode` in a repository.
 
 ## The variables
 
@@ -39,10 +40,11 @@ Two variables are optional:
 The template is this setup, which you can also make by hand, for example from your own fork:
 
 1. In a Railway project, deploy the repository from GitHub. Railway finds the `Dockerfile` at its root.
-2. Add the variables above. Generate the password and the key yourself, for example with `openssl rand -base64 32`.
-3. Attach a volume to the service, mounted at `/data`. Without it, everything VM Bridge saves is lost on the next
-   deploy.
-4. Under **Settings**, **Networking**, generate a domain on port `3774`.
+2. Under **Settings**, **Networking**, generate a domain on port `3774`. Do this before the variables:
+   `VMBRIDGE_PUBLIC_URL` is made from it, and VM Bridge will not start when that is not a full address.
+3. Add the variables above. Generate the password and the key yourself, for example with `openssl rand -base64 32`.
+4. Attach a volume to the service, mounted at `/data`. Do this after the variables, so VM Bridge encrypts what it
+   saves with your key from the start. Without a volume, everything it saves is lost on the next deploy.
 5. Under **Settings**, **Deploy**, set the healthcheck path to `/dashboard`.
 
 Keep one replica and leave **Serverless** off. VM Bridge keeps its database in SQLite on the volume, holds T3 Code's
