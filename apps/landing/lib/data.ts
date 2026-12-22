@@ -192,7 +192,7 @@ export const providers: Provider[] = [
     name: "microsandbox",
     logo: "/providers/microsandbox.svg",
     tile: "#111113",
-    inset: "18%",
+    inset: "12%",
     color: "#bf84fe",
     sleep: "Stop, disk kept",
     wake: "Start",

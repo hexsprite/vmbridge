@@ -151,6 +151,22 @@ const parentDir = (path: string) => {
   return slash <= 0 ? "" : trimmed.slice(0, slash);
 };
 
+/**
+ * microsandbox answers 403/429 `quota_exceeded` when the plan cannot fit the requested VM (size or concurrency limit).
+ * Reword it clearly while preserving the `quota` code that `fleet.ts` relies on.
+ */
+function microsandboxQuotaError(error: unknown) {
+  const isQuotaExceeded =
+    error instanceof SandboxError &&
+    error.code === "quota" &&
+    (/\bquota_exceeded\b/.test(error.message) || /\bquota_exceeded\b/.test(String(error.cause)));
+  if (!isQuotaExceeded) return error;
+  return new SandboxError(
+    "Your microsandbox plan does not allow this VM. Pick a smaller size, delete a VM or upgrade the plan. Builder goes up to 16 vCPU, 16 GB.",
+    { code: "quota", provider: "microsandbox", cause: error },
+  );
+}
+
 function mapHttpError(failure: HttpFailure, request: FailedRequest): ErrorCode | undefined {
   if (failure.kind !== "status") return undefined;
   const code = failure.body.code;
@@ -917,14 +933,19 @@ export function microsandbox(options: MicrosandboxOptions): Provider<{ client: H
       const body: Record<string, unknown> = { spec };
       if (computeType !== undefined) body.compute = { type: computeType };
 
-      const created = await json<CloudSandbox>({
-        method: "POST",
-        path: "/sandboxes",
-        query: { start: "true", wait_for: "running", wait_timeout: String(serverWaitSecs) },
-        body,
-        signal: input.signal,
-        timeoutMs: requestTimeoutMs + serverWaitSecs * 1000,
-      });
+      let created: CloudSandbox;
+      try {
+        created = await json<CloudSandbox>({
+          method: "POST",
+          path: "/sandboxes",
+          query: { start: "true", wait_for: "running", wait_timeout: String(serverWaitSecs) },
+          body,
+          signal: input.signal,
+          timeoutMs: requestTimeoutMs + serverWaitSecs * 1000,
+        });
+      } catch (error) {
+        throw microsandboxQuotaError(error);
+      }
       names.set(created.id, created.name);
 
       try {

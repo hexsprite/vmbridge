@@ -1090,4 +1090,34 @@ describe("microsandbox VMs", () => {
     });
     expect(dialedKeys).toEqual(["msb_ws_key_1", "msb_ws_key_2"]);
   });
+
+  test("create rewrites quota_exceeded into a plain plan error while keeping the quota code", async () => {
+    let errorCode = "quota_exceeded";
+    const api = fakeApi((call) => {
+      if (call.method === "GET" && call.url.pathname === "/v1/sandboxes") return { data: [] };
+      if (call.method === "POST" && call.url.pathname === "/v1/sandboxes") {
+        return { status: 403, body: { code: errorCode, error: "plan limit exceeded" } };
+      }
+      return { data: [] };
+    });
+    globalThis.fetch = api.fetch;
+
+    const driver = providers.microsandbox.open({ values: { apiKey: "msb_secret", computeType: "shared" } });
+    await expect(
+      driver.create({ key: "vm-teams", size: sizeOf("microsandbox", "32x32"), labels: {}, ports: [3773] }),
+    ).rejects.toMatchObject({
+      code: "quota",
+      message:
+        "Your microsandbox plan does not allow this VM. Pick a smaller size, delete a VM or upgrade the plan. Builder goes up to 16 vCPU, 16 GB.",
+    });
+
+    // Other quota codes keep the HTTP error message rather than rewriting to the VM plan wording.
+    errorCode = "service_quota_exceeded";
+    await expect(
+      driver.create({ key: "vm-svc-quota", size: sizeOf("microsandbox", "4x8"), labels: {}, ports: [3773] }),
+    ).rejects.toMatchObject({
+      code: "quota",
+      message: expect.stringContaining("service_quota_exceeded"),
+    });
+  });
 });
