@@ -4,7 +4,7 @@ VM Bridge runs every VM through `@opencoredev/sandbox-sdk` 1.6.0. You can add se
 
 | | Agent37 | Boat | boxd | Daytona | E2B | Freestyle | Instabox | microsandbox | Railway | Superserve | Kubi | Vast.ai | AWS (experimental) | bead |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| Sizes (vCPU/GB) | 2/4, 4/8, 4/16, 4/32 | 2/4, 4/8, 8/16, 16/32 | 1/4, 2/8, 4/16, 8/32 | 1/1, 2/4, 4/8 | 2/2, 2/4, 4/4, 4/8, 8/8 | 2/4, 4/8, 8/16, 16/32, 32/64 | 2/4, 4/8, 8/16, 16/32, 32/64 | 2/4, 4/8, 8/16, 16/16 | 1/2, 2/4, 4/8, 8/8, 8/16, 24/24 | 2/4 | 4/8 | 1 GPU with 4+/8+, 8+/16+, 16+/32+, 32+/64+, 64+/128+ | the instance you picked | 1/2, 2/4, 4/8, 8/16, 16/32 |
+| Sizes (vCPU/GB) | 2/4, 4/8, 4/16, 4/32 | 2/4, 4/8, 8/16, 16/32 | 1/4, 2/8, 4/16, 8/32 | 1/1, 2/4, 4/8 | 2/2, 2/4, 4/4, 4/8, 8/8 | 2/4, 4/8, 8/16, 16/32, 32/64 | 2/4, 4/8, 8/16, 16/32, 32/64 | 2/4, 4/8, 8/16, 16/16, 32/32 | 1/2, 2/4, 4/8, 8/8, 8/16, 24/24 | 2/4 | 4/8 | 1 GPU with 4+/8+, 8+/16+, 16+/32+, 32+/64+, 64+/128+ | the instance you picked | 1/2, 2/4, 4/8, 8/16, 16/32 |
 | Idle sleep | pause (memory kept) | stop (disk kept) | pause (memory kept) | stop (disk kept) | pause (memory kept) | pause (memory kept) | pause (memory kept) | stop (disk kept) | checkpoint, then destroy | pause (memory kept) | stop (disk kept) | stop (disk kept) | stop (disk kept) | pause (memory kept) |
 | Wake | resume | resume | resume | start | resume | resume | resume | start | new VM from checkpoint (new sandbox ID) | resume | start (a full reboot) | start (a reboot, and only if the host's GPU is free) | start (a reboot) | resume |
 | Default size | 4/8 | 2/4 | 2/8 | 2/4 | 4/4 | 4/8 | 4/8 | 4/8 | 2/4 | 2/4 | 4/8 | 4/8 | none | 4/8 |

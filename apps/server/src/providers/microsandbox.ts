@@ -1162,8 +1162,14 @@ export const microsandboxProvider: ProviderDefinition = {
     keepsDisk: true,
     keepsMemory: false,
   },
-  // microsandbox Cloud takes any whole vCPUs, memory and root disk (up to 16 vCPU / 16 GiB RAM / 64 GiB disk on Builder).
-  sizes: [shape(2, 4, { diskGb: 20 }), shape(4, 8, { diskGb: 40 }), shape(8, 16, { diskGb: 64 }), shape(16, 16, { diskGb: 64 })],
+  // microsandbox Cloud takes any whole vCPUs, memory and root disk (up to 16 vCPU / 16 GiB RAM on Builder and 32 vCPU / 32 GiB RAM on Teams, up to 64 GiB disk).
+  sizes: [
+    shape(2, 4, { diskGb: 20 }),
+    shape(4, 8, { diskGb: 40 }),
+    shape(8, 16, { diskGb: 64 }),
+    shape(16, 16, { diskGb: 64 }),
+    shape(32, 32, { diskGb: 64 }),
+  ],
   defaultSize: "4x8",
 
   open(config) {
