@@ -26,7 +26,7 @@ For OpenCode, run `vb login <pairing link>` once on each computer, then `vb open
 | `VMBRIDGE_ENCRYPTION_KEY` | Encrypts provider keys, the GitHub token, agent sign-ins and environment variables. Keep a copy in a password manager. VM Bridge will not start with a different key, and without it the saved data can't be read. | Generated, like `openssl rand -base64 32` |
 | `VMBRIDGE_PUBLIC_URL` | The address VM Bridge hands out in pairing links and answers the dashboard on. If you add a custom domain, set this to it. | `https://${{RAILWAY_PUBLIC_DOMAIN}}` |
 | `PORT` | The port VM Bridge listens on. The service's domain forwards to it. | `3774` |
-| `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` | How long Railway waits after asking VM Bridge to stop. VM Bridge uses it to put idle VMs to sleep, so none is left running while it is gone. | `30` |
+| `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` | How long Railway waits after asking VM Bridge to stop before ending it. On stop, VM Bridge spends up to 15 seconds putting idle VMs to sleep, best effort, so this leaves it room. VM Bridge doesn't read this variable itself. | `30` |
 
 Two variables are optional:
 
