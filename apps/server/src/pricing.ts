@@ -62,18 +62,6 @@ const published: Record<ProviderId, Published> = {
     plans: "Your AWS account's prices. VM Bridge reads each instance's on-demand or spot price, its disks and its public IPv4 address.",
     caveat: "Costs use the price when each VM woke. Spot prices change while it runs, and data transfer is left out.",
   },
-  bead: {
-    currency: "USD",
-    source: "https://bead.run/pricing.json",
-    asOf: "2026-12-17",
-    running: { vcpuHour: 0.0045, gibHour: 0.0035 },
-    asleep: null,
-    storageGibMonth: 0.06,
-    sleeping: "Paused VMs pay for retained disk and memory only.",
-    snapshots: "Billed for retained storage.",
-    plans: "Prepaid credit, billed per second.",
-    caveat: "The running estimate assumes all vCPUs are busy. Sleep charges depend on retained bytes.",
-  },
   boat: {
     currency: "USD",
     source: "https://docs.boat.dev/pricing",
@@ -191,6 +179,18 @@ const published: Record<ProviderId, Published> = {
     snapshots: "Not available.",
     plans: "Prepaid credit, billed per second. At zero credit Vast.ai stops your VMs.",
     caveat: "Prices are the cheapest offers for any GPU and change by host. Picking a GPU model costs more.",
+  },
+  bead: {
+    currency: "USD",
+    source: "https://bead.run/pricing.json",
+    asOf: "2026-12-17",
+    running: { vcpuHour: 0.0045, gibHour: 0.0035 },
+    asleep: null,
+    storageGibMonth: 0.06,
+    sleeping: "Paused VMs pay for retained disk and memory only.",
+    snapshots: "Billed for retained storage.",
+    plans: "Prepaid credit, billed per second.",
+    caveat: "The running estimate assumes all vCPUs are busy. Sleep charges depend on retained bytes.",
   },
 };
 

@@ -321,7 +321,6 @@ const superserveProvider: ProviderDefinition = {
 export const providers: Record<ProviderId, ProviderDefinition> = {
   agent37: agent37Provider,
   aws: awsProvider,
-  bead: beadProvider,
   boat: boatProvider,
   boxd: boxdProvider,
   daytona: daytonaProvider,
@@ -332,6 +331,7 @@ export const providers: Record<ProviderId, ProviderDefinition> = {
   railway: railwayProvider,
   superserve: superserveProvider,
   vast: vastProvider,
+  bead: beadProvider,
 };
 
 /**

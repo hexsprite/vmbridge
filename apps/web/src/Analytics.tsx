@@ -17,7 +17,6 @@ const providerColors: Record<ProviderId, string> = {
   boat: "#3987e5",
   boxd: "#d95926",
   daytona: "#199e70",
-  bead: "#2f5bea",
   e2b: "#c98500",
   freestyle: "#d55181",
   instabox: "#0ca30c",
@@ -25,6 +24,7 @@ const providerColors: Record<ProviderId, string> = {
   railway: "#9085e9",
   superserve: "#e66767",
   vast: "#315fff",
+  bead: "#2f5bea",
 };
 const otherColor = "#5c5c5c";
 
