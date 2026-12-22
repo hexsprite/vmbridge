@@ -356,7 +356,6 @@ describe("microsandbox VMs", () => {
       size: { cpu: 4, memoryMb: 8192, diskGb: 40 },
       labels: { vmbridge: "b1" },
       idleTimeoutMs: 3600_000,
-      timeoutMs: 12 * 3600_000,
     });
     const freshCreate = api.calls.find((call) => call.method === "POST" && call.url.pathname === "/v1/sandboxes")!;
     expect(freshCreate.headers.get("authorization")).toBe("Bearer msb_secret");
@@ -366,16 +365,18 @@ describe("microsandbox VMs", () => {
         source: "oci",
         reference: "node:22-bookworm",
         resources: { vcpus: 4, memory_mib: 8192, disk_size_mib: 40 * 1024 },
-        lifecycle: { ephemeral: false, idle_timeout_secs: 3600, max_duration_secs: 43200 },
+        lifecycle: { ephemeral: false, idle_timeout_secs: 3600 },
         labels: { vmbridge: "b1", "sandbox-sdk-key": "vm-1" },
       },
     });
+    expect((freshCreate.body.spec as { lifecycle: Record<string, unknown> }).lifecycle.max_duration_secs).toBeUndefined();
 
     await createSandbox(provider, {
       key: "vm-2",
       from: snapshotId,
       size: { cpu: 8, memoryMb: 16384 },
       labels: { vmbridge: "b1" },
+      timeoutMs: 3600_000,
     });
     const restoreCreate = api.calls.filter((call) => call.method === "POST" && call.url.pathname === "/v1/sandboxes")[1]!;
     expect(restoreCreate.body).toMatchObject({
@@ -384,6 +385,7 @@ describe("microsandbox VMs", () => {
         source: "disk_snapshot",
         disk_snapshot_ref: { type: "managed", id: snapshotId },
         resources: { vcpus: 8, memory_mib: 16384 },
+        lifecycle: { ephemeral: false, max_duration_secs: 3600 },
       },
     });
     expect((restoreCreate.body.spec as { resources: Record<string, unknown> }).resources.disk_size_mib).toBeUndefined();
@@ -792,8 +794,8 @@ describe("microsandbox VMs", () => {
     });
 
     // Stall the transport writer on command 1, queue command 2 (admitted to protocol-client's write queue),
-    // and cancel command 2 while transport.write is stalled: exec returns timedOut immediately, and once
-    // the writer resumes and delivers command 2, the late-stream cleanup sends SIGKILL (signal 9) on its stream.
+    // and cancel command 2 while transport.write is stalled: exec rejects with outcome_unknown immediately,
+    // and once the writer resumes and delivers command 2, the late-stream cleanup sends SIGKILL (signal 9) on its stream.
     stallNextWrite = true;
     const first = provider.exec(sandboxId, { command: "echo first", cwd: "/workspace", env: {}, timeoutMs: 30_000, onChunk: () => {} });
     await Bun.sleep(10);
@@ -808,7 +810,7 @@ describe("microsandbox VMs", () => {
     });
     await Bun.sleep(10);
     controller.abort();
-    expect(await cancelled).toEqual({ exitCode: null, timedOut: true });
+    await expect(cancelled).rejects.toMatchObject({ code: "outcome_unknown" });
     releaseWrite!();
     expect(await first).toEqual({ exitCode: 0, timedOut: false });
     await Bun.sleep(20);
@@ -1030,5 +1032,62 @@ describe("microsandbox VMs", () => {
     } finally {
       globalThis.fetch = originalFetch;
     }
+  });
+
+  test("clearing the saved API key fails open drivers and guest agent calls with auth without sending requests", async () => {
+    const api = fakeApi((call) => {
+      if (call.method === "GET" && call.url.pathname === `/v1/sandboxes/${sandboxId}`) {
+        return { id: sandboxId, name: "sbx-auth", status: "running", spec: { labels: {} } };
+      }
+      return { data: [] };
+    });
+    globalThis.fetch = api.fetch;
+
+    let saved: Record<string, string> = { apiKey: "msb_initial_key", computeType: "shared" };
+    const driver = providers.microsandbox.open({ values: saved, latest: () => saved });
+    await driver.verify();
+    expect(api.calls).toHaveLength(1);
+    expect(api.calls[0]?.headers.get("authorization")).toBe("Bearer msb_initial_key");
+
+    // Removing the key in Accounts must stop open drivers from reusing the initial key.
+    saved = { apiKey: "", computeType: "shared" };
+    await expect(driver.verify()).rejects.toMatchObject({ code: "auth" });
+    await expect(driver.states({})).rejects.toMatchObject({ code: "auth" });
+    expect(api.calls).toHaveLength(1);
+
+    // An already-open guest agent socket must also close and fail with auth once the key is removed,
+    // and reconnect with the new key when rotated.
+    const dialedKeys: string[] = [];
+    const agents: Array<ReturnType<typeof fakeAgentTransport>> = [];
+    let currentKey = "msb_ws_key_1";
+    const provider = microsandbox({
+      apiKey: () => currentKey,
+      fetch: api.fetch,
+      connectTransport: async (_id, key) => {
+        dialedKeys.push(key);
+        const agent = fakeAgentTransport();
+        agents.push(agent);
+        return agent.transport;
+      },
+    });
+    expect(await provider.exec(sandboxId, { command: "echo ok", cwd: "/workspace", env: {}, timeoutMs: 30_000, onChunk: () => {} })).toEqual({
+      exitCode: 0,
+      timedOut: false,
+    });
+    expect(dialedKeys).toEqual(["msb_ws_key_1"]);
+
+    currentKey = "";
+    await expect(
+      provider.exec(sandboxId, { command: "echo blocked", cwd: "/workspace", env: {}, timeoutMs: 30_000, onChunk: () => {} }),
+    ).rejects.toMatchObject({ code: "auth" });
+    expect(agents[0]?.isClosed()).toBe(true);
+    expect(dialedKeys).toEqual(["msb_ws_key_1"]);
+
+    currentKey = "msb_ws_key_2";
+    expect(await provider.exec(sandboxId, { command: "echo rotated", cwd: "/workspace", env: {}, timeoutMs: 30_000, onChunk: () => {} })).toEqual({
+      exitCode: 0,
+      timedOut: false,
+    });
+    expect(dialedKeys).toEqual(["msb_ws_key_1", "msb_ws_key_2"]);
   });
 });

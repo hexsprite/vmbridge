@@ -127,8 +127,6 @@ const sourceLabel = "sandbox-sdk-source";
 const computeTierLabel = "vmbridge-compute-tier";
 /** microsandbox stops an idle sandbox after this long if VM Bridge is down. */
 const idleTimeoutSecs = 60 * 60;
-/** Hard lifetime backstop per boot; microsandbox allows up to 30 days. */
-const maxDurationSecs = 12 * 60 * 60;
 const serverWaitSecs = 60;
 const readyMs = 180_000;
 const captureMs = 600_000;
@@ -279,11 +277,27 @@ export function microsandbox(options: MicrosandboxOptions): Provider<{ client: H
   const destroyTimeoutMs = options.destroyTimeoutMs ?? 60_000;
   const image = options.image ?? defaultImage;
   const computeType = options.computeType;
-  const readKey = () => (typeof options.apiKey === "function" ? options.apiKey() : options.apiKey).trim();
+  const seenKeys = new Set<string>();
+  const readKeyRaw = () => {
+    const value = (typeof options.apiKey === "function" ? options.apiKey() : options.apiKey).trim();
+    if (value) seenKeys.add(value);
+    return value;
+  };
+  // Capture the key the driver opened with so errors can still redact it after removal or rotation.
+  readKeyRaw();
+  const requireKey = (sandboxId?: string) => {
+    const key = readKeyRaw();
+    if (!key) throw fail("Add a microsandbox API key in Accounts.", "auth", sandboxId);
+    return key;
+  };
+  const secrets = () => {
+    readKeyRaw();
+    return [...seenKeys];
+  };
   const redact = (text: string) => {
-    const key = readKey();
-    const withoutKey = key ? text.replaceAll(key, "[REDACTED]") : text;
-    return withoutKey.replace(tokenPattern, "[REDACTED]");
+    let out = text;
+    for (const key of secrets()) out = out.replaceAll(key, "[REDACTED]");
+    return out.replace(tokenPattern, "[REDACTED]");
   };
 
   const http = createHttpClient<"control">({
@@ -292,21 +306,21 @@ export function microsandbox(options: MicrosandboxOptions): Provider<{ client: H
     planes: {
       control: {
         baseUrl: `${root}/v1`,
-        auth: () => ({ Authorization: `Bearer ${readKey()}` }),
+        auth: () => ({ Authorization: `Bearer ${requireKey()}` }),
         redirectWrites: false,
       },
     },
     defaultPlane: "control",
     fetch: options.fetch,
     timeoutMs: requestTimeoutMs,
-    secrets: () => [readKey()],
+    secrets,
     credentialPatterns: [tokenPattern],
     authHint: "Set an active microsandbox organization API key (msb_...).",
     mapError: mapHttpError,
   });
 
   const names = new Map<string, string>();
-  const clients = new Map<string, Promise<AgentClient>>();
+  const clients = new Map<string, { promise: Promise<AgentClient>; key: string }>();
   const invalidated = new WeakSet<Promise<AgentClient>>();
   const previews = new Map<string, string>();
   const orphanedSnapshots = new Set<string>();
@@ -328,8 +342,8 @@ export function microsandbox(options: MicrosandboxOptions): Provider<{ client: H
     const existing = clients.get(id);
     clients.delete(id);
     if (!existing) return;
-    invalidated.add(existing);
-    const client = await existing.catch(() => undefined);
+    invalidated.add(existing.promise);
+    const client = await existing.promise.catch(() => undefined);
     await client?.close().catch(() => {});
   }
 
@@ -344,30 +358,52 @@ export function microsandbox(options: MicrosandboxOptions): Provider<{ client: H
   }
 
   async function agentFor(id: string): Promise<AgentClient> {
+    const key = readKeyRaw();
+    if (!key) {
+      await dropAgent(id);
+      throw fail("Add a microsandbox API key in Accounts.", "auth", id);
+    }
     const existing = clients.get(id);
     if (existing) {
-      const resolved = await existing.catch(() => undefined);
-      if (invalidated.has(existing)) {
-        throw fail("the guest agent connection was closed while opening", "unavailable", id);
+      if (existing.key !== key) {
+        await dropAgent(id);
+      } else {
+        const resolved = await existing.promise.catch(() => undefined);
+        if (invalidated.has(existing.promise)) {
+          requireKey(id);
+          throw fail("the guest agent connection was closed while opening", "unavailable", id);
+        }
+        if (resolved && !resolved.isClosed()) {
+          const latestKey = readKeyRaw();
+          if (!latestKey) {
+            await dropAgent(id);
+            throw fail("Add a microsandbox API key in Accounts.", "auth", id);
+          }
+          if (latestKey === existing.key) return resolved;
+          await dropAgent(id);
+        } else {
+          // Re-check after awaiting: if a concurrent caller already opened a replacement, share it.
+          const current = clients.get(id);
+          if (current && current.promise !== existing.promise && current.key === key) return current.promise;
+          if (current?.promise === existing.promise) clients.delete(id);
+        }
       }
-      if (resolved && !resolved.isClosed()) return resolved;
-      // Re-check after awaiting: if a concurrent caller already opened a replacement, share it.
-      const current = clients.get(id);
-      if (current && current !== existing) return current;
-      if (current === existing) clients.delete(id);
     }
+    const activeKey = requireKey(id);
+    const replacement = clients.get(id);
+    if (replacement && replacement.key === activeKey) return replacement.promise;
     let connecting: Promise<AgentClient> | undefined;
     const pending = (async () => {
       const transport = options.connectTransport
-        ? await options.connectTransport(id, readKey())
-        : await dialAgentTransport(root, id, readKey(), requestTimeoutMs);
-      if (clients.get(id) !== connecting) {
+        ? await options.connectTransport(id, activeKey)
+        : await dialAgentTransport(root, id, activeKey, requestTimeoutMs);
+      if (clients.get(id)?.promise !== connecting) {
         await transport.close().catch(() => {});
         throw fail("the guest agent connection was closed while opening", "unavailable", id);
       }
       try {
         const client = await AgentClient.connectTransport(transport, { setupTimeoutMs: requestTimeoutMs });
-        if (clients.get(id) !== connecting) {
+        if (clients.get(id)?.promise !== connecting) {
           await client.close().catch(() => {});
           throw fail("the guest agent connection was closed while opening", "unavailable", id);
         }
@@ -379,9 +415,9 @@ export function microsandbox(options: MicrosandboxOptions): Provider<{ client: H
       }
     })();
     connecting = pending;
-    clients.set(id, pending);
+    clients.set(id, { promise: pending, key: activeKey });
     pending.catch(() => {
-      if (clients.get(id) === pending) clients.delete(id);
+      if (clients.get(id)?.promise === pending) clients.delete(id);
     });
     return pending;
   }
@@ -651,7 +687,7 @@ export function microsandbox(options: MicrosandboxOptions): Provider<{ client: H
           },
           () => {},
         );
-        return { exitCode: null, timedOut: true };
+        throw fail("command was cancelled after its request was queued; delivery is unknown", "outcome_unknown", id);
       }
       stream = opened;
 
@@ -852,10 +888,8 @@ export function microsandbox(options: MicrosandboxOptions): Provider<{ client: H
       const labels: Record<string, string> = { ...input.labels };
       if (input.key !== undefined) labels[keyLabel] = input.key;
       if (computeType !== undefined) labels[computeTierLabel] = computeType;
-      const lifecycle: Record<string, unknown> = {
-        ephemeral: false,
-        max_duration_secs: Math.ceil((input.timeoutMs ?? maxDurationSecs * 1000) / 1000),
-      };
+      const lifecycle: Record<string, unknown> = { ephemeral: false };
+      if (input.timeoutMs !== undefined) lifecycle.max_duration_secs = Math.ceil(input.timeoutMs / 1000);
       if (input.idleTimeoutMs !== undefined) lifecycle.idle_timeout_secs = Math.ceil(input.idleTimeoutMs / 1000);
 
       const spec: Record<string, unknown> = {
@@ -1133,8 +1167,8 @@ export const microsandboxProvider: ProviderDefinition = {
   defaultSize: "4x8",
 
   open(config) {
-    const opened = required(config, "apiKey", "microsandbox API key");
-    const apiKey = () => config.latest?.().apiKey || opened;
+    required(config, "apiKey", "microsandbox API key");
+    const apiKey = () => ((config.latest?.() ?? config.values).apiKey ?? "").trim();
     const computeType: MicrosandboxComputeType = config.values.computeType === "performance" ? "performance" : "shared";
     const provider = microsandbox({ apiKey, computeType });
     const base = sdkDriver({ id: "microsandbox", provider, sleep: "pause" });
@@ -1168,7 +1202,6 @@ export const microsandboxProvider: ProviderDefinition = {
           ports: input.ports,
           from,
           idleTimeoutMs: idleTimeoutSecs * 1000,
-          timeoutMs: maxDurationSecs * 1000,
         });
       },
 
