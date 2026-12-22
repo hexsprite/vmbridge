@@ -13,7 +13,7 @@ Supported by [Instabox](https://go.instabox.sh/vmbridge), our recommended VM pro
 
 ## Features
 
-- Works with Instabox (recommended), boxd, Daytona, Boat, Railway, E2B, Freestyle, Superserve, Kubi,
+- Works with Instabox (recommended), bead, boxd, Daytona, Boat, Railway, E2B, Freestyle, Superserve, Kubi,
   Vast.ai and Agent37, several at once.
 - VMs sleep when idle and wake when you send a message, so you only pay for what runs.
 - Repositories share VMs with room, and VM Bridge makes a new one only when none has room.

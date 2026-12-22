@@ -1,4 +1,4 @@
-export type ProviderId = "boxd" | "instabox" | "daytona" | "boat" | "railway" | "e2b" | "freestyle" | "superserve" | "kubi" | "vast" | "agent37";
+export type ProviderId = "boxd" | "instabox" | "daytona" | "boat" | "railway" | "e2b" | "freestyle" | "superserve" | "kubi" | "vast" | "agent37" | "bead";
 
 export interface Provider {
   id: ProviderId;
@@ -186,6 +186,20 @@ export const providers: Provider[] = [
     reach: "Private preview with a key header",
     safetyNet: "Sleeps after 60 min without traffic",
     measured: { ready: "13 s", wakeSeconds: [6, 6], browseMs: 281 },
+  },
+  {
+    id: "bead",
+    name: "bead",
+    logo: "/providers/bead.svg",
+    tile: "#fff",
+    inset: "0%",
+    color: "#2f5bea",
+    sleep: "Pause, memory kept",
+    wake: "Resume",
+    sizes: ["1 vCPU, 2 GB", "2 vCPU, 4 GB", "4 vCPU, 8 GB", "8 vCPU, 16 GB", "16 vCPU, 32 GB"],
+    defaultSize: "4 vCPU, 8 GB",
+    reach: "Private preview with a token header",
+    safetyNet: "Pauses 60 min after start, pushed back while agents work",
   },
 ];
 
