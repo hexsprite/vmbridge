@@ -23,10 +23,19 @@ type AccountsTab = "provider" | "github" | "agents";
 
 const sleepModes = { pause: "Pauses: memory and disk kept", stop: "Stops: disk kept", checkpoint: "Checkpoints: disk kept, new sandbox on wake" };
 
-/** Listed first and marked as recommended, with a sign-up link through VM Bridge's referral. */
-const recommendedProvider: ProviderId = "instabox";
-const instaboxSignUpUrl = "https://go.instabox.sh/vmbridge";
-
+/**
+ * Listed first, in this order, each with a badge and a link through VM Bridge's referral. "Cheapest" is by hourly price
+ * at each size, so check it against apps/server/src/pricing.ts when prices there change.
+ */
+const featuredProviders: { id: ProviderId; badge: string; link: string; url: string }[] = [
+  { id: "instabox", badge: "Recommended", link: "Sign up for Instabox", url: "https://go.instabox.sh/vmbridge" },
+  { id: "agent37", badge: "Cheapest", link: "See Agent37 pricing", url: "https://www.agent37.com/pricing?ref=vmbridge" },
+];
+const featuredProvider = (id: ProviderId) => featuredProviders.find((entry) => entry.id === id);
+const listRank = (id: ProviderId) => {
+  const index = featuredProviders.findIndex((entry) => entry.id === id);
+  return index === -1 ? featuredProviders.length : index;
+};
 
 export function Accounts({ overview }: { overview: Overview }) {
   const tabs: Tab<AccountsTab>[] = [
@@ -121,7 +130,7 @@ export function Providers({ overview, bare }: { overview: Overview; bare?: boole
   const added = overview.providers.map((provider) => provider.id).join();
   useEffect(() => {
     void load.run(async () => {
-      const providers = (await api<ProviderInfo[]>("/providers")).sort((a, b) => Number(b.id === recommendedProvider) - Number(a.id === recommendedProvider));
+      const providers = (await api<ProviderInfo[]>("/providers")).sort((a, b) => listRank(a.id) - listRank(b.id));
       setList(providers);
       setChosen((current) => current ?? providers[0]?.id ?? null);
     });
@@ -149,23 +158,26 @@ export function Providers({ overview, bare }: { overview: Overview; bare?: boole
   const picker = (
     <>
       <RadioGroup value={chosen ?? ""} onValueChange={(value) => setChosen(value as ProviderId)} className="grid gap-2 sm:grid-cols-2">
-        {live.map((entry) => (
-          <FieldLabel key={entry.id} htmlFor={`provider-${entry.id}`}>
-            <Field orientation="horizontal" className="items-center">
-              <ProviderLogo id={entry.id} className="size-9 rounded-lg" />
-              <FieldContent>
-                <FieldTitle>
-                  {entry.label}
-                  {entry.id === recommendedProvider && <Badge variant="secondary">Recommended</Badge>}
-                </FieldTitle>
-                <FieldDescription>
-                  <ProviderStatus provider={entry} />
-                </FieldDescription>
-              </FieldContent>
-              <RadioGroupItem value={entry.id} id={`provider-${entry.id}`} />
-            </Field>
-          </FieldLabel>
-        ))}
+        {live.map((entry) => {
+          const featured = featuredProvider(entry.id);
+          return (
+            <FieldLabel key={entry.id} htmlFor={`provider-${entry.id}`}>
+              <Field orientation="horizontal" className="items-center">
+                <ProviderLogo id={entry.id} className="size-9 rounded-lg" />
+                <FieldContent className="min-w-0">
+                  <FieldTitle className="w-full flex-wrap gap-y-1">
+                    {entry.label}
+                    {featured && <Badge variant="secondary">{featured.badge}</Badge>}
+                  </FieldTitle>
+                  <FieldDescription>
+                    <ProviderStatus provider={entry} />
+                  </FieldDescription>
+                </FieldContent>
+                <RadioGroupItem value={entry.id} id={`provider-${entry.id}`} />
+              </Field>
+            </FieldLabel>
+          );
+        })}
       </RadioGroup>
       {load.error && <FieldError>{load.error}</FieldError>}
     </>
@@ -335,6 +347,8 @@ function ProviderForm({ provider, onSaved }: { provider: ProviderInfo; onSaved: 
       toast.success(`${provider.label} removed. Its VMs keep running.`);
     });
 
+  const featured = featuredProvider(provider.id);
+
   return (
     <Section title={`${provider.label} settings`}>
       <form
@@ -347,10 +361,10 @@ function ProviderForm({ provider, onSaved }: { provider: ProviderInfo; onSaved: 
         <div className="flex flex-wrap gap-1.5">
           <Badge variant="secondary">{sleepModes[provider.features.sleep]}</Badge>
         </div>
-        {provider.id === "instabox" && !provider.added && (
+        {featured && !provider.added && (
           <Button asChild variant="outline" size="lg" className="h-10 self-start px-4">
-            <a href={instaboxSignUpUrl} target="_blank" rel="noreferrer">
-              Sign up for Instabox
+            <a href={featured.url} target="_blank" rel="noreferrer">
+              {featured.link}
               <HugeiconsIcon icon={LinkSquare02Icon} data-icon="inline-end" strokeWidth={1.75} />
             </a>
           </Button>

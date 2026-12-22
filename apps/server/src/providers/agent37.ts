@@ -31,7 +31,7 @@ export function agent37Preview(apiKey: () => string, id: string, port: number) {
 export const agent37Provider: ProviderDefinition = {
   id: "agent37",
   label: "Agent37",
-  website: "https://www.agent37.com",
+  website: "https://www.agent37.com/?ref=vmbridge",
   fields: [{ key: "apiKey", label: "API key", kind: "secret", required: true, placeholder: "sk_live_..." }],
   features: {
     sleep: "pause",
