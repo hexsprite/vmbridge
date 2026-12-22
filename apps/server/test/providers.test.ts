@@ -2,7 +2,8 @@ import { describe, expect, test } from "bun:test";
 import { SandboxError } from "@opencoredev/sandbox-sdk";
 import { providerIds } from "@vmbridge/contracts";
 import { legacySizes } from "../src/db.ts";
-import { hasSize, instaboxError, providers } from "../src/providers/index.ts";
+import { hasSize, instaboxError, providers, sizeOf } from "../src/providers/index.ts";
+import { providers as landingProviders } from "../../landing/lib/data.ts";
 import { retryNotFound } from "../src/providers/sdk.ts";
 
 describe("sizes", () => {
@@ -15,6 +16,16 @@ describe("sizes", () => {
       const ordered = sizes.toSorted((a, b) => a.vcpus - b.vcpus || a.memoryGb - b.memoryGb);
       expect(ids).toEqual(ordered.map((size) => size.id));
       for (const size of Object.values(legacySizes[id] ?? {})) expect(hasSize(id, size)).toBe(true);
+    }
+  });
+
+  test("the landing site lists every size each provider offers, and its default", () => {
+    // The site leaves out Vast.ai's disk.
+    const label = (size: { label: string }) => size.label.replace(/, \d+ GB disk$/, "");
+    for (const site of landingProviders) {
+      const { sizes, defaultSize } = providers[site.id];
+      expect(site.sizes).toEqual(sizes.map(label));
+      expect(site.defaultSize).toBe(label(sizeOf(site.id, defaultSize)));
     }
   });
 

@@ -25,3 +25,50 @@ jobs:
           bun-version-file: package.json
       - run: bun install --frozen-lockfile
       - run: bun run check
+
+  # Railway's VM Bridge template builds this Dockerfile from main, so a change that breaks it breaks every new deploy.
+  # Runs the image the way the template does, then checks what Railway's healthcheck and a browser get, and that a
+  # restart keeps the data and stops cleanly.
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: docker build -t vmbridge .
+      - name: Run it as the Railway template does
+        run: |
+          docker run -d --name vmbridge -p 3774:3774 -v vmbridge-data:/data \
+            -e PORT=3774 -e VMBRIDGE_PASSWORD=ci-dashboard-password \
+            -e VMBRIDGE_ENCRYPTION_KEY="$(openssl rand -base64 32)" \
+            -e VMBRIDGE_PUBLIC_URL=https://vmbridge.example.com vmbridge
+          healthy() {
+            for _ in $(seq 60); do
+              curl -fsS -o /dev/null -H 'host: healthcheck.railway.app' http://127.0.0.1:3774/dashboard && return 0
+              sleep 1
+            done
+            return 1
+          }
+          api() {
+            curl -sS http://127.0.0.1:3774/admin/api/"$@" \
+              -H 'host: vmbridge.example.com' -H 'origin: https://vmbridge.example.com' -H 'content-type: application/json'
+          }
+          # Logs in with the password in $1 and prints the session cookie, which is Secure on the public address.
+          login() {
+            api login -f -D - -o /dev/null --data "{\"key\":\"$1\"}" | grep -i '^set-cookie: __Host-' | sed -E 's/^[^:]+: ([^;]+);.*/\1/I'
+          }
+          healthy
+          cookie="$(login ci-dashboard-password)"
+          test -n "$cookie"
+          # Not root, so a bug in VM Bridge cannot replace the program it runs.
+          test "$(docker exec vmbridge ps -o user= -C vmbridge)" = vmbridge
+          # A password changed in the dashboard has to outlive a redeploy, though VMBRIDGE_PASSWORD still holds the first.
+          api key -f -o /dev/null -H "cookie: $cookie" --data '{"current":"ci-dashboard-password","key":"ci-changed-password"}'
+          docker stop --time 30 vmbridge
+          test "$(docker inspect -f '{{.State.ExitCode}}' vmbridge)" = 0
+          docker start vmbridge
+          healthy
+          test -n "$(login ci-changed-password)"
+          test "$(api login -o /dev/null -w '%{http_code}' --data '{"key":"ci-dashboard-password"}')" = 401
+      - if: always()
+        run: docker logs vmbridge

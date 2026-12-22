@@ -1,6 +1,6 @@
 // Types shared by the VM Bridge server and its web dashboard. The admin API returns these shapes.
 
-export const providerIds = ["agent37", "aws", "boat", "boxd", "daytona", "e2b", "freestyle", "instabox", "kubi", "railway", "superserve", "vast"] as const;
+export const providerIds = ["agent37", "aws", "boat", "boxd", "daytona", "e2b", "freestyle", "instabox", "kubi", "railway", "superserve", "vast", "bead"] as const;
 export type ProviderId = (typeof providerIds)[number];
 
 /** One of a provider's sizes (see `VmShape`), such as "4x16". Each provider lists its own. */
@@ -106,7 +106,8 @@ export type ProviderSetup =
   | { state: "unsupported" }
   | { state: "none" }
   | { state: "building"; startedAt: number }
-  | { state: "ready" }
+  /** `updatingSince`: a newer snapshot builds; new VMs start from this one until it is done. */
+  | { state: "ready"; updatingSince: number | null }
   | { state: "failed"; reason: string };
 
 /** Where new VMs for one GitHub repository go. Null fields fall back to the defaults. */
@@ -171,8 +172,11 @@ export interface SpotRisk {
   reasons: string[];
 }
 
-/** `worker`: the address a Cloudflare Workers deploy is reached on, its workers.dev name or a custom domain. */
-export type AddressKind = "local" | "lan" | "tailscale" | "tailscale-dns" | "tailscale-https" | "cloudflare" | "worker";
+/**
+ * `worker`: the address a Cloudflare Workers deploy is reached on, its workers.dev name or a custom domain. `public`:
+ * the address a proxy in front of VM Bridge serves it on, such as Railway's domain, from `VMBRIDGE_PUBLIC_URL`.
+ */
+export type AddressKind = "public" | "local" | "lan" | "tailscale" | "tailscale-dns" | "tailscale-https" | "cloudflare" | "worker";
 
 export interface Address {
   kind: AddressKind;
@@ -385,6 +389,8 @@ export interface VmInfo {
   t3Version: string | null;
   /** T3 on the VM has not started with the current sign-ins and environment variables yet. */
   updatePending: boolean;
+  /** The T3 version the VM moves to once nothing runs on it, or when it wakes. Null when it runs the current one. */
+  t3Update: { version: string; installing: boolean } | null;
   /** The latest resource reading while the VM is awake. */
   stats: VmStats | null;
   /** The VM has not got the installed skills or synced instructions yet. A sleeping VM gets them when it wakes. */
@@ -574,6 +580,8 @@ export interface GitHubAccount {
   scopes: string[] | null;
   expiresAt: number | null;
   checkedAt: number;
+  /** Present when an owner token could not see any repositories for its configured owner. */
+  warning?: string | null;
 }
 
 export interface BridgeSettings {

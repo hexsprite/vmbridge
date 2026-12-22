@@ -17,6 +17,7 @@ const fakeValues: Record<ProviderId, Record<string, string>> = {
   railway: { token: "00000000-0000-0000-0000-000000000000", environmentId: "00000000-0000-0000-0000-000000000000" },
   superserve: { apiKey: "ss_live_fake" },
   vast: { apiKey: "vast_fake" },
+  bead: { apiKey: "bead_fake" },
 };
 
 export interface Result {

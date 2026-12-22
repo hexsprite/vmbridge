@@ -1,4 +1,4 @@
-import { ArrowDown01Icon, ArrowRight01Icon, CloudUploadIcon, GithubIcon } from "@hugeicons/core-free-icons";
+import { ArrowRight01Icon, CloudUploadIcon, GithubIcon } from "@hugeicons/core-free-icons";
 import { HugeiconsIcon } from "@hugeicons/react";
 import type { Metadata } from "next";
 import Link from "next/link";
@@ -7,13 +7,14 @@ import { Footer, Nav } from "@/components/Chrome";
 import { ProviderLogo } from "@/components/brand";
 import { Command, CopyPrompt } from "@/components/CopyButton";
 import { Block, Code, List, Table } from "@/components/Prose";
-import { type DocsGroup, DocsNav } from "@/components/DocsNav";
+import type { DocsGroup } from "@/components/DocsNav";
+import { DocsAside, DocsContents, DocsSection, sectionNumbers } from "@/components/DocsPage";
 import { Topology } from "@/components/Topology";
 import { copy } from "@/lib/copy";
-import { commands, deployToCloudflare, github, install, providers, vmLatency } from "@/lib/data";
+import { commands, deployToCloudflare, deployToRailway, github, install, instaboxSignUpUrl, providers, vmLatency } from "@/lib/data";
 import { agentPrompt } from "@/lib/prompt";
 import { openGraph, site } from "@/lib/site";
-import { cloudflareButton, innerPad, primaryButton, railShell, secondaryButton } from "@/lib/styles";
+import { cloudflareButton, innerPad, primaryButton, railShell, railwayButton, secondaryButton } from "@/lib/styles";
 
 const title = "VM Bridge docs: install, providers, sleep and wake";
 const description =
@@ -33,6 +34,7 @@ const groups: DocsGroup[] = [
       { id: "overview", title: "Overview" },
       { id: "install", title: "Install" },
       { id: "deploy-cloudflare", title: "Deploy to Cloudflare" },
+      { id: "deploy-railway", title: "Deploy on Railway" },
       { id: "run", title: "Run" },
       { id: "setup", title: "Set up the dashboard" },
       { id: "pair", title: "Pair T3 Code" },
@@ -80,28 +82,13 @@ const groups: DocsGroup[] = [
   },
 ];
 
-const numbers = new Map(groups.flatMap((g) => g.sections).map((s, i) => [s.id, String(i + 1).padStart(2, "0")]));
+const numbers = sectionNumbers(groups);
 
-/**
- * One docs section on the plane, separated from the next by a hairline that spans
- * the content column. From xl the number and heading stick on the left while the
- * text runs on the right, the same split as the landing sections.
- */
 function Section({ id, title, children }: { id: string; title: string; children: React.ReactNode }) {
   return (
-    <section id={id} className={`scroll-mt-14 ${innerPad} py-12 lg:py-14 xl:grid xl:grid-cols-[minmax(0,15rem)_minmax(0,46rem)] xl:items-start xl:gap-x-12`}>
-      <div className="xl:sticky xl:top-24">
-        <div className="font-mono text-[13px] text-primary">{numbers.get(id)}</div>
-        <h2 className="title mt-3 xl:text-[1.75rem]">
-          <a href={`#${id}`} className="transition-colors duration-150 hover:text-foreground/80">
-            {title}
-          </a>
-        </h2>
-      </div>
-      <div className="mt-6 min-w-0 space-y-4 leading-7 text-pretty text-muted-foreground xl:mt-1 [&_strong]:font-medium [&_strong]:text-foreground">
-        {children}
-      </div>
-    </section>
+    <DocsSection id={id} number={numbers.get(id)} title={title}>
+      {children}
+    </DocsSection>
   );
 }
 
@@ -135,22 +122,10 @@ export default function Docs() {
         </header>
 
         <div className="border-t border-white/10 lg:grid lg:grid-cols-[15rem_minmax(0,1fr)]">
-          <aside className="hidden border-r border-white/10 lg:block">
-            <div className="scrollbar-quiet sticky top-14 max-h-[calc(100vh-3.5rem)] overflow-y-auto px-6 py-10">
-              <DocsNav groups={groups} />
-            </div>
-          </aside>
+          <DocsAside groups={groups} />
 
           <main className="min-w-0 divide-y divide-white/10">
-            <details className={`group/toc ${innerPad} py-4 lg:hidden`}>
-              <summary className="flex cursor-pointer list-none items-center justify-between font-mono text-[13px] text-muted-foreground [&::-webkit-details-marker]:hidden">
-                On this page
-                <HugeiconsIcon icon={ArrowDown01Icon} size={15} className="transition-transform duration-150 group-open/toc:rotate-180" />
-              </summary>
-              <div className="pt-6 pb-2">
-                <DocsNav groups={groups} />
-              </div>
-            </details>
+            <DocsContents groups={groups} />
 
             <Section id="overview" title="Overview">
               <p>
@@ -162,7 +137,7 @@ export default function Docs() {
                 items={[
                   "Repositories share VMs. A repository goes on a VM that has room, and VM Bridge makes a new VM only when none does. A busy repository spreads over up to 4 VMs.",
                   "A VM sleeps after it has been idle for a set time, and wakes when you send a message or an OpenCode prompt.",
-                  "Several providers at once: boxd, Instabox, Daytona, Boat, Railway, E2B, Freestyle, Superserve, Kubi, Vast.ai and Agent37. Pick one per repository, or let new VMs use the default.",
+                  "Several providers at once: Instabox (recommended), boxd, Daytona, Boat, Railway, E2B, Freestyle, Superserve, Kubi, Vast.ai, Agent37 and bead. Pick one per repository, or let new VMs use the default.",
                   "Everything is set up from a web dashboard behind one password: provider keys, GitHub, agent sign-ins and device pairing.",
                   "T3 Code needs no changes. To the app, VM Bridge looks like a single T3 server.",
                   "vb opencode opens OpenCode in your terminal while the agent works in its own worktree on a VM.",
@@ -172,7 +147,11 @@ export default function Docs() {
 
             <Section id="install" title="Install">
               <p>
-                VM Bridge runs on macOS and Linux. You need an account with one of the supported providers, and T3 Code on the devices you want to
+                VM Bridge runs on macOS and Linux. You need an account with one of the supported providers (we recommend{" "}
+                <a href={instaboxSignUpUrl} target="_blank" rel="noreferrer" className="text-foreground underline underline-offset-4">
+                  Instabox
+                </a>
+                ), and T3 Code on the devices you want to
                 pair, or OpenCode 2 on the computers you run <Code>vb opencode</Code> from. One command installs the server, the dashboard and the
                 command line, as one file in <Code>~/.local/bin</Code> with <Code>vb</Code> as a short name:
               </p>
@@ -202,6 +181,24 @@ bun run compile        # dist/vmbridge
                   The Cloudflare guide
                 </a>{" "}
                 covers the secrets, what gets deployed, limits and cost.
+              </p>
+            </Section>
+
+            <Section id="deploy-railway" title="Deploy on Railway">
+              <p>
+                Or run VM Bridge on Railway, as one always-on service with its own HTTPS address. The template generates the dashboard password
+                and the encryption key, and keeps VM Bridge&apos;s data on a volume. Railway bills the service for what it uses.
+              </p>
+              <a href={deployToRailway} target="_blank" rel="noopener noreferrer" className={railwayButton}>
+                {/* eslint-disable-next-line @next/next/no-img-element -- tiny static mark */}
+                <img src="/providers/railway.svg" alt="" className="size-4" draggable={false} />
+                Deploy on Railway
+              </a>
+              <p>
+                <Link href="/docs/railway" className="text-foreground underline underline-offset-4">
+                  The Railway guide
+                </Link>{" "}
+                has the setup steps, the variables, updates and how it differs from running VM Bridge on your own computer.
               </p>
             </Section>
 
@@ -257,7 +254,10 @@ bun run compile        # dist/vmbridge
               />
               <p>
                 Under <strong>Settings</strong>, <strong>VMs</strong> you choose the size for new VMs (by default each provider&apos;s own default,
-                listed under Providers below), how many idle minutes before a VM sleeps (5 by default), and the T3 version to install on VMs. Under{" "}
+                listed under Providers below), how many idle minutes before a VM sleeps (5 by default), and the T3 version to install on VMs. Left on
+                Latest, VM Bridge checks for a new T3 release every hour and rebuilds its base snapshots, while new VMs keep starting from the previous
+                ones. Running VMs update once their threads stop, and sleeping ones when they wake. When a new model needs a newer
+                Claude Code or Codex, VMs update that once their threads stop too. Under{" "}
                 <strong>Repositories</strong> you can send a repository to a given provider and VM size.
               </p>
             </Section>
@@ -375,10 +375,18 @@ bun run compile        # dist/vmbridge
                   <div key={p.id} className="flex items-start gap-3 rounded-md border bg-card p-3">
                     <ProviderLogo provider={p} className="size-9 rounded-md ring-white/10" />
                     <div className="min-w-0 text-sm">
-                      <div className="font-medium text-foreground">{p.name}</div>
-                      <div>{[...new Set(p.sizes)].join(" · ")}</div>
-                      <div className="text-faint">Default size: {p.sizes[p.defaultSize === "small" ? 0 : 1]}</div>
+                      <div className="flex items-center gap-2 font-medium text-foreground">
+                        {p.name}
+                        {p.id === "instabox" && <span className="rounded-full bg-muted px-2 py-0.5 text-xs font-normal">Recommended</span>}
+                      </div>
+                      <div>{p.sizes.join(" · ")}</div>
+                      <div className="text-faint">Default size: {p.defaultSize}</div>
                       <div className="text-faint">Reached through: {p.reach}</div>
+                      {p.id === "instabox" && (
+                        <a href={instaboxSignUpUrl} target="_blank" rel="noreferrer" className={`${secondaryButton} mt-3 h-8`}>
+                          Sign up for Instabox
+                        </a>
+                      )}
                     </div>
                   </div>
                 ))}
@@ -399,7 +407,7 @@ bun run compile        # dist/vmbridge
                     an account or workspace API token and an environment ID.
                   </>,
                   <>
-                    <strong>Instabox</strong> uses the agent-browser template.
+                    <strong>Instabox</strong> is the one we recommend. It uses the agent-browser template.
                   </>,
                   <>
                     <strong>E2B</strong> fixes CPU and memory per template. VM Bridge builds one template per size in your account the first time
@@ -420,7 +428,7 @@ bun run compile        # dist/vmbridge
                     API key in a header that Agent37 removes before the request reaches the VM.
                   </>,
                   <>
-                    <strong>Freestyle</strong>, <strong>Superserve</strong> and <strong>Kubi</strong> have one machine size, so small, medium and large are the same VM.
+                    <strong>Superserve</strong> and <strong>Kubi</strong> have one machine size. Some sizes need a paid plan: 8 and 16 vCPU on <strong>Boat</strong>, anything above 4 vCPU, 8 GB on <strong>Freestyle</strong>, and any size but 4 vCPU, 8 GB on <strong>Instabox</strong>. The provider refuses a size the plan does not allow.
                   </>,
                 ]}
               />
@@ -442,16 +450,17 @@ bun run compile        # dist/vmbridge
                 ]}
               />
               <p>
-                In Accounts → GitHub, keep a default token and choose <strong>Add organization or user</strong> for each repository owner
+                In Accounts → GitHub, keep a default token and choose <strong>Add</strong> for each repository owner
                 that needs its own token. Enter the owner from <Code>owner/repo</Code>, even when you created both tokens with the same login.
                 Select the matching resource owner on GitHub and grant Contents access. An organization may need to approve the token.
               </p>
               <p>
                 VM Bridge and Git match the owner without regard to case. The default applies only to owners without a rule.
                 Removing a rule restores that default. All tokens go to every VM, so only connect accounts you trust together.
-                For <Code>gh</Code>, use <Code>--repo owner/repo</Code> to override <Code>GH_REPO</Code> or the current origin.
-                PR and issue links and full GitHub API repository URLs also select the target owner.
-                Other tools reading <Code>GH_TOKEN</Code> directly get the default token.
+                For <Code>gh</Code>, the wrapper picks the owner from <Code>--repo owner/repo</Code>, PR/issue URLs,
+                <Code>gh api</Code> <Code>repos/</Code> or <Code>orgs/</Code> paths, <Code>gh repo list &lt;owner&gt;</Code>,
+                <Code>--org</Code>/<Code>--owner</Code>, <Code>GH_REPO</Code>, or the checkout&apos;s default remote (including forks configured with <Code>gh repo set-default</Code>).
+                Passing an explicit <Code>GH_TOKEN</Code> overrides the wrapper. Other commands and tools reading <Code>GH_TOKEN</Code> directly use the default token.
               </p>
               <p>
                 Before downgrading to a version without owner rules, disconnect each owner in Accounts, wake sleeping VMs
@@ -459,7 +468,7 @@ bun run compile        # dist/vmbridge
                 including those on unreachable VMs. Older releases replace or remove the VM credential file on reconnect.
               </p>
               <p>
-                Git commits use the default account&apos;s private noreply email when connected.
+                Git commits use the default account&apos;s private noreply email, or the first owner token&apos;s account when no default is set.
                 SSH remotes such as <Code>git@github.com:you/app.git</Code> go over HTTPS with the token. The GitHub CLI, <Code>gh</Code>, is
                 installed and signed in, so agents can open pull requests.
               </p>

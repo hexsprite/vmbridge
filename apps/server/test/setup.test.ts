@@ -235,6 +235,7 @@ describe("VM setup", () => {
     t3Up = true;
     mkdirSync(vmFile("t3"));
     writeFileSync(vmFile("t3/credentials"), "fingerprint");
+    writeFileSync(vmFile("t3/version"), "1.0.0\n");
     writeFileSync(vmFile("skills.json"), '{"fingerprint":"f1","skills":{}}');
     runs = [];
 
@@ -247,7 +248,7 @@ describe("VM setup", () => {
     expect(prepared).toEqual({
       codexAuth: null,
       skillsManifest: '{"fingerprint":"f1","skills":{}}',
-      t3: { descriptor: '{"orchestrationProtocolVersion":2}', credentials: "fingerprint" },
+      t3: { descriptor: '{"orchestrationProtocolVersion":2}', credentials: "fingerprint", version: "1.0.0" },
     });
   });
 
@@ -264,7 +265,7 @@ describe("VM setup", () => {
     expect(fill("https://github.com/AcMe/app.git")).toContain("password=work");
     expect(fill("https://github.com/acme-tools/app")).toContain("password=personal");
     expect(fill("https://github.com.example/acme/app")).toBe("");
-    writeFileSync(vmFile("gh/bin/gh"), '#!/bin/sh\necho "$GH_TOKEN"\n');
+    writeFileSync(vmFile("gh/bin/gh"), '#!/bin/sh\necho "${GH_TOKEN:-$GITHUB_TOKEN}"\n');
     run("git init -q && git remote add origin git@github.com:ACME/app.git");
     expect(run("gh pr list")).toBe("work");
     expect(run("gh pr list -R octo/app")).toBe("personal");
@@ -295,10 +296,37 @@ describe("VM setup", () => {
     expect(run("gh repo sync -s acme/source octo/private")).toBe("personal");
     expect(run("gh repo edit --template octo/private")).toBe("personal");
     expect(run("gh pr create --title octo/private")).toBe("work");
+    // Explicit GH_TOKEN overrides the wrapper.
+    expect(run("GH_TOKEN=mine gh pr list")).toBe("mine");
+    expect(run("GH_TOKEN=mine gh pr list -R acme/app")).toBe("mine");
+    // Organization commands and origin URLs with a username.
+    run("git remote set-url origin https://github.com/octo/app.git");
+    expect(run("gh pr list")).toBe("personal");
+    expect(run("gh repo list acme")).toBe("work");
+    expect(run("gh repo list --limit 10 acme")).toBe("work");
+    expect(run("gh api orgs/acme/repos")).toBe("work");
+    expect(run("gh api /orgs/acme/members")).toBe("work");
+    expect(run("gh search prs --owner acme")).toBe("work");
+    expect(run("gh secret list --org acme")).toBe("work");
+    expect(run("gh secret list -o acme")).toBe("work");
+    // Fork with upstream set as the default repository (`gh-resolved = base`).
+    run("git remote add upstream https://github.com/acme/app.git && git config remote.upstream.gh-resolved base");
+    expect(run("gh pr create")).toBe("work");
+    run("git config --unset remote.upstream.gh-resolved && git remote remove upstream");
+    // Origin URL containing a username selects that owner without matching lookalike hosts.
+    run("git remote set-url origin https://octo@github.com/acme/app.git");
+    expect(run("gh pr list")).toBe("work");
+    run("git remote set-url origin https://octo@evil.github.com/acme/app.git");
+    expect(run("gh pr list")).toBe("personal");
     expect(readFileSync(vmFile("env"), "utf8")).not.toContain("='work'");
-    await writeCredentials(box, { githubOwners }, "second");
+    // Owner-only configuration still provides git user.name/user.email so commits work.
+    await writeCredentials(box, { githubOwners: [{ owner: "acme", login: "octo", name: "Octo Work", email: "1+octo@users.noreply.github.com", token: "work" }] }, "second");
+    expect(readFileSync(vmFile("gitconfig"), "utf8")).toContain('name = "Octo Work"');
+    expect(readFileSync(vmFile("gitconfig"), "utf8")).toContain('email = "1+octo@users.noreply.github.com"');
     expect(fill("https://github.com/acme/app")).toContain("password=work");
     expect(fill("https://github.com/octo/app")).toBe("");
+    expect(run("GH_TOKEN=mine gh pr list -R acme/app")).toBe("mine");
+    expect(run("GITHUB_TOKEN=mine gh pr list -R acme/app")).toBe("mine");
     await writeCredentials(box, { github }, "third");
     expect(fill("https://github.com/acme/app")).toContain("password=personal");
     expect(run("gh pr list")).toBe("personal");
@@ -309,7 +337,7 @@ describe("VM setup", () => {
     const github = { login: "octo", name: "Octo", email: "octo@example.test", token: "personal" };
     env.GH_DOWNLOADS = "1";
     await prepareVm(box, "1.0.0", { github }, "first");
-    writeFileSync(vmFile("gh/bin/gh"), '#!/bin/sh\necho "$GH_TOKEN"\n');
+    writeFileSync(vmFile("gh/bin/gh"), '#!/bin/sh\necho "${GH_TOKEN:-$GITHUB_TOKEN}"\n');
     const originalEnv = readFileSync(vmFile("env"), "utf8");
     const run = (command: string) => Bun.spawnSync(["bash", "-c", originalEnv + command], { env, cwd: dir }).stdout.toString().trim();
     expect(run("gh pr list -R acme/app")).toBe("personal");

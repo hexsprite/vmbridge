@@ -16,12 +16,13 @@ export const baseRetryMs = 10 * 60_000;
 export const baseSetupLimitMs = 15 * 60_000;
 
 /**
- * The snapshot a new VM starts from: the saved one when it holds what setup installs now (same stamp) and is
- * recent. Otherwise the VM is created the plain way and a new snapshot is built.
+ * The snapshot a new VM starts from: the saved one, even when it is out of date (another stamp, such as an older T3) or
+ * old, as setup on connect then only installs what changed. A new snapshot is built when it is out of date or old.
+ * Without one the VM is created the plain way.
  */
 export function chooseBase(base: BaseSnapshot | null, stamp: string, now: number): { from: string | null; rebuild: boolean } {
-  if (!base?.snapshot || base.stamp !== stamp || now - (base.createdAt ?? 0) >= baseMaxAgeMs) return { from: null, rebuild: true };
-  return { from: base.snapshot, rebuild: false };
+  if (!base?.snapshot) return { from: null, rebuild: true };
+  return { from: base.snapshot, rebuild: base.stamp !== stamp || now - (base.createdAt ?? 0) >= baseMaxAgeMs };
 }
 
 /**
@@ -46,8 +47,11 @@ export class Bases {
   /** A rebuild of a snapshot on record runs in the background, so the provider stays ready meanwhile. */
   status(provider: ProviderId, size: VmSize, now = Date.now()): ProviderSetup {
     const key = `${provider}:${size}`;
-    if (this.store.base(provider, size)?.snapshot) return { state: "ready" };
     const build = this.building.get(key);
+    if (this.store.base(provider, size)?.snapshot) {
+      const updating = build && now - build.startedAt < baseSetupLimitMs;
+      return { state: "ready", updatingSince: updating ? build.startedAt : null };
+    }
     if (build && now - build.startedAt < baseSetupLimitMs) return { state: "building", startedAt: build.startedAt };
     if (build) return { state: "failed", reason: tookTooLong };
     const failure = this.failures.get(key);

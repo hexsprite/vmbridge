@@ -439,7 +439,7 @@ export class Admin {
       const current = () => owner ? githubOwners(secrets).find((item) => item.owner === owner)?.token : secrets.get("github.token");
       const token = method === "DELETE" ? null : checkGitHub ? current() : text((await body(request)).token, "The token");
       if (!token && method !== "DELETE") throw new BadRequest(checkGitHub ? "Connect GitHub first." : "Paste a personal access token.");
-      const account = token ? await fetchGitHubAccount(token) : null;
+      const account = token ? await fetchGitHubAccount(token, owner) : null;
       if (checkGitHub && current() !== token) throw new BadRequest("This token changed during the check. Check again.");
       if (owner) saveGitHubOwner(secrets, owner, token && account ? { token, account } : null);
       else {
@@ -568,7 +568,9 @@ export class Admin {
         hub.emit("config");
       }
       // A new default size needs its own base snapshot, and a new T3 version an updated one. Either may fix a failed build.
-      if (input.vmSizes !== undefined || input.t3Version !== undefined) fleet.prepareBases(true);
+      // Awake VMs move to a new T3 version once nothing runs on them.
+      if (input.t3Version !== undefined) void fleet.checkT3(true);
+      else if (input.vmSizes !== undefined) fleet.prepareBases(true);
       fleet.emit("changed");
       return json(this.overview().settings);
     }
@@ -867,6 +869,7 @@ export class Admin {
           openCodeSessions,
           t3Version: vm.t3Version,
           updatePending: fleet.behind(vm),
+          t3Update: fleet.t3Update(vm),
           stats: vm.state === "ready" || vm.state === "busy" ? this.deps.stats.get(vm.id) : null,
           skillsPending: this.skillsPending(vm, hasScreen(vm.provider) ? screenSkills : skills),
           problem: problems.vms.get(vm.id) ?? null,

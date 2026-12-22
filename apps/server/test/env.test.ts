@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { recordingBox } from "./vm-program.ts";
 import { envNameProblem, envValueProblem, prepareVm, type VmCredentials } from "../src/vm/runtime.ts";
 
@@ -93,7 +93,11 @@ describe("environment variables", () => {
       const env = { data: "/srv/app", root: "/srv", runtime: "mine", pid: "1", API_URL: "https://example.com" };
       const files = await vmFiles({ env });
       mkdirSync(join(dir, ".vmbridge/npm/bin"), { recursive: true });
-      for (const [path, text] of Object.entries(files)) writeFileSync(vm(path), vm(text));
+      for (const [path, text] of Object.entries(files)) {
+        const dest = vm(path);
+        mkdirSync(dirname(dest), { recursive: true });
+        writeFileSync(dest, vm(text));
+      }
       writeFileSync(join(dir, ".vmbridge/npm/bin/t3"), `#!/bin/sh\nprintf '%s\\n' "$*" "$data" "$root" "$runtime" "$pid" "$API_URL"\n`);
       chmodSync(join(dir, ".vmbridge/npm/bin/t3"), 0o755);
       const run = Bun.spawnSync(["bash", join(dir, ".vmbridge/start-t3.sh")]);
@@ -101,6 +105,32 @@ describe("environment variables", () => {
       const [args, ...vars] = run.stdout.toString().trimEnd().split("\n");
       expect(args).toStartWith(`--base-dir ${dir}/.vmbridge/t3 `);
       expect(vars).toEqual(Object.values(env));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("the start script records the T3 version it starts, so VM Bridge can tell a server left on an older one", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "vmbridge-env-"));
+    try {
+      const vm = (text: string) => text.replaceAll("/workspace", dir);
+      mkdirSync(join(dir, ".vmbridge/npm/bin"), { recursive: true });
+      for (const [path, text] of Object.entries(await vmFiles({}))) {
+        const dest = vm(path);
+        mkdirSync(dirname(dest), { recursive: true });
+        writeFileSync(dest, vm(text));
+      }
+      writeFileSync(join(dir, ".vmbridge/npm/bin/t3"), "#!/bin/sh\n");
+      chmodSync(join(dir, ".vmbridge/npm/bin/t3"), 0o755);
+      const start = () => Bun.spawnSync(["bash", join(dir, ".vmbridge/start-t3.sh")]);
+
+      expect(start().exitCode).toBe(0);
+      expect(existsSync(join(dir, ".vmbridge/t3/version"))).toBe(false);
+
+      mkdirSync(join(dir, ".vmbridge/npm/lib/node_modules/t3"), { recursive: true });
+      writeFileSync(join(dir, ".vmbridge/npm/lib/node_modules/t3/package.json"), '{"name":"t3","version":"0.1.18"}');
+      expect(start().exitCode).toBe(0);
+      expect(readFileSync(join(dir, ".vmbridge/t3/version"), "utf8").trim()).toBe("0.1.18");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

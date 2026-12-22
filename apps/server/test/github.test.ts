@@ -2,7 +2,7 @@ import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
 import type { PullRequest } from "@vmbridge/contracts";
 import { Admin, type AdminDeps } from "../src/admin.ts";
 import { openDatabase } from "../src/bun/sqlite.ts";
-import { fetchGitHubAccount, fetchPullRequest, githubTokenFor, GitHubRejected, PullRequests } from "../src/github.ts";
+import { fetchGitHubAccount, fetchGitHubRepos, fetchPullRequest, githubTokenFor, GitHubRejected, PullRequests } from "../src/github.ts";
 import { Secrets, Settings } from "../src/settings.ts";
 import { testEncryption } from "./key.ts";
 
@@ -44,7 +44,13 @@ test("owner tokens stay encrypted, override only that owner and can be checked, 
   }) as typeof fetch);
   try {
     expect((await request("PUT", "", "personal")).ok).toBe(true);
-    expect((await request("PUT", "/owner?owner=Acme", "work-token")).ok).toBe(true);
+    const savedOwner = await request("PUT", "/owner?owner=Acme", "work-token");
+    expect(savedOwner.ok).toBe(true);
+    expect((await savedOwner.json() as { warning?: string }).warning).toBeUndefined();
+    const missingOwner = await request("PUT", "/owner?owner=typo-org", "personal");
+    expect(missingOwner.ok).toBe(true);
+    expect((await missingOwner.json() as { warning?: string }).warning).toContain("typo-org");
+    expect((await request("DELETE", "/owner?owner=typo-org")).ok).toBe(true);
     expect((await request("PUT", "/owner?owner=acme%2Fapp", "bad")).status).toBe(400);
     expect((await request("PUT", "/owner?owner=", "bad")).status).toBe(400);
     for (const method of ["PUT", "DELETE"]) {
@@ -68,6 +74,34 @@ test("owner tokens stay encrypted, override only that owner and can be checked, 
   } finally {
     db.database.close();
   }
+});
+
+describe("GitHub repository pagination", () => {
+  test("caps repository pages and returns already loaded pages when a later page fails", async () => {
+    let pages = 0;
+    spyOn(globalThis, "fetch").mockImplementation((async () => {
+      pages++;
+      const batch = Array.from({ length: 100 }, (_, i) => ({ full_name: `acme/repo-${pages}-${i}` }));
+      return Response.json(batch, {
+        headers: { link: `<https://api.github.com/user/repos?per_page=100&sort=pushed&page=${pages + 1}>; rel="next"` },
+      });
+    }) as unknown as typeof fetch);
+    const capped = await fetchGitHubRepos("token");
+    expect(pages).toBe(10);
+    expect(capped).toHaveLength(1000);
+
+    let call = 0;
+    spyOn(globalThis, "fetch").mockImplementation((async () => {
+      call++;
+      if (call === 1) {
+        return Response.json([{ full_name: "acme/first" }], {
+          headers: { link: '<https://api.github.com/user/repos?per_page=100&sort=pushed&page=2>; rel="next"' },
+        });
+      }
+      throw new DOMException("The operation timed out.", "TimeoutError");
+    }) as unknown as typeof fetch);
+    expect(await fetchGitHubRepos("token")).toEqual(["acme/first"]);
+  });
 });
 
 describe("GitHub token check", () => {

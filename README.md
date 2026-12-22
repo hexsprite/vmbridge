@@ -8,10 +8,13 @@ they wake when you send a message. It's free and open source, and you only pay y
 
 Docs: [vmbridge.ordinity.com/docs](https://vmbridge.ordinity.com/docs)
 
+Supported by [Instabox](https://go.instabox.sh/vmbridge), our recommended VM provider.
+[Sign up for Instabox](https://go.instabox.sh/vmbridge) to get started.
+
 ## Features
 
-- Works with boxd, Instabox, Daytona, Boat, Railway, E2B, Freestyle, Superserve, Kubi, Vast.ai and
-  Agent37, several at once.
+- Works with Instabox (recommended), boxd, Daytona, Boat, Railway, E2B, Freestyle, Superserve, Kubi,
+  Vast.ai, Agent37 and bead, several at once.
 - VMs sleep when idle and wake when you send a message, so you only pay for what runs.
 - Repositories share VMs with room, and VM Bridge makes a new one only when none has room.
 - One dashboard for providers, GitHub, agent sign-ins, devices and your VMs.
@@ -19,7 +22,7 @@ Docs: [vmbridge.ordinity.com/docs](https://vmbridge.ordinity.com/docs)
 - Monthly spending budget with a warning at 80%.
 - Secrets are encrypted at rest.
 - Reach it over Tailscale, Cloudflare Tunnel or your local network, or deploy it to Cloudflare
-  Workers.
+  Workers or Railway.
 
 ## Install
 
@@ -37,6 +40,12 @@ Or run it on Cloudflare with no machine of your own:
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/vkpdeveloper/vmbridge)
 
 See [docs/cloudflare.md](docs/cloudflare.md).
+
+Or run it on Railway, with its own HTTPS address:
+
+[![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/deploy/vm-bridge?utm_medium=integration&utm_source=button&utm_campaign=vm-bridge)
+
+See [docs/railway.md](docs/railway.md).
 
 ## Get started
 
@@ -88,6 +97,7 @@ scheduled OpenCode automations when the budget allows. Active event triggers kee
   more
 - [docs/PROVIDERS.md](docs/PROVIDERS.md): sizes and notes for each provider
 - [docs/cloudflare.md](docs/cloudflare.md): running on Cloudflare Workers
+- [docs/railway.md](docs/railway.md): running on Railway
 - [docs/T3-COMPATIBILITY.md](docs/T3-COMPATIBILITY.md): which T3 Code methods and routes VM Bridge supports
 
 ## Sponsors and supporters

@@ -5,6 +5,7 @@ import codex from "./assets/agents/codex.svg";
 import opencode from "./assets/agents/opencode.svg";
 import agent37 from "./assets/providers/agent37.svg";
 import aws from "./assets/providers/aws.svg";
+import bead from "./assets/providers/bead.svg";
 import boat from "./assets/providers/boat.svg";
 import boxd from "./assets/providers/boxd.svg";
 import daytona from "./assets/providers/daytona.png";
@@ -45,6 +46,7 @@ const providerLogos: Record<string, { src: string; tile: string; inset: string }
   freestyle: { src: freestyle, tile: "bg-white", inset: "p-[18%]" },
   superserve: { src: superserve, tile: "bg-[#141414]", inset: "" },
   vast: { src: vast, tile: "bg-black", inset: "p-[22%]" },
+  bead: { src: bead, tile: "bg-white", inset: "" },
 };
 
 export function ProviderLogo({ id, className }: { id: ProviderId | string; className?: string }) {

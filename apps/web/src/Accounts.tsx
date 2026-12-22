@@ -3,7 +3,7 @@ import { parseAsStringLiteral, useQueryState } from "nuqs";
 import { toast } from "sonner";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { GithubIcon, LinkSquare02Icon, Plug01Icon, Robot01Icon } from "@hugeicons/core-free-icons";
-import { agentKinds, boatOutcomes, type AgentAuthMethod, type AgentKind, type AgentProfile, type ClaudeLogin, type CodexLogin, type Overview, type ProviderField, type ProviderId, type ProviderInfo, type SelectOption } from "@vmbridge/contracts";
+import { agentKinds, boatOutcomes, type AgentAuthMethod, type AgentKind, type AgentProfile, type ClaudeLogin, type CodexLogin, type GitHubAccount, type Overview, type ProviderField, type ProviderId, type ProviderInfo, type SelectOption } from "@vmbridge/contracts";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Field, FieldContent, FieldDescription, FieldError, FieldGroup, FieldLabel, FieldTitle } from "@/components/ui/field";
@@ -22,6 +22,10 @@ import { Private } from "./Private.tsx";
 type AccountsTab = "provider" | "github" | "agents";
 
 const sleepModes = { pause: "Pauses: memory and disk kept", stop: "Stops: disk kept", checkpoint: "Checkpoints: disk kept, new sandbox on wake" };
+
+/** Listed first and marked as recommended, with a sign-up link through VM Bridge's referral. */
+const recommendedProvider: ProviderId = "instabox";
+const instaboxSignUpUrl = "https://go.instabox.sh/vmbridge";
 
 
 export function Accounts({ overview }: { overview: Overview }) {
@@ -43,6 +47,7 @@ export function Accounts({ overview }: { overview: Overview }) {
 export function ProviderStatus({ provider }: { provider: ProviderInfo }) {
   const { setup } = provider;
   if (provider.added && setup.state === "building") return <SettingUp startedAt={setup.startedAt} />;
+  if (provider.added && setup.state === "ready" && setup.updatingSince) return "Updating snapshot";
   if (provider.added && setup.state === "failed") return "Setup failed";
   if (provider.problem) return <span className="text-destructive">Needs attention</span>;
   if (provider.isDefault) return "Default";
@@ -56,6 +61,12 @@ function SettingUp({ startedAt }: { startedAt: number }) {
   return <>Setting up, {elapsed(startedAt, now)}</>;
 }
 
+/** Ticks once a second while shown. */
+function UpdatingSnapshot({ startedAt }: { startedAt: number }) {
+  const now = useTick(1000);
+  return <>Updating snapshot, {elapsed(startedAt, now)}</>;
+}
+
 /** The base snapshot new VMs start from: shown once a provider is added, while it builds and after. */
 function ProviderSetup({ provider, busy, onRetry }: { provider: ProviderInfo; busy: boolean; onRetry: () => void }) {
   const { setup } = provider;
@@ -65,6 +76,14 @@ function ProviderSetup({ provider, busy, onRetry }: { provider: ProviderInfo; bu
       <p className="flex items-center gap-2 text-sm text-primary">
         {dot("bg-primary")}
         <SettingUp startedAt={setup.startedAt} />
+      </p>
+    );
+  }
+  if (setup.state === "ready" && setup.updatingSince) {
+    return (
+      <p className="flex items-center gap-2 text-sm text-primary" title="New VMs start from the previous snapshot until this one is done.">
+        {dot("bg-primary")}
+        <UpdatingSnapshot startedAt={setup.updatingSince} />
       </p>
     );
   }
@@ -102,7 +121,7 @@ export function Providers({ overview, bare }: { overview: Overview; bare?: boole
   const added = overview.providers.map((provider) => provider.id).join();
   useEffect(() => {
     void load.run(async () => {
-      const providers = await api<ProviderInfo[]>("/providers");
+      const providers = (await api<ProviderInfo[]>("/providers")).sort((a, b) => Number(b.id === recommendedProvider) - Number(a.id === recommendedProvider));
       setList(providers);
       setChosen((current) => current ?? providers[0]?.id ?? null);
     });
@@ -135,7 +154,10 @@ export function Providers({ overview, bare }: { overview: Overview; bare?: boole
             <Field orientation="horizontal" className="items-center">
               <ProviderLogo id={entry.id} className="size-9 rounded-lg" />
               <FieldContent>
-                <FieldTitle>{entry.label}</FieldTitle>
+                <FieldTitle>
+                  {entry.label}
+                  {entry.id === recommendedProvider && <Badge variant="secondary">Recommended</Badge>}
+                </FieldTitle>
                 <FieldDescription>
                   <ProviderStatus provider={entry} />
                 </FieldDescription>
@@ -325,6 +347,14 @@ function ProviderForm({ provider, onSaved }: { provider: ProviderInfo; onSaved: 
         <div className="flex flex-wrap gap-1.5">
           <Badge variant="secondary">{sleepModes[provider.features.sleep]}</Badge>
         </div>
+        {provider.id === "instabox" && !provider.added && (
+          <Button asChild variant="outline" size="lg" className="h-10 self-start px-4">
+            <a href={instaboxSignUpUrl} target="_blank" rel="noreferrer">
+              Sign up for Instabox
+              <HugeiconsIcon icon={LinkSquare02Icon} data-icon="inline-end" strokeWidth={1.75} />
+            </a>
+          </Button>
+        )}
         {provider.added && <ProviderSetup provider={provider} busy={save.busy} onRetry={() => void retry()} />}
         {provider.problem && <p className="break-words text-sm text-destructive">{provider.problem}</p>}
         <FieldGroup>
@@ -463,67 +493,105 @@ function ProviderForm({ provider, onSaved }: { provider: ProviderInfo; onSaved: 
   );
 }
 
+type GitHubFormMode = { kind: "add" } | { kind: "replace"; owner: string | null };
+
 function GitHub({ overview }: { overview: Overview }) {
-  const [target, setTarget] = useState(":default");
+  const [form, setForm] = useState<GitHubFormMode | null>(null);
   const action = useAction();
-  const select = (owner: string) => {
+  const rows = [
+    ...(overview.github ? [{ owner: null as string | null, account: overview.github }] : []),
+    ...overview.githubOwners.map(({ owner, account }) => ({ owner, account })),
+  ];
+  const open = form ?? (rows.length === 0 ? ({ kind: "add" } as const) : null);
+  const now = Date.now();
+  const close = () => {
     action.setError(null);
-    setTarget(owner);
+    setForm(null);
   };
   return (
-    <Section title="GitHub">
-      <Field>
-        <FieldLabel htmlFor="github-target">Repository owner</FieldLabel>
-        <Select value={target} onValueChange={select} disabled={action.busy}>
-          <SelectTrigger id="github-target"><SelectValue /></SelectTrigger>
-          <SelectContent>
-            <SelectItem value=":default">Default token</SelectItem>
-            {overview.githubOwners.map(({ owner }) => <SelectItem key={owner} value={owner}>{owner}</SelectItem>)}
-            <SelectItem value=":new">Add organization or user…</SelectItem>
-          </SelectContent>
-        </Select>
-        <FieldDescription>
-          Git and gh use the owner’s token for its repositories and the default for other owners. Every VM receives all connected tokens.
-        </FieldDescription>
-      </Field>
-      <GitHubToken key={target} selection={target} overview={overview} action={action} onSelect={select} />
-    </Section>
-  );
-}
-
-function GitHubToken({ selection, overview, action, onSelect }: {
-  selection: string;
-  overview: Overview;
-  action: ReturnType<typeof useAction>;
-  onSelect: (target: string) => void;
-}) {
-  const [name, setName] = useState("");
-  const adding = selection === ":new";
-  const owner = adding ? name.trim().toLowerCase() : selection;
-  const isDefault = selection === ":default";
-  const selected = overview.githubOwners.find((item) => item.owner === owner);
-  const account = isDefault ? overview.github : adding ? null : selected?.account;
-  const duplicate = adding && Boolean(selected);
-  const endpoint = isDefault ? "/github" : "/github/owner";
-  const query = isDefault ? "" : `?owner=${encodeURIComponent(owner)}`;
-  const [token, setToken] = useState("");
-  const now = Date.now();
-  const expiresSoon = account?.expiresAt != null && account.expiresAt - now < 7 * 24 * 60 * 60_000;
-  return (
-    <>
-      {account && (
-        <>
-          <Item variant="outline">
+    <Section
+      title="GitHub"
+      actions={
+        !open && (
+          <Button
+            variant="outline"
+            size="lg"
+            className="h-9"
+            onClick={() => {
+              action.setError(null);
+              setForm({ kind: "add" });
+            }}
+          >
+            Add
+          </Button>
+        )
+      }
+    >
+      <p className="text-sm text-muted-foreground">
+        Git and gh use an owner’s token for its repositories and the default for other owners. Every VM receives all connected tokens.
+      </p>
+      {rows.map(({ owner, account }, index) => {
+        const isDefault = owner === null;
+        const commitsAs = isDefault || (!overview.github && index === 0);
+        const endpoint = isDefault ? "/github" : "/github/owner";
+        const query = isDefault ? "" : `?owner=${encodeURIComponent(owner)}`;
+        const expiresSoon = account.expiresAt != null && account.expiresAt - now < 7 * 24 * 60 * 60_000;
+        const tokenLabel = account.scopes === null ? "Fine-grained" : `Classic${account.scopes.length ? `: ${account.scopes.join(", ")}` : ", no scopes"}`;
+        return (
+          <Item key={owner ?? ":default"} variant="outline">
             <ItemMedia>
               <img src={account.avatarUrl} alt="" referrerPolicy="no-referrer" className="size-10 rounded-full" />
             </ItemMedia>
             <ItemContent>
-              <ItemTitle>{account.name ?? account.login}</ItemTitle>
-              <ItemDescription>@{account.login}</ItemDescription>
+              <ItemTitle className="flex flex-wrap items-center gap-2">
+                <span>{isDefault ? (account.name ?? account.login) : owner}</span>
+                <Badge variant="secondary">{isDefault ? "Default" : `@${account.login}`}</Badge>
+              </ItemTitle>
+              <ItemDescription className="flex flex-col gap-1">
+                <span>
+                  {commitsAs ? (
+                    <>
+                      Commits as {account.name ?? account.login} &lt;<Private>{account.email}</Private>&gt;
+                    </>
+                  ) : (
+                    <>Token holder @{account.login}</>
+                  )}
+                  {" · "}
+                  {tokenLabel}
+                  {" · "}
+                  <span className={expiresSoon ? "text-warning" : undefined}>
+                    {account.expiresAt ? `Expires ${dateFormat.format(account.expiresAt)}` : "Never expires"}
+                  </span>
+                  {" · "}
+                  Checked {ago(account.checkedAt, now)}
+                </span>
+                {account.warning && <span className="text-warning">{account.warning}</span>}
+              </ItemDescription>
             </ItemContent>
             <ItemActions>
-              <Button variant="outline" size="sm" disabled={action.busy} onClick={() => void action.run(() => api(`${endpoint}/check${query}`, { body: {} }))}>
-                Check again
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={action.busy}
+                onClick={() =>
+                  void action.run(async () => {
+                    const checked = await api<GitHubAccount>(`${endpoint}/check${query}`, { body: {} });
+                    if (checked.warning) toast.warning(checked.warning);
+                  })
+                }
+              >
+                Check
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={action.busy}
+                onClick={() => {
+                  action.setError(null);
+                  setForm({ kind: "replace", owner });
+                }}
+              >
+                Replace
               </Button>
               <Button
                 variant="ghost"
@@ -535,7 +603,7 @@ function GitHubToken({ selection, overview, action, onSelect }: {
                     .run(() => api(`${endpoint}${query}`, { method: "DELETE" }))
                     .then((ok) => {
                       if (!ok) return;
-                      onSelect(":default");
+                      if (form?.kind === "replace" && form.owner === owner) setForm(null);
                       toast.success("Token disconnected. Sleeping VMs drop it when they wake. Revoke it on GitHub too.");
                     })
                 }
@@ -544,61 +612,120 @@ function GitHubToken({ selection, overview, action, onSelect }: {
               </Button>
             </ItemActions>
           </Item>
-          <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-6 gap-y-2 text-sm">
-            <dt className="text-muted-foreground">{isDefault ? "Commits as" : "Token holder"}</dt>
-            <dd className="truncate font-mono text-xs leading-5">
-              {account.name ?? account.login} &lt;<Private>{account.email}</Private>&gt;
-            </dd>
-            <dt className="text-muted-foreground">Token</dt>
-            <dd>{account.scopes === null ? "Fine-grained" : `Classic${account.scopes.length ? `: ${account.scopes.join(", ")}` : ", no scopes"}`}</dd>
-            <dt className="text-muted-foreground">Expires</dt>
-            <dd className={expiresSoon ? "text-warning" : undefined}>{account.expiresAt ? dateFormat.format(account.expiresAt) : "Never"}</dd>
-            <dt className="text-muted-foreground">Checked</dt>
-            <dd>{ago(account.checkedAt, now)}</dd>
-          </dl>
-        </>
+        );
+      })}
+      {!open && action.error && <FieldError>{action.error}</FieldError>}
+      {open && (
+        <GitHubTokenForm
+          key={open.kind === "add" ? `add-${Boolean(overview.github)}` : `replace-${open.owner ?? ":default"}`}
+          mode={open}
+          overview={overview}
+          action={action}
+          onDone={close}
+          onCancel={rows.length > 0 ? close : undefined}
+        />
       )}
-      <form
-        className="flex flex-col gap-6"
-        onSubmit={(event) => {
-          event.preventDefault();
-          if (duplicate) return;
-          void action.run(() => api(`${endpoint}${query}`, { method: "PUT", body: { token } })).then((ok) => {
-            if (!ok) return;
-            setToken("");
-            if (adding) onSelect(owner);
-            toast.success("GitHub connected. VMs get it as soon as nothing is running on them.");
-          });
-        }}
-      >
-        {adding && (
-          <Field>
-            <FieldLabel htmlFor="github-owner">Organization or username</FieldLabel>
-            <Input id="github-owner" disabled={action.busy} placeholder="octo-org" required maxLength={39} value={name} onChange={(event) => setName(event.target.value)} />
-            {duplicate ? <FieldError>Select the existing owner above to replace its token.</FieldError> : (
-              <FieldDescription>Use the owner in owner/repository. Select the same resource owner on GitHub.</FieldDescription>
-            )}
-          </Field>
-        )}
-        <Field data-invalid={Boolean(action.error)}>
-          <FieldLabel htmlFor="github-token">{account ? "Replace token" : "Personal access token"}</FieldLabel>
-          <Input id="github-token" disabled={action.busy} className="h-9" type="password" autoComplete="off" value={token} onChange={(event) => setToken(event.target.value)} placeholder="github_pat_..." />
-          <FieldDescription>{isDefault ? githubTokenHint : "Grant Contents access to the repositories you need. Private repositories may require organization approval."}</FieldDescription>
-          {action.error && <FieldError>{action.error}</FieldError>}
+    </Section>
+  );
+}
+
+function GitHubTokenForm({ mode, overview, action, onDone, onCancel }: {
+  mode: GitHubFormMode;
+  overview: Overview;
+  action: ReturnType<typeof useAction>;
+  onDone: () => void;
+  onCancel?: () => void;
+}) {
+  const canAddDefault = mode.kind === "add" && !overview.github;
+  const [scope, setScope] = useState<"default" | "owner">(
+    mode.kind === "replace" ? (mode.owner === null ? "default" : "owner") : canAddDefault ? "default" : "owner",
+  );
+  const [name, setName] = useState(mode.kind === "replace" && mode.owner ? mode.owner : "");
+  const [token, setToken] = useState("");
+  const isDefault = scope === "default";
+  const addingOwner = mode.kind === "add" && !isDefault;
+  const owner = isDefault ? "" : mode.kind === "replace" ? (mode.owner ?? "") : name.trim().toLowerCase();
+  const duplicate = addingOwner && overview.githubOwners.some((item) => item.owner === owner);
+  const endpoint = isDefault ? "/github" : "/github/owner";
+  const query = isDefault ? "" : `?owner=${encodeURIComponent(owner)}`;
+  const replacing = mode.kind === "replace";
+  return (
+    <form
+      className="flex flex-col gap-6 rounded-xl border p-4 sm:p-5"
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (duplicate) return;
+        void action.run(async () => {
+          const saved = await api<GitHubAccount>(`${endpoint}${query}`, { method: "PUT", body: { token } });
+          setToken("");
+          if (saved.warning) toast.warning(saved.warning);
+          else toast.success("GitHub connected. VMs get it as soon as nothing is running on them.");
+          onDone();
+        });
+      }}
+    >
+      {canAddDefault && (
+        <RadioGroup value={scope} onValueChange={(value) => setScope(value as "default" | "owner")} className="grid gap-2 sm:grid-cols-2">
+          <FieldLabel htmlFor="github-scope-default">
+            <Field orientation="horizontal">
+              <FieldContent>
+                <FieldTitle>Default token</FieldTitle>
+                <FieldDescription>Used for any repository owner without its own token</FieldDescription>
+              </FieldContent>
+              <RadioGroupItem value="default" id="github-scope-default" />
+            </Field>
+          </FieldLabel>
+          <FieldLabel htmlFor="github-scope-owner">
+            <Field orientation="horizontal">
+              <FieldContent>
+                <FieldTitle>Organization or user</FieldTitle>
+                <FieldDescription>Overrides the default for one repository owner</FieldDescription>
+              </FieldContent>
+              <RadioGroupItem value="owner" id="github-scope-owner" />
+            </Field>
+          </FieldLabel>
+        </RadioGroup>
+      )}
+      {addingOwner && (
+        <Field>
+          <FieldLabel htmlFor="github-owner">Organization or username</FieldLabel>
+          <Input id="github-owner" disabled={action.busy} placeholder="octo-org" required maxLength={39} value={name} onChange={(event) => setName(event.target.value)} />
+          {duplicate ? (
+            <FieldError>This owner is already listed above. Use Replace on its row to update the token.</FieldError>
+          ) : (
+            <FieldDescription>
+              Use the owner in owner/repository and select the same resource owner on GitHub. Every VM receives all connected tokens.
+            </FieldDescription>
+          )}
         </Field>
-        <div className="flex flex-wrap gap-2">
-          <Button type="submit" size="lg" className="h-9 px-4" disabled={action.busy || !token.trim() || duplicate || (adding && !owner)}>
-            {account ? "Replace" : "Connect"}
+      )}
+      <Field data-invalid={Boolean(action.error)}>
+        <FieldLabel htmlFor="github-token">
+          {replacing ? `Replace token for ${isDefault ? "Default" : owner}` : "Personal access token"}
+        </FieldLabel>
+        <Input id="github-token" disabled={action.busy} className="h-9" type="password" autoComplete="off" value={token} onChange={(event) => setToken(event.target.value)} placeholder="github_pat_..." />
+        <FieldDescription>
+          {isDefault ? githubTokenHint : "Grant Contents access to the repositories you need. Private repositories may require organization approval."}
+        </FieldDescription>
+        {action.error && <FieldError>{action.error}</FieldError>}
+      </Field>
+      <div className="flex flex-wrap gap-2">
+        <Button type="submit" size="lg" className="h-9 px-4" disabled={action.busy || !token.trim() || duplicate || (addingOwner && !owner)}>
+          {replacing ? "Replace" : "Connect"}
+        </Button>
+        <Button asChild variant="outline" size="lg" className="h-9 px-4">
+          <a href={isDefault || !owner ? githubTokenUrl : `${githubTokenUrl}&target_name=${encodeURIComponent(owner)}`} target="_blank" rel="noreferrer">
+            Create a token on GitHub
+            <HugeiconsIcon icon={LinkSquare02Icon} data-icon="inline-end" strokeWidth={1.75} />
+          </a>
+        </Button>
+        {onCancel && (
+          <Button type="button" variant="ghost" size="lg" className="h-9" disabled={action.busy} onClick={onCancel}>
+            Cancel
           </Button>
-          <Button asChild variant="outline" size="lg" className="h-9 px-4">
-            <a href={isDefault || !owner ? githubTokenUrl : `${githubTokenUrl}&target_name=${encodeURIComponent(owner)}`} target="_blank" rel="noreferrer">
-              Create a token on GitHub
-              <HugeiconsIcon icon={LinkSquare02Icon} data-icon="inline-end" strokeWidth={1.75} />
-            </a>
-          </Button>
-        </div>
-      </form>
-    </>
+        )}
+      </div>
+    </form>
   );
 }
 

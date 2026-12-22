@@ -52,7 +52,7 @@ afterAll(() => {
 function network() {
   const cloudflare = { enabled: false, state: "off", url: null } as unknown as CloudflareInfo;
   return new BunNetwork({
-    served: () => ({ hosts: ["127.0.0.1"], port: 3998, fixed: false, localNetwork: false }),
+    served: () => ({ hosts: ["127.0.0.1"], port: 3998, fixed: false, localNetwork: false, publicUrl: null }),
     applyAddresses: async () => {},
     settings: {} as Settings,
     secrets: {} as Secrets,

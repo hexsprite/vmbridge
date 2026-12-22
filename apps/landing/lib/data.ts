@@ -1,4 +1,4 @@
-export type ProviderId = "boxd" | "instabox" | "daytona" | "boat" | "railway" | "e2b" | "freestyle" | "superserve" | "kubi" | "vast" | "agent37";
+export type ProviderId = "boxd" | "instabox" | "daytona" | "boat" | "railway" | "e2b" | "freestyle" | "superserve" | "kubi" | "vast" | "agent37" | "bead";
 
 export interface Provider {
   id: ProviderId;
@@ -11,32 +11,20 @@ export interface Provider {
   color: string;
   sleep: string;
   wake: string;
-  /** Small, medium and large, as the dashboard offers them. */
-  sizes: [string, string, string];
-  /** Used for new VMs unless Settings picks a size. From each driver in apps/server/src/providers. */
-  defaultSize: "small" | "medium";
+  /** Every size the dashboard offers, smallest first. From each driver's `sizes` in apps/server/src/providers. */
+  sizes: string[];
+  /** Used for new VMs unless Settings picks another. One of `sizes`. */
+  defaultSize: string;
   reach: string;
   safetyNet: string;
   /** Measured on fresh VMs in live runs. Missing when not measured yet. */
   measured?: { ready: string; wakeSeconds: [number, number]; browseMs: number };
 }
 
+/** Instabox is the recommended provider: listed first, with a sign-up link through VM Bridge's referral. */
+export const instaboxSignUpUrl = "https://go.instabox.sh/vmbridge";
+
 export const providers: Provider[] = [
-  {
-    id: "boxd",
-    name: "boxd",
-    logo: "/providers/boxd.svg",
-    tile: "#000",
-    inset: "24%",
-    color: "#f4f4f5",
-    sleep: "Pause, memory kept",
-    wake: "Resume",
-    sizes: ["1 vCPU, 4 GB", "2 vCPU, 8 GB", "4 vCPU, 16 GB"],
-    defaultSize: "medium",
-    reach: "Public proxy",
-    safetyNet: "Suspends after 60 min idle",
-    measured: { ready: "22 to 24 s", wakeSeconds: [6, 11], browseMs: 160 },
-  },
   {
     id: "instabox",
     name: "Instabox",
@@ -46,11 +34,26 @@ export const providers: Provider[] = [
     color: "#38bdf8",
     sleep: "Pause, memory kept",
     wake: "Resume",
-    sizes: ["2 vCPU, 4 GB", "4 vCPU, 8 GB", "8 vCPU, 16 GB"],
-    defaultSize: "medium",
+    sizes: ["2 vCPU, 4 GB", "4 vCPU, 8 GB", "8 vCPU, 16 GB", "16 vCPU, 32 GB", "32 vCPU, 64 GB"],
+    defaultSize: "4 vCPU, 8 GB",
     reach: "Published port",
     safetyNet: "Suspends after 30 min idle",
     measured: { ready: "22 s", wakeSeconds: [10.5, 10.5], browseMs: 229 },
+  },
+  {
+    id: "boxd",
+    name: "boxd",
+    logo: "/providers/boxd.svg",
+    tile: "#000",
+    inset: "24%",
+    color: "#f4f4f5",
+    sleep: "Pause, memory kept",
+    wake: "Resume",
+    sizes: ["1 vCPU, 4 GB", "2 vCPU, 8 GB", "4 vCPU, 16 GB", "8 vCPU, 32 GB"],
+    defaultSize: "2 vCPU, 8 GB",
+    reach: "Public proxy",
+    safetyNet: "Suspends after 60 min idle",
+    measured: { ready: "22 to 24 s", wakeSeconds: [6, 11], browseMs: 160 },
   },
   {
     id: "daytona",
@@ -62,7 +65,7 @@ export const providers: Provider[] = [
     sleep: "Stop, files kept",
     wake: "Start",
     sizes: ["1 vCPU, 1 GB", "2 vCPU, 4 GB", "4 vCPU, 8 GB"],
-    defaultSize: "medium",
+    defaultSize: "2 vCPU, 4 GB",
     reach: "Private preview with a token header",
     safetyNet: "Stops after 60 min without traffic",
     measured: { ready: "16 to 19 s", wakeSeconds: [10, 11], browseMs: 156 },
@@ -76,8 +79,8 @@ export const providers: Provider[] = [
     color: "#5b7cfa",
     sleep: "Stop, disk kept",
     wake: "Resume",
-    sizes: ["2 vCPU, 4 GB", "4 vCPU, 8 GB", "8 vCPU, 16 GB"],
-    defaultSize: "small",
+    sizes: ["2 vCPU, 4 GB", "4 vCPU, 8 GB", "8 vCPU, 16 GB", "16 vCPU, 32 GB"],
+    defaultSize: "2 vCPU, 4 GB",
     reach: "Preview host with a cookie",
     safetyNet: "Stops 12 h after start",
   },
@@ -90,8 +93,8 @@ export const providers: Provider[] = [
     color: "#a78bfa",
     sleep: "Checkpoint, then remove",
     wake: "New VM from the checkpoint",
-    sizes: ["1 vCPU, 2 GB", "2 vCPU, 4 GB", "4 vCPU, 8 GB"],
-    defaultSize: "medium",
+    sizes: ["1 vCPU, 2 GB", "2 vCPU, 4 GB", "4 vCPU, 8 GB", "8 vCPU, 8 GB", "8 vCPU, 16 GB", "24 vCPU, 24 GB"],
+    defaultSize: "2 vCPU, 4 GB",
     reach: "Public domain",
     safetyNet: "None",
     measured: { ready: "57 s", wakeSeconds: [45, 45], browseMs: 211 },
@@ -105,8 +108,8 @@ export const providers: Provider[] = [
     color: "#ff8800",
     sleep: "Pause, memory kept",
     wake: "Resume",
-    sizes: ["2 vCPU, 2 GB", "4 vCPU, 4 GB", "8 vCPU, 8 GB"],
-    defaultSize: "medium",
+    sizes: ["2 vCPU, 2 GB", "2 vCPU, 4 GB", "4 vCPU, 4 GB", "4 vCPU, 8 GB", "8 vCPU, 8 GB"],
+    defaultSize: "4 vCPU, 4 GB",
     reach: "Public URL",
     safetyNet: "Pauses 60 min after start, pushed back while agents work",
     measured: { ready: "95 s", wakeSeconds: [16, 16], browseMs: 278 },
@@ -120,8 +123,8 @@ export const providers: Provider[] = [
     color: "#f472b6",
     sleep: "Pause, memory kept",
     wake: "Resume",
-    sizes: ["4 vCPU, 8 GB", "4 vCPU, 8 GB", "4 vCPU, 8 GB"],
-    defaultSize: "medium",
+    sizes: ["2 vCPU, 4 GB", "4 vCPU, 8 GB", "8 vCPU, 16 GB", "16 vCPU, 32 GB", "32 vCPU, 64 GB"],
+    defaultSize: "4 vCPU, 8 GB",
     reach: "Public domain",
     safetyNet: "Pauses after 60 min without traffic",
     measured: { ready: "60 to 61 s", wakeSeconds: [8, 8], browseMs: 218 },
@@ -135,8 +138,8 @@ export const providers: Provider[] = [
     color: "#b2fab4",
     sleep: "Pause, memory kept",
     wake: "Resume",
-    sizes: ["2 vCPU, 4 GB", "2 vCPU, 4 GB", "2 vCPU, 4 GB"],
-    defaultSize: "medium",
+    sizes: ["2 vCPU, 4 GB"],
+    defaultSize: "2 vCPU, 4 GB",
     reach: "Private preview with a token header",
     safetyNet: "Pauses after 12 h awake",
     measured: { ready: "55 s", wakeSeconds: [16, 16], browseMs: 320 },
@@ -150,8 +153,8 @@ export const providers: Provider[] = [
     color: "#4ca464",
     sleep: "Stop, disk kept",
     wake: "Start (a reboot)",
-    sizes: ["4 vCPU, 8 GB", "4 vCPU, 8 GB", "4 vCPU, 8 GB"],
-    defaultSize: "medium",
+    sizes: ["4 vCPU, 8 GB"],
+    defaultSize: "4 vCPU, 8 GB",
     reach: "Private port with a token header",
     safetyNet: "None",
   },
@@ -164,8 +167,8 @@ export const providers: Provider[] = [
     color: "#315fff",
     sleep: "Stop, disk kept",
     wake: "Start (a reboot)",
-    sizes: ["1 GPU, 4+ vCPU, 8+ GB", "1 GPU, 8+ vCPU, 16+ GB", "1 GPU, 16+ vCPU, 32+ GB"],
-    defaultSize: "small",
+    sizes: ["1 GPU, 4+ vCPU, 8+ GB", "1 GPU, 8+ vCPU, 16+ GB", "1 GPU, 16+ vCPU, 32+ GB", "1 GPU, 32+ vCPU, 64+ GB", "1 GPU, 64+ vCPU, 128+ GB"],
+    defaultSize: "1 GPU, 4+ vCPU, 8+ GB",
     reach: "SSH tunnel",
     safetyNet: "None",
   },
@@ -178,17 +181,33 @@ export const providers: Provider[] = [
     color: "#c047d1",
     sleep: "Pause, memory kept",
     wake: "Resume",
-    sizes: ["2 vCPU, 4 GB", "4 vCPU, 8 GB", "4 vCPU, 16 GB"],
-    defaultSize: "medium",
+    sizes: ["2 vCPU, 4 GB", "4 vCPU, 8 GB", "4 vCPU, 16 GB", "4 vCPU, 32 GB"],
+    defaultSize: "4 vCPU, 8 GB",
     reach: "Private preview with a key header",
     safetyNet: "Sleeps after 60 min without traffic",
     measured: { ready: "13 s", wakeSeconds: [6, 6], browseMs: 281 },
+  },
+  {
+    id: "bead",
+    name: "bead",
+    logo: "/providers/bead.svg",
+    tile: "#fff",
+    inset: "0%",
+    color: "#2f5bea",
+    sleep: "Pause, memory kept",
+    wake: "Resume",
+    sizes: ["1 vCPU, 2 GB", "2 vCPU, 4 GB", "4 vCPU, 8 GB", "8 vCPU, 16 GB", "16 vCPU, 32 GB"],
+    defaultSize: "4 vCPU, 8 GB",
+    reach: "Private preview with a token header",
+    safetyNet: "Pauses 60 min after start, pushed back while agents work",
   },
 ];
 
 export const github = "https://github.com/vkpdeveloper/vmbridge";
 /** Cloudflare's deploy flow for this repository; docs/cloudflare.md walks through it. */
 export const deployToCloudflare = `https://deploy.workers.cloudflare.com/?url=${github}`;
+/** VM Bridge's template on Railway; /docs/railway and docs/railway.md walk through it. */
+export const deployToRailway = "https://railway.com/deploy/vm-bridge?utm_medium=integration&utm_source=button&utm_campaign=vm-bridge";
 export const install = `curl -fsSL https://raw.githubusercontent.com/vkpdeveloper/vmbridge/main/install.sh | sh`;
 
 export const commands = [
@@ -212,7 +231,7 @@ export type Agent = (typeof agents)[number];
 
 /** Real terminal output beside each step, index-matched to copy.steps.items. */
 export const stepLogs: string[][] = [
-  ["$ vmbridge", "VM Bridge 1.1.37 is running.", "  This machine         http://127.0.0.1:3774/dashboard"],
+  ["$ vmbridge", "VM Bridge 1.1.48 is running.", "  This machine         http://127.0.0.1:3774/dashboard"],
   ["Provider boxd connected", "Size: 2 vCPU, 8 GB", "Sleep after 5 idle minutes"],
   ['Pairing link "MacBook" created', "MacBook paired", "iPhone paired"],
   ["Using vm-df9bca", "Cloning the repository", "Registering the project with T3"],
@@ -226,7 +245,7 @@ export const stepLogs: string[][] = [
 export const cliScripts: string[][] = [
   [
     "$ vmbridge",
-    "VM Bridge 1.1.37 is running.",
+    "VM Bridge 1.1.48 is running.",
     "",
     "  This machine         http://127.0.0.1:3774/dashboard",
     "  Tailscale IP         http://100.101.102.103:3774/dashboard",
@@ -251,7 +270,7 @@ export const cliScripts: string[][] = [
     "Type it again: ********",
     "Password saved.",
   ],
-  ["$ vmbridge update", "VM Bridge 1.1.37 is up to date."],
+  ["$ vmbridge update", "VM Bridge 1.1.48 is up to date."],
   [
     "$ vmbridge opencode",
     "  ✓ Ready in 1.5s   opencode/18eb61dc from main on vm-df9bca",
@@ -320,7 +339,7 @@ export const faq = [
   {
     question: "Which cloud providers does VM Bridge support?",
     answer:
-      "VM Bridge supports boxd, Instabox, Daytona, Boat, Railway, E2B, Freestyle, Superserve, Kubi, Vast.ai and Agent37. You can add several at once, pick a default for new VMs, and send a repository to a given provider.",
+      "VM Bridge supports Instabox (recommended), boxd, Daytona, Boat, Railway, E2B, Freestyle, Superserve, Kubi, Vast.ai and Agent37. You can add several at once, pick a default for new VMs, and send a repository to a given provider.",
   },
   {
     question: "Which coding agents can I use?",

@@ -113,6 +113,33 @@ describe("device connections", () => {
   });
 });
 
+describe("RPC WebSocket", () => {
+  test("accepts a bearer header in place of a ticket, as T3's Android app sends", async () => {
+    const traffic = new Traffic();
+    const clients = new Clients(openDatabase(":memory:"));
+    const gateway = new T3Gateway({ traffic, descriptor: () => ({}) } as unknown as Hub, {} as Rpc, clients);
+    const access = clients.exchange(clients.createLink("Nord").token)!;
+    const gone = clients.exchange(clients.createLink("Old phone").token)!;
+    clients.revoke(clients.authenticate(gone)!.id);
+    const upgraded: string[] = [];
+    const upgrade = (_: Request, data: { clientId: string }) => {
+      upgraded.push(data.clientId);
+      return undefined;
+    };
+    const open = (bearer: string) =>
+      gateway.fetch(new Request("http://bridge/ws?orchestrationProtocol=2", { headers: { authorization: `Bearer ${bearer}` } }), upgrade, () => undefined);
+
+    expect(await open(access)).toBeUndefined();
+    expect(upgraded).toEqual([clients.authenticate(access)!.id]);
+    expect((await open(gone))?.status).toBe(401);
+    expect((await open("stolen"))?.status).toBe(401);
+    expect(upgraded).toHaveLength(1);
+    jest.advanceTimersByTime(refusedWindowMs);
+    expect(traffic.recent.map((event) => event.reason)).toEqual(['token of removed device "Old phone"', "unknown token"]);
+    gateway.close();
+  });
+});
+
 describe("refused requests", () => {
   test("auth failures are logged with their reason, and tied to their device when the bridge can tell", async () => {
     const { clients, gateway, pair, get, logged } = bridge();

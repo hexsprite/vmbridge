@@ -31,6 +31,7 @@ Usage:
 
 VM Bridge listens on this machine and on Tailscale. Turn on the local network in Settings > Addresses,
 or pass --host (or set VMBRIDGE_HOST) to listen on one address only: --host 0.0.0.0 is every network.
+Behind a proxy that serves VM Bridge on its own address, such as Railway, set VMBRIDGE_PUBLIC_URL to that address.
 Add --enable-aws-provider to run or service install (or set VMBRIDGE_ENABLE_AWS_PROVIDER=1) to use AWS, which is experimental.
 The password can also come from VMBRIDGE_PASSWORD. Data lives in ${dataDir()}.
 Saved secrets are encrypted with the key in ${join(dataDir(), "encryption.key")}, or VMBRIDGE_ENCRYPTION_KEY (base64) when set.`;

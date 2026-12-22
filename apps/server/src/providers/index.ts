@@ -10,6 +10,7 @@ import type { ProviderId, VmShape, VmSize } from "@vmbridge/contracts";
 import { Sandbox } from "railway";
 import { agent37Provider } from "./agent37.ts";
 import { awsProvider } from "./aws.ts";
+import { beadProvider } from "./bead.ts";
 import { boatProvider } from "./boat.ts";
 import { boxdWeb, useBoxdWeb } from "./boxd-web.ts";
 import { daytonaProvider } from "./daytona.ts";
@@ -330,6 +331,7 @@ export const providers: Record<ProviderId, ProviderDefinition> = {
   railway: railwayProvider,
   superserve: superserveProvider,
   vast: vastProvider,
+  bead: beadProvider,
 };
 
 /**

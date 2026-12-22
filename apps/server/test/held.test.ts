@@ -50,6 +50,7 @@ function setup() {
     ensure: async (id: string) => (woken.push(id), backends.get(id)),
     machineAway: (id: string) => !backends.has(id) && away.has(id),
     refusal: () => null,
+    shareCredentials: async () => {},
   }) as unknown as Fleet;
   const traffic = { record: () => {} } as unknown as Traffic;
   const hub = new Hub(store, new Settings(store.db), fleet, traffic, unmeasured);
@@ -561,11 +562,11 @@ describe("agent updates", () => {
 
   test("a waking VM re-checks agent releases and the dialog offers what it finds", async () => {
     const { fleet, hub } = setup();
-    const calls: string[] = [];
+    const refreshes: Wire[] = [];
     let pushConfig: (frame: unknown) => void = () => {};
     const backend = {
-      call: async (tag: string) => {
-        calls.push(tag);
+      call: async (tag: string, payload: Wire) => {
+        if (tag === "server.refreshProviders") refreshes.push(payload);
         return { environment: { orchestrationProtocolVersion: 2 }, providers: [] };
       },
       request: (tag: string, _payload: unknown, handler: (frame: unknown) => void) => {
@@ -574,11 +575,117 @@ describe("agent updates", () => {
       },
     } as unknown as Backend;
     await fleet.onConnect("vm1", backend);
-    expect(calls).toContain("server.refreshProviders");
+    // The model list first, so the refresh after it reports the new one.
+    await Bun.sleep(0);
+    expect(refreshes).toEqual([{ modelCatalogOnly: true }, { omitProviders: true }]);
 
     const advisory = { status: "behind_latest", currentVersion: "0.171.0", latestVersion: "0.172.0", updateCommand: "npm i -g @openai/codex@latest", canUpdate: true };
     const codex = { instanceId: "codex", driver: "codex", enabled: true, installed: true, version: "0.171.0", versionAdvisory: advisory };
     pushConfig({ _tag: "Chunk", values: [{ type: "providerStatuses", payload: { providers: [codex] } }] });
     expect(hub.agents().find((agent) => agent.instanceId === "codex")?.versionAdvisory).toMatchObject({ latestVersion: "0.172.0" });
+  });
+
+  const listing = (checkedAt: string, ...models: string[]) =>
+    ({
+      providers: [{ instanceId: "claudeAgent", driver: "claudeAgent", enabled: true, installed: true, checkedAt, models: models.map((slug) => ({ slug })) }],
+    }) as unknown as ServerConfig;
+  const claudeModels = (hub: Hub) => (hub.agents().find((agent) => agent.instanceId === "claudeAgent")?.models as { slug: string }[]).map(({ slug }) => slug);
+
+  test("lists the models of the latest report while no VM is awake, whichever VM it is from", () => {
+    for (const newest of ["vm1", "vm2"]) {
+      const { store, fleet, traffic } = setup();
+      store.insertVm({ id: "vm2", provider: "boxd", name: "vm2", size: "2x8", state: "sleeping", createdAt: 1 });
+      for (const vmId of ["vm1", "vm2"]) {
+        store.saveSnapshot(vmId, "config", vmId === newest ? listing("2026-12-22T13:13:28.027Z", "opus-new", "opus-old") : listing("2026-12-17T01:26:09.565Z", "opus-old"));
+      }
+      const hub = new Hub(store, new Settings(store.db), fleet, traffic, unmeasured);
+      expect(claudeModels(hub)).toEqual(["opus-new", "opus-old"]);
+    }
+  });
+
+  test("an awake VM's models win over a later report from a sleeping one", () => {
+    const { store, fleet, traffic, backends } = setup();
+    store.insertVm({ id: "vm2", provider: "boxd", name: "vm2", size: "2x8", state: "ready", createdAt: 1 });
+    store.saveSnapshot("vm1", "config", listing("2026-12-22T13:13:28.027Z", "asleep"));
+    store.saveSnapshot("vm2", "config", listing("2026-12-22T10:00:00.000Z", "awake"));
+    backends.set("vm2", {} as Backend);
+    expect(claudeModels(new Hub(store, new Settings(store.db), fleet, traffic, unmeasured))).toEqual(["awake"]);
+  });
+
+  describe("a new model that needs a newer agent", () => {
+    /** vm1 awake, its Claude Code too old for a model, with T3 answering an update with `result`. */
+    function awake({ result, needs = ["opus-new"] }: { result: ProviderEntry; needs?: string[] }) {
+      const context = setup();
+      const { store, fleet, backends, traffic } = context;
+      const state = { shell: { threads: [], archivedThreads: [], projects: [] } as Shell, leases: 0, updates: [] as Wire[] };
+      const claude = {
+        ...listing("2026-12-22T10:00:00.000Z", "opus-old").providers![0]!,
+        updateRequiredModels: needs.map((slug) => ({ slug, name: slug, minVersion: "2.1.321" })),
+        versionAdvisory: { status: "behind_latest", currentVersion: "2.1.300", latestVersion: "2.1.355", updateCommand: "npm i -g", canUpdate: true },
+      };
+      store.saveSnapshot("vm1", "config", { providers: [claude] });
+      store.updateVm("vm1", { state: "ready", lastActivityAt: Date.now() });
+      const backend = {
+        call: async (tag: string, payload: Wire) => {
+          if (tag !== "server.updateProvider") return {};
+          state.updates.push(payload);
+          return { providers: [result] };
+        },
+        json: async () => state.shell,
+      } as unknown as Backend;
+      backends.set("vm1", backend);
+      Object.assign(fleet, {
+        connected: () => [...backends.keys()],
+        leased: () => state.leases > 0,
+        lease: () => (state.leases++, () => state.leases--),
+        ensure: async () => backend,
+        stale: () => false,
+        openCodeBusy: async () => false,
+        keepAlive: async () => {},
+      });
+      const settings = new Settings(store.db);
+      return { state, settings, hub: new Hub(store, settings, fleet, traffic, unmeasured) };
+    }
+    const current = { ...listing("2026-12-22T11:00:00.000Z", "opus-new", "opus-old").providers![0]!, versionAdvisory: { status: "current" } };
+    const failed = {
+      ...listing("2026-12-22T11:00:00.000Z", "opus-old").providers![0]!,
+      updateRequiredModels: [{ slug: "opus-new", name: "opus-new", minVersion: "2.1.321" }],
+      versionAdvisory: { status: "behind_latest", latestVersion: "2.1.355", updateCommand: "npm i -g", canUpdate: true },
+      updateState: { status: "failed", message: "npm failed" },
+    };
+
+    test("updates the agent once no thread runs, and the model shows", async () => {
+      const { hub, state } = awake({ result: current });
+      state.shell = { threads: [{ id: "t1", status: "running" }], archivedThreads: [], projects: [] };
+      await hub.sweep();
+      expect(state.updates).toEqual([]);
+
+      state.shell = { threads: [], archivedThreads: [], projects: [] };
+      await hub.sweep();
+      expect(state.updates).toEqual([{ provider: "claudeAgent", instanceId: "claudeAgent" }]);
+      await Bun.sleep(0);
+      expect(state.leases).toBe(0);
+      expect(claudeModels(hub)).toEqual(["opus-new", "opus-old"]);
+    });
+
+    test("tries a release that failed to install once", async () => {
+      const { hub, state } = awake({ result: failed });
+      for (let sweeps = 0; sweeps < 3; sweeps++) {
+        await hub.sweep();
+        await Bun.sleep(0);
+      }
+      expect(state.updates).toHaveLength(1);
+    });
+
+    test("leaves an agent alone that is only behind, or switched off", async () => {
+      const behind = awake({ result: current, needs: [] });
+      await behind.hub.sweep();
+      expect(behind.state.updates).toEqual([]);
+
+      const off = awake({ result: current });
+      off.settings.set("agentPreferences", { claudeAgent: { enabled: false } });
+      await off.hub.sweep();
+      expect(off.state.updates).toEqual([]);
+    });
   });
 });

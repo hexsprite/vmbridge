@@ -40,7 +40,7 @@ export function githubHeaders(token?: string): Record<string, string> {
 }
 
 /** Reads the account a personal access token belongs to, with the token's scopes and expiry. */
-export async function fetchGitHubAccount(token: string): Promise<GitHubAccount> {
+export async function fetchGitHubAccount(token: string, owner?: string | null): Promise<GitHubAccount> {
   let response: Response;
   try {
     response = await fetch("https://api.github.com/user", {
@@ -58,6 +58,7 @@ export async function fetchGitHubAccount(token: string): Promise<GitHubAccount> 
   // For example "2026-12-21 10:00:00 UTC". Missing when the token never expires.
   const expiration = response.headers.get("github-authentication-token-expiration");
   const expiresAt = expiration ? Date.parse(expiration.replace(" UTC", "Z").replace(" ", "T")) : NaN;
+  const warning = owner ? await checkGitHubOwnerAccess(token, owner) : null;
   return {
     login: user.login,
     name: user.name || null,
@@ -69,24 +70,62 @@ export async function fetchGitHubAccount(token: string): Promise<GitHubAccount> 
     scopes: scopes === null ? null : scopes.split(",").map((scope) => scope.trim()).filter(Boolean),
     expiresAt: Number.isNaN(expiresAt) ? null : expiresAt,
     checkedAt: Date.now(),
+    ...(warning ? { warning } : {}),
   };
 }
 
-/** `owner/name` of repositories the token can reach, most recently pushed first. */
-export async function fetchGitHubRepos(token: string): Promise<string[]> {
+/** Cap repository listing so accounts with thousands of repos never exhaust the timeout and return nothing. */
+const maxRepoPages = 10;
+
+async function listGitHubRepos(token: string, maxPages = maxRepoPages): Promise<{ repos: string[]; complete: boolean }> {
   const url = new URL("https://api.github.com/user/repos?per_page=100&sort=pushed");
   const headers = githubHeaders(token);
   const signal = AbortSignal.timeout(10_000);
   const repos: string[] = [];
-  for (let page = 1; ; page++) {
+  for (let page = 1; page <= maxPages; page++) {
     if (page > 1) url.searchParams.set("page", String(page));
-    const response = await fetch(url.href, { headers, signal, redirect: "error" }).catch(() => {
+    let response: Response;
+    try {
+      response = await fetch(url.href, { headers, signal, redirect: "error" });
+    } catch {
+      if (repos.length) return { repos, complete: false };
       throw new GitHubRejected("Could not reach GitHub.");
-    });
-    if (!response.ok) throw new GitHubRejected(`GitHub answered ${response.status}.`);
-    for (const repo of (await response.json()) as { full_name: string }[]) repos.push(repo.full_name);
-    if (!response.headers.get("link")?.includes('rel="next"')) return repos;
+    }
+    if (!response.ok) {
+      if (repos.length) return { repos, complete: false };
+      throw new GitHubRejected(`GitHub answered ${response.status}.`);
+    }
+    let batch: { full_name: string }[];
+    try {
+      batch = (await response.json()) as { full_name: string }[];
+    } catch {
+      if (repos.length) return { repos, complete: false };
+      throw new GitHubRejected("Could not read repositories from GitHub.");
+    }
+    for (const repo of batch) repos.push(repo.full_name);
+    if (!response.headers.get("link")?.includes('rel="next"')) return { repos, complete: true };
   }
+  return { repos, complete: false };
+}
+
+/** Warns when an owner token cannot see any repositories under `owner`, without blocking saving it. */
+export async function checkGitHubOwnerAccess(token: string, owner: string): Promise<string | null> {
+  const target = owner.toLowerCase();
+  try {
+    const { repos, complete } = await listGitHubRepos(token);
+    if (repos.some((name) => repositoryOwner(name) === target)) return null;
+    if (complete) {
+      return `This token cannot see any repositories for ${owner}. Check the owner name, repository access, or organization approval.`;
+    }
+    return `No repositories for ${owner} were found in the first ${repos.length} accessible repositories. Check the owner name, repository access, or organization approval.`;
+  } catch {
+    return `Could not verify whether this token can access repositories for ${owner}. Check the owner name, repository access, or organization approval.`;
+  }
+}
+
+/** `owner/name` of repositories the token can reach, most recently pushed first. */
+export async function fetchGitHubRepos(token: string): Promise<string[]> {
+  return (await listGitHubRepos(token)).repos;
 }
 
 /** Only suggest repositories visible to the token that would actually clone them. */

@@ -610,7 +610,7 @@ export function Playground() {
             <div className="mt-0.5 flex items-center gap-1.5 text-xs text-muted-foreground">
               <span className={`size-1.5 rounded-full ${dot}`} />
               {status}
-              <span className="text-faint">· {provider.sizes[1]}</span>
+              <span className="text-faint">· {provider.defaultSize}</span>
             </div>
             <button
               type="button"

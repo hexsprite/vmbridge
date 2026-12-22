@@ -263,7 +263,13 @@ export class T3Gateway {
         seen.refusal = { reason: `T3 protocol ${url.searchParams.get("orchestrationProtocol") ?? "missing"}, not 2` };
         return json({ code: "orchestration_protocol_incompatible", orchestrationProtocolVersion: 2 }, 426);
       }
-      const redeemed = this.clients.redeemTicket(url.searchParams.get("wsTicket") ?? "");
+      // T3's Android app sends its access token as a header instead of a ticket; T3's server takes either.
+      const ticket = url.searchParams.get("wsTicket");
+      const bearer = request.headers.get("authorization")?.match(/^Bearer (.+)$/)?.[1];
+      const client = !ticket && bearer ? this.clients.authenticate(bearer) : null;
+      const redeemed = ticket || !bearer
+        ? this.clients.redeemTicket(ticket ?? "")
+        : client ? { clientId: client.id } : { refused: this.clients.refusal(bearer) };
       if ("refused" in redeemed) {
         seen.refusal = redeemed.refused;
         return unauthenticated();

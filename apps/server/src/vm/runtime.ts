@@ -35,11 +35,13 @@ const gitConfigPath = `${root}/gitconfig`;
 const gitCredentialsPath = `${root}/git-credentials`;
 /** The fingerprint of the sign-ins the running T3 server read from the env file when it started. */
 const startedCredentialsPath = `${t3DataDir}/credentials`;
+/** The npm `t3` version the running T3 server started as. */
+const startedVersionPath = `${t3DataDir}/version`;
 
 /** Credentials VM Bridge passes into a VM. Agents and git use only these, never the provider's. */
 export interface VmCredentials extends AgentSecrets {
   github?: { token: string; login: string; name: string; email: string };
-  githubOwners?: { owner: string; login: string; token: string }[];
+  githubOwners?: { owner: string; login: string; name?: string; email?: string; token: string }[];
   /** Environment variables set in the dashboard. Absent rather than empty, so having none leaves the fingerprint as it was. */
   env?: Record<string, string>;
   /** Set on Kubi VMs only, whose agents get browser and desktop tools (see screen-tools.ts). */
@@ -135,7 +137,7 @@ export function envValueProblem(value: string) {
 
 function envFile(credentials: VmCredentials, fingerprint: string) {
   const lines = [
-    `unset ${providerVars.join(" ")}`,
+    `unset ${providerVars.join(" ")} VMBRIDGE_GH_TOKEN_HASH`,
     `export PATH="${root}/github-bin:${root}/node/bin:${root}/npm/bin:${root}/gh/bin:$PATH"`,
     // Every VM is a sandbox. Some providers (Vast.ai) only give root, and Claude Code refuses to skip its permission
     // prompts as root unless this says it is in one.
@@ -144,6 +146,9 @@ function envFile(credentials: VmCredentials, fingerprint: string) {
     `VMBRIDGE_CREDENTIALS=${fingerprint}`,
   ];
   for (const [name, value] of Object.entries(managedVars(credentials))) if (value) lines.push(`export ${name}=${quote(value)}`);
+  if (credentials.github?.token) {
+    lines.push(`export VMBRIDGE_GH_TOKEN_HASH=${createHash("sha256").update(credentials.github.token).digest("hex")}`);
+  }
   // Single quotes keep every value exact, newlines and `$` included. An empty one is still set. A name saved before it
   // was reserved is left out: one that bash refuses would stop setup on every VM.
   for (const [name, value] of Object.entries(credentials.env ?? {})) if (!envNameProblem(name)) lines.push(`export ${name}=${quote(value)}`);
@@ -161,11 +166,12 @@ function gitConfig({ github, githubOwners }: VmCredentials) {
   const lines = ['[credential "https://github.com"]', "\thelper ="];
   if (githubOwners?.length) lines.push("\tuseHttpPath = true", `\thelper = !bash ${root}/github-owners`);
   else if (github) lines.push(`\thelper = store --file ${gitCredentialsPath}`);
-  if (github) {
+  const author = github ?? githubOwners?.find((entry) => entry.email);
+  if (author?.email) {
     lines.push(
       "[user]",
-      `\tname = ${gitValue(github.name)}`,
-      `\temail = ${gitValue(github.email)}`,
+      `\tname = ${gitValue(author.name ?? author.login)}`,
+      `\temail = ${gitValue(author.email)}`,
     );
   }
   if (github || githubOwners?.length) {
@@ -213,11 +219,35 @@ wrapper=${root}/github-bin:
 export PATH="\${PATH//\${wrapper}/}"
 [ -f ${root}/github-owners ] || exec gh "$@"
 . ${root}/github-owners gh || exit 1
-repo="\${GH_REPO:-}"
-# Parse a copy of the arguments. Only commands that take a repository or endpoint
+
+# Respect a GH_TOKEN (or GITHUB_TOKEN when GH_TOKEN is unset) set on purpose by the caller.
+is_vmbridge_token() {
+  local current="$1" owner login password digest
+  if select_token "*" && [ "$current" = "$password" ]; then return 0; fi
+  if [ -n "\${VMBRIDGE_GH_TOKEN_HASH:-}" ]; then
+    if command -v sha256sum >/dev/null; then
+      digest=$(printf '%s' "$current" | sha256sum | cut -d' ' -f1)
+    elif command -v shasum >/dev/null; then
+      digest=$(printf '%s' "$current" | shasum -a 256 | cut -d' ' -f1)
+    elif command -v node >/dev/null; then
+      digest=$(node -e 'process.stdout.write(require("crypto").createHash("sha256").update(process.argv[1]).digest("hex"))' "$current" 2>/dev/null)
+    fi
+    [ "$digest" = "$VMBRIDGE_GH_TOKEN_HASH" ] && return 0
+  fi
+  return 1
+}
+if [ -n "\${GH_TOKEN:-}" ]; then
+  is_vmbridge_token "$GH_TOKEN" || exec gh "$@"
+elif [ -n "\${GITHUB_TOKEN:-}" ]; then
+  is_vmbridge_token "$GITHUB_TOKEN" || exec gh "$@"
+fi
+
+repo=
+org_owner=
+# Parse a copy of the arguments. Only commands that take a repository, owner or endpoint
 # accept positional targets; a PR title, branch or clone directory can look like owner/repo.
 target_repo() {
-  local target= selector= command="$2"
+  local target= selector= command="$2" top="$1"
   case "$1" in
     api) target=api; shift ;;
     pr|issue)
@@ -226,6 +256,7 @@ target_repo() {
       esac ;;
     repo)
       case "$2" in
+        list) target=owner; shift 2 ;;
         view|clone|fork|create|edit|archive|unarchive|delete|sync|set-default) target="$2"; shift 2 ;;
       esac ;;
   esac
@@ -234,6 +265,10 @@ target_repo() {
       -R|--repo) repo="$2"; shift ;;
       --repo=*|-R=*) repo="\${1#*=}" ;;
       -R?*) repo="\${1#-R}" ;;
+      --org|--owner) org_owner="$2"; shift ;;
+      --org=*|--owner=*) org_owner="\${1#*=}" ;;
+      -o)
+        if [[ "$top" = secret || "$top" = variable ]]; then org_owner="$2"; shift; fi ;;
       --) shift; selector="\${selector:-$1}"; break ;;
       -*)
         [ -n "$target" ] || { shift; continue; }
@@ -246,9 +281,16 @@ target_repo() {
           shift
           continue
         fi
+        if [ "$target" = owner ]; then
+          case "$1" in
+            -L|--limit|--language|--topic|--visibility|--json|--jq|--template|-q|-t) shift ;;
+          esac
+          shift
+          continue
+        fi
         case "$1" in
           -X|--method|-H|--header|-F|--field|-f|--raw-field|-p|--preview|--cache|--hostname|--input|-q|--jq|-t) shift ;;
-          -b|--branch|--json|-s|--source|-u|--upstream-remote-name|--org|--fork-name|--remote-name) shift ;;
+          -b|--branch|--json|-s|--source|-u|--upstream-remote-name|--fork-name|--remote-name) shift ;;
           -d|--description|-h|--homepage|--team|-r|-g|--gitignore|-l|--license|--hash-algorithm) shift ;;
           --add-topic|--remove-topic|--default-branch|--squash-merge-commit-message|--visibility) shift ;;
           --remote) if [ "$target" = create ]; then shift; fi ;;
@@ -263,20 +305,60 @@ target_repo() {
   done
   # gh expands {owner} from GH_REPO or the checkout. Only a literal owner overrides that context.
   if [ "$target" = api ]; then
-    if [[ "$1" =~ ^(https://api[.]github[.]com/|/)?repos/([a-zA-Z0-9-]+/[^/?]+) ]]; then repo="\${BASH_REMATCH[2]}"; fi
+    if [[ "$1" =~ ^(https://api[.]github[.]com/|/)?repos/([a-zA-Z0-9-]+/[^/?]+) ]]; then repo="\${BASH_REMATCH[2]}"
+    elif [[ "$1" =~ ^(https://api[.]github[.]com/|/)?(orgs|users)/([a-zA-Z0-9-]+)([/?]|$) ]]; then org_owner="\${BASH_REMATCH[3]}"
+    fi
   elif [ "$target" = pr ] || [ "$target" = issue ]; then
     if [[ "$selector" =~ ^https://github[.]com/([a-zA-Z0-9-]+/[^/?#]+)/(pull|issues)/[0-9]+([/?#].*)?$ ]]; then repo="\${BASH_REMATCH[1]}"; fi
+  elif [ "$target" = owner ]; then
+    if [[ "$1" =~ ^[a-zA-Z0-9-]+$ ]]; then org_owner="$1"; fi
   elif [[ -n "$target" && "$1" = */* ]]; then
     repo="$1"
   fi
 }
+
+checkout_repo() {
+  local key resolved remote url
+  while IFS=' ' read -r key resolved; do
+    remote="\${key#remote.}"
+    remote="\${remote%.gh-resolved}"
+    case "$resolved" in
+      base)
+        url=$(git remote get-url "$remote" 2>/dev/null)
+        if [ -n "$url" ]; then printf '%s' "$url"; return 0; fi ;;
+      */*)
+        printf '%s' "\${resolved#base:}"
+        return 0 ;;
+    esac
+  done < <(git config --get-regexp '^remote\\.[^.]+\\.gh-resolved$' 2>/dev/null)
+  git remote get-url origin 2>/dev/null
+}
+
+owner_from_repo() {
+  local value="$1"
+  if [[ "$value" =~ ^((https|ssh)://([^/@]+@)?|git@)?github[.]com[:/]([a-zA-Z0-9-]+)/[^/]+/?$ ]]; then
+    printf '%s' "\${BASH_REMATCH[4]}"
+    return 0
+  fi
+  if [[ "$value" =~ ^([a-zA-Z0-9-]+)/[^/]+/?$ ]]; then
+    printf '%s' "\${BASH_REMATCH[1]}"
+    return 0
+  fi
+  return 1
+}
+
 target_repo "$@"
-if [ -z "$repo" ]; then repo=$(git remote get-url origin 2>/dev/null); fi
-case "$repo" in
-  https://github.com/*|ssh://git@github.com/*|github.com/*) repo="\${repo#*github.com/}" ;;
-  git@github.com:*) repo="\${repo#*:}" ;;
-esac
-if [[ "$repo" =~ ^([a-zA-Z0-9-]+)/[^/]+/?$ ]] && select_token "\${BASH_REMATCH[1]}"; then
+target_owner=
+if [ -n "$repo" ]; then
+  target_owner=$(owner_from_repo "$repo" || true)
+elif [ -n "$org_owner" ]; then
+  target_owner="$org_owner"
+else
+  repo="\${GH_REPO:-}"
+  if [ -z "$repo" ]; then repo=$(checkout_repo); fi
+  target_owner=$(owner_from_repo "$repo" || true)
+fi
+if [ -n "$target_owner" ] && select_token "$target_owner"; then
   export GH_TOKEN="$password" GITHUB_TOKEN="$password"
 fi
 exec gh "$@"
@@ -427,6 +509,7 @@ set -euo pipefail
 . ${root}/env
 mkdir -p ${t3DataDir}
 printf '%s' "$VMBRIDGE_CREDENTIALS" > ${startedCredentialsPath}
+node -p 'require(process.argv[1]).version' ${root}/npm/lib/node_modules/t3/package.json > ${startedVersionPath} 2>/dev/null || rm -f ${startedVersionPath}
 # T3 refuses to start when a runtime record from before a VM stop names a dead or reused PID.
 VMBRIDGE_RUNTIME=${t3DataDir}/userdata/server-runtime.json
 if [ -f "$VMBRIDGE_RUNTIME" ]; then
@@ -474,10 +557,10 @@ const newerScript = `const at=(p)=>Date.parse(JSON.parse(require("fs").readFileS
 
 let latest: { version: string; at: number } | undefined;
 
-/** Resolves the npm `t3` version to install: the pinned one, or the latest release. */
-export async function resolveT3Version(pinned: string | null) {
+/** Resolves the npm `t3` version to install: the pinned one, or the latest release. `fresh` skips the cached answer. */
+export async function resolveT3Version(pinned: string | null, fresh = false) {
   if (pinned) return pinned;
-  if (latest && Date.now() - latest.at < 10 * 60_000) return latest.version;
+  if (!fresh && latest && Date.now() - latest.at < 10 * 60_000) return latest.version;
   const response = await fetch("https://registry.npmjs.org/t3/latest", { signal: AbortSignal.timeout(15_000) });
   if (!response.ok) throw new Error(`npm registry answered ${response.status} for t3.`);
   const { version } = (await response.json()) as { version: string };
@@ -601,6 +684,8 @@ export interface T3Status {
   descriptor: string | null;
   /** The fingerprint of the sign-ins the server started with, or null when it never recorded one. */
   credentials: string | null;
+  /** The npm `t3` version the server started as, or null when it never recorded one. */
+  version: string | null;
 }
 
 export interface PreparedVm {
@@ -651,6 +736,7 @@ export async function prepareVm(box: Box, t3Version: string, credentials: VmCred
     `[ ! -f ${root}/skills.json ] || echo "skills $(base64 < ${root}/skills.json | tr -d '\\n')"`,
     `if answer="$(node -e ${quote(probeScript)})"; then echo "t3 $(printf '%s' "$answer" | base64 | tr -d '\\n')"; fi`,
     `[ ! -f ${startedCredentialsPath} ] || echo "started $(cat ${startedCredentialsPath})"`,
+    `[ ! -f ${startedVersionPath} ] || echo "version $(cat ${startedVersionPath})"`,
   );
   const stdout = await runProgram(box, lines.join("\n"), "VM setup", 10 * 60_000, signal);
   const report = new Map<string, string>();
@@ -665,7 +751,7 @@ export async function prepareVm(box: Box, t3Version: string, credentials: VmCred
   return {
     codexAuth: decoded("codex"),
     skillsManifest: decoded("skills"),
-    t3: { descriptor: decoded("t3"), credentials: report.get("started") ?? null },
+    t3: { descriptor: decoded("t3"), credentials: report.get("started") ?? null, version: report.get("version") ?? null },
   };
 }
 
@@ -693,6 +779,8 @@ export interface T3Server {
    * of relaunching the server.
    */
   credentials: string | null;
+  /** The npm `t3` version the running server started as, read back like `credentials`. */
+  version: string | null;
 }
 
 /**
@@ -702,13 +790,15 @@ export interface T3Server {
  */
 export async function startT3(box: Box, token: string | null, restart = false, found?: T3Status): Promise<T3Server> {
   let descriptor = found ? found.descriptor : await probeT3(box);
-  // What the VM recorded holds until the server starts again here. Undefined: read it below.
+  // What the VM recorded holds until the server starts again here. Undefined: read them below.
   let credentials = found?.credentials;
+  let version = found?.version;
   if (descriptor && restart) {
     // A failed restart leaves the old server answering, or none, which the start below handles.
     await box.process("t3").restart().catch(() => {});
     descriptor = await probeT3(box);
     credentials = undefined;
+    version = undefined;
   }
   if (!descriptor) {
     const options = {
@@ -726,6 +816,7 @@ export async function startT3(box: Box, token: string | null, restart = false, f
     descriptor = await probeT3(box);
     if (!descriptor) throw new Error("The T3 server started but does not answer. See its log in the VM.");
     credentials = undefined;
+    version = undefined;
   }
   token ??= (
     await check(
@@ -735,7 +826,8 @@ export async function startT3(box: Box, token: string | null, restart = false, f
     )
   ).trim();
   if (credentials === undefined) credentials = await box.files.read(startedCredentialsPath).catch(() => null);
-  return { descriptor: JSON.parse(descriptor) as T3Server["descriptor"], token, credentials };
+  if (version === undefined) version = (await box.files.read(startedVersionPath).catch(() => "")).trim() || null;
+  return { descriptor: JSON.parse(descriptor) as T3Server["descriptor"], token, credentials, version };
 }
 
 async function probeT3(box: Box) {

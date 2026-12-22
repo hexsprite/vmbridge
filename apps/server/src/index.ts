@@ -29,7 +29,7 @@ import { uploadPrefix } from "./gateway/attachments.ts";
 import { isT3Path, type SocketData } from "./gateway/http.ts";
 import { matchOpenCodeRequest } from "./gateway/opencode.ts";
 import { Listeners } from "./bun/listeners.ts";
-import { wantedHosts } from "./bun/network.ts";
+import { publicOrigin, wantedHosts } from "./bun/network.ts";
 import { Secrets, type Plaintext } from "./settings.ts";
 import type { Sql } from "./sql.ts";
 import { CloudflareTunnel, requestOrigin } from "./bun/tunnel.ts";
@@ -126,6 +126,11 @@ export interface StartOptions {
   host?: string;
   port?: number;
   /**
+   * The address a proxy in front of VM Bridge serves it on, such as Railway's domain for the service. Default:
+   * `VMBRIDGE_PUBLIC_URL`.
+   */
+  publicUrl?: string;
+  /**
    * Installs the latest release and restarts VM Bridge on it, for the dashboard's Update button. It rejects when the
    * install fails; when it works, this process is stopped before it settles. Without it the dashboard shows the command.
    */
@@ -134,6 +139,8 @@ export interface StartOptions {
 
 export async function start(options: StartOptions = {}) {
   const host = options.host;
+  // Read first, so a wrong value stops the start before anything is opened.
+  const publicUrl = publicOrigin(options.publicUrl ?? process.env.VMBRIDGE_PUBLIC_URL);
   const dir = options.dir ?? dataDir();
   const db = openDatabase(databasePath(dir));
   const development = process.env.VMBRIDGE_DEV === "1";
@@ -169,7 +176,7 @@ export async function start(options: StartOptions = {}) {
   // Defined before the server starts listening; its listener only opens once the tunnel is on.
   let tunnel: CloudflareTunnel;
   let listeners: Listeners<Socket>;
-  const served = () => ({ hosts: listeners.hosts(), port: listeners.port, fixed: host !== undefined, localNetwork: settings.get("localNetwork") });
+  const served = () => ({ hosts: listeners.hosts(), port: listeners.port, fixed: host !== undefined, localNetwork: settings.get("localNetwork"), publicUrl });
   network = new BunNetwork({ served, applyAddresses: () => listeners.apply(), settings, secrets, tunnel: () => tunnel });
   // Only the release binary checks (below): from source, `git pull` updates.
   const release = releaseCheck(settings, version);
@@ -250,10 +257,10 @@ export async function start(options: StartOptions = {}) {
           return new Response(null, { status: 302, headers: { location: `${path.replace(/\/+$/, "")}${search}` } });
         }
         if (path.startsWith("/admin/api/")) {
-          return admin.fetch(request, requestOrigin(request, server.requestIP(request)?.address, viaTunnel)).then(withSecurityHeaders);
+          return admin.fetch(request, requestOrigin(request, server.requestIP(request)?.address, viaTunnel, publicUrl)).then(withSecurityHeaders);
         }
         if (isT3Path(path)) {
-          const { address, secure } = requestOrigin(request, server.requestIP(request)?.address, viaTunnel);
+          const { address, secure } = requestOrigin(request, server.requestIP(request)?.address, viaTunnel, publicUrl);
           const origin = { address, secure: path.startsWith("/oauth/mcp/") && secure };
           return gateway.fetch(request, (upgrade, data) => (server.upgrade(upgrade, { data }) ? undefined : null), relay, origin).then((response) => gzipJson(request, response));
         }
