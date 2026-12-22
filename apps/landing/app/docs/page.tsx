@@ -10,10 +10,10 @@ import { Block, Code, List, Table } from "@/components/Prose";
 import { type DocsGroup, DocsNav } from "@/components/DocsNav";
 import { Topology } from "@/components/Topology";
 import { copy } from "@/lib/copy";
-import { commands, deployToCloudflare, github, install, instaboxSignUpUrl, providers, vmLatency } from "@/lib/data";
+import { commands, deployToCloudflare, deployToRailway, github, install, instaboxSignUpUrl, providers, vmLatency } from "@/lib/data";
 import { agentPrompt } from "@/lib/prompt";
 import { openGraph, site } from "@/lib/site";
-import { cloudflareButton, innerPad, primaryButton, railShell, secondaryButton } from "@/lib/styles";
+import { cloudflareButton, innerPad, primaryButton, railShell, railwayButton, secondaryButton } from "@/lib/styles";
 
 const title = "VM Bridge docs: install, providers, sleep and wake";
 const description =
@@ -33,6 +33,7 @@ const groups: DocsGroup[] = [
       { id: "overview", title: "Overview" },
       { id: "install", title: "Install" },
       { id: "deploy-cloudflare", title: "Deploy to Cloudflare" },
+      { id: "deploy-railway", title: "Deploy on Railway" },
       { id: "run", title: "Run" },
       { id: "setup", title: "Set up the dashboard" },
       { id: "pair", title: "Pair T3 Code" },
@@ -206,6 +207,24 @@ bun run compile        # dist/vmbridge
                   The Cloudflare guide
                 </a>{" "}
                 covers the secrets, what gets deployed, limits and cost.
+              </p>
+            </Section>
+
+            <Section id="deploy-railway" title="Deploy on Railway">
+              <p>
+                Or run VM Bridge on Railway, as one always-on service with its own HTTPS address. The template generates the dashboard password
+                and the encryption key, and keeps VM Bridge&apos;s data on a volume. Railway bills the service for what it uses.
+              </p>
+              <a href={deployToRailway} target="_blank" rel="noopener noreferrer" className={railwayButton}>
+                {/* eslint-disable-next-line @next/next/no-img-element -- tiny static mark */}
+                <img src="/providers/railway.svg" alt="" className="size-4" draggable={false} />
+                Deploy on Railway
+              </a>
+              <p>
+                <a href={`${github}/blob/main/docs/railway.md`} className="text-foreground underline underline-offset-4">
+                  The Railway guide
+                </a>{" "}
+                covers the variables, updates and how it differs from running VM Bridge on your own computer.
               </p>
             </Section>
 

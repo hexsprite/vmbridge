@@ -25,6 +25,10 @@ export const secondaryButton =
 export const cloudflareButton =
   "inline-flex h-10 items-center gap-2 rounded-md bg-[#f38020] px-4 font-mono text-[13px] text-black transition-[color,background-color,transform] duration-150 hover:bg-[#f69a4c] active:bg-[#d96f15] active:scale-[0.97]";
 
+/** Railway's dark tile, as behind its logo in the dashboard, for the Deploy on Railway link. */
+export const railwayButton =
+  "inline-flex h-10 items-center gap-2 rounded-md bg-[#13111c] px-4 font-mono text-[13px] text-white ring-1 ring-white/15 transition-[color,background-color,transform] duration-150 hover:bg-[#221f2e] active:bg-[#0b0a10] active:scale-[0.97]";
+
 /** Shared pill for the sliding-indicator tab rows (dashboard shots, CLI commands). */
 export const pill =
   "rounded-md px-3 py-1.5 font-mono text-[13px] text-muted-foreground transition-[color,background-color,transform] duration-150 hover:text-foreground active:scale-[0.97]";

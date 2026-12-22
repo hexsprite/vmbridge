@@ -6,7 +6,9 @@ your VM providers, as they do anywhere else, and Railway can be one of them.
 
 ## Deploy
 
-1. Find **VM Bridge** in Railway's template marketplace and click **Deploy**.
+[![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/deploy/vm-bridge?utm_medium=integration&utm_source=button&utm_campaign=vm-bridge)
+
+1. Click **Deploy on Railway** above, or find **VM Bridge** in Railway's template marketplace, and click **Deploy Now**.
 2. Railway shows the template's variables. The dashboard password and the encryption key are generated for you.
    Keep them, or type your own password (at least 8 characters).
 3. Railway builds the [Dockerfile](../Dockerfile), which takes a few minutes, and starts VM Bridge with a volume at
@@ -24,7 +26,7 @@ For OpenCode, run `vb login <pairing link>` once on each computer, then `vb open
 | `VMBRIDGE_ENCRYPTION_KEY` | Encrypts provider keys, the GitHub token, agent sign-ins and environment variables. Keep a copy in a password manager. VM Bridge will not start with a different key, and without it the saved data can't be read. | Generated, like `openssl rand -base64 32` |
 | `VMBRIDGE_PUBLIC_URL` | The address VM Bridge hands out in pairing links and answers the dashboard on. If you add a custom domain, set this to it. | `https://${{RAILWAY_PUBLIC_DOMAIN}}` |
 | `PORT` | The port VM Bridge listens on. The service's domain forwards to it. | `3774` |
-| `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` | How long Railway waits after asking VM Bridge to stop. VM Bridge uses it to put idle VMs to sleep, so none is left running while it is gone. | `30` |
+| `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` | How long Railway waits after asking VM Bridge to stop before ending it. On stop, VM Bridge spends up to 15 seconds putting idle VMs to sleep, best effort, so this leaves it room. VM Bridge doesn't read this variable itself. | `30` |
 
 Two variables are optional:
 

@@ -1,10 +1,11 @@
 <!--
 VM Bridge's template on Railway's marketplace. Its overview is everything below this comment: paste it into the
-template's overview in Railway's template composer. The headings follow Railway's template best practices. The guide
-for people deploying it is railway.md.
+template's overview in Railway's template composer. The headings follow the layout Railway's composer requires. The
+guide for people deploying it is railway.md.
 
-The template has one service, named VM Bridge, with the VM Bridge logo (apps/web/src/assets/logo.svg) as its icon and
-the template's:
+The template is named VM Bridge, in the AI/ML category, with the description "Run T3 Code and OpenCode agents on cloud
+VMs that sleep when idle." (Railway allows 25 to 75 characters). It has one service, named VM Bridge, with the VM
+Bridge logo (apps/web/src/assets/logo.svg) as its icon and the template's:
 
 - Source: this repository, main branch. Railway builds the Dockerfile at its root.
 - Variables, each with the description from the table in railway.md:
@@ -18,7 +19,7 @@ the template's:
 - Deploy: healthcheck path /dashboard, one replica, Serverless off.
 -->
 
-# Deploy and Host VM Bridge with Railway
+# Deploy and Host VM Bridge on Railway
 
 VM Bridge runs your T3 Code and OpenCode agents on cloud VMs. Repositories share VMs, idle VMs sleep, and they wake
 when you send a message. One dashboard manages your VM providers, GitHub, agent sign-ins and devices. It's free and
@@ -65,7 +66,7 @@ dashboard. The VMs themselves run at your providers, billed by them.
 - `VMBRIDGE_PUBLIC_URL`: the service's Railway address, which pairing links use. Change it if you add a custom domain.
 - A volume at `/data` keeps VM Bridge's database across deploys.
 
-### Why Deploy VM Bridge on Railway?
+## Why Deploy VM Bridge on Railway?
 
 Railway is a singular platform to deploy your infrastructure stack. Railway will host your infrastructure so you
 don't have to deal with configuration, while allowing you to vertically and horizontally scale it.

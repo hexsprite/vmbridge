@@ -41,8 +41,11 @@ Or run it on Cloudflare with no machine of your own:
 
 See [docs/cloudflare.md](docs/cloudflare.md).
 
-Or run it on Railway, with its own HTTPS address, from the VM Bridge template. See
-[docs/railway.md](docs/railway.md).
+Or run it on Railway, with its own HTTPS address:
+
+[![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/deploy/vm-bridge?utm_medium=integration&utm_source=button&utm_campaign=vm-bridge)
+
+See [docs/railway.md](docs/railway.md).
 
 ## Get started
 
