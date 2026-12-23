@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { childEnv, compiled, dataDir } from "@vmbridge/server";
+import { childEnv, compiled, dataDir } from "@vmbridge/server/local";
 
 const label = "dev.vmbridge";
 

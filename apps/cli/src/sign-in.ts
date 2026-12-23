@@ -2,7 +2,7 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { join } from "node:path";
-import { databasePath, dataDir, defaultPort, pairThisMachine, tokenExchange } from "@vmbridge/server";
+import { databasePath, dataDir, defaultPort } from "@vmbridge/server/local";
 
 export interface SignIn {
   url: string;
@@ -29,12 +29,13 @@ function save(signIn: SignIn) {
 }
 
 /** The saved sign-in. On the machine VM Bridge runs on, the CLI pairs itself the first time; elsewhere it needs `login`. */
-export function signIn(): SignIn {
+export async function signIn(): Promise<SignIn> {
   const existing = savedSignIn();
   if (existing) return existing;
   if (!existsSync(databasePath())) {
     throw new Error("Sign in to VM Bridge first with `vmbridge login <pairing link>`. Make the link in the dashboard, under Devices.");
   }
+  const { pairThisMachine } = await import("@vmbridge/server");
   return save({ url: `http://127.0.0.1:${defaultPort}`, token: pairThisMachine(`Terminal on ${hostname()}`), local: true });
 }
 
@@ -48,6 +49,7 @@ export async function login(link: string | undefined) {
   }
   const token = new URLSearchParams(url.hash.slice(1)).get("token");
   if (!token) throw new Error("That is not a pairing link: it has no #token=.");
+  const { tokenExchange } = await import("@vmbridge/server");
   const response = await fetch(new URL("/oauth/token", url.origin), {
     method: "POST",
     headers: { "content-type": "application/x-www-form-urlencoded" },
@@ -77,12 +79,12 @@ export async function ask(path: string, init: RequestInit) {
     }).catch(() => {
       throw new Error(`Could not reach VM Bridge at ${signIn.url}. Is it running?`);
     });
-  let session = signIn();
+  let session = await signIn();
   let response = await send(session);
   if (response.status === 401) {
     rmSync(signInPath(), { force: true });
     if (!session.local) throw new Error("VM Bridge signed this terminal out. Sign in again with `vmbridge login <pairing link>`.");
-    session = signIn();
+    session = await signIn();
     response = await send(session);
   }
   if (!response.ok) throw new Error(`VM Bridge answered ${response.status}.`);

@@ -6,7 +6,7 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { dataDir } from "@vmbridge/server";
+import { dataDir } from "@vmbridge/server/local";
 
 export interface SidebarOptions {
   repository: string;

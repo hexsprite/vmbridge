@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { basename, join } from "node:path";
-import { childEnv, dataDir } from "@vmbridge/server";
+import { childEnv, dataDir } from "@vmbridge/server/local";
 
 export const pidFile = () => join(dataDir(), "vmbridge.pid");
 

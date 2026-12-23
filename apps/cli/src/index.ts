@@ -2,17 +2,17 @@
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
-import { compiled, linkManager, dashboardKey, dataDir, defaultPort, start, version } from "@vmbridge/server";
+import { compiled, dataDir, defaultPort, version } from "@vmbridge/server/local";
 import { pidFile, restartSignal, runningPid, stopProcess } from "./process.ts";
 import { protectLog, service, serviceAddresses } from "./service.ts";
 import { claudeCode } from "./claude.ts";
 import { codex } from "./codex.ts";
 import { launch, resume, type TerminalAgent } from "./launch.ts";
 import { openCode } from "./opencode.ts";
-import { placementMcp } from "./placement-mcp.ts";
-import { prepareLink } from "./peer-runs.ts";
 import { login } from "./sign-in.ts";
-import { update, updateFromDashboard } from "./update.ts";
+
+// Loaded by the commands that need it, so the ones that open an agent start at once.
+const loadServer = () => import("@vmbridge/server");
 
 const help = `VM Bridge ${version}
 
@@ -97,7 +97,7 @@ async function chooseKey(): Promise<string> {
  * variable, leaving the password to the dashboard's onboarding.
  */
 async function ensureKey({ force = false, ask = true } = {}) {
-  const keys = dashboardKey();
+  const keys = (await loadServer()).dashboardKey();
   // Opening the password store makes the encryption key on a new install, so the server will not report it.
   if (keys.encryptionKey.created) keyNotice(keys.encryptionKey.location);
   try {
@@ -144,6 +144,7 @@ async function run({ awsProvider, ...options }: ReturnType<typeof serverOptions>
   // The dashboard installs updates only for the background service, which the update starts again. A terminal's VM
   // Bridge would end with nothing to start it, so its dashboard shows `vmbridge update` instead.
   const asService = compiled && (await service.pid()) === process.pid;
+  const [{ start }, { updateFromDashboard }] = await Promise.all([loadServer(), import("./update.ts")]);
   const server = await start({ ...options, ...(asService ? { installUpdate: updateFromDashboard } : {}) });
   mkdirSync(dataDir(), { recursive: true, mode: 0o700 });
   writeFileSync(pidFile(), String(process.pid));
@@ -247,14 +248,14 @@ async function main() {
     case "stop":
       return stop();
     case "update":
-      return update({ check: values.check === true });
+      return (await import("./update.ts")).update({ check: values.check === true });
     case "mcp":
-      return placementMcp();
+      return (await import("./placement-mcp.ts")).placementMcp();
     case "links":
-      if (subcommand === "prepare") return prepareLink(positionals.slice(2), values.create === true, {
+      if (subcommand === "prepare") return (await import("./peer-runs.ts")).prepareLink(positionals.slice(2), values.create === true, {
         senderEnvironmentId: values.from, projectId: values.project, runId: values.run,
       });
-      return console.log(linkManager(subcommand, positionals[2]));
+      return console.log((await loadServer()).linkManager(subcommand, positionals[2]));
     case "password":
       return ensureKey({ force: true });
     case "login":

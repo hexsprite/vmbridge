@@ -3,7 +3,6 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { ServerWebSocket, WebSocketHandler } from "bun";
-import { version } from "../../../package.json" with { type: "json" };
 import { Admin } from "./admin.ts";
 import { Clients } from "./auth/clients.ts";
 import { DashboardAuth } from "./auth/dashboard.ts";
@@ -28,6 +27,7 @@ import { previewUploadBytes, previewUploadPath } from "./gateway/preview.ts";
 import { uploadPrefix } from "./gateway/attachments.ts";
 import { isT3Path, type SocketData } from "./gateway/http.ts";
 import { matchOpenCodeRequest } from "./gateway/opencode.ts";
+import { compiled, dataDir, databasePath, defaultPort, version } from "./local.ts";
 import { Listeners } from "./bun/listeners.ts";
 import { publicOrigin, wantedHosts } from "./bun/network.ts";
 import { Secrets, type Plaintext } from "./settings.ts";
@@ -40,13 +40,7 @@ import { isWatchPath, type Viewer } from "./watch/watch.ts";
 /** A T3 client's RPC socket, or a relayed stream's: a watch page's or a preview tab's. */
 type Socket = SocketData | { viewer: Viewer };
 
-export { version };
-export { childEnv } from "./bun/env.ts";
-export const defaultPort = 3774;
-export const dataDir = () => process.env.VMBRIDGE_HOME || join(homedir(), ".vmbridge");
-export const databasePath = (dir = dataDir()) => join(dir, "main.db");
-/** Running as the compiled release binary, not with Bun from source. Only the binary can update itself. */
-export const compiled = Bun.main.startsWith("/$bunfs/") || Bun.main.startsWith("B:/~BUN/");
+export * from "./local.ts";
 export { checksumFor, isNewer, latestVersion, releaseRepo } from "./release.ts";
 export { tokenExchange } from "./gateway/http.ts";
 

@@ -9,6 +9,9 @@ const result = await Bun.build({
   compile: { ...(target ? { target } : {}), outfile, autoloadBunfig: false, autoloadDotenv: false },
   plugins: [tailwind],
   minify: true,
+  // Already parsed, so a command starts in a few milliseconds.
+  bytecode: true,
+  format: "esm",
   define: {
     "process.env.NODE_ENV": JSON.stringify("production"),
     // Release builds get the Boat OAuth client ID from a repository secret.

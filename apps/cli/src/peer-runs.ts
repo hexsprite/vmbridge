@@ -37,7 +37,7 @@ export async function prepareLink(args: string[], create: boolean, outside?: {
 }) {
   const threadId = args.at(-1);
   if (!threadId || args.length > 2) throw new Error("Use vmbridge links prepare [provider] <thread-id> [--create].");
-  const { url, token } = signIn();
+  const { url, token } = await signIn();
   const send = async (body?: object) => {
     const response = await fetch(new URL("/api/vmbridge/links/prepare", url), {
       method: body ? "POST" : "GET", redirect: "error",
