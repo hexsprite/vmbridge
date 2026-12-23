@@ -94,6 +94,8 @@ export class Typing {
   /** Whether the user is in this window, once the terminal has said so. */
   private focused = false;
   private cutOff = "";
+  /** Whether `cutOff` is in the middle of text that only `mayEnd` ends. */
+  private midText = false;
   private oddSince: number | null = null;
   private work = Promise.resolve();
   /** Steps that wait for the one before them. */
@@ -120,9 +122,13 @@ export class Typing {
   output(data: string) {
     return this.next(async () => {
       // Half a sequence waits for its other half, so predicted text is never drawn inside one. A long copy comes in
-      // many pieces, which are searched only once it may be whole.
-      if (this.cutOff.length > longest) this.cutOff = "";
-      if (carriesText.test(this.cutOff) && !this.cutOff.endsWith("\x1b") && !mayEnd.test(data)) {
+      // many pieces, which are searched only once it may be whole. Until then nothing reads `cutOff`: each look at a
+      // text that was just added to copies all of it.
+      if (this.cutOff.length > longest) {
+        this.cutOff = "";
+        this.midText = false;
+      }
+      if (this.midText && !mayEnd.test(data)) {
         this.cutOff += data;
         return;
       }
@@ -130,6 +136,7 @@ export class Typing {
       const end = text.search(unfinished);
       const whole = end < 0 ? text : text.slice(0, end);
       this.cutOff = text.slice(whole.length);
+      this.midText = carriesText.test(this.cutOff) && !this.cutOff.endsWith("\x1b");
       if (!whole) return;
       // Taking it off reads the screen as it was before this output.
       const before = this.takeAllOff();
