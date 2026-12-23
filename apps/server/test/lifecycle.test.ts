@@ -1262,6 +1262,31 @@ describe("machines that stop and start without VM Bridge", () => {
     }
   });
 
+  test("a message for a VM AWS took back wakes it when nothing else tries any more", async () => {
+    const { fleet, store, driver, box, t3, hub } = idleFleet();
+    fleet.reconnectPausesMs = [1];
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    store.setThreadVm("t1", vm.id);
+    let failure: Error = noCapacity("This spot instance cannot start until AWS has capacity for it again.", "aws", "sb1", true);
+    driver.wake = async () => {
+      throw failure;
+    };
+    for (const socket of t3.sockets) socket.close();
+    await until(() => fleet.waitingForMachine(vm.id) && store.vm(vm.id)?.state === "error");
+    // Any other failure ends the tries.
+    failure = new Error("The provider did not answer.");
+    fleet.retryWaiting(Date.now() + 5_000);
+    await until(() => !fleet.waitingForMachine(vm.id));
+
+    driver.wake = async () => box;
+    const message = { type: "message.dispatch", commandId: "m1", threadId: "t1", message: { text: "go on" } };
+    expect(hub.holdsMessage(message)).toBe(true);
+    hub.holdCommand(message);
+    await until(() => Boolean(fleet.backend(vm.id)));
+    hub.close();
+  });
+
   test("a sleeping VM whose machine was started outside VM Bridge shows as awake, unless VM Bridge was putting it to sleep", async () => {
     const { fleet, driver, events } = idleFleet();
     let machine = "paused";

@@ -590,9 +590,10 @@ export class Hub extends EventEmitter<HubEvents> {
     if (payload.type === "message.dispatch") {
       this.traffic.record({ kind: "system", operation: "Message held until the VM is back", vmId: vm.id });
       this.emit("wake", vm.id);
-      // An away VM comes back by itself, now for this message too, whoever else leaves. A failed wake shows in the
-      // thread, and the next message tries again.
-      if (!this.fleet.join(vm.id) && !this.fleet.machineAway(vm.id)) void this.fleet.ensure(vm.id).catch(() => {});
+      // A VM waited for comes back by itself, now for this message too, whoever else leaves. One taken back that nothing
+      // tries to start any more needs a wake like any other. A failed wake shows in the thread, and the next message
+      // tries again.
+      if (!this.fleet.join(vm.id)) void this.fleet.ensure(vm.id).catch(() => {});
     }
     void this.replayHeld(vm.id);
     return this.sequence;
