@@ -46,6 +46,7 @@ const groups: DocsGroup[] = [
     sections: [
       { id: "flow", title: "How a request flows" },
       { id: "placement", title: "Where repositories run" },
+      { id: "setup-scripts", title: "Setup scripts" },
       { id: "sleep", title: "Sleep and wake" },
       { id: "providers", title: "Providers" },
     ],
@@ -262,7 +263,7 @@ bun run compile        # dist/vmbridge
                 Latest, VM Bridge checks for a new T3 release every hour and rebuilds its base snapshots, while new VMs keep starting from the previous
                 ones. Running VMs update once their threads stop, and sleeping ones when they wake. When a new model needs a newer
                 Claude Code or Codex, VMs update that once their threads stop too. Under{" "}
-                <strong>Repositories</strong> you can send a repository to a given provider and VM size.
+                <strong>Repositories</strong> you can send a repository to a given provider and VM size, and give it a setup script.
               </p>
             </Section>
 
@@ -343,7 +344,31 @@ bun run compile        # dist/vmbridge
                   "New threads and OpenCode worktrees follow the same rules, so a busy repository spreads over up to 4 VMs, including VMs other repositories use.",
                   "If no VM can be added, the thread runs on the least loaded VM and says it may be slow. VM Bridge tries adding a VM again after 10 minutes.",
                   "A thread's worktree, branch and unpushed changes live on its VM, so a running thread never moves. A new thread from a branch only one VM has starts on that VM.",
+                  "A repository with a setup script gets VMs of its own, and shares one only when no VM can be added.",
                   "Deleting a VM on the dashboard names every repository on it first.",
+                ]}
+              />
+            </Section>
+
+            <Section id="setup-scripts" title="Setup scripts">
+              <p>
+                A setup script installs the tools a repository needs, so its agents do not spend their first turn on it. Add it to the root of the
+                repository&apos;s default branch as <Code>vb-init.sh</Code>:
+              </p>
+              <Block>{`sudo apt-get update
+sudo apt-get install -y ffmpeg
+npm install -g --prefix ~/.local vercel`}</Block>
+              <p>
+                Or write one under <strong>Settings</strong>, <strong>Repositories</strong>, which is then used instead of the file. Only
+                repositories on GitHub can have one.
+              </p>
+              <List
+                items={[
+                  "On providers with snapshots, VM Bridge runs the script once, saves the result, and starts the repository's new VMs from it. On Kubi, Vast.ai and AWS it runs once on each new VM, before the first thread starts.",
+                  "It runs before the repository is cloned, so it cannot use its files, and it is not given your sign-ins or environment variables. Leave passwords and keys out of it. Install the repository's own dependencies with a project script in T3 Code.",
+                  "It runs with bash, stops at the first command that fails, and has 30 minutes. sudo works on every provider, and agents find what is in ~/.local/bin.",
+                  "When it fails, the dashboard shows why, and new VMs start without the tools. When only the snapshot could not be made, as on a plan with no VM to spare, the script runs on each new VM instead.",
+                  "A change to the file is read within the hour, or when the repository next needs a VM. It reaches new VMs, not the ones a repository already has.",
                 ]}
               />
             </Section>

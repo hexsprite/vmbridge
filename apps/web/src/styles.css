@@ -300,6 +300,32 @@
   animation-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
 }
 
+/* A setup script in ScriptEditor.tsx, in highlight.js's classes. */
+.script {
+  .hljs-comment,
+  .hljs-meta {
+    color: var(--muted-foreground);
+  }
+  .hljs-built_in,
+  .hljs-title {
+    color: #a78bfa;
+  }
+  .hljs-keyword,
+  .hljs-literal {
+    color: #f472b6;
+  }
+  .hljs-attr {
+    color: #7dd3fc;
+  }
+  .hljs-string {
+    color: var(--success);
+  }
+  .hljs-variable,
+  .hljs-subst {
+    color: var(--warning);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .rise,
   .stagger > *,

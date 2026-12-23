@@ -22,6 +22,7 @@ import { CopyButton } from "./CopyButton.tsx";
 import { Devices } from "./Devices.tsx";
 import { Environment } from "./Environment.tsx";
 import { Page, Section, type Tab } from "./Page.tsx";
+import { SetupScriptDialog, SetupStatus } from "./RepoSetup.tsx";
 
 export type SettingsTab = "vms" | "repos" | "env" | "devices" | "addresses" | "password";
 
@@ -213,7 +214,7 @@ function RuleChoices({ overview, rule, onChange }: { overview: Overview; rule: R
       </Select>
       {sized && (
         <Select value={size ?? fallback} onValueChange={(value) => onChange({ size: value === fallback ? null : value })}>
-          <SelectTrigger aria-label="Size" size="sm" className="w-full sm:w-48">
+          <SelectTrigger aria-label="Size" size="sm" className="w-full sm:w-40">
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
@@ -287,6 +288,7 @@ function RepoRules({ overview }: { overview: Overview }) {
   const [rules, setRules] = useState(overview.repoRules);
   const [repos, setRepos] = useState<string[]>([]);
   const [draft, setDraft] = useState<RepoRule>({ repo: "", provider: null, size: null });
+  const [editing, setEditing] = useState<string | null>(null);
   const action = useAction();
   useEffect(() => void api<string[]>("/github/repos").then(setRepos, () => {}), []);
   // Each save sends the whole list, so saves run one at a time, each applied to what the last one saved.
@@ -302,40 +304,68 @@ function RepoRules({ overview }: { overview: Overview }) {
     );
     return queue.current;
   };
+  const same = (one: string, other: string) => one.toLowerCase() === other.toLowerCase();
   const listed = new Set(rules.map((rule) => rule.repo.toLowerCase()));
+  // A repository with a vb-init.sh is listed too. Its first change here makes it a rule.
+  const rows = [...rules, ...overview.repoSetups.filter((setup) => !listed.has(setup.repo.toLowerCase())).map(({ repo }): RepoRule => ({ repo, provider: null, size: null }))];
+  const change = (repo: string, update: Partial<RepoRule>) =>
+    save((list) =>
+      list.some((entry) => same(entry.repo, repo))
+        ? list.map((entry) => (same(entry.repo, repo) ? { ...entry, ...update } : entry))
+        : [...list, { repo, provider: null, size: null, ...update }],
+    );
   return (
     <Section title="Repositories">
       <div className="flex flex-col gap-3">
         <div className="divide-y overflow-hidden rounded-xl border bg-card">
-          {rules.map((rule) => {
+          {rows.map((rule) => {
             const [owner, name] = rule.repo.split("/");
+            const setup = overview.repoSetups.find((entry) => same(entry.repo, rule.repo));
             return (
-              <div key={rule.repo} className="flex flex-wrap items-center gap-3 p-3 sm:flex-nowrap">
-                <span className="grid size-9 shrink-0 place-items-center rounded-lg bg-muted text-muted-foreground">
-                  <HugeiconsIcon icon={GithubIcon} className="size-[18px]" strokeWidth={1.75} />
-                </span>
-                <div className="min-w-0 flex-1 truncate">
-                  <span className="text-muted-foreground">{owner}/</span>
-                  <span className="font-medium">{name}</span>
+              <div key={rule.repo} className="flex flex-col gap-2 p-3">
+                <div className="flex flex-wrap items-center gap-3 sm:flex-nowrap">
+                  <span className="grid size-9 shrink-0 place-items-center rounded-lg bg-muted text-muted-foreground">
+                    <HugeiconsIcon icon={GithubIcon} className="size-[18px]" strokeWidth={1.75} />
+                  </span>
+                  <div className="min-w-0 flex-1 truncate" title={rule.repo}>
+                    <span className="text-muted-foreground">{owner}/</span>
+                    <span className="font-medium">{name}</span>
+                  </div>
+                  <div className="order-last grid w-full grid-cols-2 gap-2 sm:order-none sm:flex sm:w-auto">
+                    <RuleChoices overview={overview} rule={rule} onChange={(update) => void change(rule.repo, update)} />
+                  </div>
+                  <div className="flex shrink-0">
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <Button variant="ghost" size="icon-sm" aria-label={`Setup script for ${rule.repo}`} className="text-muted-foreground" onClick={() => setEditing(rule.repo)}>
+                          <HugeiconsIcon icon={CommandLineIcon} strokeWidth={1.75} />
+                        </Button>
+                      </TooltipTrigger>
+                      <TooltipContent>Setup script</TooltipContent>
+                    </Tooltip>
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <Button
+                          variant="ghost"
+                          size="icon-sm"
+                          aria-label={`Remove ${rule.repo}`}
+                          // One listed only for its vb-init.sh has nothing here to remove. Hidden, so the rows stay aligned.
+                          className={cn("text-muted-foreground hover:text-destructive", !listed.has(rule.repo.toLowerCase()) && "invisible")}
+                          disabled={action.busy}
+                          onClick={() => void save((list) => list.filter((entry) => entry.repo !== rule.repo))}
+                        >
+                          <HugeiconsIcon icon={Delete02Icon} strokeWidth={1.75} />
+                        </Button>
+                      </TooltipTrigger>
+                      <TooltipContent>Remove</TooltipContent>
+                    </Tooltip>
+                  </div>
                 </div>
-                <div className="order-last grid w-full grid-cols-2 gap-2 sm:order-none sm:flex sm:w-auto">
-                  <RuleChoices overview={overview} rule={rule} onChange={(change) => void save((list) => list.map((entry) => (entry.repo === rule.repo ? { ...entry, ...change } : entry)))} />
-                </div>
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <Button
-                      variant="ghost"
-                      size="icon-sm"
-                      aria-label={`Remove ${rule.repo}`}
-                      className="text-muted-foreground hover:text-destructive"
-                      disabled={action.busy}
-                      onClick={() => void save((list) => list.filter((entry) => entry.repo !== rule.repo))}
-                    >
-                      <HugeiconsIcon icon={Delete02Icon} strokeWidth={1.75} />
-                    </Button>
-                  </TooltipTrigger>
-                  <TooltipContent>Remove</TooltipContent>
-                </Tooltip>
+                {setup && (
+                  <div className="sm:pl-12">
+                    <SetupStatus setup={setup} />
+                  </div>
+                )}
               </div>
             );
           })}
@@ -348,7 +378,7 @@ function RepoRules({ overview }: { overview: Overview }) {
           >
             <RepoPicker id="rule-repo" value={draft.repo} repos={repos.filter((repo) => !listed.has(repo.toLowerCase()))} onChange={(repo) => setDraft({ ...draft, repo })} />
             <div className="grid grid-cols-2 gap-2 sm:flex">
-              <RuleChoices overview={overview} rule={draft} onChange={(change) => setDraft((current) => ({ ...current, ...change }))} />
+              <RuleChoices overview={overview} rule={draft} onChange={(update) => setDraft((current) => ({ ...current, ...update }))} />
             </div>
             <Button type="submit" size="sm" className="h-8 px-3" disabled={action.busy || !draft.repo.trim()}>
               <HugeiconsIcon icon={Add01Icon} data-icon="inline-start" strokeWidth={2} />
@@ -357,8 +387,16 @@ function RepoRules({ overview }: { overview: Overview }) {
           </form>
         </div>
         {action.error && <FieldError>{action.error}</FieldError>}
-        <p className="text-[13px] text-muted-foreground">New VMs for a repository use its provider{sizedProviders(overview).length ? " and size" : ""}. When it is busy, its extra VMs match its first one.</p>
+        <p className="text-[13px] text-muted-foreground">New VMs for a repository use its provider{sizedProviders(overview).length ? " and size" : ""}. When it is busy, its extra VMs match its first one. A repository with a setup script gets VMs of its own.</p>
       </div>
+      {editing && (
+        <SetupScriptDialog
+          repo={editing}
+          saved={rules.find((rule) => same(rule.repo, editing))?.setupScript}
+          onSave={(setupScript) => change(editing, { setupScript })}
+          onClose={() => setEditing(null)}
+        />
+      )}
     </Section>
   );
 }
