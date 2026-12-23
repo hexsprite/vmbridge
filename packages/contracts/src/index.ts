@@ -2,7 +2,7 @@
 export { portableClaudeSettings } from "./claude-settings.ts";
 export { isCtrl, notTyped } from "./terminal-keys.ts";
 
-export const providerIds = ["agent37", "aws", "boat", "boxd", "daytona", "e2b", "freestyle", "instabox", "kubi", "microsandbox", "railway", "superserve", "vast", "bead"] as const;
+export const providerIds = ["agent37", "aws", "boat", "boxd", "cubicle", "daytona", "e2b", "freestyle", "instabox", "kubi", "microsandbox", "railway", "superserve", "vast", "bead"] as const;
 export type ProviderId = (typeof providerIds)[number];
 
 /** One of a provider's sizes (see `VmShape`), such as "4x16". Each provider lists its own. */
