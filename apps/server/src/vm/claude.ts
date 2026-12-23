@@ -29,6 +29,8 @@ done
 ${ready}
 exec claude --settings ${quote(`${folder}/settings.json`)} "$@"`;
   },
+  redraw: "SIGCONT",
+  quitLetters: ["c", "d"],
   /**
    * Claude Code notes what it does in `sessions/<pid>.json` in its config folder: `idle` at its prompt, `busy` in a
    * turn, `shell` while only a command it left in the background runs, and `waiting` for a person, with what for. A

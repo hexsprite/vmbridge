@@ -1,5 +1,6 @@
 // Types shared by the VM Bridge server and its web dashboard. The admin API returns these shapes.
 export { portableClaudeSettings } from "./claude-settings.ts";
+export { portableGrokSettings } from "./grok-settings.ts";
 export { portablePiSettings, themesNamed } from "./pi-settings.ts";
 export { isCtrl, notTyped } from "./terminal-keys.ts";
 
@@ -535,8 +536,8 @@ export interface Setup {
 export const agentKinds = ["codex", "claude", "opencode"] as const;
 export type AgentKind = (typeof agentKinds)[number];
 
-/** The agents `vb` opens in a worktree on a VM, such as `vb codex`. The dashboard manages no sign-ins for Pi. */
-export const launchKinds = [...agentKinds, "pi"] as const;
+/** The agents `vb` opens in a worktree on a VM, such as `vb codex`. The dashboard manages no sign-ins for Pi and Grok Build. */
+export const launchKinds = [...agentKinds, "pi", "grok"] as const;
 export type LaunchKind = (typeof launchKinds)[number];
 
 /**

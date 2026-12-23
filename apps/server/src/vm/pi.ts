@@ -96,6 +96,8 @@ if [ -n "\${ANTHROPIC_BASE_URL:-}" ]; then unset ANTHROPIC_AUTH_TOKEN; fi
 rm -f ${quote(`${folder}/state`)}
 ${ready}
 exec ${app}/pi --continue --approve -e ${quote(`${folder}/vmbridge.js`)}`,
+  redraw: "SIGCONT",
+  quitLetters: ["c", "d"],
   /** Pi runs each command, its own and those the user types after \`!\`, as a process group of its own. Anything not known here counts as work. */
   idle: `(pid, folder) => read(folder + "/state") === "idle" && !children(pid).some(({ id, group }) => id === group)`,
   lastPrompt: `(worktree) => lastEntry(newest("${config}/sessions/--" + worktree.slice(1).replace(/[/:]/g, "-") + "--"), ({ message }) =>

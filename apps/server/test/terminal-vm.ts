@@ -14,13 +14,13 @@ afterEach(() => {
 
 export const worktree = "/workspace/.worktrees/app/ab12cd34";
 
-/** It has a /proc of its own. VM Bridge's programs run on it with this machine's bash and node. */
+/** It has a /proc and /etc/grok of its own. VM Bridge's programs run on it with this machine's bash and node. */
 export function vm({ kind }: Pick<TerminalProgram, "kind">) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "vmb-agent-")));
   dirs.push(dir);
-  const at = (path: string) => path.replace(/^\/(?=workspace|proc)/, `${dir}/`);
+  const at = (path: string) => path.replace(/^\/(?=workspace|proc|etc)/, `${dir}/`);
   const here = (text: string) =>
-    text.replaceAll("projects/-workspace", `projects/${conversations("/workspace")}`).replaceAll("/workspace", at("/workspace")).replace(/ \/proc(?=\s)/g, ` ${at("/proc")}`);
+    text.replaceAll("projects/-workspace", `projects/${conversations("/workspace")}`).replaceAll("/workspace", at("/workspace")).replaceAll("/etc/grok", at("/etc/grok")).replace(/ \/proc(?=\s)/g, ` ${at("/proc")}`);
   /** Where Claude Code keeps a folder's conversations. */
   const conversations = (path: string) => at(path).replace(/[^a-zA-Z0-9]/g, "-");
   const files = (program: string) =>

@@ -1,8 +1,9 @@
-// Agents whose own app runs in a terminal on a VM: Claude Code for `vmbridge claude` and Pi for `vmbridge pi`. Each runs
-// in one of T3's terminals (see gateway/terminals.ts), started by a script `prepareProgram` writes for its worktree.
+// Agents whose own app runs in a terminal on a VM: Claude Code, Pi and Grok Build, as for `vmbridge claude`. Each runs in
+// one of T3's terminals (see gateway/terminals.ts), started by a script `prepareProgram` writes for its worktree.
 import type { LaunchKind } from "@vmbridge/contracts";
 import type { Box } from "../providers/index.ts";
 import { claude } from "./claude.ts";
+import { grok } from "./grok.ts";
 import { pi } from "./pi.ts";
 import { put, quote, root, runProgram, writes } from "./runtime.ts";
 
@@ -21,16 +22,20 @@ export interface TerminalProgram {
   prepare(worktree: string, folder: string): string;
   /** Shell lines that run in the worktree and end with it in the shell's place. `ready` gets the terminal ready for it. */
   start(worktree: string, folder: string, ready: string): string;
+  /** The signal that has it draw its whole screen again. */
+  redraw: "SIGCONT" | "SIGWINCH";
+  /** The letters that quit it, each with Ctrl. */
+  quitLetters: string[];
   /**
-   * A JavaScript function of its process ID and folder: whether it only waits for the user. It can use `read`, `list`
-   * and `children` (see `helpers`).
+   * A JavaScript function of its process ID and folder: whether it only waits for the user. It can use `read`, `list`,
+   * `children` and `environment` (see `helpers` and `busyScript`).
    */
   idle: string;
   /** A JavaScript function of a worktree: the last prompt the user sent there. It can use `read`, `newest` and `lastEntry`. */
   lastPrompt: string;
 }
 
-export const terminalPrograms = [claude, pi];
+export const terminalPrograms = [claude, pi, grok];
 
 const base = (program: TerminalProgram) => `${root}/${program.kind}-terminals`;
 export const folderOf = (program: TerminalProgram, worktree: string) => `${base(program)}/${worktree.split("/").slice(-2).join("/")}`;
@@ -64,16 +69,18 @@ ${program.start(worktree, folder, ready)}
 const helpers = `const fs = require("fs");
 const read = (path) => { try { return fs.readFileSync(path, "utf8"); } catch { return ""; } };
 const list = (path) => { try { return fs.readdirSync(path); } catch { return []; } };
+const environment = (proc, pid) => read(proc + "/" + pid + "/environ").split("\\0").filter(Boolean);
 const running = (proc, variable, folder) => {
   const pid = read(folder + "/pid").trim();
-  return /^[0-9]+$/.test(pid) && read(proc + "/" + pid + "/environ").split("\\0").includes(variable + "=" + folder) ? pid : null;
+  return /^[0-9]+$/.test(pid) && environment(proc, pid).includes(variable + "=" + folder) ? pid : null;
 };`;
 
-/** Prints the process ID of the folder's agent when it runs, and has it draw its whole screen again if it knows how. */
+/** Prints the process ID of the folder's agent when it runs, and has it draw its whole screen again. */
 const joinScript = `${helpers}
-const pid = running(...process.argv.slice(1));
+const [proc, variable, folder, redraw] = process.argv.slice(1);
+const pid = running(proc, variable, folder);
 if (pid) {
-  process.kill(Number(pid), "SIGCONT");
+  process.kill(Number(pid), redraw);
   process.stdout.write(pid);
 }`;
 
@@ -118,7 +125,7 @@ ${put}
 ${writes(Object.fromEntries(Object.entries(files).map(([name, text]) => [`${folder}/${name}`, text])))}
 . ${root}/env
 ${program.prepare(worktree, folder)}
-node -e ${quote(joinScript)} /proc ${variable(program)} ${quote(folder)}`,
+node -e ${quote(joinScript)} /proc ${variable(program)} ${quote(folder)} ${program.redraw}`,
     `Preparing ${program.label}`,
     60_000,
   );

@@ -38,7 +38,8 @@ dashboard. The VMs themselves run at your providers, billed by them.
 
 - Run coding agents on cloud VMs from T3 Code on any computer, without keeping a machine of your own on.
 - Share VMs across repositories, with idle VMs asleep until you send the next message.
-- Open OpenCode, Codex, Claude Code or Pi on a VM in a new worktree with `vb opencode`, `vb codex`, `vb claude` or `vb pi`.
+- Open OpenCode, Codex, Claude Code, Pi or Grok Build on a VM in a new worktree with `vb opencode`, `vb codex`,
+  `vb claude`, `vb pi` or `vb grok`.
 - Keep a monthly spending budget across providers, with a warning at 80%.
 - Use Railway itself as a VM provider, next to Instabox, Daytona, E2B and others.
 

@@ -14,7 +14,7 @@ export const agentIn = (terminal: Wire) => terminalPrograms.find((program) => St
 export const isAgentReport = (write: Wire) => typeof write.data === "string" && notTyped.test(write.data) && agentIn(write) !== undefined;
 
 /** Whether a write to an agent's terminal is a key that quits it. That must not wake a VM either. */
-export const quitsAgent = (write: Wire) => agentIn(write) !== undefined && ["c", "d"].some((letter) => isCtrl(String(write.data), letter));
+export const quitsAgent = (write: Wire) => agentIn(write)?.quitLetters.some((letter) => isCtrl(String(write.data), letter)) === true;
 
 const launchAgent = (hub: Hub, program: TerminalProgram): LaunchAgent => ({
   label: program.label,

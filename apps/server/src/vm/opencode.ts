@@ -24,6 +24,8 @@ export const worktreePath = (checkout: string, name: string) => {
   const slash = checkout.lastIndexOf("/");
   return `${checkout.slice(0, slash)}/.worktrees/${checkout.slice(slash + 1)}/${name}`;
 };
+/** The checkout a worktree at such a path belongs to. */
+export const checkoutOf = (worktree: string) => worktree.replace(/\/\.worktrees\/([^/]+)\/[^/]+$/, "/$1");
 /** A worktree's name, as the gateway takes it from an OpenCode address. */
 export const worktreeName = /^[a-z0-9]{4,32}$/;
 
