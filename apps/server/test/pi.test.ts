@@ -73,6 +73,16 @@ describe("starting Pi on a VM", () => {
     expect(existsSync(at(`${folder}/state`))).toBe(false);
   });
 
+  test("keeps a Claude Code token for another address from it, as Pi would send that to Anthropic", async () => {
+    const { at, box, folder, write } = vm(pi);
+    await prepareProgram(box, pi, worktree, {});
+    write(`${root}/pi-cli/pi`, '#!/bin/bash\nprintf "token:%s" "$ANTHROPIC_AUTH_TOKEN"\n', 0o700);
+    const start = (env: Record<string, string>) =>
+      Bun.spawnSync(["bash", at(`${folder}/start.sh`)], { env: { PATH: process.env.PATH, ANTHROPIC_AUTH_TOKEN: "t1", ...env } }).stdout.toString().slice(markerOf(pi).length);
+    expect(start({})).toBe("token:t1");
+    expect(start({ ANTHROPIC_BASE_URL: "https://models.example" })).toBe("token:");
+  });
+
   test("gives it the user's instructions, unless the VM has others for it", async () => {
     const { at, box, read, write } = vm(pi);
     // Nothing for Codex yet, so the link leads nowhere, which is no reason to fail.

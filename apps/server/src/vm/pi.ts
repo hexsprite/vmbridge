@@ -88,9 +88,11 @@ export const pi: TerminalProgram = {
 node -e ${quote(settingsScript)} ${config}/settings.json ${quote(`${folder}/settings.json`)} ${config}/vmbridge-settings.json`,
   /**
    * It goes on with the worktree's last conversation when there is one. The user asked for this repository on this VM, so
-   * Pi need not ask whether to trust it. Copies go to the user's own terminal.
+   * Pi need not ask whether to trust it. Copies go to the user's own terminal. A token for Claude Code that belongs to
+   * another address is kept from Pi, which would send it to Anthropic all the same.
    */
   start: (_worktree, folder, ready) => `export PI_CODING_AGENT_DIR=${config} PI_SKIP_VERSION_CHECK=1 PI_CLIPBOARD_OSC52=1
+if [ -n "\${ANTHROPIC_BASE_URL:-}" ]; then unset ANTHROPIC_AUTH_TOKEN; fi
 rm -f ${quote(`${folder}/state`)}
 ${ready}
 exec ${app}/pi --continue --approve -e ${quote(`${folder}/vmbridge.js`)}`,
