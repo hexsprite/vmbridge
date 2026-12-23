@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Box } from "../src/providers/index.ts";
@@ -55,6 +55,8 @@ test("runs once per VM, without the VM's sign-ins, and again only when the scrip
 
 test("a script that fails stops there, says why, and runs again next time", async () => {
   const init = { repo, script: "echo installing\necho 'E: Unable to locate package nope' >&2\nfalse\ntouch ~/after" };
+  const missing = await runInitScript(box, { repo: "acme/web", script: "true\nnope" }).catch((cause: unknown) => cause);
+  expect((missing as Error).message).toBe("The setup script failed (exit 127): line 2: nope: command not found");
   const error = await runInitScript(box, init).catch((cause: unknown) => cause);
   expect(error).toBeInstanceOf(InitScriptFailed);
   expect((error as Error).message.split("\n")).toEqual(["The setup script failed (exit 1): E: Unable to locate package nope", "installing"]);
@@ -62,6 +64,11 @@ test("a script that fails stops there, says why, and runs again next time", asyn
   let started = false;
   await runInitScript(box, init, () => (started = true)).catch(() => {});
   expect(started).toBe(true);
+});
+
+test("what it installs is for every user, not only the one that made it", async () => {
+  await runInitScript(box, { repo, script: "echo '#!/bin/sh' > ~/tool\nchmod +x ~/tool\nmkdir ~/tools" });
+  expect([home("tool"), home("tools")].map((path) => (statSync(path).mode & 0o777).toString(8))).toEqual(["755", "755"]);
 });
 
 test("no command waits for the script to end, as providers cut long ones short", async () => {

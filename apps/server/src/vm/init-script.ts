@@ -51,6 +51,8 @@ SUDO
   path="$dir/bin:$path"
 fi
 cd "$HOME"
+# VM Bridge's own files are private. What the script installs, such as with sudo, is for every user.
+umask 022
 env -i HOME="$HOME" USER="$(id -un)" LOGNAME="$(id -un)" SHELL=/bin/bash LANG=C.UTF-8 TERM=dumb CI=1 DEBIAN_FRONTEND=noninteractive PATH="$path" \\
   bash -e "$dir/script" 9>&-
 code=$?
@@ -109,7 +111,8 @@ export async function runInitScript(box: Box, init: InitScript, started: () => v
   const code = answer.replace("exit ", "");
   if (code !== "0") {
     const log = await runProgram(box, `tail -c 1500 ${dir}/log`, "Reading the setup script's output", 30_000).catch(() => "");
-    const lines = log.trim().split("\n");
+    // Bash names the script by its path here, which says nothing to anyone reading the error.
+    const lines = log.trim().replaceAll(/\S*\/init\/[0-9a-f]{16}\/script: /g, "").split("\n");
     throw new InitScriptFailed(`The setup script failed (exit ${code}): ${lines.at(-1) || "it printed nothing."}\n${lines.slice(0, -1).join("\n")}`.trim());
   }
   // Only what tells that it ran stays, so a snapshot carries no log.
