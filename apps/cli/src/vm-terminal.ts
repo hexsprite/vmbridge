@@ -3,6 +3,7 @@
 // T3 on the VM hosts the terminal, and VM Bridge passes T3's terminal requests on. The program outlives the connection:
 // after a drop, or the VM's sleep, this attaches again from the last output it got.
 import type { AgentTerminal } from "@vmbridge/contracts";
+import { copyFromSequence } from "./clipboard.ts";
 import { Connection, type Wire } from "./rpc-connection.ts";
 import { TerminalModes } from "./terminal-modes.ts";
 import { Typing } from "./typing.ts";
@@ -125,7 +126,7 @@ class VmTerminal {
     const { threadId, terminalId, pid } = options.terminal;
     this.id = { threadId, terminalId };
     this.pid = pid;
-    this.typing = new Typing(this.size, (text) => this.write(text));
+    this.typing = new Typing(this.size, (text) => this.write(text), copyFromSequence);
   }
 
   run() {
@@ -352,6 +353,7 @@ class VmTerminal {
     const { connection } = this;
     if (!connection) return;
     if (!notTyped.test(data)) void this.typing.sent(order, data);
+    if (data.includes("\x1b[<")) void this.typing.pointed(data);
     // Only to this program: a new shell in its place must not get what was meant for it.
     connection.request("terminal.write", { ...this.id, data, expectedPid: this.pid }, (frame) => {
       const failure = connection.failure(frame);

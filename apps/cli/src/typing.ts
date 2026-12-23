@@ -1,57 +1,92 @@
-// Shows typed letters in Claude Code's input at once, before the VM answers, and corrects them when it does.
+// Shows what is typed in Claude Code's input at once, before the VM answers, and corrects it when it does.
 //
 // The VM's output goes to the terminal as it is. A copy of its screen is kept here (the terminal cannot be asked what it
-// shows), and predicted letters are drawn over the end of the input line. Before any more output they are taken off
-// again, so Claude Code, which only sends what changed, always draws on the screen it expects.
-import { Terminal, type IBufferCell } from "@xterm/headless";
+// shows), and the predicted text is drawn over the input line. Before any more output it is taken off again, so Claude
+// Code, which only sends what changed, always draws on the screen it expects.
+import { Terminal } from "@xterm/headless";
+import { blank, lookOf, written } from "./cells.ts";
+import { edit, keysOf, plain, type Line } from "./line-edit.ts";
+import { Selecting, settledMs } from "./selecting.ts";
 
-/**
- * Below this round trip, in milliseconds, the VM's own answer is quick enough. It only covers the VM taking a key: with
- * 26 ms for that, Claude Code's letter shows after 60.
- */
-const noticeableMs = 10;
 /** Claude Code has drawn a key this long after the VM took it, unless it is busy. */
 const settleMs = 60;
-/** A letter still not on the screen this long after the VM took it went somewhere else. */
+/** A key whose effect is still not on the screen this long after the VM took it did something else. */
 const lateMs = 400;
-/** Claude Code wraps its input a little before the right edge. Letters near it are not predicted. */
+/** Claude Code wraps its input a little before the right edge. Text that comes near it is not predicted. */
 const edge = 4;
 
-const backspace = "\x7f";
-const letter = /^[ -~]$/;
+/** Letters that take one cell each. */
+const narrow = /^[ -~\u00a1-\u00ac\u00ae-\u024f]+$/;
+/** A short paste on one line goes into the input as it is. The path of a picture does not. */
+const pasted = /^\x1b\[200~((?!.*\.(?:png|jpe?g|gif|webp)\b)[ -~]{1,200})\x1b\[201~$/i;
+/** A long pasted text or a picture, as in `[Pasted text #1 +9 lines]`. The cursor passes one in a single step, and a backspace deletes all of it. */
+const blocks = /\[[^[\]]*#\d+[^[\]]*\]/g;
+/** What means something else as the first character of a message, such as `!` for shell mode. */
+const special = /^[!?#&]/;
 /** A control sequence cut off by the end of some output. */
 const unfinished = /\x1b(?:\[[0-?]*[ -/]*|[\]PX^_][^\x07\x1b]*|[ -/]*)$/;
 /** How long the input line may look unlike anything expected before that counts: a big change arrives in pieces. */
 const oddMs = 50;
 
-/** Claude Code's input line where the cursor is: its text up to the cursor, and how many lines into the input it is. */
-interface Line {
-  text: string;
+/** Claude Code's input line where the cursor is. */
+interface Shown extends Line {
+  /** How many lines into the input it is. */
   row: number;
   /** Whether Claude Code draws its own cursor there. */
   block: boolean;
+  /** How many cells after the text hold a suggestion, which typing replaces. */
+  ghost: number;
 }
 
 interface Key {
   id: number;
-  /** The letter, or a backspace. Null for a key whose effect on the line is not known. */
-  text: string | null;
-  sentAt: number;
+  /** What was sent, as the terminal sent it here. */
+  data: string;
   /** When the VM's terminal took it. Claude Code draws it after. */
   takenAt?: number;
 }
 
+const textOf = ({ before, after }: Line) => before + after;
+/** Spaces at the end of a line cannot be seen. */
+const same = (a: Line, b: Line) => a.before === b.before && a.after.trimEnd() === b.after.trimEnd();
+
+/** The input line after one key, or null when Claude Code may do something else with it. */
+function afterKey(line: Line, row: number, key: string): Line | null {
+  const text = textOf(line);
+  if (plain(key) === "\r") {
+    // A command, a file picked from its menu, or a new line after a backslash. The box of a longer input shrinks.
+    if (row > 0 || !text.trim() || /^\/|\\$|(^|\s)@\S*$/.test(text)) return null;
+    return { before: "", after: "" };
+  }
+  const next = edit(line, key);
+  if (!next) return null;
+  // Characters of two cells are only left alone: columns are counted in letters here.
+  const touched = textOf(line).slice(Math.min(line.before.length, next.before.length));
+  if (touched && !narrow.test(touched)) return null;
+  if (textOf(next).length > text.length) return narrow.test(key) && (text || !special.test(key)) ? next : null;
+  const from = Math.min(line.before.length, next.before.length);
+  const to = textOf(next).length === text.length ? Math.max(line.before.length, next.before.length) : from + text.length - textOf(next).length;
+  for (const block of text.matchAll(blocks)) if (block.index < to && block.index + block[0].length > from) return null;
+  // The first word of a wrapped line can move back up, and the cursor can leave it.
+  if (row > 0 && !next.before.includes(" ")) return null;
+  return next;
+}
+
 export class Typing {
   private readonly screen: Terminal;
+  private readonly selecting: Selecting;
   /** Keys sent and not seen on the screen yet, oldest first. */
   private keys: Key[] = [];
   /** The line before `keys`, or null while that is not known. */
-  private base: Line | null = null;
-  /** Whether Claude Code drew a predicted letter where it was expected, since the last key with an unknown effect. */
+  private base: Shown | null = null;
+  /** Whether typed letters go into the input, rather than to a list, or to vim's commands. */
   private confirmed = false;
-  /** Predicted letters on the terminal: they start at column `from` of the line and cover `to`, with the cursor at `at`. */
+  /** Whether Claude Code's input has vim's modes. */
+  private vim = false;
+  /** Predicted text on the terminal: it starts at column `from` of the line and covers up to `to`, with the cursor at `at`. */
   private drawn: { from: number; to: number; at: number } | null = null;
-  private roundTrip = 0;
+  /** What to say after a prompt that waits for the VM. Null while the VM can be reached. */
+  private waiting: string | null = null;
   private cutOff = "";
   private oddSince: number | null = null;
   private work = Promise.resolve();
@@ -60,54 +95,83 @@ export class Typing {
   constructor(
     size: { cols: number; rows: number },
     private readonly write: (text: string) => void,
+    /** Gets what Claude Code asks the terminal to copy: see `copyFromSequence`. */
+    copy: (sequence: string) => void = () => {},
   ) {
     this.screen = new Terminal({ ...size, allowProposedApi: true, scrollback: 0 });
+    this.selecting = new Selecting(this.screen);
+    this.screen.parser.registerOscHandler(52, (data) => {
+      copy(data);
+      return true;
+    });
   }
 
   /** Output from the VM. */
   output(data: string) {
     return this.next(async () => {
-      // Half a sequence waits for its other half, so predicted letters are never drawn inside one.
+      // Half a sequence waits for its other half, so predicted text is never drawn inside one.
       const text = this.cutOff + data;
       const end = text.search(unfinished);
       const whole = end < 0 ? text : text.slice(0, end);
       this.cutOff = text.slice(whole.length);
       if (!whole) return;
-      // Taking letters off reads the screen as it was before this output.
-      const before = this.takeOff();
+      // Taking it off reads the screen as it was before this output.
+      const before = this.takeAllOff();
       await new Promise<void>((resolve) => this.screen.write(whole, resolve));
-      this.write(before + whole + this.update());
+      this.write(before + whole + this.selecting.update() + this.update());
     });
   }
 
-  /** A key was sent as `id`. `text` is null unless it is one plain letter or a backspace. */
-  sent(id: number, text: string | null) {
-    const at = performance.now();
+  /** The user typed `data`, sent or to be sent as `id`. */
+  sent(id: number, data: string) {
     return this.next(() => {
-      this.keys.push({ id, text: text !== null && (letter.test(text) || text === backspace) ? text : null, sentAt: at });
+      this.keys.push({ id, data });
       this.redraw();
     });
   }
 
-  /** The VM's terminal took the key sent as `id`. */
+  /** The mouse was moved or pressed: `data` is what the terminal said about it. */
+  pointed(data: string) {
+    return this.next(() => {
+      if (!this.selecting.pointed(data)) return;
+      this.redraw();
+      this.later(settledMs);
+    });
+  }
+
+  /** The VM's terminal took what was sent as `id`. */
   taken(id: number) {
     const at = performance.now();
     return this.next(() => {
       const key = this.keys.find((entry) => entry.id === id);
-      if (key) {
-        key.takenAt = at;
-        this.roundTrip = this.roundTrip ? this.roundTrip * 0.8 + (at - key.sentAt) * 0.2 : at - key.sentAt;
-      }
+      if (key) key.takenAt = at;
       this.redraw();
       this.later(settleMs);
       this.later(lateMs);
     });
   }
 
-  /** The connection dropped or the screen is about to be drawn again: predicts nothing until Claude Code answers anew. */
+  /** Claude Code just started, so letters go into its input. */
+  started() {
+    return this.next(() => {
+      this.write(this.takeAllOff());
+      this.unknown();
+      this.confirmed = true;
+    });
+  }
+
+  /** While the VM cannot be reached, typing goes on, and `note` shows after a prompt that waits. Null once it is back. */
+  offline(note: string | null) {
+    return this.next(() => {
+      this.waiting = note;
+      this.redraw();
+    });
+  }
+
+  /** Keys may have been lost, or the screen is about to be drawn again: predicts nothing until Claude Code answers anew. */
   forget() {
     return this.next(() => {
-      this.write(this.takeOff());
+      this.write(this.takeAllOff());
       this.keys = [];
       this.unknown();
     });
@@ -117,9 +181,16 @@ export class Typing {
     return this.next(() => {
       // The terminal has already moved its text around. Claude Code draws everything again.
       this.drawn = null;
+      this.selecting.forget();
       this.unknown();
       this.screen.resize(cols, rows);
     });
+  }
+
+  /** Whether the VM's screen shows this near its bottom. */
+  shows(text: RegExp) {
+    const buffer = this.screen.buffer.active;
+    return [1, 2, 3, 4].some((below) => text.test(buffer.getLine(buffer.baseY + buffer.cursorY + below)?.translateToString(true) ?? ""));
   }
 
   /** What moves the cursor from the input to a new line under everything Claude Code drew. */
@@ -130,7 +201,7 @@ export class Typing {
     return "\r\n".repeat(last - buffer.cursorY + 1);
   }
 
-  /** Takes predicted letters off for good. */
+  /** Takes predicted text off for good. */
   async stop() {
     await this.forget();
     this.stopped = true;
@@ -146,7 +217,7 @@ export class Typing {
   }
 
   private redraw() {
-    const text = this.takeOff() + this.update();
+    const text = this.takeAllOff() + this.selecting.update() + this.update();
     if (text) this.write(text);
   }
 
@@ -156,41 +227,53 @@ export class Typing {
     this.confirmed = false;
   }
 
+  /** The bottom of the screen names vim's insert mode while letters go into the input. */
+  private inserting() {
+    const buffer = this.screen.buffer.active;
+    for (let y = buffer.cursorY + 2; y < this.screen.rows; y++) {
+      if (buffer.getLine(buffer.baseY + y)?.translateToString(true).includes("-- INSERT --")) return true;
+    }
+    return false;
+  }
+
   /**
-   * Claude Code's input line, when the cursor is at the end of what is typed in it. Null in menus, dialogs, questions,
-   * shell mode and everywhere else: only the input is a `❯` between two rules.
+   * Claude Code's input line, when the cursor is in its last one. Null in menus, dialogs, questions, shell mode and
+   * everywhere else: only the input is a `❯` between two rules.
    */
-  private line(): Line | null {
+  private line(): Shown | null {
     const buffer = this.screen.buffer.active;
     const at = (y: number) => buffer.getLine(buffer.baseY + y);
     const text = (y: number) => at(y)?.translateToString(true) ?? "";
     const { cursorX, cursorY } = buffer;
     let top = cursorY;
     while (top > 0 && text(top).startsWith("  ")) top--;
-    if (!text(top).startsWith("❯\u00a0") || !text(top - 1).startsWith("─") || !text(cursorY + 1).startsWith("─")) return null;
+    if (!text(top).startsWith("❯\u00a0") || !text(top - 1).startsWith("─") || !text(cursorY + 1).startsWith("─") || cursorX < 2) return null;
     const line = at(cursorY)!;
-    if (cursorX < 2 || line.translateToString(true, cursorX).trim()) return null;
-    const typed = line.translateToString(false, 2, cursorX);
-    // Commands and file names open a menu under the input.
-    if (text(top).startsWith("❯\u00a0/") || /(^|\s)@\S*$/.test(typed)) return null;
-    return { text: typed, row: cursorY - top, block: Boolean(line.getCell(cursorX)?.isInverse()) };
+    // Spaces at its end cannot be told from the blank cell Claude Code's cursor is on.
+    const rest = line.translateToString(true, cursorX);
+    const block = Boolean(line.getCell(cursorX)?.isInverse());
+    // Claude Code's suggestions are dim, but for the cursor on their first letter.
+    const cells = Array.from(rest, (_, index) => line.getCell(cursorX + index)!);
+    const dim = cells.filter((cell, index) => cell.getChars().trim() && (index > 0 || !block));
+    const ghost = dim.length > 0 && dim.every((cell) => cell.isDim());
+    return { before: line.translateToString(false, 2, cursorX), after: ghost ? "" : rest.trimEnd(), row: cursorY - top, block, ghost: ghost ? rest.length : 0 };
   }
 
   /** The line after each key in turn, up to the first whose effect is not known. The first entry is the line before any. */
-  private expected(base: Line) {
-    const lines = [base.text];
-    for (const { text } of this.keys) {
-      const last = lines.at(-1)!;
-      if (text === null) break;
-      // Not a backspace into a pasted text, which shows as one block in brackets and goes at once, nor into the first word
-      // of a wrapped line, which can move back up.
-      if (text === backspace && (!/[ -\\^-~]$/.test(last) || (base.row > 0 && !last.slice(0, -1).includes(" ")))) break;
-      lines.push(text === backspace ? last.slice(0, -1) : last + text);
+  private expected(base: Shown) {
+    const lines: Line[] = [base];
+    for (const { data } of this.keys) {
+      // A prompt that waits for the VM stays in sight.
+      if (this.waiting !== null && data === "\r") break;
+      let line: Line | null = lines.at(-1)!;
+      for (const key of keysOf(pasted.exec(data)?.[1] ?? data)) line &&= afterKey(line, base.row, key);
+      if (!line) break;
+      lines.push(line);
     }
     return lines;
   }
 
-  /** Compares the screen with what was predicted. Answers what draws the letters Claude Code has yet to show. */
+  /** Compares the screen with what was predicted. Answers what draws the keys Claude Code has yet to show. */
   private update(): string {
     const now = performance.now();
     const line = this.line();
@@ -202,47 +285,78 @@ export class Typing {
       if (!line) return "";
       this.base = line;
     }
+    if (line && this.inserting()) this.vim = this.confirmed = true;
     const lines = this.expected(this.base);
     // A line can come up twice, as when a letter is typed, removed and typed again. The last one the VM can have drawn counts.
-    const drawn = line?.row === this.base.row ? lines.map((text, index) => (text === line.text ? index : -1)).filter((index) => index >= 0) : [];
+    const drawn = line?.row === this.base.row ? lines.flatMap((expected, index) => (same(expected, line) ? [index] : [])) : [];
     if (!line || !drawn.length) {
       this.oddSince ??= now;
-      if (now - this.oddSince < oddMs) this.later(oddMs);
-      else this.unknown();
-      return "";
-    }
-    this.oddSince = null;
+      if (now - this.oddSince >= oddMs) {
+        this.unknown();
+        return "";
+      }
+      this.later(oddMs);
+      // Until then the predicted text stays, unless something else took the input's place.
+      if (line?.row !== this.base.row) return "";
+    } else this.oddSince = null;
     const shown = drawn.findLast((index) => index === 0 || this.keys[index - 1]!.takenAt !== undefined);
     // Undefined when Claude Code drew it before the VM said it took the key, whose answer is right behind.
     if (shown !== undefined) {
       const oldest = this.keys[shown];
-      if (oldest?.takenAt !== undefined && now - oldest.takenAt >= (oldest.text === null ? settleMs : lateMs)) {
+      const known = shown + 1 < lines.length;
+      if (oldest?.takenAt !== undefined && now - oldest.takenAt >= (known ? lateMs : settleMs)) {
+        // Esc leaves the input as it is, but for vim's modes.
+        const inInput = this.confirmed && plain(oldest.data) === "\x1b" && !this.vim;
         this.unknown();
+        this.confirmed = inInput;
         return "";
       }
       if (shown > 0) this.confirmed = true;
       this.keys.splice(0, shown);
-      this.base = line;
+      // The screen does not show spaces at the end.
+      this.base = { ...line, after: lines[shown]!.after };
     }
-    if (!this.confirmed || this.roundTrip < noticeableMs || this.screen.modes.synchronizedOutputMode) return "";
-    const room = this.screen.cols - edge - this.screen.buffer.active.cursorX + line.text.length;
-    const wanted = lines.slice(shown ?? drawn[0]).findLast((text) => text.length <= room) ?? line.text;
-    return wanted === line.text ? "" : this.draw(line, wanted);
+    if (!this.confirmed || this.screen.modes.synchronizedOutputMode) return "";
+    const room = this.screen.cols - edge - 2;
+    const index = lines.findLastIndex((expected, index) => index >= (shown ?? drawn[0] ?? 0) && textOf(expected).length <= room);
+    const wanted = lines[index] ?? line;
+    const next = this.keys[index - (shown ?? 0)];
+    const note = this.waiting !== null && next?.data === "\r" && textOf(wanted).trim() && textOf(wanted).length + this.waiting.length <= room ? this.waiting : "";
+    return same(wanted, line) && !note ? "" : this.draw(line, wanted, note);
   }
 
-  /** Draws `wanted` over `line`, with the cursor after it. Moves only sideways: the terminal may have scrolled differently. */
-  private draw(line: Line, wanted: string) {
-    let same = 0;
-    while (same < wanted.length && wanted[same] === line.text[same]) same++;
-    const from = this.screen.buffer.active.cursorX - (line.text.length - same);
-    const at = from + wanted.length - same;
-    const to = Math.max(at, this.screen.buffer.active.cursorX) + 1;
-    this.drawn = { from, to, at };
-    const cursor = line.block ? "\x1b[7m \x1b[27m" : " ";
-    return `${across(from - this.screen.buffer.active.cursorX)}${wanted.slice(same)}${cursor}${" ".repeat(to - at - 1)}${across(at - to)}`;
+  /** Draws `wanted` over `line`, with the cursor where it belongs. Moves only sideways: the terminal may have scrolled differently. */
+  private draw(line: Shown, wanted: Line, note: string) {
+    const buffer = this.screen.buffer.active;
+    const cells = buffer.getLine(buffer.baseY + buffer.cursorY)!;
+    const [old, text] = [textOf(line), textOf(wanted)];
+    const left = buffer.cursorX - line.before.length;
+    const cursor = wanted.before.length;
+    let start = 0;
+    while (start < text.length && text[start] === old[start]) start++;
+    let end = 0;
+    while (end < Math.min(text.length, old.length) - start && text.at(-1 - end) === old.at(-1 - end)) end++;
+    const from = line.block ? Math.min(start, cursor, line.before.length) : start;
+    const to = Math.min(Math.max(text.length + note.length, line.before.length + Math.max(line.after.length, line.ghost)) + 1, this.screen.cols - left);
+    let drawn = "";
+    for (let x = from; x < to; x++) {
+      // Text that stays keeps its colors, and a new letter takes those of the one before it.
+      const source = x < start ? x : x >= text.length - end ? x - text.length + old.length : start - 1;
+      const cell = x < text.length && source >= 0 ? cells.getCell(left + source) : undefined;
+      const inNote = x >= text.length + 1 && note !== "";
+      const letter = inNote ? note[x - text.length - 1] : text[x];
+      drawn += written({ ...(cell ? lookOf(cell) : blank), text: letter ?? " ", inverse: line.block && x === cursor, dim: inNote });
+    }
+    this.drawn = { from: left + from, to: left + to, at: left + cursor };
+    return `${across(from - line.before.length)}${drawn}\x1b[0m${across(cursor - to)}`;
   }
 
-  /** Puts back what the predicted letters cover, and the cursor where Claude Code left it. */
+  /** Predicted text is drawn last, and it comes off first. */
+  private takeAllOff() {
+    return this.takeOff() + this.selecting.takeOff();
+  }
+
+  /** Puts back what the predicted text covers, and the cursor where Claude Code left it. */
   private takeOff() {
     if (!this.drawn) return "";
     const { from, to, at } = this.drawn;
@@ -250,27 +364,10 @@ export class Typing {
     const buffer = this.screen.buffer.active;
     const line = buffer.getLine(buffer.baseY + buffer.cursorY)!;
     let cells = "";
-    for (let x = from; x < to; x++) cells += styled(line.getCell(x)!);
+    for (let x = from; x < to; x++) cells += written(lookOf(line.getCell(x)!));
     return `${across(from - at)}${cells}\x1b[0m${across(buffer.cursorX - to)}`;
   }
 }
 
 /** Moves the cursor right, or left when negative. */
 const across = (columns: number) => (columns ? `\x1b[${Math.abs(columns)}${columns < 0 ? "D" : "C"}` : "");
-
-/** A cell with its colors, as it is written to a terminal. */
-function styled(cell: IBufferCell) {
-  const codes = [0];
-  if (cell.isBold()) codes.push(1);
-  if (cell.isDim()) codes.push(2);
-  if (cell.isItalic()) codes.push(3);
-  if (cell.isUnderline()) codes.push(4);
-  if (cell.isInverse()) codes.push(7);
-  if (cell.isFgRGB()) codes.push(38, 2, ...rgb(cell.getFgColor()));
-  else if (cell.isFgPalette()) codes.push(38, 5, cell.getFgColor());
-  if (cell.isBgRGB()) codes.push(48, 2, ...rgb(cell.getBgColor()));
-  else if (cell.isBgPalette()) codes.push(48, 5, cell.getBgColor());
-  return `\x1b[${codes.join(";")}m${cell.getChars() || " "}`;
-}
-
-const rgb = (color: number) => [color >> 16, (color >> 8) & 255, color & 255];

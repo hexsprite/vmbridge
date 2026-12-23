@@ -37,7 +37,7 @@ function setup({ prompt = "❯\u00a0", roundTrip = 60 } = {}) {
     async open() {
       await draw(`\x1b[H\x1b[2J  Claude Code\r\n\x1b[2m${rule}\x1b[0m\r\n${prompt}\r\n\x1b[2m${rule}\x1b[0m\r\n  ? for shortcuts\x1b[2A\x1b[3G`);
     },
-    async type(...keys: (string | null)[]) {
+    async type(...keys: string[]) {
       for (const key of keys) await typing.sent(++sent, key);
     },
     async answer(output: string) {
@@ -93,7 +93,7 @@ test("a backspace shows at once, but not one that takes a whole pasted text away
   await terminal.answer("\bo");
   await terminal.same();
 
-  await terminal.type(null);
+  await terminal.type("\x1b[200~one\ntwo\x1b[201~");
   await terminal.answer(" [Pasted text #1 +9 lines]");
   await Bun.sleep(80);
   await terminal.type("a");
@@ -129,8 +129,8 @@ test("a letter the VM took but never drew is withdrawn, and nothing is predicted
 
 test("after a key whose effect is not known, letters wait until the VM drew one", async () => {
   const terminal = await ready();
-  // Enter, an arrow key or anything else that may move or empty the input.
-  await terminal.type("e", null, "y");
+  // Such as Tab, or the arrow up to an earlier prompt.
+  await terminal.type("e", "\x1b[A", "y");
   expect(await terminal.input()).toBe("❯ he|");
   await terminal.answer("e\x1b[2D");
   await Bun.sleep(80);
@@ -151,8 +151,6 @@ test("the VM's own drawing lands where it would without predicted letters, even 
 
 test.each([
   ["shell mode", "!\u00a0", ""],
-  ["a command, which opens a menu", "❯\u00a0/", "\x1b[1C"],
-  ["a file name, which opens a menu", "❯\u00a0@", "\x1b[1C"],
   ["a list with a field, which has no line above it", "❯\u00a0", "\x1b[1A\x1b[2K\x1b[1B"],
 ])("predicts nothing in %s", async (_, prompt, drawn) => {
   const terminal = setup({ prompt });
@@ -164,20 +162,69 @@ test.each([
   await terminal.same();
 });
 
-test("predicts nothing where the VM answers quickly, nor in the middle or at the end of a line", async () => {
-  const quick = await ready({ roundTrip: 5 });
-  await quick.type("e");
-  await quick.same();
+test("every editing key shows at once, also in the middle of the line and in a command", async () => {
+  const terminal = await ready();
+  await terminal.type(..."ello world");
+  await terminal.type("\x1b[D", "\x1b[D");
+  expect(await terminal.input()).toBe("❯ hello wor|ld");
+  await terminal.type("X", "\x7f", "\x17");
+  expect(await terminal.input()).toBe("❯ hello |ld");
+  await terminal.type("\x01", "\x1b[C", "\x0b");
+  expect(await terminal.input()).toBe("❯ h|");
+  await terminal.type("\x15", "/", "m");
+  expect(await terminal.input()).toBe("❯ /m|");
+  await terminal.answer("\b/m");
+  await terminal.same();
+});
 
-  const middle = await ready();
-  await middle.draw("ey\x1b[2D");
-  await middle.type("a");
-  await middle.same();
+test("the prompt leaves the input with Enter, and a command stays until the VM ran it", async () => {
+  const terminal = await ready();
+  await terminal.type("i", "\r", "n");
+  expect(await terminal.input()).toBe("❯ n|");
+  await terminal.answer("\b\x1b[Kn");
+  await terminal.same();
 
-  const full = await ready();
-  await full.type(..."a".repeat(size.cols));
-  // Claude Code wraps before the edge, at a place only it knows.
-  expect(await full.input()).toBe(`❯ h${"a".repeat(size.cols - 7)}|`);
+  const command = await ready();
+  await command.type("\x7f", "/", "\r", "x");
+  expect(await command.input()).toBe("❯ /|");
+});
+
+test("text near the end of a line waits, as Claude Code wraps it at a place only it knows", async () => {
+  const terminal = await ready();
+  await terminal.type(..."a".repeat(size.cols));
+  expect(await terminal.input()).toBe(`❯ h${"a".repeat(size.cols - 7)}|`);
+});
+
+test("vim's commands are not taken for letters", async () => {
+  const terminal = await ready();
+  await terminal.draw("\x1b7\x1b[5;1H  -- INSERT --  \x1b8");
+  await terminal.type("e");
+  expect(await terminal.input()).toBe("❯ he|");
+  await terminal.answer("e");
+  await terminal.type("\x1b");
+  await terminal.answer("\x1b7\x1b[5;1H               \x1b8\b");
+  await Bun.sleep(80);
+  await terminal.type("x");
+  await terminal.same();
+});
+
+test("while the VM is away typing goes on, and a prompt that waits says so", async () => {
+  const terminal = await ready();
+  await terminal.typing.offline(" sends once vm1 is back");
+  await terminal.type("i", "\r");
+  expect(await terminal.input()).toBe("❯ hi|  sends once vm1 is back");
+  await terminal.typing.offline(null);
+  expect(await terminal.input()).toBe("❯ |");
+  await terminal.answer("\b\x1b[K");
+  await terminal.same();
+});
+
+test("letters show from the first one in a Claude Code that just started", async () => {
+  const terminal = setup();
+  await terminal.typing.started();
+  await terminal.open();
+  await terminal.type("h");
+  expect(await terminal.input()).toBe("❯ h|");
 });
 
 test("a lost connection takes predicted letters off, and nothing is predicted until one is drawn again", async () => {
