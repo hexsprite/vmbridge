@@ -5,8 +5,11 @@
 // again, so Claude Code, which only sends what changed, always draws on the screen it expects.
 import { Terminal, type IBufferCell } from "@xterm/headless";
 
-/** Below this round trip, in milliseconds, the VM's own answer is quick enough. */
-const noticeableMs = 40;
+/**
+ * Below this round trip, in milliseconds, the VM's own answer is quick enough. It only covers the VM taking a key: with
+ * 26 ms for that, Claude Code's letter shows after 60.
+ */
+const noticeableMs = 10;
 /** Claude Code has drawn a key this long after the VM took it, unless it is busy. */
 const settleMs = 60;
 /** A letter still not on the screen this long after the VM took it went somewhere else. */
