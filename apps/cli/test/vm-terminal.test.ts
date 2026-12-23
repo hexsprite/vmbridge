@@ -195,6 +195,13 @@ test("an Enter that waited with other keys goes out as a key of its own, which C
   await client.attach({ pid: 7, history: "", incremental: true, sequence: 2 });
   await until("the next prompt", () => client.typed().length === 5);
   expect(client.typed().slice(3)).toEqual(["go on", "\x1b[13u"]);
+
+  client.cut();
+  await until("a second drop", () => client.shown().split("Reconnecting to vm1").length === 3);
+  await type("and on\r");
+  await client.attach({ pid: 7, history: "", incremental: true, sequence: 2 });
+  await until("the prompt that came with its Enter", () => client.typed().length === 6);
+  expect(client.typed().at(-1)).toBe("and on\x1b[13u");
   // One typed while Claude Code can be reached stays as the terminal sent it.
   await type("\r");
   expect(client.typed().at(-1)).toBe("\r");
@@ -282,7 +289,7 @@ test("a new shell in the program's place starts it again and gets none of its ke
   expect(client.requests.at(-1)!.payload).toMatchObject({ data: ` ${command}\r`, expectedPid: 8 });
   client.event({ type: "output", data: `${marker}\x1b[?2004hAgain`, sequence: 2 });
   await until("the keys", () => client.typed().length === 3);
-  expect(client.requests.at(-1)!.payload).toMatchObject({ data: "rm -rf x\r", expectedPid: 8 });
+  expect(client.requests.at(-1)!.payload).toMatchObject({ data: "rm -rf x\x1b[13u", expectedPid: 8 });
 
   // T3 can also put a new shell there while this is connected.
   client.event({ type: "restarted", snapshot: { status: "running", pid: 9, history: "root@vm:~# ", exitCode: null, exitSignal: null, sequence: 3 } });

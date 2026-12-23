@@ -437,7 +437,7 @@ class VmTerminal {
     if (this.focus) this.send({ order: ++this.order, data: this.focus });
     const keys = this.held.sort((a, b) => a.order - b.order);
     this.held = [];
-    for (const { order, data } of keys) this.send({ order, data: data === "\r" ? namedEnter : data });
+    for (const { order, data } of keys) this.send({ order, data: data.replace(/\r$/, namedEnter) });
   }
 
   /** The program cannot be reached for now. */
