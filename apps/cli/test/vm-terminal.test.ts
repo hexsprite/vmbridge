@@ -300,27 +300,30 @@ test("only a key VM Bridge says it did not send goes out again once the VM is ba
 });
 
 test("a new shell in the program's place starts it again and gets none of its keys", async () => {
-  const client = await started();
-  client.cut();
-  await client.sees("Reconnecting to vm1");
-  client.type("rm -rf x\r");
-  await Bun.sleep(50);
-  await client.attach({ pid: 8, history: "root@vm:~# ", sessionGeneration: "g2", sequence: 1 });
-  await until("the command", () => client.typed().length === 2);
-  await Bun.sleep(50);
-  expect(client.typed()).toHaveLength(2);
-  expect(client.requests.at(-1)!.payload).toMatchObject({ data: ` ${command}\r`, expectedPid: 8 });
-  client.event({ type: "output", data: `${marker}\x1b[?2004hAgain`, sequence: 2 });
-  await until("the keys", () => client.typed().length === 3);
-  expect(client.requests.at(-1)!.payload).toMatchObject({ data: "rm -rf x\x1b[13u", expectedPid: 8 });
+  // A VM that lost its memory counts processes from the start again, so the new shell can have the old program's ID.
+  for (const pid of [8, 7]) {
+    const client = await started();
+    client.cut();
+    await client.sees("Reconnecting to vm1");
+    client.type("rm -rf x\r");
+    await Bun.sleep(50);
+    await client.attach({ pid, history: "root@vm:~# ", sessionGeneration: "g2", sequence: 1 });
+    await until("the command", () => client.typed().length === 2);
+    await Bun.sleep(50);
+    expect(client.typed()).toHaveLength(2);
+    expect(client.requests.at(-1)!.payload).toMatchObject({ data: ` ${command}\r`, expectedPid: pid });
+    client.event({ type: "output", data: `${marker}\x1b[?2004hAgain`, sequence: 2 });
+    await until("the keys", () => client.typed().length === 3);
+    expect(client.requests.at(-1)!.payload).toMatchObject({ data: "rm -rf x\x1b[13u", expectedPid: pid });
 
-  // T3 can also put a new shell there while this is connected.
-  client.event({ type: "restarted", snapshot: { status: "running", pid: 9, history: "root@vm:~# ", exitCode: null, exitSignal: null, sequence: 3 } });
-  await until("the command", () => client.typed().length === 4);
-  client.type("y");
-  await Bun.sleep(50);
-  expect(client.typed()).toHaveLength(4);
-  expect(client.shown()).not.toContain("root@vm");
+    // T3 can also put a new shell there while this is connected.
+    client.event({ type: "restarted", snapshot: { status: "running", pid: 9, history: "root@vm:~# ", exitCode: null, exitSignal: null, sequence: 3 } });
+    await until("the command", () => client.typed().length === 4);
+    client.type("y");
+    await Bun.sleep(50);
+    expect(client.typed()).toHaveLength(4);
+    expect(client.shown()).not.toContain("root@vm");
+  }
 });
 
 test("typing goes on in the old screen until Claude Code has started again on a VM that lost its memory", async () => {

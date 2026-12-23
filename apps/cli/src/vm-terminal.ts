@@ -293,6 +293,9 @@ class VmTerminal {
     const { pid, history, status, incremental, sessionGeneration, sequence, rows = this.size.rows } = snapshot;
     this.tries = 0;
     this.rows = rows;
+    // A VM that lost its memory counts processes from the start again, so its new shell can have the program's ID.
+    const last = this.cursor?.sessionGeneration;
+    if (last && sessionGeneration && sessionGeneration !== last) this.pid = null;
     this.cursor = { sessionGeneration, afterSequence: sequence };
     if (pid !== null && pid !== this.pid) return this.start(pid);
     if (incremental || this.hidden !== null) this.print(history);
