@@ -1808,6 +1808,27 @@ describe("Codex on a VM", () => {
     expect(fleet.machineReady(vm.id)).toBe(true);
   });
 
+  test("a VM kept awake for it without T3 ever answering still sleeps once idle", async () => {
+    const { fleet, store, settings, hub, box, events } = idleFleet();
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    await fleet.sleep(vm.id);
+    await Bun.sleep(2);
+    box.preview = async () => ({ url: "http://127.0.0.1:1", headers: {} });
+    let codex: Promise<void> | undefined;
+    fleet.once("prepared", () => (codex = fleet.codex(vm.id)));
+    events.length = 0;
+    await expect(fleet.ensure(vm.id)).rejects.toThrow();
+    await codex;
+    expect(store.vm(vm.id)).toMatchObject({ state: "error" });
+    expect(events).toEqual(["wake"]);
+    await hub.sweep(Date.now() + settings.get("idleMinutes") * 60_000 - 1_000);
+    expect(events).toEqual(["wake"]);
+    await hub.sweep(Date.now() + settings.get("idleMinutes") * 60_000 + 1_000);
+    expect(events).toEqual(["wake", "sleep"]);
+    hub.close();
+  });
+
   test("keeps every worktree on the VM while a turn runs", async () => {
     const { fleet, store, codex } = setup();
     const vm = await fleet.create();

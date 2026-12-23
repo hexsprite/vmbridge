@@ -824,6 +824,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
       if (!usedByAgent) this.prepared.delete(vmId);
       if (error instanceof SandboxError && error.code === "not_found") this.markGone(vmId);
       else {
+        // It may have failed before T3 answered, which is what else marks a VM as up for the idle sweep.
+        if (wasAsleep && usedByAgent) this.store.updateVm(vmId, { lastConnectedAt: Date.now() });
         // Woken but unusable: put it back to sleep so it does not run, and bill, outside the idle sweep.
         if (box && wasAsleep && !usedByAgent) await this.sleepBox(vmId, this.driver(vm.provider), box).catch((sleepError) => this.failed("sleep VM", sleepError, { vmId, provider: vm.provider }));
         this.setState(vmId, "error", reason);
