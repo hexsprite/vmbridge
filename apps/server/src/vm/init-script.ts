@@ -31,20 +31,22 @@ export class InitScriptFailed extends Error {}
 /**
  * Runs the script, started in its own session. Another repository's script on the same VM waits for it, as two package
  * installs at once fail on each other's lock. It is not given the VM's sign-ins or variables, so it does the same on a
- * VM as in a snapshot, which holds none. Where the VM's user is root and has no `sudo`, a stand-in runs the command, so
- * one script works on every provider. `bash -e` stops at the first command that fails, as GitHub Actions does.
+ * VM as in a snapshot, which holds none. Where the VM's user is root and has no `sudo`, a stand-in runs the command, as
+ * the user it names if any, so one script works on every provider. `bash -e` stops at the first command that fails, as
+ * GitHub Actions does.
  */
 const runner = `#!/bin/bash
 dir="$1"
 hash="$2"
-echo $$ > "$dir/pid"
 if command -v flock >/dev/null; then exec 9> "\${dir%/*}/lock"; flock 9; fi
 path="${vmPath}"
 if [ "$(id -u)" = 0 ] && ! command -v sudo >/dev/null; then
   mkdir -p "$dir/bin"
   cat > "$dir/bin/sudo" <<'SUDO'
 #!/bin/sh
-while :; do case "$1" in -u|-g) shift 2 ;; --) shift; break ;; -*) shift ;; *) break ;; esac; done
+user=root group=
+while :; do case "$1" in -u) user="$2"; shift 2 ;; -g) group="$2"; shift 2 ;; --) shift; break ;; -*) shift ;; *) break ;; esac; done
+[ "$user$group" = root ] || exec runuser -u "$user" \${group:+-g "$group"} -- env "$@"
 exec env "$@"
 SUDO
   chmod 700 "$dir/bin/sudo"
@@ -75,13 +77,12 @@ export async function runInitScript(box: Box, init: InitScript, started: () => v
     `rm -rf ${dir} && mkdir -p ${dir}`,
     put,
     writes({ [`${dir}/script`]: init.script, [`${dir}/run`]: runner }),
-    `setsid nohup bash ${dir}/run ${dir} ${hash} > ${dir}/log 2>&1 < /dev/null &`,
+    // The ID of its session too. On record before anyone hears it started, so it can always be stopped.
+    `setsid nohup bash ${dir}/run ${dir} ${hash} > ${dir}/log 2>&1 < /dev/null & echo $! > ${dir}/pid`,
     "echo started",
   ];
-  if ((await runProgram(box, begin.join("\n"), "Starting the setup script", 120_000, signal)).trim() === "done") return;
-  started();
-  // Its whole session, so nothing it started goes on.
-  const kill = `pid="$(cat ${dir}/pid 2>/dev/null)" && { pkill -KILL -s "$pid" || kill -KILL -- "-$pid"; } 2>/dev/null || true`;
+  // Itself first, as it may not lead its session yet, then its whole session, so nothing it started goes on.
+  const kill = `pid="$(cat ${dir}/pid 2>/dev/null)" && { kill -KILL "$pid"; pkill -KILL -s "$pid" || kill -KILL -- "-$pid"; } 2>/dev/null || true`;
   const look = [
     `for _ in $(seq ${pollSeconds * 5}); do [ ! -f ${dir}/exit ] || break; sleep 0.2; done`,
     // Asked before reading the exit code, as a runner that is gone has written it by then. Without one, the VM restarted,
@@ -89,9 +90,11 @@ export async function runInitScript(box: Box, init: InitScript, started: () => v
     `state=running; if [ -f ${dir}/pid ] && ! kill -0 "$(cat ${dir}/pid)" 2>/dev/null; then state=lost; fi`,
     `if [ -f ${dir}/exit ]; then echo "exit $(cat ${dir}/exit)"; else echo $state; fi`,
   ].join("\n");
-  const deadline = Date.now() + limitMs;
   let answer = "running";
   try {
+    if ((await runProgram(box, begin.join("\n"), "Starting the setup script", 120_000, signal)).trim() === "done") return;
+    started();
+    const deadline = Date.now() + limitMs;
     for (let failures = 0; answer === "running"; ) {
       if (Date.now() >= deadline) throw new InitScriptFailed(`The setup script took longer than ${Math.round(limitMs / 60_000)} minutes.`);
       try {

@@ -224,10 +224,14 @@ export class Fleet extends EventEmitter<FleetEvents> {
   /** VMs whose machine the provider took back, or is about to, recorded once each until the VM connects again. */
   private readonly reclaimed = new Set<string>();
   /**
-   * VMs made for a project with a setup script, by VM ID, from the moment they exist: a project shows on a VM only once
-   * its script ran and it is cloned, and no other repository may take the VM before that.
+   * VMs a project with a setup script is being set up on, by VM ID. It can show on the VM only once its script ran and it
+   * is cloned, and no other repository may join before that.
    */
-  private readonly madeFor = new Map<string, string>();
+  private readonly reserved = new Map<string, string>();
+  /** The setup scripts that failed on a VM, by repository, until one works, the script changes or the VM goes. */
+  private readonly initFailures = new Map<string, { vmId: string; projectId: string; script: string; reason: string }>();
+  /** When each repository's script was started again after it failed on a VM, while it runs. */
+  private readonly initRetries = new Map<string, number>();
   private closed = false;
   readonly bases: Bases;
 
@@ -259,8 +263,11 @@ export class Fleet extends EventEmitter<FleetEvents> {
   /** Why new VMs and wakes are refused now, such as a spent budget (see `Budget.refusal`). Null: they are not. */
   refusal: () => string | null = () => null;
 
-  /** Reads a GitHub repository's vb-init.sh from its default branch, null when it has none. The bridge sets it. */
-  readInitFile?: (repo: string) => Promise<string | null>;
+  /**
+   * Reads a GitHub repository's vb-init.sh from its default branch, null when it has none. With `hadOne`, it makes sure
+   * the file is gone rather than the repository hidden from the token. The bridge sets it.
+   */
+  readInitFile?: (repo: string, hadOne: boolean) => Promise<string | null>;
 
   private refuse() {
     const reason = this.refusal();
@@ -543,7 +550,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
     const known = this.store.initFile(repo);
     if (known && Date.now() - known.checkedAt < initFileFreshMs) return;
     try {
-      const text = await this.readInitFile(repo);
+      const text = await this.readInitFile(repo, Boolean(known?.script));
       const script = text?.trim() ? text.replaceAll("\r\n", "\n") : null;
       this.store.saveInitFile(repo, script, Date.now());
       if (script !== (known?.script ?? null)) this.emit("changed");
@@ -561,16 +568,14 @@ export class Fleet extends EventEmitter<FleetEvents> {
     await Promise.all(this.store.projects().map((project) => this.refreshInitFile(project.url)));
     const id = (provider: ProviderId, size: VmSize, repo: string) => `${provider}:${size}:${repo}`;
     const wanted = new Set<string>();
-    for (const project of this.store.projects()) {
-      const init = this.initScript(project.url);
-      if (!init) continue;
-      const usual = this.usualPlacement(project.url);
+    for (const { url, init, project } of this.scripted()) {
+      const usual = this.usualPlacement(url);
       if (usual) {
         wanted.add(id(usual.provider, usual.size, init.repo));
         if (this.bases.lacks(usual.provider, usual.size, init)) this.bases.rebuild(usual.provider, usual.size, this.t3Version(), false, init);
       }
       // Its extra VMs match its first one, whatever its rule says by now.
-      for (const { vmId } of project.vms) {
+      for (const { vmId } of project?.vms ?? []) {
         const vm = this.store.vm(vmId);
         if (vm && vm.state !== "gone") wanted.add(id(vm.provider, vm.size, init.repo));
       }
@@ -580,26 +585,60 @@ export class Fleet extends EventEmitter<FleetEvents> {
     }
   }
 
-  /** Builds a repository's snapshot again after a failure. */
+  /** Every repository with a setup script: those opened, and those with one saved in the dashboard before that. */
+  private scripted() {
+    const opened = this.store.projects().map((project) => ({ url: project.url, project }));
+    const known = new Set(opened.map(({ url }) => githubName(url)?.toLowerCase()));
+    const rules = this.settings
+      .get("repoRules")
+      .filter((rule) => rule.setupScript && !known.has(rule.repo.toLowerCase()))
+      .map((rule) => ({ url: `https://github.com/${rule.repo}`, project: undefined }));
+    return [...opened, ...rules].flatMap((entry) => {
+      const init = this.initScript(entry.url);
+      return init ? [{ ...entry, init }] : [];
+    });
+  }
+
+  /**
+   * Tries a repository's script again after it failed: builds its snapshot or, where the provider has none, runs it on
+   * the VM it failed on.
+   */
   retryRepo(repo: string) {
     const url = `https://github.com/${repo}`;
     const init = this.initScript(url);
     const usual = this.usualPlacement(url);
-    if (init && usual && this.bases.supported(usual.provider)) this.bases.rebuild(usual.provider, usual.size, this.t3Version(), true, init);
+    if (!init || !usual) return;
+    if (this.bases.supported(usual.provider)) return this.bases.rebuild(usual.provider, usual.size, this.t3Version(), true, init);
+    const failure = this.initFailures.get(init.repo);
+    if (!failure || this.initRetries.has(init.repo)) return;
+    this.initRetries.set(init.repo, Date.now());
+    this.emit("changed");
+    void this.exclusive(`project:${failure.projectId}`, async () => {
+      await this.ensure(failure.vmId);
+      const release = this.lease(failure.vmId);
+      await this.installTools(failure.vmId, this.project(failure.projectId), () => {}).finally(release);
+    })
+      // A VM that did not wake says so on its own card.
+      .catch(() => {})
+      .finally(() => {
+        this.initRetries.delete(init.repo);
+        this.emit("changed");
+      });
   }
 
-  /** Every repository with a setup script: those opened, and those with one saved in the dashboard. */
+  /** How getting each repository's tools ready goes, for the dashboard. */
   repoSetups(): RepoSetup[] {
-    const urls = new Map<string, string>();
-    for (const url of [...this.store.projects().map((project) => project.url), ...this.settings.get("repoRules").map((rule) => `https://github.com/${rule.repo}`)]) {
-      const name = githubName(url);
-      if (name && !urls.has(name.toLowerCase())) urls.set(name.toLowerCase(), url);
-    }
-    return [...urls.values()].flatMap((url) => {
-      const init = this.initScript(url);
+    return this.scripted().map(({ url, init }) => {
       const usual = this.usualPlacement(url);
-      if (!init) return [];
-      return [{ repo: githubName(url)!, source: init.source, snapshot: usual ? this.bases.status(usual.provider, usual.size, init) : { state: "none" } }];
+      let snapshot: ProviderSetup = usual ? this.bases.status(usual.provider, usual.size, init) : { state: "none" };
+      // Without a snapshot to build, how the script did on the repository's own VM is all there is to tell.
+      if (snapshot.state === "unsupported") {
+        const retrying = this.initRetries.get(init.repo);
+        const failure = this.initFailures.get(init.repo);
+        if (retrying) snapshot = { state: "building", startedAt: retrying };
+        else if (failure?.script === init.script) snapshot = { state: "failed", reason: failure.reason };
+      }
+      return { repo: githubName(url)!, source: init.source, snapshot };
     });
   }
 
@@ -1445,7 +1484,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       this.prepared.delete(vmId);
       this.waiting.delete(vmId);
       this.reclaimed.delete(vmId);
-      this.madeFor.delete(vmId);
+      for (const [repo, failure] of this.initFailures) if (failure.vmId === vmId) this.initFailures.delete(repo);
       if (vm.sandboxId && vm.state !== "gone") await this.driver(vm.provider).destroy(vm.sandboxId);
       // A VM asleep as a checkpoint has no sandbox left, only the checkpoint.
       if (vm.checkpoint) await this.driver(vm.provider).deleteCheckpoint(vm.checkpoint);
@@ -1547,7 +1586,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
           let vmId: string | undefined;
           try {
             vmId = await this.addVm(project, progress, { ...target, discardOnError: true }, signal);
-            await this.setUp(vmId, projectId, progress, options);
+            await this.setUp(vmId, projectId, progress, options).finally(() => this.reserved.delete(vmId!));
             signal?.throwIfAborted();
             this.overflowFailedAt.delete(projectId);
             placed(vmId);
@@ -1623,7 +1662,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       return primary.vmId;
     }
     const vmId = primary?.vmId ?? (await this.addVm(project, progress, this.placement(project.url), signal));
-    await this.setUp(vmId, projectId, progress, options);
+    await this.setUp(vmId, projectId, progress, options).finally(() => this.reserved.delete(vmId));
     return vmId;
   }
 
@@ -1665,7 +1704,6 @@ export class Fleet extends EventEmitter<FleetEvents> {
       try {
         // With a VM to fall back to, a failed create leaves no error card behind.
         vmId = (await this.create({ ...target, init, signal, discardOnError: target.discardOnError || loads.length > 0 })).id;
-        if (init) this.madeFor.set(vmId, project.id);
       } catch (error) {
         signal?.throwIfAborted();
         // The least loaded VM there is, busy or asleep, rather than none. A spent budget refuses every VM.
@@ -1681,13 +1719,15 @@ export class Fleet extends EventEmitter<FleetEvents> {
       this.store.addProjectVm(project.id, vmId);
       this.emit("changed");
     }
+    // Until the caller has set it up. One shared for lack of room stays open to others.
+    if (init && this.mayShare(project, vmId)) this.reserved.set(vmId, project.id);
     return vmId;
   }
 
   /** Whether a project may join a VM by choice: neither it nor a project there has a setup script, or the VM is empty. */
   private mayShare(project: ProjectRow, vmId: string) {
-    const madeFor = this.madeFor.get(vmId);
-    const others = this.store.projects().filter((other) => other.id !== project.id && (other.id === madeFor || other.vms.some((entry) => entry.vmId === vmId)));
+    const reservedFor = this.reserved.get(vmId);
+    const others = this.store.projects().filter((other) => other.id !== project.id && (other.id === reservedFor || other.vms.some((entry) => entry.vmId === vmId)));
     return !others.length || ![project, ...others].some((entry) => this.initScript(entry.url));
   }
 
@@ -1772,9 +1812,12 @@ export class Fleet extends EventEmitter<FleetEvents> {
     if (!box || !init) return;
     try {
       await runInitScript(box, init, () => progress("Running the setup script"), signal);
+      this.initFailures.delete(init.repo);
     } catch (error) {
       signal?.throwIfAborted();
       const reason = message(error).split("\n")[0]!;
+      this.initFailures.set(init.repo, { vmId, projectId: project.id, script: init.script, reason });
+      this.emit("changed");
       this.traffic.record({ kind: "system", operation: `run the setup script of ${init.repo}`, vmId, status: "error", reason });
       this.emit("notice", { tag: `init:${project.id}`, title: `Setting up ${project.title} did not finish`, body: reason });
     }

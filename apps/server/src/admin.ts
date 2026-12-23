@@ -426,7 +426,9 @@ export class Admin {
         const size = rule.size;
         const known = typeof size === "string" && (rule.provider ? hasSize(rule.provider, size) : providerIds.some((id) => hasSize(id, size)));
         if (size !== null && !known) throw new BadRequest("Pick one of the provider's sizes.");
-        const script = rule.setupScript === undefined ? "" : text(rule.setupScript, "The setup script").replaceAll("\r\n", "\n");
+        // Kept as typed, spaces at the end included: bash can give them a meaning.
+        if (rule.setupScript !== undefined && typeof rule.setupScript !== "string") throw new BadRequest("The setup script must be text.");
+        const script = (rule.setupScript ?? "").replaceAll("\r\n", "\n");
         if (Buffer.byteLength(script) > initMaxBytes) throw new BadRequest(`Keep the setup script under ${initMaxBytes / 1024} KB.`);
         return { repo, provider: rule.provider, size: rule.size, ...(script.trim() ? { setupScript: script } : {}) };
       });
@@ -440,7 +442,7 @@ export class Admin {
     if (path === "/repo-setup" && method === "GET") {
       const repo = githubName(new URL(request.url).searchParams.get("repo") ?? "");
       if (!repo) throw new BadRequest("Name the repository as owner/name.");
-      return json({ file: await fetchRepoFile(repo, initFileName, initMaxBytes, secrets.get("github.token")) });
+      return json({ file: await fetchRepoFile(repo, initFileName, initMaxBytes, secrets.get("github.token"), true) });
     }
     if (path === "/repo-setup/retry" && method === "POST") {
       const repo = githubName(text((await body(request)).repo, "The repository"));

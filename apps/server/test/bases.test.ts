@@ -487,19 +487,23 @@ describe("a repository's own snapshot", () => {
     store.saveBase("boxd", "2x8", { snapshot: "plain", stamp, createdAt: Date.now() });
     store.insertProject({ id: "p1", url, branch: null, title: "app", createdAt: 0 });
     const ran: string[] = [];
-    const script = { exit: 0 };
+    const script = { exit: 0, running: undefined as Promise<void> | undefined };
     const create = driver.create;
     driver.create = async (input, from) => {
       const box = await create(input, from);
       const run = box.run.bind(box) as unknown as (command: string, options?: { stdin?: string }) => Promise<unknown>;
-      const answer = async (command: string, options?: { stdin?: string }) => {
+      const answer = async (command: string, options?: { stdin?: string; signal?: AbortSignal }) => {
         const said = (stdout: string) => ({ ok: true, exitCode: 0, stdout, stderr: "", output: stdout });
         const written = /\/script' <<'VMBRIDGE_FILE'\n([^]*?)VMBRIDGE_FILE/.exec(options?.stdin ?? "")?.[1];
         if (written) {
           ran.push(`${box.id}: ${Buffer.from(written, "base64").toString()}`);
           return said("started");
         }
-        if (options?.stdin?.includes("state=running")) return said(`exit ${script.exit}`);
+        if (options?.stdin?.includes("state=running")) {
+          const { signal } = options;
+          if (script.running) await Promise.race([script.running, new Promise<void>((resolve) => signal?.addEventListener("abort", () => resolve()))]);
+          return said(`exit ${script.exit}`);
+        }
         if (options?.stdin?.includes("tail -c")) return said("Reading package lists\nE: no such package");
         return run(command, options);
       };
@@ -588,6 +592,32 @@ describe("a repository's own snapshot", () => {
     await prepare();
     expect(ran).toHaveLength(4);
     expect(fleet.repoSetups()[0]?.snapshot.state).toBe("ready");
+  });
+
+  test("a script changed while its snapshot builds stops that build, and the new one builds right away", async () => {
+    const { fleet, store, script, events, ran, setScript } = opened();
+    script.running = new Promise(() => {});
+    setScript("v1");
+    await fleet.prepareRepos();
+    await until(() => ran.length === 1);
+    setScript("v2");
+    script.running = undefined;
+    await fleet.prepareRepos();
+    await until(() => own(store)?.snapshot != null);
+    expect(ran).toEqual(["sb1: v1", "sb2: v2"]);
+    // The first build made no snapshot, and its VM is gone.
+    expect(events.filter((event) => event.startsWith("snapshot"))).toEqual(["snapshot sb2 as snap1"]);
+    expect(events).toContain("destroy sb1");
+    expect(fleet.repoSetups()[0]?.snapshot).toEqual({ state: "ready", updatingSince: null });
+  });
+
+  test("a script saved before the repository is opened gets its snapshot too, and keeps it", async () => {
+    const { fleet, store, settings, prepare } = opened();
+    settings.set("repoRules", [{ repo: "Acme/later", provider: null, size: null, setupScript: "install meteor" }]);
+    await prepare();
+    await prepare();
+    expect(store.base("boxd", "2x8", "acme/later")?.snapshot).toBe("snap1");
+    expect(fleet.repoSetups()).toEqual([{ repo: "Acme/later", source: "dashboard", snapshot: { state: "ready", updatingSince: null } }]);
   });
 
   test("providers that cannot snapshot build nothing for it", async () => {

@@ -1359,6 +1359,29 @@ describe("placing new threads", () => {
     expect(new Set([primary, await placing, third]).size).toBe(3);
   });
 
+  test("no repository joins an empty VM either, while the setup script of the one that took it runs there", async () => {
+    const context = setup();
+    const { fleet, store, settings, box } = context;
+    fleet.onConnect = async () => {};
+    const empty = (await fleet.create()).id;
+    store.insertProject({ id: "p2", url: "https://github.com/acme/meteor.git", branch: null, title: "meteor", createdAt: 0 });
+    store.insertProject({ id: "p3", url: "https://github.com/acme/web.git", branch: null, title: "web", createdAt: 0 });
+    settings.set("repoRules", [{ repo: "acme/meteor", provider: null, size: null, setupScript: "install meteor" }]);
+    const running = gate();
+    let started = false;
+    const run = box.run.bind(box);
+    box.run = (async (command: string, options?: { stdin?: string }) => {
+      if (options?.stdin?.includes("echo started")) return (started = true), ok("started");
+      if (options?.stdin?.includes("state=running")) return await running.promise, ok("exit 0");
+      return run(command, options);
+    }) as typeof box.run;
+    const placing = fleet.place("p2", undefined, { signal: new AbortController().signal });
+    await until(() => started);
+    expect(await fleet.place("p3")).not.toBe(empty);
+    running.release();
+    expect(await placing).toBe(empty);
+  });
+
   test("with no room for a VM of its own, it shares one and runs the script there", async () => {
     const { primary, fleet, driver, steps } = await withScript();
     driver.create = async () => {
@@ -1379,6 +1402,15 @@ describe("placing new threads", () => {
     const reason = "The setup script failed (exit 100): E: no such package";
     expect(notices).toEqual([`Setting up meteor did not finish: ${reason}`]);
     expect(recorded).toContainEqual({ kind: "system", operation: "run the setup script of acme/meteor", vmId: own, status: "error", reason });
+
+    // This provider has no snapshots, so the dashboard tells how it went on the VM, and a retry runs it there.
+    const state = () => fleet.repoSetups().find((entry) => entry.repo === "acme/meteor")!.snapshot;
+    expect(state()).toEqual({ state: "failed", reason });
+    script.exit = 0;
+    fleet.retryRepo("acme/meteor");
+    expect(state().state).toBe("building");
+    await until(() => state().state === "unsupported");
+    expect(steps).toEqual(["install meteor", "clone acme/meteor", "install meteor"]);
   });
 
   test("a repository named like one already on the VM goes in under its owner's name", async () => {

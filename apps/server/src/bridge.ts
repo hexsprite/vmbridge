@@ -66,7 +66,7 @@ export function openBridge(runtime: BridgeRuntime) {
   const fleet = new Fleet(store, settings, secrets, traffic, agents, skills, runtime.openSocket);
   const boat = new BoatSignIn(secrets);
   fleet.signIns = { boat };
-  fleet.readInitFile = (repo) => fetchRepoFile(repo, initFileName, initMaxBytes, secrets.get("github.token"));
+  fleet.readInitFile = (repo, hadOne) => fetchRepoFile(repo, initFileName, initMaxBytes, secrets.get("github.token"), hadOne);
   skills.on("changed", () => {
     fleet.emit("changed");
     void fleet.shareSkills();

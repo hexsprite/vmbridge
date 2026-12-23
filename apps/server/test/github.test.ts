@@ -52,8 +52,22 @@ describe("a file in a repository", () => {
     expect(await fetchRepoFile("acme/app", "vb-init.sh", 100)).toBeNull();
     answer(new Response("{}", { status: 403 }));
     await expect(fetchRepoFile("acme/app", "vb-init.sh", 100)).rejects.toBeInstanceOf(GitHubRejected);
-    answer(new Response("x".repeat(2049)));
+  });
+
+  test("over the limit is refused without downloading the rest", async () => {
+    let sent = 0;
+    const endless = new ReadableStream<Uint8Array>({ pull: (controller) => (sent++, controller.enqueue(new Uint8Array(1024))) });
+    answer(new Response(endless));
     await expect(fetchRepoFile("acme/app", "vb-init.sh", 2048)).rejects.toThrow("vb-init.sh in acme/app is over 2 KB.");
+    expect(sent).toBeLessThan(8);
+  });
+
+  test("that is gone is told apart from a repository the token no longer sees", async () => {
+    const statuses = { file: 404, repository: 200 };
+    spyOn(globalThis, "fetch").mockImplementation((async (url: string) => new Response("{}", { status: url.includes("/contents/") ? statuses.file : statuses.repository })) as unknown as typeof fetch);
+    expect(await fetchRepoFile("acme/app", "vb-init.sh", 100, "token", true)).toBeNull();
+    statuses.repository = 404;
+    await expect(fetchRepoFile("acme/app", "vb-init.sh", 100, "token", true)).rejects.toThrow("GitHub does not show acme/app to VM Bridge.");
   });
 });
 

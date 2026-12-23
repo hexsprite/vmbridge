@@ -54,7 +54,7 @@ test("a rule's size must be its provider's, or any provider's when the rule name
 test("a repository's setup script is saved with its rule and listed, and a blank one is left out", async () => {
   const rules = (setupScript?: unknown) => put("/repo-rules", { rules: [{ repo: "acme/api", provider: null, size: null, setupScript }] });
   expect((await rules("sudo apt-get install -y jq\r\nmeteor --version\n")).body).toEqual([
-    { repo: "acme/api", provider: null, size: null, setupScript: "sudo apt-get install -y jq\nmeteor --version" },
+    { repo: "acme/api", provider: null, size: null, setupScript: "sudo apt-get install -y jq\nmeteor --version\n" },
   ] as never);
   const origin = `http://127.0.0.1:${bridge.port}`;
   const overview = (await (await fetch(`${origin}/admin/api/overview`, { headers: { cookie } })).json()) as { repoSetups: unknown };

@@ -42,6 +42,17 @@ export function chooseBase(base: BaseSnapshot | null, stamp: string, now: number
   return { from: base.snapshot, rebuild: base.stamp !== stamp || now - (base.createdAt ?? 0) >= baseMaxAgeMs };
 }
 
+interface Build {
+  startedAt: number;
+  limitMs: number;
+  done: Promise<void>;
+  abort: AbortController;
+  /** The script it runs, for a repository's snapshot. */
+  script?: string;
+  /** Builds the script that replaced this one meanwhile, once this build has stopped and deleted its VM. */
+  next?: () => void;
+}
+
 /**
  * Base snapshots: per provider and size, a VM with the tools installed and nothing of anyone's, so a new VM only
  * needs its own sign-ins and a T3 start. Built when a provider is added, on start, and in the background when a VM is
@@ -50,7 +61,7 @@ export function chooseBase(base: BaseSnapshot | null, stamp: string, now: number
  * A repository with a setup script has its own, made from the plain one by running the script (see init-script.ts).
  */
 export class Bases {
-  private readonly building = new Map<string, { startedAt: number; limitMs: number; done: Promise<void>; abort: AbortController }>();
+  private readonly building = new Map<string, Build>();
   private readonly failures = new Map<string, Failure>();
   /** Deletes of build VMs under way, by sandbox. */
   private readonly removing = new Map<string, Promise<void>>();
@@ -220,13 +231,21 @@ export class Bases {
    * Starts building a new snapshot in the background, unless one is building or the last attempt failed. After a
    * failure only `retry` builds again while there is no snapshot, so a build that keeps failing (such as on a plan with
    * no VM to spare) does not keep holding its provider back. With an older snapshot on record it is tried again later,
-   * except when a repository's script failed, which it would again. A changed script always gets a try.
+   * except when a repository's script failed, which it would again. A changed script always gets a try, and stops a
+   * build of the one it replaces.
    */
   rebuild(provider: ProviderId, size: VmSize, t3Version: string | Promise<string>, retry = false, init?: InitScript) {
     // A lookup that fails after this returns early must not count as unhandled. A build awaits it itself.
     if (typeof t3Version !== "string") t3Version.catch(() => {});
     const key = baseKey(provider, size, init?.repo);
-    if (this.building.has(key)) return;
+    const running = this.building.get(key);
+    if (running) {
+      if (running.script !== init?.script) {
+        running.next = () => this.rebuild(provider, size, t3Version, retry, init);
+        running.abort.abort();
+      }
+      return;
+    }
     const failure = this.failures.get(key);
     if (failure && !retry && failure.script === init?.script) {
       if (failure.broken || !this.store.base(provider, size, init?.repo)?.snapshot || Date.now() - failure.at < baseRetryMs) return;
@@ -255,11 +274,13 @@ export class Bases {
       )
       .finally(() => {
         clearTimeout(limit);
-        if (this.building.get(key)?.abort !== abort) return;
+        const build = this.building.get(key);
+        if (build?.abort !== abort) return;
         this.building.delete(key);
-        this.changed();
+        if (build.next) build.next();
+        else this.changed();
       });
-    this.building.set(key, { startedAt, limitMs, done, abort });
+    this.building.set(key, { startedAt, limitMs, done, abort, script: init?.script });
     this.changed();
   }
 
