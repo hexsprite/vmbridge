@@ -244,6 +244,41 @@ test("an Enter that waited with other keys goes out as a key of its own, which C
   expect(client.typed().at(-1)).toBe("\r");
 });
 
+test("an Enter pressed while Pi is starting waits until Pi takes one, with what is typed after it", async () => {
+  const at = plain.started.indexOf("\x1b]0;") + 2;
+  const client = open({}, "", {}, "pi");
+  await client.attach({ pid: 7, history: "root@vm:~# ", sequence: 1 });
+  await until("the command", () => client.typed().length === 1);
+  for (const key of ["fix it", "\r"]) {
+    client.type(key);
+    await Bun.sleep(30);
+  }
+  client.event({ type: "output", data: marker + plain.started.slice(0, at), sequence: 2 });
+  await until("the text", () => client.typed().length === 2);
+  // Pi waits for what the terminal says about its colors.
+  const color = "\x1b]11;rgb:0000/0000/0000\x07";
+  for (const key of ["and", color, "\r"]) {
+    client.type(key);
+    await Bun.sleep(30);
+  }
+  expect(client.typed().slice(1)).toEqual(["fix it", color]);
+  client.event({ type: "output", data: plain.started.slice(at), sequence: 3 });
+  await until("the rest", () => client.typed().length === 6);
+  expect(client.typed().slice(3)).toEqual(["\x1b[13u", "and", "\x1b[13u"]);
+  client.type("\r");
+  await until("one pressed later", () => client.typed().length === 7);
+});
+
+test("an Enter does not wait for ever when Pi asks something as it starts", async () => {
+  const client = open({}, "", {}, "pi");
+  await client.attach({ pid: 7, history: "root@vm:~# ", sequence: 1 });
+  await until("the command", () => client.typed().length === 1);
+  client.event({ type: "output", data: `${marker}\x1b[?2004hTrust it?`, sequence: 2 });
+  await client.sees("Trust it?");
+  client.type("\r");
+  await until("the Enter", () => client.typed().length === 2);
+});
+
 test("a line's end at the end of one piece of a paste stays as it is, also when the paste began before the drop", async () => {
   const client = await started();
   client.type("\x1b[200~one\r");

@@ -47,6 +47,8 @@ export const piApp: TerminalApp = {
       ? "\x1b[?1049h\x1b[?7l\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1004h\x1b[?1006h\x1b[?2004h\x1b[?25l\x1b[>7u\x1b[?2031h"
       : "\x1b[?2004h\x1b[>7u\x1b[?25l\x1b[?2031h",
   readsKeys: "\x1b[?2004h",
+  // The window's title. Before it, Pi waits for the terminal's colors and says "Startup is still in progress" to an Enter.
+  takesEnter: "\x1b]0;",
   // As one paste, which opens no list of files or commands that would take the Enter.
   draftKeys: (draft) => (draft.send ? [`\x1b[200~${draft.text}\x1b[201~`, "\r", draft.rest].filter(Boolean) : draftKeys(draft)),
   // The first Ctrl+C empties the input.

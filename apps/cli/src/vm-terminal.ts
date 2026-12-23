@@ -18,6 +18,8 @@ const writeLimit = 65_536;
 const historyBytes = 200_000;
 /** The shell takes a moment to become the program, longer on a VM that just woke. */
 const startLimitMs = 60_000;
+/** The longest an Enter waits for an app to say that it takes one, as something else may be asking for it by then. */
+const enterLimitMs = 2_000;
 /** An app misses a size that changes back sooner than a few milliseconds. */
 const redrawPauseMs = 50;
 /** An app copies when told to, by a key or the mouse. This leaves time for a slow VM and a long text. */
@@ -37,6 +39,7 @@ const namedEnter = "\x1b[13u";
 
 /** What the terminal says about the mouse, about the user coming to its window or leaving it, and about keys let go. */
 const reports = new RegExp(`\\x1b\\[(?:<\\d+;\\d+;\\d+[Mm]|[IO])|${released.source}`, "g");
+const endsInEnter = /(?:\r|\x1b\[13u)$/;
 const quits = (data: string) => isCtrl(data, "c") || isCtrl(data, "d");
 
 /** Cuts text into writes that fit, never inside a character of two units. */
@@ -131,6 +134,8 @@ class VmTerminal {
   /** Whether the window's title says that the program cannot be reached. */
   private signed = false;
   private held: Key[] = [];
+  /** What the program wrote since it reads keys. Null once it takes an Enter: until then one waits in `held`, with all typed after it. */
+  private starting: string | null = null;
   /** Whether a paste has begun and not ended, with the end of what was typed last, as its marks can come in two pieces. */
   private paste = { open: false, tail: "" };
   /** Whether the user typed or clicked since the program could last be reached, which wakes its VM. */
@@ -141,6 +146,7 @@ class VmTerminal {
   /** The last the terminal said about the user coming to its window or leaving it. */
   private focus?: string;
   private startTimer?: Timer;
+  private enterTimer?: Timer;
   private retryTimer?: Timer;
   private suspended = false;
   /** Whether the program ended by itself. */
@@ -200,6 +206,7 @@ class VmTerminal {
     this.ended = true;
     this.live = false;
     clearTimeout(this.startTimer);
+    clearTimeout(this.enterTimer);
     clearTimeout(this.retryTimer);
     clearTimeout(this.goodbyeTimer);
     this.connection?.close();
@@ -360,8 +367,15 @@ class VmTerminal {
       void this.typing.started();
       this.takeOver();
       void this.typing.output(output);
-      return this.resume();
+      if (this.app.takesEnter) {
+        this.starting = "";
+        clearTimeout(this.enterTimer);
+        this.enterTimer = setTimeout(() => this.takesEnter(), enterLimitMs);
+      }
+      this.resume();
+      return this.started(output);
     }
+    this.started(output);
     if (this.goodbyeTimer) this.waitForGoodbye();
     if (this.quitting !== null) {
       // Its own screen is gone here already. What it says on the usual one comes after it left that.
@@ -372,6 +386,19 @@ class VmTerminal {
       this.quitting = null;
     }
     this.show(output);
+  }
+
+  /** Looks for the word that the program takes an Enter. */
+  private started(output: string) {
+    if (this.starting === null) return;
+    this.starting += output;
+    if (this.starting.includes(this.app.takesEnter!)) this.takesEnter();
+  }
+
+  private takesEnter() {
+    clearTimeout(this.enterTimer);
+    this.starting = null;
+    if (this.live) this.sendHeld();
   }
 
   /** Shows output, but for the program's advice on how to come back. That is the last it says, so this ends with it. */
@@ -463,7 +490,7 @@ class VmTerminal {
       // A click wakes the VM, but the screen it was meant for is gone by then.
       data = data.replace(reports, "");
     }
-    const leaves = this.live && this.ends(pressed);
+    const leaves = this.live && !this.held.length && this.ends(pressed);
     for (const part of writes(data)) {
       const seen = this.paste.tail + part;
       const [begun, ended] = [seen.lastIndexOf("\x1b[200~"), seen.lastIndexOf("\x1b[201~")];
@@ -473,8 +500,7 @@ class VmTerminal {
       const keys = part.replace(reports, "");
       if (keys && !notTyped.test(keys)) void this.typing.sent(key.order, keys);
       if (part.includes("\x1b[<")) void this.typing.pointed(part);
-      if (this.live) this.send(key);
-      else this.held.push(key);
+      this.pass(key);
     }
     if (leaves && this.app.advice) return this.quit();
     // The program takes a moment to end, which is not worth a wait. VM Bridge tidies up once it has.
@@ -530,9 +556,21 @@ class VmTerminal {
     this.signed = false;
     // It may have changed while the program could not hear of it.
     if (this.focus) this.send({ order: ++this.order, data: this.focus, pasting: false });
+    this.sendHeld();
+  }
+
+  /** Sends what waited, in the order it was typed. */
+  private sendHeld() {
     const keys = this.held.sort((a, b) => a.order - b.order);
     this.held = [];
-    for (const key of keys) this.send(key.pasting ? key : { ...key, data: key.data.replace(/\r$/, namedEnter) });
+    for (const key of keys) this.pass(key.pasting ? key : { ...key, data: key.data.replace(/\r$/, namedEnter) });
+  }
+
+  /** Sends a key, or keeps it until the program can take it. */
+  private pass(key: Key) {
+    const early = this.starting !== null && !notTyped.test(key.data) && (this.held.length > 0 || (!key.pasting && endsInEnter.test(key.data)));
+    if (this.live && !early) this.send(key);
+    else this.held.push(key);
   }
 
   /** The program cannot be reached for now. */

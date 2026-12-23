@@ -36,6 +36,8 @@ export interface TerminalApp {
   startModes(history: string): string;
   /** It writes this as it starts to read keys. Any sent before could get lost, or be taken for one text with their Enter. */
   readsKeys: string;
+  /** It writes this once it takes an Enter, when that is later. One that comes before leaves the text in its input unsent. */
+  takesEnter?: string;
   /** The keys that put a prompt into its input. */
   draftKeys(draft: Draft): string[];
   /**
