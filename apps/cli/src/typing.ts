@@ -24,7 +24,14 @@ const blocks = /\[[^[\]]*#\d+[^[\]]*\]/g;
 /** What means something else as the first character of a message, such as `!` for shell mode. */
 const special = /^[!?#&]/;
 /** A control sequence cut off by the end of some output. */
-const unfinished = /\x1b(?:\[[0-?]*[ -/]*|[\]PX^_][^\x07\x1b]*\x1b?|[ -/]*)$/;
+const unfinished = /(?:\x1b(?:\[[0-?]*[ -/]*|[\]PX^_][^\x07\x1b]*\x1b?|[ -/]*)|\x9d[^\x07\x1b\x9c]*\x1b?)$/;
+/** The start of one that carries text, which only these end. */
+const carriesText = /^\x1b[\]PX^_]/;
+const mayEnd = /[\x07\x1b]/;
+/** The longest one waited for, in letters. Terminals take none this long, and what holds it back is the VM's to send. */
+const longest = 16_000_000;
+/** A request to copy, or to read the clipboard. The terminal never gets the VM's own: `copy` decides about it. */
+const clipboard = /(?:\x1b\]|\x9d)0*52;[^\x07\x18\x1a\x1b\x9c]*(?:\x07|\x9c|\x1b\\|(?=[\x18\x1a\x1b]))/g;
 /** How long the input line may look unlike anything expected before that counts: a big change arrives in pieces. */
 const oddMs = 50;
 
@@ -111,7 +118,13 @@ export class Typing {
   /** Output from the VM. */
   output(data: string) {
     return this.next(async () => {
-      // Half a sequence waits for its other half, so predicted text is never drawn inside one.
+      // Half a sequence waits for its other half, so predicted text is never drawn inside one. A long copy comes in
+      // many pieces, which are searched only once it may be whole.
+      if (this.cutOff.length > longest) this.cutOff = "";
+      if (carriesText.test(this.cutOff) && !this.cutOff.endsWith("\x1b") && !mayEnd.test(data)) {
+        this.cutOff += data;
+        return;
+      }
       const text = this.cutOff + data;
       const end = text.search(unfinished);
       const whole = end < 0 ? text : text.slice(0, end);
@@ -120,7 +133,7 @@ export class Typing {
       // Taking it off reads the screen as it was before this output.
       const before = this.takeAllOff();
       await new Promise<void>((resolve) => this.screen.write(whole, resolve));
-      this.write(before + whole + this.overlay());
+      this.write(before + whole.replace(clipboard, "") + this.overlay());
     });
   }
 

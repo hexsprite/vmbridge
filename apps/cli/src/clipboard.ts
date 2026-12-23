@@ -10,11 +10,15 @@ function copyCommand() {
   return null;
 }
 
-/** Copies what an OSC 52 sequence carries, `c;` and base64. Its other form asks what the clipboard holds, which no VM gets from here. */
-export function copyFromSequence(data: string) {
+/**
+ * Copies what an OSC 52 sequence carries, `c;` and base64. Its other form asks what the clipboard holds, which no VM
+ * gets from here. Without a command for it, `write` asks the terminal, which is on the user's machine also over SSH.
+ */
+export function copyFromSequence(data: string, write: (text: string) => void) {
   const text = /^[a-z0-9]*;([A-Za-z0-9+/]+=*)$/.exec(data)?.[1];
-  const command = text && copyCommand();
-  if (!command) return;
+  if (!text) return;
+  const command = copyCommand();
+  if (!command) return write(`\x1b]52;c;${text}\x07`);
   // pbcopy takes the text for another encoding where the locale does not say UTF-8.
   Bun.spawn(command, { stdin: Buffer.from(text, "base64"), stdout: "ignore", stderr: "ignore", env: { ...process.env, LC_ALL: "en_US.UTF-8" } }).unref();
 }

@@ -141,7 +141,7 @@ class VmTerminal {
     this.id = { threadId, terminalId };
     this.pid = pid;
     this.typing = new Typing(this.size, (text) => this.write(text), (sequence) => {
-      if (performance.now() - this.usedAt < copyMs) copyFromSequence(sequence);
+      if (performance.now() - this.usedAt < copyMs) copyFromSequence(sequence, (text) => this.write(text));
     });
   }
 

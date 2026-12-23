@@ -294,6 +294,39 @@ test("a title whose last two characters come apart goes to the terminal in one p
   expect(await terminal.input()).toBe("❯ hey|");
 });
 
+test("the terminal never gets the VM's own requests to copy or to read the clipboard, whole or in pieces", async () => {
+  const copied: string[] = [];
+  let written = "";
+  const typing = new Typing(size, (text) => void (written += text), (sequence) => copied.push(sequence));
+  const text = btoa("copied");
+  const forms = [`\x1b]52;c;${text}\x07`, `\x1b]52;c;${text}\x1b\\`, `\x9d52;c;${text}\x9c`, `\x1b]052;c;${text}\x07`, "\x1b]52;c;?\x07"];
+  for (const form of forms) {
+    await typing.output(`a${form}b`);
+    for (const half of [form.slice(0, 7), form.slice(7)]) await typing.output(half);
+  }
+  expect(written).toBe("ab".repeat(forms.length));
+  expect(new Set(copied)).toEqual(new Set([`c;${text}`, "c;?"]));
+});
+
+test("a long copy that comes in many pieces is quick, and one that never ends does not hold the output back", async () => {
+  const copied: string[] = [];
+  let written = "";
+  const typing = new Typing(size, (text) => void (written += text), (sequence) => copied.push(sequence));
+  const piece = "A".repeat(4_096);
+  const started = performance.now();
+  void typing.output("\x1b]52;c;");
+  for (let i = 0; i < 1_500; i++) void typing.output(piece);
+  await typing.output("\x07after");
+  // Searched again with every piece, this takes several seconds.
+  expect(performance.now() - started).toBeLessThan(1_500);
+  expect(copied.map((sequence) => sequence.length)).toEqual([2 + 1_500 * piece.length]);
+  expect(written).toBe("after");
+  void typing.output("\x1b]52;c;");
+  for (let i = 0; i < 17; i++) void typing.output("A".repeat(1_000_000));
+  await typing.output("back");
+  expect(written).toEndWith("back");
+});
+
 test("letters with separate accents right of the cursor do no harm", async () => {
   const terminal = await ready();
   await terminal.draw(`${"e\u0301".repeat(20)}\x1b[20D`);

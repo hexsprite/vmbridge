@@ -30,7 +30,7 @@ async function until<T>(what: string, answer: () => T | undefined | false | null
 }
 
 /** Runs the terminal client in a pty, with this test in the place of VM Bridge and the VM's T3. */
-function open(terminal: Partial<AgentTerminal> = {}, bin = "") {
+function open(terminal: Partial<AgentTerminal> = {}, bin = "", env: Record<string, string> = {}) {
   const requests: Request[] = [];
   const attaches = () => requests.filter((request) => request.tag === "terminal.attach");
   let socket: Bun.ServerWebSocket<undefined> | null = null;
@@ -77,7 +77,7 @@ try {
   let shown = "";
   const decoder = new TextDecoder();
   const child = Bun.spawn([process.execPath, "-e", program], {
-    env: { PATH: `${bin}:${process.env.PATH}`, TERM: "xterm-256color" },
+    env: { PATH: `${bin}:${process.env.PATH}`, TERM: "xterm-256color", ...env },
     terminal: { cols: 80, rows: 24, data: (_, bytes) => void (shown += decoder.decode(bytes, { stream: true })) },
   });
   const pty = child.terminal!;
@@ -120,8 +120,8 @@ try {
 }
 
 /** A client that shows a program which just started. */
-async function started(bin?: string) {
-  const client = open({}, bin);
+async function started(bin?: string, env?: Record<string, string>) {
+  const client = open({}, bin, env);
   await client.attach({ pid: 7, history: "root@vm:~# ", sequence: 1 });
   await until("the command", () => client.typed().length === 1);
   client.event({ type: "output", data: `${marker}\x1b[?25l\x1b[?2004h\x1b[?1000hWelcome`, sequence: 2 });
@@ -427,6 +427,20 @@ test("what Claude Code copies lands on this machine's clipboard, and the VM cann
   client.event({ type: "output", data: sequence.slice(900), sequence: 5 });
   await until("the copied text", () => existsSync(clipboard) && readFileSync(clipboard, "utf8") === text);
   expect(client.typed()).toHaveLength(2);
+});
+
+test("where no command can copy, the terminal is asked to, and only for something the user did", async () => {
+  const client = await started("", { SSH_CONNECTION: "10.0.0.1 1 10.0.0.2 22" });
+  const copy = (text: string) => `\x1b]52;c;${btoa(text)}\x07`;
+  client.event({ type: "output", data: `${copy("unasked")}one`, sequence: 3 });
+  await client.sees("one");
+  client.type("\x1b[<0;10;5m");
+  await until("the mouse", () => client.typed().length === 2);
+  client.event({ type: "output", data: `${copy("asked")}\x1b]52;c;?\x07two`, sequence: 4 });
+  await client.sees("two");
+  expect(client.shown()).toContain(copy("asked"));
+  expect(client.shown()).not.toContain(btoa("unasked"));
+  expect(client.shown()).not.toContain("52;c;?");
 });
 
 test("joining a running program types nothing and has it draw its screen at this size", async () => {
