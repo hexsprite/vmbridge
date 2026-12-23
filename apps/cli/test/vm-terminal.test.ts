@@ -174,6 +174,32 @@ test("a prompt written during the launch goes in as one text, then its Enter", (
   expect(draftKeys({ text: "fix\nit", send: true })).toEqual(["\x1b[200~fix\nit\x1b[201~", "\r"]);
 });
 
+test("an Enter that waited with other keys goes out as a key of its own, which Claude Code cannot take for part of the text", async () => {
+  const client = open();
+  await client.attach({ pid: 7, history: "root@vm:~# ", sequence: 1 });
+  await until("the command", () => client.typed().length === 1);
+  const type = async (...keys: string[]) => {
+    for (const key of keys) {
+      client.type(key);
+      await Bun.sleep(30);
+    }
+  };
+  await type("fix it", "\r");
+  client.event({ type: "output", data: `${marker}\x1b[?2004hWelcome`, sequence: 2 });
+  await until("the prompt", () => client.typed().length === 3);
+  expect(client.typed().slice(1)).toEqual(["fix it", "\x1b[13u"]);
+
+  client.cut();
+  await client.sees("Reconnecting to vm1");
+  await type("go on", "\r");
+  await client.attach({ pid: 7, history: "", incremental: true, sequence: 2 });
+  await until("the next prompt", () => client.typed().length === 5);
+  expect(client.typed().slice(3)).toEqual(["go on", "\x1b[13u"]);
+  // One typed while Claude Code can be reached stays as the terminal sent it.
+  await type("\r");
+  expect(client.typed().at(-1)).toBe("\r");
+});
+
 test("the Ctrl+C that ends Claude Code ends this at once, without waiting for the VM", async () => {
   const client = await started();
   client.type("\x03");

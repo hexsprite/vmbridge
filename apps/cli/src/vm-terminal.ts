@@ -28,6 +28,12 @@ const startModes = "\x1b[?25l\x1b[?2004h\x1b[?2031h\x1b[?1004h\x1b[>5u";
  */
 const readsKeys = "\x1b[?2004h";
 
+/**
+ * Enter as the keyboard modes that name each key send it. After a plain one that arrives together with text, as when
+ * Claude Code is slow on a VM that just woke, the text stays in the input unsent.
+ */
+const namedEnter = "\x1b[13u";
+
 /** Claude Code says this after a first Ctrl+C or Ctrl+D, and the same again ends it. */
 const endsWith = { c: /ctrl.c again to exit/i, d: /ctrl.d again to exit/i };
 const quits = (data: string) => isCtrl(data, "c") || isCtrl(data, "d");
@@ -406,7 +412,7 @@ class VmTerminal {
     this.signed = false;
     const keys = this.held.sort((a, b) => a.order - b.order);
     this.held = [];
-    for (const key of keys) this.send(key);
+    for (const { order, data } of keys) this.send({ order, data: data === "\r" ? namedEnter : data });
   }
 
   /** The program cannot be reached for now. */
