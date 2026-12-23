@@ -1,0 +1,211 @@
+//! VM Bridge's admin API over HTTP, signed in the way its dashboard is: a password once, then a session cookie.
+
+use std::fmt;
+use std::io::{BufRead, BufReader};
+use std::sync::Mutex;
+use std::time::Duration;
+
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use ureq::http::{Method, Request, Response, header};
+use ureq::{Agent, Body};
+
+#[derive(Debug)]
+pub enum Failure {
+    /// VM Bridge answered with an error: its status and message.
+    Refused(u16, String),
+    /// Nothing answered, or not VM Bridge.
+    Unreachable(String),
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Refused(_, message) | Self::Unreachable(message) => f.write_str(message),
+        }
+    }
+}
+
+type Answer<T> = Result<T, Failure>;
+
+pub struct Client {
+    agent: Agent,
+    /// Such as `https://vmbridge.example.com`, without a trailing slash.
+    pub origin: String,
+    /// Only in memory. A restart signs in again with the saved password.
+    cookie: Mutex<Option<String>>,
+}
+
+impl Client {
+    pub fn new(origin: &str) -> Self {
+        let config = Agent::config_builder()
+            .timeout_connect(Some(Duration::from_secs(10)))
+            // Putting a VM to sleep answers once it sleeps.
+            .timeout_recv_response(Some(Duration::from_secs(90)))
+            .http_status_as_error(false)
+            // A redirect could carry the password to another host.
+            .max_redirects(0)
+            .build();
+        Self { agent: config.into(), origin: origin.to_owned(), cookie: Mutex::default() }
+    }
+
+    pub fn get<T: DeserializeOwned>(&self, path: &str) -> Answer<T> {
+        read(self.send(Method::GET, path, None)?)
+    }
+
+    pub fn call(&self, method: Method, path: &str, body: Option<Value>) -> Answer<Value> {
+        read(self.send(method, path, body)?)
+    }
+
+    pub fn login(&self, password: &str) -> Answer<()> {
+        let response = self.send(Method::POST, "/login", Some(json!({ "key": password })))?;
+        let cookie = response.headers().get(header::SET_COOKIE).and_then(|value| value.to_str().ok());
+        let cookie = cookie.and_then(|value| value.split(';').next()).map(str::to_owned);
+        read::<Value>(response)?;
+        let cookie = cookie.ok_or_else(|| Failure::Unreachable("VM Bridge did not start a session.".into()))?;
+        *self.cookie.lock().unwrap() = Some(cookie);
+        Ok(())
+    }
+
+    pub fn logout(&self) {
+        // The session is forgotten here either way.
+        let _ = self.send(Method::POST, "/logout", Some(json!({})));
+        *self.cookie.lock().unwrap() = None;
+    }
+
+    /// A file VM Bridge serves, such as a project's logo, with its type.
+    pub fn file(&self, url: &str) -> Answer<(Vec<u8>, String)> {
+        let path = url.strip_prefix("/admin/api").ok_or_else(|| Failure::Unreachable("Not a VM Bridge file.".into()))?;
+        let mut response = self.send(Method::GET, path, None)?;
+        if !response.status().is_success() {
+            return Err(Failure::Refused(response.status().as_u16(), "No such file.".into()));
+        }
+        let kind = response.headers().get(header::CONTENT_TYPE).and_then(|value| value.to_str().ok()).unwrap_or_default().to_owned();
+        let bytes = response.body_mut().read_to_vec().map_err(|error| Failure::Unreachable(error.to_string()))?;
+        Ok((bytes, kind))
+    }
+
+    /// Reads the event stream line by line until it ends or `line` returns false. `notifies` tells VM Bridge that this
+    /// app shows its notices, so on the same machine it stops showing them itself.
+    pub fn events(&self, notifies: bool, mut line: impl FnMut(String) -> bool) -> Answer<()> {
+        let path = if notifies { "/events?notifies=1" } else { "/events" };
+        let response = self.send(Method::GET, path, None)?;
+        if !response.status().is_success() {
+            return read::<Value>(response).map(|_| ());
+        }
+        for text in BufReader::new(response.into_body().into_reader()).lines() {
+            let text = text.map_err(|error| Failure::Unreachable(error.to_string()))?;
+            if !line(text) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn send(&self, method: Method, path: &str, body: Option<Value>) -> Answer<Response<Body>> {
+        // VM Bridge only takes changes sent from its own address, as JSON.
+        let mut request = Request::builder()
+            .method(method)
+            .uri(format!("{}/admin/api{path}", self.origin))
+            .header(header::ORIGIN, &self.origin)
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(cookie) = &*self.cookie.lock().unwrap() {
+            request = request.header(header::COOKIE, cookie);
+        }
+        let sent = match body {
+            Some(body) => request.body(body.to_string()).map(|request| self.agent.run(request)),
+            None => request.body(()).map(|request| self.agent.run(request)),
+        };
+        sent.map_err(|error| Failure::Unreachable(error.to_string()))?.map_err(|error| Failure::Unreachable(plain(&error)))
+    }
+}
+
+fn read<T: DeserializeOwned>(mut response: Response<Body>) -> Answer<T> {
+    let status = response.status();
+    let text = response.body_mut().with_config().limit(64 * 1024 * 1024).read_to_string();
+    let text = text.map_err(|error| Failure::Unreachable(error.to_string()))?;
+    if !status.is_success() {
+        let message = serde_json::from_str::<Value>(&text).ok().and_then(|value| Some(value.get("error")?.as_str()?.to_owned()));
+        return Err(match message {
+            Some(message) => Failure::Refused(status.as_u16(), message),
+            None => Failure::Unreachable(format!("No VM Bridge answers there (HTTP {}).", status.as_u16())),
+        });
+    }
+    serde_json::from_str(&text).map_err(|_| Failure::Unreachable("No VM Bridge answers there.".into()))
+}
+
+fn plain(error: &ureq::Error) -> String {
+    match error {
+        ureq::Error::HostNotFound => "There is no such address.".into(),
+        ureq::Error::Timeout(_) => "It took too long to answer.".into(),
+        ureq::Error::Io(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => "Nothing is running there.".into(),
+        error => format!("Could not connect: {error}."),
+    }
+}
+
+/// The origin of an address as typed or pasted: `vm.example.com/dashboard` is `https://vm.example.com`. HTTPS unless it
+/// says otherwise or names this machine.
+pub fn origin(address: &str) -> Option<String> {
+    let address = address.trim();
+    let (scheme, rest) = match address.split_once("://") {
+        Some((scheme, rest)) => (scheme.to_ascii_lowercase(), rest),
+        None if loopback(host(address)) => ("http".into(), address),
+        None => ("https".into(), address),
+    };
+    let authority = rest.split(['/', '?', '#']).next()?.to_ascii_lowercase();
+    // Anything before an @ is a user name, which would hide the real host.
+    let valid = matches!(scheme.as_str(), "http" | "https") && !host(&authority).is_empty() && !authority.contains(['@', ' ', '\\']);
+    valid.then(|| format!("{scheme}://{authority}"))
+}
+
+/// The host in `host:port`, or in an origin.
+pub fn host(origin: &str) -> &str {
+    let authority = origin.split_once("://").map_or(origin, |(_, rest)| rest).split('/').next().unwrap_or_default();
+    if let Some(end) = authority.find(']') {
+        return &authority[..=end];
+    }
+    authority.split(':').next().unwrap_or_default()
+}
+
+fn loopback(host: &str) -> bool {
+    host == "localhost" || host == "[::1]" || host.starts_with("127.")
+}
+
+/// Whether a password sent there could be read on the way.
+pub fn unencrypted(origin: &str) -> bool {
+    origin.starts_with("http://") && !loopback(host(origin))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_address_becomes_its_origin() {
+        let cases = [
+            ("vmbridge.me.workers.dev", "https://vmbridge.me.workers.dev"),
+            (" https://VMBridge.up.railway.app/dashboard?view=logs ", "https://vmbridge.up.railway.app"),
+            ("localhost:3774", "http://localhost:3774"),
+            ("127.0.0.1:4000/dashboard", "http://127.0.0.1:4000"),
+            ("http://macmini:3774/", "http://macmini:3774"),
+            ("http://[::1]:3774", "http://[::1]:3774"),
+        ];
+        for (typed, expected) in cases {
+            assert_eq!(origin(typed).as_deref(), Some(expected), "{typed}");
+        }
+    }
+
+    #[test]
+    fn an_address_that_could_mislead_is_refused() {
+        for typed in ["", "https://", "ftp://example.com", "https://vmbridge.dev@evil.example", "two words"] {
+            assert_eq!(origin(typed), None, "{typed}");
+        }
+    }
+
+    #[test]
+    fn only_plain_http_to_another_machine_is_unencrypted() {
+        assert!(unencrypted("http://macmini:3774"));
+        assert!(!unencrypted("http://127.0.0.1:3774"));
+        assert!(!unencrypted("https://vmbridge.me.workers.dev"));
+    }
+}

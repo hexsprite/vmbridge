@@ -1,0 +1,69 @@
+//! What the app keeps between launches: its servers in a settings file, and each one's password in the Keychain.
+
+use rune::credentials::Credentials;
+use rune::prefs::Prefs;
+
+pub const APP_ID: &str = "dev.vmbridge.menubar";
+
+/// Every call blocks and may show a Keychain prompt, so only a connection's own thread makes them.
+pub fn password(origin: &str) -> Option<String> {
+    match Credentials::system().read_account(APP_ID, origin) {
+        Ok(found) => String::from_utf8(found?.secret().to_vec()).ok(),
+        Err(error) => {
+            eprintln!("vmbridge: could not read the password: {error}");
+            None
+        }
+    }
+}
+
+pub fn save_password(origin: &str, password: &str) {
+    if let Err(error) = Credentials::system().write_account(APP_ID, origin, password.as_bytes()) {
+        eprintln!("vmbridge: could not save the password: {error}");
+    }
+}
+
+pub fn forget_password(origin: &str) {
+    if let Err(error) = Credentials::system().delete_account(APP_ID, origin) {
+        eprintln!("vmbridge: could not remove the password: {error}");
+    }
+}
+
+pub struct Saved(Prefs);
+
+impl Saved {
+    pub fn open() -> Self {
+        Self(if rune::is_headless() { Prefs::memory() } else { Prefs::open(APP_ID) })
+    }
+
+    /// The servers added by address, in the order they were added.
+    pub fn servers(&self) -> Vec<String> {
+        self.0.get::<String>("servers").and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
+    }
+
+    pub fn set_servers(&mut self, origins: &[&str]) {
+        self.set("servers", &serde_json::json!(origins).to_string());
+    }
+
+    /// The server shown last.
+    pub fn current(&self) -> Option<String> {
+        self.0.get("current")
+    }
+
+    pub fn set_current(&mut self, origin: &str) {
+        self.set("current", origin);
+    }
+
+    pub fn notifications(&self) -> bool {
+        self.0.get("notifications").unwrap_or(true)
+    }
+
+    pub fn set_notifications(&mut self, on: bool) {
+        self.set("notifications", &on);
+    }
+
+    fn set<T: rune::prefs::ToPrefsValue + ?Sized>(&mut self, key: &str, value: &T) {
+        if let Err(error) = self.0.set(key, value) {
+            eprintln!("vmbridge: could not save {key}: {error:?}");
+        }
+    }
+}

@@ -77,6 +77,19 @@ AWS, which uses EC2 instances you already have, is experimental: it shows under 
 VM Bridge starts with `--enable-aws-provider` (on `run` or `service install`) or with
 `VMBRIDGE_ENABLE_AWS_PROVIDER=1` set. See [docs/PROVIDERS.md](docs/PROVIDERS.md).
 
+## Menu bar app
+
+On a Mac, VM Bridge can live in the menu bar: your VMs, sessions, secrets and devices, and notifications when a
+session needs you or a VM has trouble. It finds the VM Bridge running on the same Mac, and connects to deployments on
+Cloudflare, Railway or another machine by their address. It asks for the dashboard password once and keeps it in the
+Keychain until you sign out.
+
+It needs [Rust](https://rustup.rs) and Xcode's command line tools to build:
+
+```sh
+apps/menubar/bundle.sh --install
+```
+
 ## OpenCode connections
 
 Open a project's OpenCode address from the dashboard and sign in as `opencode` with the project

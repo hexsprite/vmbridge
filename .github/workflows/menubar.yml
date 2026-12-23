@@ -1,0 +1,40 @@
+# Checks the macOS menu bar app, only when something it is built from changes: it shares no code with the server, and
+# macOS runners cost more. See ci.yml for the runners.
+name: Menu bar app
+
+on:
+  push:
+    branches: [main]
+    paths: &paths
+      - apps/menubar/**
+      - apps/web/src/assets/**
+      - .github/workflows/menubar.yml
+  pull_request:
+    paths: *paths
+
+permissions:
+  contents: read
+
+concurrency:
+  group: menubar-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: instabox-macos
+    defaults:
+      run:
+        working-directory: apps/menubar
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Installs the toolchain rust-toolchain.toml names.
+      - run: |
+          command -v rustup || curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - run: rustup toolchain install
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - run: ./bundle.sh

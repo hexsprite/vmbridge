@@ -1,0 +1,341 @@
+//! The panel under the menu bar icon.
+
+mod devices;
+mod icons;
+mod kit;
+pub mod logos;
+mod secrets;
+mod sessions;
+mod settings;
+mod signin;
+mod vms;
+
+use rune::tok::motion;
+use rune::{Align, Color, Cursor, Cx, El, ScrollSpec, Side, Tx, col, el, row, spacer};
+
+use crate::alerts::Highlight;
+use crate::format::{count, now_ms};
+use crate::state::{Menu, State, Status, Tab};
+use kit::{BODY, Look, SMALL, SMALL_STRONG, STRONG, button, glyph, icon_button, say};
+
+pub const SIZE: (f32, f32) = (400.0, 620.0);
+const RADIUS: f32 = 12.0;
+
+const TABS: [(Tab, &str, &str); 5] = [
+    (Tab::Vms, "tab-vms", "VMs"),
+    (Tab::Sessions, "tab-sessions", "Sessions"),
+    (Tab::Secrets, "tab-secrets", "Secrets"),
+    (Tab::Devices, "tab-devices", "Devices"),
+    (Tab::Settings, "tab-settings", "Settings"),
+];
+
+pub fn view(state: &State, cx: &mut Cx<State>) -> El {
+    let now = now_ms();
+    let ready = state.overview().is_some() && !state.adding;
+    // Times on screen count up: every second beside a running turn, else twice a minute.
+    let ticking = ready && matches!(state.tab, Tab::Vms | Tab::Sessions) && working(state) > 0;
+    let mut wake = now + if ticking { 1_000 } else { 30_000 };
+    if let Some(toast) = &state.toast {
+        wake = wake.min(toast.until);
+    }
+    cx.wake_at_unix(wake);
+
+    let mut panel = col()
+        .key("panel")
+        .w_full()
+        .h_full()
+        .radius(RADIUS)
+        .clip_rounded(RADIUS)
+        .fill(kit::background())
+        .border(1.0, kit::input_line())
+        .child(header(state));
+    if ready {
+        panel = panel.child(tabs(state)).child(page(state, now));
+    } else {
+        panel = panel.child(signin::view(state));
+    }
+    if let Some(menu) = state.menu {
+        panel = panel.child(backdrop()).child(menu_card(state, menu));
+    }
+    if let Some(confirm) = &state.confirm {
+        panel = panel.child(confirm_card(&confirm.title, &confirm.text, confirm.action));
+    }
+    if let Some(toast) = &state.toast {
+        panel = panel.child(toast_card(&toast.text, toast.bad));
+    }
+    panel
+}
+
+fn working(state: &State) -> usize {
+    let sessions = state.overview().into_iter().flat_map(|overview| &overview.vms).flat_map(|vm| vm.all_sessions());
+    sessions.filter(|session| session.activity.state.ongoing()).count()
+}
+
+fn header(state: &State) -> El {
+    let server = state.server();
+    let (color, words) = match &server.status {
+        Status::Online => (kit::success(), "Live"),
+        Status::Connecting => (kit::faint(), "Connecting"),
+        Status::SignedOut(_) => (kit::faint(), "Signed out"),
+        Status::NotSetUp => (kit::warning(), "Not set up"),
+        Status::Offline(_) if server.overview.is_some() => (kit::warning(), "Reconnecting"),
+        Status::Offline(_) => (kit::faint(), "Offline"),
+    };
+    let mark = el().size(24.0, 24.0).center().radius(6.75).fill(Color::WHITE).child(glyph(&icons::BRIDGE, 24.0, Color::BLACK));
+    let name = if state.adding { "Add a deployment" } else { server.name() };
+    let switcher = row()
+        .key("servers")
+        .role("button")
+        .label("Switch server")
+        .h(28.0)
+        .px(8.0)
+        .gap(4.0)
+        .items_center()
+        .shrink()
+        .radius(8.0)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .hover_fill(kit::accent())
+        .on_press(|state: &mut State| state.menu = Some(Menu::Servers))
+        .child(say(name, STRONG, kit::foreground()).truncate())
+        .child(glyph(&icons::DOWN, 14.0, kit::muted_text()));
+    row()
+        .h(48.0)
+        .pl(14.0)
+        .pr(10.0)
+        .gap(6.0)
+        .items_center()
+        .child(mark)
+        .child(switcher)
+        .child(spacer())
+        .child(row().gap(6.0).items_center().child(kit::dot(color)).child(say(words, SMALL, kit::muted_text())))
+        .child(icon_button("dashboard", &icons::OPEN, "Open dashboard", open_dashboard))
+}
+
+pub fn open_dashboard(state: &mut State, tx: &mut Tx) {
+    let url = format!("{}/dashboard", state.server().origin);
+    match tx.open_url(&url) {
+        Ok(()) => tx.close_window(),
+        Err(_) => state.say("Could not open the browser", true),
+    }
+}
+
+fn tabs(state: &State) -> El {
+    const PAD: f32 = 12.0;
+    let width = (SIZE.0 - 2.0 * PAD) / TABS.len() as f32;
+    let current = TABS.iter().position(|(tab, ..)| *tab == state.tab).unwrap_or(0);
+    let mut bar = row().h(32.0).role("tablist").child(
+        el().key("tab-current")
+            .size(width, 32.0)
+            .radius(8.0)
+            .fill(kit::accent())
+            .absolute(current as f32 * width, 0.0)
+            .motion(motion::SNAPPY),
+    );
+    for (tab, key, label) in TABS {
+        let on = tab == state.tab;
+        bar = bar.child(
+            row()
+                .key(key)
+                .role("tab")
+                .label(label)
+                .a11y_selected(on)
+                .size(width, 32.0)
+                .center()
+                .radius(8.0)
+                .focusable(true)
+                .focus_ring(2.0, 0.0, kit::primary().alpha(0.5))
+                .cursor(Cursor::Pointer)
+                .on_press(move |state: &mut State| state.show_tab(tab))
+                .child(say(label, STRONG, if on { kit::foreground() } else { kit::muted_text() })),
+        );
+    }
+    col().px(PAD).pb(10.0).child(bar)
+}
+
+fn page(state: &State, now: i64) -> El {
+    let Some(overview) = state.overview() else { return el() };
+    let open = state.vm.as_deref().filter(|_| state.tab == Tab::Vms).and_then(|id| overview.vm(id));
+    let (key, content) = match (state.tab, open) {
+        (Tab::Vms, Some(vm)) => return vms::details(state, overview, vm, now),
+        (Tab::Vms, None) => ("vms", vms::list(state, overview, now)),
+        (Tab::Sessions, _) => ("sessions", sessions::list(state, overview, now)),
+        (Tab::Secrets, _) => ("secrets", secrets::view(state, overview)),
+        (Tab::Devices, _) => ("devices", devices::view(state, overview, now)),
+        (Tab::Settings, _) => ("settings", settings::view(state, overview)),
+    };
+    // Highlights stay on the first page: elsewhere they would push down what someone came for.
+    let highlights = (state.tab == Tab::Vms).then(|| highlights(state, now)).flatten();
+    scroller(key, col().gap(20.0).children(highlights).child(content))
+}
+
+/// The scrolling body of a page, under the tabs.
+fn scroller(key: &str, content: El) -> El {
+    col()
+        .key(format!("{key}-page"))
+        .grow(1.0)
+        .min_h(0.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], kit::line())
+        .scroll(ScrollSpec::default())
+        .child(content.px(16.0).pt(16.0).pb(20.0))
+}
+
+/// What needs attention, most of it one press from where to deal with it.
+fn highlights(state: &State, now: i64) -> Option<El> {
+    const SHOWN: usize = 3;
+    let server = state.server();
+    let notices = server.shown_notices(now).map(|notice| {
+        let tag = notice.tag.clone();
+        let words = col()
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(1.0)
+            .child(say(&*notice.title, STRONG, kit::foreground()).wrap())
+            .child(say(&*notice.body, SMALL, kit::muted_text()).wrap());
+        banner(kit::primary(), format!("notice-{tag}")).child(words).child(icon_button(
+            format!("dismiss-{tag}"),
+            &icons::CLOSE,
+            "Dismiss",
+            move |state: &mut State| state.dismiss(&tag),
+        ))
+    });
+    let lines = server.highlights(now);
+    let all = lines.len();
+    let lines = lines.into_iter().take(SHOWN).enumerate().map(|(index, line)| highlight(index, line));
+    let mut shown: Vec<El> = notices.take(SHOWN).chain(lines).collect();
+    if all > SHOWN {
+        shown.push(row().px(4.0).child(say(format!("{} more", all - SHOWN), SMALL, kit::muted_text())));
+    }
+    (!shown.is_empty()).then(|| col().gap(6.0).children(shown))
+}
+
+fn banner(color: Color, key: String) -> El {
+    row().key(key).px(12.0).py(9.0).gap(10.0).items_center().radius(10.0).fill(color.alpha(0.1)).border(1.0, color.alpha(0.35))
+}
+
+fn highlight(index: usize, line: Highlight) -> El {
+    let color = if line.bad { kit::destructive() } else { kit::warning() };
+    banner(color, format!("highlight-{index}"))
+        .role("button")
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .hover_fill(color.alpha(0.16))
+        .child(glyph(&icons::ALERT, 15.0, color))
+        .child(say(&*line.text, BODY, kit::foreground()).grow(1.0).min_w(0.0).max_lines(2))
+        .child(glyph(&icons::RIGHT, 14.0, kit::muted_text()))
+        .on_press(move |state: &mut State| state.follow(&line))
+}
+
+fn backdrop() -> El {
+    el().key("menu-backdrop").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).on_press(|state: &mut State| state.menu = None)
+}
+
+fn menu_card(state: &State, menu: Menu) -> El {
+    let item = |key: String, before: Option<El>, label: &str, detail: Option<&str>, on: bool| {
+        let mut item = row().key(key).role("menuitem").label(label).h(32.0).px(8.0).gap(8.0).items_center().radius(6.0).children(before);
+        item = item.child(say(label, BODY, kit::foreground()).grow(1.0).min_w(0.0).truncate());
+        if let Some(detail) = detail {
+            item = item.child(say(detail, SMALL, kit::muted_text()));
+        }
+        if on { item.focusable(true).cursor(Cursor::Pointer).hover_fill(kit::accent()) } else { item.opacity(0.5) }
+    };
+    let card = col()
+        .key("menu")
+        .role("menu")
+        .w(236.0)
+        .padding(4.0)
+        .radius(10.0)
+        .fill(kit::popover())
+        .border(1.0, kit::input_line())
+        .shadow(8.0, 24.0, Color::BLACK.alpha(0.6))
+        .on_escape(|state: &mut State, _: &mut Tx| state.menu = None);
+    match menu {
+        Menu::Servers => {
+            let mut card = card.anchored("servers", Side::Bottom, Align::Start, 4.0);
+            for (index, server) in state.servers.iter().enumerate() {
+                let color = if server.status == Status::Online { kit::success() } else { kit::faint() };
+                let waiting = server.highlights(now_ms()).len();
+                let detail = if index == state.current { None } else { (waiting > 0).then(|| count(waiting, "alert")) };
+                let mut entry = item(format!("server-{index}"), Some(kit::dot(color)), server.name(), detail.as_deref(), true);
+                if index == state.current && !state.adding {
+                    entry = entry.child(glyph(&icons::TICK, 14.0, kit::foreground()));
+                }
+                card = card.child(entry.on_press(move |state: &mut State| state.show_server(index)));
+            }
+            card.child(el().h(1.0).my(4.0).fill(kit::line())).child(
+                item("server-add".into(), Some(glyph(&icons::ADD, 14.0, kit::muted_text())), "Add a deployment", None, true)
+                    .on_press(|state: &mut State| state.start_adding()),
+            )
+        }
+        Menu::NewVm | Menu::DefaultProvider => {
+            let (anchor, align) = if menu == Menu::NewVm { ("new-vm", Align::End) } else { ("default-provider", Align::End) };
+            let mut card = card.anchored(anchor, Side::Bottom, align, 4.0);
+            for provider in state.overview().into_iter().flat_map(|overview| &overview.providers) {
+                let ready = menu == Menu::DefaultProvider || provider.setup.state != "building";
+                let mut entry = item(
+                    format!("provider-{}", provider.id),
+                    Some(kit::logo(state, &provider.id, 18.0)),
+                    &provider.label,
+                    (!ready).then_some("Setting up"),
+                    ready,
+                );
+                if menu == Menu::DefaultProvider && provider.is_default {
+                    entry = entry.child(glyph(&icons::TICK, 14.0, kit::foreground()));
+                }
+                if ready {
+                    let id = provider.id.clone();
+                    entry = entry.on_press(move |state: &mut State| {
+                        state.menu = None;
+                        state.call(if menu == Menu::NewVm { vms::create(Some(&id)) } else { settings::make_default(&id) });
+                    });
+                }
+                card = card.child(entry);
+            }
+            card
+        }
+    }
+}
+
+fn confirm_card(title: &str, words: &str, action: &str) -> El {
+    let card = col()
+        .key("confirm")
+        .role("alertdialog")
+        .label(title)
+        .w(320.0)
+        .padding(18.0)
+        .gap(8.0)
+        .radius(12.0)
+        .fill(kit::popover())
+        .border(1.0, kit::input_line())
+        .child(say(title, kit::TITLE, kit::foreground()).wrap())
+        .child(say(words, BODY, kit::muted_text()).wrap())
+        .child(
+            row()
+                .pt(10.0)
+                .gap(8.0)
+                .justify_end()
+                .child(button("confirm-cancel", "Cancel", None, Look::Outline, true, |state: &mut State| state.confirm = None).autofocus())
+                .child(button("confirm-go", action, None, Look::Destructive, true, |state: &mut State| state.confirmed())),
+        )
+        .modal(true, |state: &mut State| state.confirm = None);
+    el().key("confirm-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().fill(Color::BLACK.alpha(0.6)).child(card)
+}
+
+fn toast_card(words: &str, bad: bool) -> El {
+    let (image, color) = if bad { (&icons::ALERT, kit::destructive()) } else { (&icons::TICK, kit::success()) };
+    let card = row()
+        .key("toast")
+        .role("status")
+        .max_w(360.0)
+        .px(12.0)
+        .py(9.0)
+        .gap(8.0)
+        .items_center()
+        .radius(10.0)
+        .fill(kit::popover())
+        .border(1.0, kit::input_line())
+        .shadow(6.0, 20.0, Color::BLACK.alpha(0.5))
+        .child(glyph(image, 15.0, color))
+        .child(say(words, SMALL_STRONG, kit::foreground()).shrink().max_lines(3));
+    row().key("toast-place").pin(Some(0.0), None, Some(0.0), Some(14.0)).justify_center().child(card)
+}
