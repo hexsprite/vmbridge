@@ -36,6 +36,9 @@ export async function signIn(): Promise<SignIn> {
     throw new Error("Sign in to VM Bridge first with `vmbridge login <pairing link>`. Make the link in the dashboard, under Devices.");
   }
   const { pairThisMachine } = await import("@vmbridge/server");
+  // Another request may have signed in while that loaded. A second sign-in would be a second device in the dashboard.
+  const meanwhile = savedSignIn();
+  if (meanwhile) return meanwhile;
   return save({ url: `http://127.0.0.1:${defaultPort}`, token: pairThisMachine(`Terminal on ${hostname()}`), local: true });
 }
 
@@ -82,7 +85,8 @@ export async function ask(path: string, init: RequestInit) {
   let session = await signIn();
   let response = await send(session);
   if (response.status === 401) {
-    rmSync(signInPath(), { force: true });
+    // Unless another request has signed in again already.
+    if (savedSignIn()?.token === session.token) rmSync(signInPath(), { force: true });
     if (!session.local) throw new Error("VM Bridge signed this terminal out. Sign in again with `vmbridge login <pairing link>`.");
     session = await signIn();
     response = await send(session);
