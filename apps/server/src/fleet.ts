@@ -206,6 +206,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
   private readonly openCodeWakes = new Map<string, number>();
   /** Machines woken from a sleep that ends their processes, so nothing of OpenCode runs there until VM Bridge starts it. */
   private readonly restarted = new WeakSet<Box>();
+  /** Machines VM Bridge started Codex's server on. A wake makes a new one, so an entry never outlives a sleep. */
+  private readonly codexes = new WeakSet<Box>();
   /** OpenCode's preview, asked for as a wake for OpenCode starts: a new boxd route takes many seconds to answer. */
   private readonly openCodePreviews = new WeakMap<Box, Promise<Preview>>();
   /** When each OpenCode worktree's base branch was last fetched, by `<vmId>/<name>`. */
@@ -816,14 +818,14 @@ export class Fleet extends EventEmitter<FleetEvents> {
       // Kept trying by `retryWaiting`. Any other failure ends the wait: a person asks again.
       if (isNoCapacity(error)) this.waiting.set(vmId, { at: Date.now(), tries: this.waiting.get(vmId)?.tries ?? 0, wanted: wake.wanted });
       else this.waiting.delete(vmId);
-      // T3 failed after OpenCode started using the VM: it stays up for OpenCode, and the idle sweep puts it to sleep once
-      // it has been idle as long as any failed VM.
-      const usedByOpenCode = this.prepared.has(vmId) && (this.leased(vmId) || this.opencodes.has(vmId));
-      if (!usedByOpenCode) this.prepared.delete(vmId);
+      // T3 failed after OpenCode or Codex started using the VM: it stays up for them, and the idle sweep puts it to sleep
+      // once it has been idle as long as any failed VM.
+      const usedByAgent = this.prepared.has(vmId) && (this.leased(vmId) || this.opencodes.has(vmId) || Boolean(box && this.codexes.has(box)));
+      if (!usedByAgent) this.prepared.delete(vmId);
       if (error instanceof SandboxError && error.code === "not_found") this.markGone(vmId);
       else {
         // Woken but unusable: put it back to sleep so it does not run, and bill, outside the idle sweep.
-        if (box && wasAsleep && !usedByOpenCode) await this.sleepBox(vmId, this.driver(vm.provider), box).catch((sleepError) => this.failed("sleep VM", sleepError, { vmId, provider: vm.provider }));
+        if (box && wasAsleep && !usedByAgent) await this.sleepBox(vmId, this.driver(vm.provider), box).catch((sleepError) => this.failed("sleep VM", sleepError, { vmId, provider: vm.provider }));
         this.setState(vmId, "error", reason);
       }
       this.emit("wakeFailed", vmId, reason);
@@ -1427,7 +1429,13 @@ export class Fleet extends EventEmitter<FleetEvents> {
       const release = this.lease(vmId, { touch: false });
       const started = performance.now();
       try {
-        await Promise.all([startCodex(box, this.vmPassword(vmId), detail), this.portPreview(vmId, codexPort)]);
+        const starting = startCodex(box, this.vmPassword(vmId), detail);
+        const preview = this.portPreview(vmId, codexPort);
+        // Reported only once Codex is done starting, which needs the lease and the lock until then.
+        preview.catch(() => {});
+        await starting;
+        this.codexes.add(box);
+        await preview;
         this.touch(vmId);
         this.traffic.record({ kind: "provider", operation: "start Codex", vmId, status: "ok", durationMs: Math.round(performance.now() - started) });
       } catch (error) {

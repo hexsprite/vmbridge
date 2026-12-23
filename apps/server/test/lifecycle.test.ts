@@ -140,7 +140,7 @@ function setup(skillRoots?: string[]) {
     activityGate: undefined as ReturnType<typeof gate> | undefined,
   };
   /** What Codex's server on the VM says of its turns, and how often VM Bridge started and stopped it. */
-  const codex = { answer: "down", starts: 0, stops: 0 };
+  const codex = { answer: "down", starts: 0, stops: 0, startGate: undefined as ReturnType<typeof gate> | undefined };
   /** What Claude Code does in vb's terminals on the VM. */
   const claude = { open: false, busy: false };
   /** What each skills sync sent, and the order skill syncs and T3 starts happened in. */
@@ -160,8 +160,10 @@ function setup(skillRoots?: string[]) {
   /** Does what a program `prepareVm` or `writeCredentials` sends does to the files, and reports as `prepareVm` reads it. */
   const runProgram = async (program: string) => {
     if (program.includes("codex-server/server.pid")) {
-      if (program.includes("app-server --listen")) codex.starts++;
-      else codex.stops++;
+      if (program.includes("app-server --listen")) {
+        codex.starts++;
+        await codex.startGate?.promise;
+      } else codex.stops++;
       return ok();
     }
     if (program.includes("Starting OpenCode") || program.includes("opencode/server.log")) {
@@ -1713,6 +1715,51 @@ describe("Codex on a VM", () => {
     const password = store.vm(vm.id)!.opencodePassword!;
     expect(ports).toEqual([devRelayPort]);
     expect(Object.fromEntries(asked[0]!)).toMatchObject({ authorization: `Bearer ${password}`, "x-provider": "key", [devRelayHeaders.port]: String(codexPort), [devRelayHeaders.password]: password });
+  });
+
+  test("holds its VM and its lock until it has started, even when the relay to it fails first", async () => {
+    const { fleet, box, codex } = setup();
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    const startGate = gate();
+    codex.startGate = startGate;
+    box.preview = async () => Promise.reject(new Error("No preview."));
+    const first = fleet.codex(vm.id);
+    first.catch(() => {});
+    await until(() => codex.starts === 1);
+    const second = fleet.codex(vm.id);
+    second.catch(() => {});
+    await Bun.sleep(20);
+    expect(fleet.leased(vm.id)).toBe(true);
+    expect(codex.starts).toBe(1);
+    startGate.release();
+    await expect(first).rejects.toThrow("No preview.");
+    await expect(second).rejects.toThrow("No preview.");
+    expect(codex.starts).toBe(2);
+    expect(fleet.leased(vm.id)).toBe(false);
+  });
+
+  test("keeps its VM awake when T3 fails after it started", async () => {
+    const { fleet, store, events } = setup();
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    await fleet.sleep(vm.id);
+    await Bun.sleep(2);
+    const t3Answers = gate();
+    fleet.onConnect = async () => {
+      await t3Answers.promise;
+      throw new Error("T3 sent something unexpected.");
+    };
+    const wake = fleet.ensure(vm.id);
+    wake.catch(() => {});
+    await fleet.machine(vm.id);
+    await fleet.codex(vm.id);
+    events.length = 0;
+    t3Answers.release();
+    await expect(wake).rejects.toThrow("T3 sent something unexpected.");
+    expect(events).toEqual([]);
+    expect(store.vm(vm.id)).toMatchObject({ state: "error" });
+    expect(fleet.machineReady(vm.id)).toBe(true);
   });
 
   test("keeps every worktree on the VM while a turn runs", async () => {
