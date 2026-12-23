@@ -145,10 +145,20 @@ node -e ${quote(busyScript)} /proc ${base} "$CLAUDE_CONFIG_DIR"`;
   return (await runProgram(box, program, "Checking Claude Code", 30_000)) !== "idle";
 }
 
-/** Removes what `prepareClaude` wrote for a worktree. Answers false, and keeps it, while its Claude Code is open. */
-export async function forgetClaude(box: Box, worktree: string) {
+/** Prints the process ID of the folder's Claude Code when it still runs after the given time. */
+const endedScript = `${running}
+const [proc, folder, waitMs] = process.argv.slice(1);
+const until = Date.now() + Number(waitMs);
+while (running(proc, folder) && Date.now() < until) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+process.stdout.write(running(proc, folder) ?? "");`;
+
+/**
+ * Removes what `prepareClaude` wrote for a worktree. Answers false, and keeps it, while its Claude Code is open. One the
+ * user just left gets a moment to end, as `vb` does not wait for that.
+ */
+export async function forgetClaude(box: Box, worktree: string, waitMs = 5_000) {
   const folder = quote(folderOf(worktree));
   const program = `. ${root}/env
-if [ -n "$(node -e ${quote(`${running}\nprocess.stdout.write(running(process.argv[1], process.argv[2]) ?? "");`)} /proc ${folder})" ]; then printf open; else rm -rf ${folder}; fi`;
+if [ -n "$(node -e ${quote(endedScript)} /proc ${folder} ${waitMs})" ]; then printf open; else rm -rf ${folder}; fi`;
   return (await runProgram(box, program, "Checking Claude Code", 30_000)) !== "open";
 }

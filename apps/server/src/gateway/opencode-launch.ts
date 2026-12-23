@@ -271,9 +271,12 @@ export const syncWaitMs = 500;
 /**
  * The worktrees of the repository at `?remote=` made for an agent that are on its VMs: from what VM Bridge noted,
  * checked against the VMs that are awake, waking none. Each comes with its branch's pull request when the repository is on GitHub.
+ * With `&noted=1` it is only what VM Bridge noted, which answers at once.
  */
 async function list({ store, hub, clones, githubToken }: Deps, kind: AgentKind, request: Request) {
-  const remote = new URL(request.url).searchParams.get("remote") ?? "";
+  const query = new URL(request.url).searchParams;
+  const remote = query.get("remote") ?? "";
+  const notedOnly = query.has("noted");
   const rows = (projectId: string) => store.openCodeWorktrees(projectId).filter((row) => row.agent === kind);
   let project: ReturnType<Clones["find"]> = null;
   try {
@@ -281,7 +284,7 @@ async function list({ store, hub, clones, githubToken }: Deps, kind: AgentKind, 
   } catch {
     // Not a remote VM Bridge can clone, so it has no project.
   }
-  const github = project ? githubName(project.url) : undefined;
+  const github = project && !notedOnly ? githubName(project.url) : undefined;
   const token = githubToken();
   // Each branch is looked up once. The noted branches start while the VMs are asked, and a branch the check turns up
   // is looked up after.
@@ -295,7 +298,7 @@ async function list({ store, hub, clones, githubToken }: Deps, kind: AgentKind, 
     }
     return lookup;
   };
-  if (project) {
+  if (project && !notedOnly) {
     for (const row of rows(project.id)) void pullRequest(row.branch);
     const synced = syncWorktrees(store, hub, project.id).catch(() => {});
     await Promise.race([synced, new Promise((resolve) => setTimeout(resolve, syncWaitMs))]);

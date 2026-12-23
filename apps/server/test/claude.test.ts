@@ -245,7 +245,7 @@ describe("whether Claude Code is working", () => {
   test("keeps what an open one started from, and forgets it once it ended", async () => {
     const { at, box, folder, open } = vm();
     open(4242, { status: "idle" });
-    expect(await forgetClaude(box, worktree)).toBe(false);
+    expect(await forgetClaude(box, worktree, 100)).toBe(false);
     expect(existsSync(at(folder))).toBe(true);
     rmSync(at("/proc/4242"), { recursive: true });
     expect(await forgetClaude(box, worktree)).toBe(true);
