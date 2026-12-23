@@ -55,8 +55,8 @@ See [docs/railway.md](docs/railway.md).
 1. Run `vmbridge` and open the setup link it prints.
 2. Set a dashboard password, add a provider and sign in your agents.
 3. Under **Settings**, **Devices**, create a pairing link and paste it into T3 Code as a remote
-   environment. For OpenCode or Codex in a terminal, run `vb opencode` or `vb codex` in a
-   repository instead.
+   environment. For OpenCode, Codex or Claude Code in your terminal, run `vb opencode`, `vb codex` or
+   `vb claude` in a repository instead.
 
 ## Commands
 
@@ -71,8 +71,14 @@ vmbridge opencode [--branch <name>]               Open OpenCode on a VM, in a ne
 vmbridge opencode resume [<id>]                   Open a worktree again, picked from a list
 vmbridge codex [--branch <name>]                  Open Codex on a VM, in a new worktree
 vmbridge codex resume [<id>]                      Open a worktree again, picked from a list
+vmbridge claude [--branch <name>]                 Open Claude Code on a VM, in a new worktree
+vmbridge claude resume [<id>]                     Open a worktree again, picked from a list
 vmbridge login <pairing link>                     Sign this terminal in to another VM Bridge
 ```
+
+`vb codex` and `vb claude` take your settings along, such as the model, effort and permission mode.
+Environment variables, hooks, MCP servers, plugins and permission rules stay on your computer. Both go
+on working on the VM when your laptop closes, and `resume` opens them again.
 
 Data lives in `~/.vmbridge` (set `VMBRIDGE_HOME` to move it).
 

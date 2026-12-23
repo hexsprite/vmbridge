@@ -16,8 +16,9 @@ your VM providers, as they do anywhere else, and Railway can be one of them.
 4. Open that address and log in with the password from the service's **Variables** tab. Add a provider and sign in
    an agent. Under **Settings**, **Devices**, make a pairing link and paste it into T3 Code as a remote environment.
 
-For OpenCode or Codex in a terminal, [install VM Bridge](../README.md#install) on each computer too, which adds the
-`vb` command. Run `vb login <pairing link>` there once, then `vb opencode` or `vb codex` in a repository.
+For OpenCode, Codex or Claude Code in your terminal, [install VM Bridge](../README.md#install) on each computer too,
+which adds the `vb` command. Run `vb login <pairing link>` there once, then `vb opencode`, `vb codex` or `vb claude` in
+a repository.
 
 ## The variables
 
@@ -66,8 +67,8 @@ update. T3 Code reconnects on its own.
 - One address: the service's Railway domain, or a custom domain you add. No local network, Tailscale or Cloudflare
   Tunnel. **Settings**, **Addresses** also lists the container's own addresses, which only work inside it.
 - No setup link. The first password comes from `VMBRIDGE_PASSWORD`.
-- `vb opencode` and `vb codex` have no machine to sign themselves in on, so run `vb login` once on each computer
-  with a pairing link from **Devices**.
+- `vb opencode`, `vb codex` and `vb claude` have no machine to sign themselves in on, so run `vb login` once on each
+  computer with a pairing link from **Devices**.
 - No machine to read skills or `AGENTS.md` from: upload skills and paste `AGENTS.md` and `CLAUDE.md` under
   **Skills**.
 - Visitors all reach VM Bridge through Railway's proxy, so they share one limit on login tries.

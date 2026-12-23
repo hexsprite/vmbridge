@@ -74,8 +74,8 @@ Object, so nothing has to be set up again.
 - One address: the Worker's `workers.dev` address, or a custom domain you add to the Worker. No
   local network, Tailscale or tunnel settings.
 - No setup link. The password comes from the secret.
-- `vb opencode` and `vb codex` have no machine to sign themselves in on, so run `vb login` once on
-  each computer with a pairing link from **Devices**.
+- `vb opencode`, `vb codex` and `vb claude` have no machine to sign themselves in on, so run `vb login`
+  once on each computer with a pairing link from **Devices**.
 - No machine to read skills or `AGENTS.md` from: upload skills and paste `AGENTS.md` and `CLAUDE.md`
   under **Skills**.
 - Vast.ai and AWS do not work here. VM Bridge reaches their VMs with the `ssh` command, which Workers
