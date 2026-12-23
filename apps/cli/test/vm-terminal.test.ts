@@ -333,6 +333,18 @@ test("typing goes on in the old screen until Claude Code has started again on a 
   expect(client.typed().slice(3)).toEqual(["a", "b"]);
 });
 
+test.each(["\x1b[I", "\x1b[<0;10;10M\x1b[<0;10;10m"])("letters show when they come in one piece with word of the window or the mouse: %j", async (report) => {
+  for (const answer of ["This terminal's VM is not connected, so nothing was sent.", null]) {
+    const client = await started();
+    const rule = "─".repeat(80);
+    client.event({ type: "output", data: `\x1b[H\x1b[2J\r\n${rule}\r\n❯\u00a0\r\n${rule}\r\n  -- INSERT --\x1b[2A\x1b[3G`, sequence: 3 });
+    await client.sees("-- INSERT --");
+    client.vm.answer = () => answer;
+    client.type(`${report}typed`);
+    await until("the letters", () => Bun.stripANSI(client.shown()).includes("typed"));
+  }
+});
+
 test("Claude Code hears whether the user is in the window once the VM is back, and nothing of their clicks meanwhile", async () => {
   const client = await started();
   client.type("\x1b[O");

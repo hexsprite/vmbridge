@@ -392,8 +392,9 @@ class VmTerminal {
     const leaves = this.live && (["c", "d"] as const).some((letter) => isCtrl(data, letter) && this.typing.shows(endsWith[letter]));
     for (const part of writes(data)) {
       const key = { order: ++this.order, data: part };
-      // Before it is sent, so it shows first.
-      if (!notTyped.test(part)) void this.typing.sent(key.order, part);
+      // Before it is sent, so it shows first. A report that comes in one piece with letters is no key.
+      const keys = part.replace(reports, "");
+      if (keys && !notTyped.test(keys)) void this.typing.sent(key.order, keys);
       if (part.includes("\x1b[<")) void this.typing.pointed(part);
       if (this.live) this.send(key);
       else this.held.push(key);
