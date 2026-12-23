@@ -50,6 +50,26 @@ test("Enter pressed before the prompt had the keyboard still sends", () => {
   expect(prompt.draft).toMatchObject({ text: "fix it", send: true });
 });
 
+test("an agent that takes no draft opens only once a paste or key that came in half is whole", () => {
+  for (const before of ["", "fix it\r"]) {
+    const { prompt, type } = composer(false);
+    type(before);
+    expect(prompt.settled).toBe(true);
+    type("\x1b[20");
+    expect(prompt.settled).toBe(false);
+    type("0~now\x1b[201~");
+    expect([prompt.settled, prompt.draft.text]).toEqual([false, `${before.trim()}now`]);
+    type("\r");
+    expect(prompt.settled).toBe(true);
+  }
+  // The Esc key alone, or with a bracket, waits for nothing.
+  for (const key of ["\x1b", "\x1b["]) {
+    const { prompt, type } = composer(false);
+    type(key);
+    expect(prompt.settled).toBe(true);
+  }
+});
+
 test("Ctrl+C clears the prompt first, then leaves", () => {
   const { prompt, type, cancelled } = composer();
   type("fix\x03");
