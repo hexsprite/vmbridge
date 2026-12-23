@@ -403,6 +403,21 @@ describe("launching other agents", () => {
     expect((await handle(new Request("http://bridge.test/api/vmbridge/claude", { method: "POST", body: "{}" }))).status).toBe(404);
   });
 
+  test("opens an unnoted worktree by name only with the agent it was made for", async () => {
+    const { store, hub, calls, post } = setup();
+    let branch = "opencode/ef56ab78";
+    hub.fleet.findWorktree = async () => ({ vmId: "vm1", path: "/workspace/.worktrees/app/ef56ab78", branch });
+    expect((await post("codex", { remote: "x", resume: "ef56ab78" })).at(-1)).toEqual({ error: "ef56ab78 was made for another agent. Open it with `vb opencode resume ef56ab78`." });
+    expect(calls).toEqual([]);
+    expect(store.openCodeWorktrees("p1")).toEqual([]);
+    // A branch an agent switched to does not say whose the worktree was.
+    for (branch of ["codex/ef56ab78", "fix/login"]) {
+      expect((await post("codex", { remote: "x", resume: "ef56ab78" })).at(-1)).toMatchObject({ ready: { name: "ef56ab78", branch } });
+      expect(store.openCodeWorktrees("p1")).toMatchObject([{ name: "ef56ab78", agent: "codex" }]);
+      store.removeOpenCodeWorktree("p1", "ef56ab78");
+    }
+  });
+
   test("finds an unnoted worktree's agent from the branch it started on", async () => {
     const { store } = setup();
     const found = [

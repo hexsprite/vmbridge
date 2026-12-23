@@ -150,7 +150,10 @@ async function launch({ store, hub, clones, traffic }: Deps, kind: AgentKind, ag
         if (resume) {
           // Where VM Bridge noted it, so only that VM wakes. Worktrees from before it noted them are looked for.
           const noted = store.openCodeWorktrees(project.id).find((row) => row.name === resume);
-          if (noted && noted.agent !== kind) throw new Error(`${resume} was made for another agent. Open it with \`vb ${noted.agent} resume ${resume}\`.`);
+          const refuseOther = (made?: AgentKind) => {
+            if (made && made !== kind) throw new Error(`${resume} was made for another agent. Open it with \`vb ${made} resume ${resume}\`.`);
+          };
+          refuseOther(noted?.agent);
           step(`Opening ${noted?.branch ?? resume}`);
           // Where it was noted, OpenCode starts as soon as the VM is ready, and answers whether the worktree is there.
           let server: Promise<OpenCodeServer> | undefined;
@@ -161,6 +164,8 @@ async function launch({ store, hub, clones, traffic }: Deps, kind: AgentKind, ag
             throw error;
           });
           vmId = found.vmId;
+          // One switched to another branch does not say whose it was, so it opens with the agent the user named.
+          if (!noted && found.branch) refuseOther(madeFor(resume, found.branch));
           // OpenCode's answer has no branch, so it is the one noted until git's comes in.
           const foundBranch = found.branch ?? noted?.branch ?? "HEAD";
           worktree = { ...found, name: resume, branch: foundBranch, base: noted?.base ?? null };
@@ -240,8 +245,8 @@ async function finish({ store, hub, traffic }: Deps, kind: AgentKind, agent: Lau
   return new Response(null, { status: 202 });
 }
 
-/** The agent an unnoted worktree was made for, from the branch it started on. One an agent switched away counts as OpenCode's. */
-const madeFor = ({ name, branch }: { name: string; branch: string }) => agentKinds.find((agent) => branch === `${agent}/${name}`) ?? "opencode";
+/** The agent an unnoted worktree was made for, from the branch it started on. Undefined once an agent switched it away. */
+const madeFor = (name: string, branch: string) => agentKinds.find((agent) => branch === `${agent}/${name}`);
 
 /**
  * Brings what VM Bridge noted of a project's worktrees in line with its awake VMs: every worktree on one is listed, even
@@ -258,7 +263,8 @@ export async function syncWorktrees(store: Store, hub: Pick<Hub, "fleet">, proje
       const noted = store.openCodeWorktrees(projectId);
       for (const worktree of found) {
         const row = noted.find((entry) => entry.name === worktree.name);
-        if (!row) store.addOpenCodeWorktree({ projectId, vmId, agent: madeFor(worktree), name: worktree.name, branch: worktree.branch, base: null }, worktree.changedAt);
+        // One whose branch does not say counts as OpenCode's.
+        if (!row) store.addOpenCodeWorktree({ projectId, vmId, agent: madeFor(worktree.name, worktree.branch) ?? "opencode", name: worktree.name, branch: worktree.branch, base: null }, worktree.changedAt);
         else if (row.vmId === vmId && row.branch !== worktree.branch) store.setOpenCodeWorktreeBranch(projectId, worktree.name, worktree.branch);
       }
       // Not one made while this looked: it was not there to be found yet.
