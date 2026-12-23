@@ -336,12 +336,14 @@ test("a long copy that comes in many pieces is quick, and one that never ends do
   let written = "";
   const typing = new Typing(size, (text) => void (written += text), (sequence) => copied.push(sequence));
   const piece = "A".repeat(4_096);
-  const started = performance.now();
+  const before = process.cpuUsage();
   void typing.output("\x1b]52;c;");
   for (let i = 0; i < 1_500; i++) void typing.output(piece);
   await typing.output("\x07after");
-  // Searched again with every piece, this takes several seconds.
-  expect(performance.now() - started).toBeLessThan(1_500);
+  // Searched again with every piece, this takes several seconds. Only this process's own work counts, however busy the
+  // machine is.
+  const { user, system } = process.cpuUsage(before);
+  expect((user + system) / 1_000).toBeLessThan(1_500);
   expect(copied.map((sequence) => sequence.length)).toEqual([2 + 1_500 * piece.length]);
   expect(written).toBe("after");
   void typing.output("\x1b]52;c;");
