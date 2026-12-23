@@ -307,7 +307,8 @@ pub struct Stats {
 pub struct Cpu {
     /// Share of all cores, 0 to 1.
     pub usage: f32,
-    pub cores: u32,
+    /// Not always whole: a container's limit may be 1.5.
+    pub cores: f32,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -422,4 +423,20 @@ pub struct PairingUrl {
     pub kind: String,
     pub label: String,
     pub url: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_what_vm_bridge_sends_and_what_it_does_not_know() {
+        let sample: serde_json::Value = serde_json::from_str(include_str!("../tests/sample.json")).unwrap();
+        let overview: Overview = serde_json::from_value(sample["overview"].clone()).unwrap();
+        assert_eq!(overview.vms.iter().map(|vm| vm.all_sessions().count()).collect::<Vec<_>>(), [2, 1, 1, 0]);
+        // A container's CPU limit need not be whole.
+        assert_eq!(overview.vm("vm2").unwrap().stats.as_ref().unwrap().cpu.unwrap().cores, 1.5);
+        let newer: Vm = serde_json::from_str(r#"{ "id": "vm9", "state": "hibernating", "brandNew": { "field": 1 } }"#).unwrap();
+        assert_eq!(newer.state, VmState::Unknown);
+    }
 }

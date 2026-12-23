@@ -39,7 +39,7 @@
           { "id": "o1", "title": "Tidy up the billing tests", "projectId": "p3", "repository": "acme/billing", "branch": "opencode/tidy", "provider": { "id": "anthropic", "name": "Anthropic" }, "model": "Claude Sonnet 5.6", "activity": { "state": "done", "since": -240000 }, "updatedAt": -240000, "pullRequest": { "number": 88, "url": "https://github.com/acme/billing/pull/88", "state": "merged" } }
         ],
         "t3Version": "0.1.18", "problem": null, "watchLink": { "url": null }, "spotRisk": null,
-        "stats": { "at": -5000, "memory": { "used": 2254857830, "total": 8589934592 }, "memoryPressure": 0, "cpu": { "usage": 0.04, "cores": 2 }, "disk": { "used": 12884901888, "total": 53687091200 }, "highMemory": false, "gpus": [] }
+        "stats": { "at": -5000, "memory": { "used": 2254857830, "total": 8589934592 }, "memoryPressure": 0, "cpu": { "usage": 0.04, "cores": 1.5 }, "disk": { "used": 12884901888, "total": 53687091200 }, "highMemory": false, "gpus": [] }
       },
       {
         "id": "vm3", "name": "slow-comet", "provider": "instabox", "providerLabel": "Instabox", "sandboxId": "sb3", "sizeLabel": "2 vCPU, 8 GB", "existingMachine": false,

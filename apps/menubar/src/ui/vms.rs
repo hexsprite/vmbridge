@@ -191,7 +191,8 @@ fn resources(stats: Option<&Stats>) -> El {
             let memory =
                 stats.memory.map(|memory| kit::meter("Memory", gigabytes(memory.used, memory.total), memory.share(), stats.high_memory));
             let cpu = stats.cpu.map(|cpu| {
-                let used = format!("{} of {}", percent(f64::from(cpu.usage)), count(cpu.cores as usize, "core"));
+                let used =
+                    format!("{} of {} {}", percent(f64::from(cpu.usage)), cpu.cores, if cpu.cores == 1.0 { "core" } else { "cores" });
                 kit::meter("CPU", used, cpu.usage, false)
             });
             let disk = stats.disk.map(|disk| kit::meter("Disk", gigabytes(disk.used, disk.total), disk.share(), false));

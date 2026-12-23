@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::io::{BufRead, BufReader};
+use std::net::Ipv4Addr;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -38,6 +39,11 @@ pub struct Client {
 
 impl Client {
     pub fn new(origin: &str) -> Self {
+        Self { agent: Self::connections(), origin: origin.to_owned(), cookie: Mutex::default() }
+    }
+
+    /// Connections of their own, such as for an event stream, which `Agent::shutdown` then ends without touching others.
+    pub fn connections() -> Agent {
         let config = Agent::config_builder()
             .timeout_connect(Some(Duration::from_secs(10)))
             // Putting a VM to sleep answers once it sleeps.
@@ -46,7 +52,7 @@ impl Client {
             // A redirect could carry the password to another host.
             .max_redirects(0)
             .build();
-        Self { agent: config.into(), origin: origin.to_owned(), cookie: Mutex::default() }
+        config.into()
     }
 
     pub fn get<T: DeserializeOwned>(&self, path: &str) -> Answer<T> {
@@ -87,9 +93,9 @@ impl Client {
 
     /// Reads the event stream line by line until it ends or `line` returns false. `notifies` tells VM Bridge that this
     /// app shows its notices, so on the same machine it stops showing them itself.
-    pub fn events(&self, notifies: bool, mut line: impl FnMut(String) -> bool) -> Answer<()> {
+    pub fn events(&self, agent: &Agent, notifies: bool, mut line: impl FnMut(String) -> bool) -> Answer<()> {
         let path = if notifies { "/events?notifies=1" } else { "/events" };
-        let response = self.send(Method::GET, path, None)?;
+        let response = self.send_with(agent, Method::GET, path, None)?;
         if !response.status().is_success() {
             return read::<Value>(response).map(|_| ());
         }
@@ -103,6 +109,10 @@ impl Client {
     }
 
     fn send(&self, method: Method, path: &str, body: Option<Value>) -> Answer<Response<Body>> {
+        self.send_with(&self.agent, method, path, body)
+    }
+
+    fn send_with(&self, agent: &Agent, method: Method, path: &str, body: Option<Value>) -> Answer<Response<Body>> {
         // VM Bridge only takes changes sent from its own address, as JSON.
         let mut request = Request::builder()
             .method(method)
@@ -113,8 +123,8 @@ impl Client {
             request = request.header(header::COOKIE, cookie);
         }
         let sent = match body {
-            Some(body) => request.body(body.to_string()).map(|request| self.agent.run(request)),
-            None => request.body(()).map(|request| self.agent.run(request)),
+            Some(body) => request.body(body.to_string()).map(|request| agent.run(request)),
+            None => request.body(()).map(|request| agent.run(request)),
         };
         sent.map_err(|error| Failure::Unreachable(error.to_string()))?.map_err(|error| Failure::Unreachable(plain(&error)))
     }
@@ -168,7 +178,7 @@ pub fn host(origin: &str) -> &str {
 }
 
 fn loopback(host: &str) -> bool {
-    host == "localhost" || host == "[::1]" || host.starts_with("127.")
+    host == "localhost" || host == "[::1]" || host.parse::<Ipv4Addr>().is_ok_and(|address| address.is_loopback())
 }
 
 /// Whether a password sent there could be read on the way.
@@ -189,6 +199,7 @@ mod tests {
             ("127.0.0.1:4000/dashboard", "http://127.0.0.1:4000"),
             ("http://macmini:3774/", "http://macmini:3774"),
             ("http://[::1]:3774", "http://[::1]:3774"),
+            ("127.evil.example", "https://127.evil.example"),
         ];
         for (typed, expected) in cases {
             assert_eq!(origin(typed).as_deref(), Some(expected), "{typed}");
@@ -206,6 +217,7 @@ mod tests {
     fn only_plain_http_to_another_machine_is_unencrypted() {
         assert!(unencrypted("http://macmini:3774"));
         assert!(!unencrypted("http://127.0.0.1:3774"));
+        assert!(unencrypted("http://127.evil.example"));
         assert!(!unencrypted("https://vmbridge.me.workers.dev"));
     }
 }

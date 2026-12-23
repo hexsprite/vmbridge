@@ -1,16 +1,17 @@
 //! What the panel shows, and what its controls do.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rune::{AppHandle, Image, ImageCache, TextEdit, Tx, Waker, login_item};
 use rune_notify::{Notification, Permission};
 use serde_json::{Value, json};
 use ureq::http::Method;
 
-use crate::alerts::{self, Goes, Highlight};
+use crate::alerts::{self, Goes, Highlight, News};
 use crate::client;
 use crate::format::now_ms;
-use crate::link::{Command, Event, Link};
+use crate::link::{Event, Link};
 use crate::model::{Notice, Overview, Pairing, PairingUrl, Traffic};
 use crate::saved::Saved;
 use crate::ui::logos;
@@ -45,19 +46,43 @@ pub enum Status {
 }
 
 pub struct Server {
+    /// Its own, as the same address can be removed and added again while an answer is still on its way.
+    id: u64,
     pub origin: String,
     pub status: Status,
     pub overview: Option<Overview>,
     pub log: Vec<Traffic>,
     /// VM Bridge's own notices, newest last, with when they came.
     pub notices: Vec<(i64, Notice)>,
+    news: News,
+    /// Signed out here. What its connection still brings from before is dropped.
+    leaving: bool,
     /// None in headless scenes, which talk to no server.
     pub link: Option<Link>,
 }
 
 impl Server {
     pub fn new(origin: String) -> Self {
-        Self { origin, status: Status::Connecting, overview: None, log: Vec::new(), notices: Vec::new(), link: None }
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            origin,
+            status: Status::Connecting,
+            overview: None,
+            log: Vec::new(),
+            notices: Vec::new(),
+            news: News::default(),
+            leaving: false,
+            link: None,
+        }
+    }
+
+    fn signed_out(&mut self, reason: Option<String>) {
+        self.status = Status::SignedOut(reason);
+        self.overview = None;
+        self.log.clear();
+        self.notices.clear();
+        self.news = News::default();
     }
 
     pub fn local(&self) -> bool {
@@ -159,6 +184,7 @@ pub struct State {
     pub toast: Option<Toast>,
     pub pairing: Option<PairingUrl>,
     pub permission: Permission,
+    asked: bool,
     pub opens_at_login: bool,
     pub images: Option<ImageCache>,
     pub logos: HashMap<&'static str, Image>,
@@ -189,6 +215,7 @@ impl State {
             toast: None,
             pairing: None,
             permission: Permission::NotDetermined,
+            asked: false,
             opens_at_login: false,
             images: None,
             logos: HashMap::new(),
@@ -219,18 +246,22 @@ impl State {
 
     fn open_link(&mut self, index: usize) {
         let Some(app) = self.app.clone() else { return };
-        let origin = self.servers[index].origin.clone();
-        let from = origin.clone();
-        let link = Link::open(&origin, self.notifies(), move |event| {
-            let from = from.clone();
-            app.update(move |state, tx| state.receive(&from, event, tx));
+        let id = self.servers[index].id;
+        let link = Link::open(&self.servers[index].origin, self.notifies(), move |event| {
+            app.update(move |state, tx| state.receive(id, event, tx));
         });
         self.servers[index].link = Some(link);
     }
 
-    fn receive(&mut self, origin: &str, event: Event, tx: &mut Tx) {
-        let Some(index) = self.servers.iter().position(|server| server.origin == origin) else { return };
+    fn receive(&mut self, id: u64, event: Event, tx: &mut Tx) {
+        let Some(index) = self.servers.iter().position(|server| server.id == id) else { return };
         let shown = index == self.current;
+        if self.servers[index].leaving {
+            match event {
+                Event::SignedOut(_) | Event::NotSetUp | Event::Offline(_) => self.servers[index].leaving = false,
+                _ => return,
+            }
+        }
         if let Event::Icon(url, bytes, kind) = event {
             if let Some(images) = &self.images {
                 self.icons.insert(url, images.load_mime(bytes, &kind, 20.0, 2.0));
@@ -240,10 +271,7 @@ impl State {
         let server = &mut self.servers[index];
         match event {
             Event::SignedOut(reason) => {
-                server.status = Status::SignedOut(reason);
-                server.overview = None;
-                server.log.clear();
-                server.notices.clear();
+                server.signed_out(reason);
                 if shown {
                     self.signing_in = false;
                     self.vm = None;
@@ -262,12 +290,13 @@ impl State {
                     self.signing_in = false;
                     self.fields.password.clear();
                 }
+                self.want_permission();
             }
             Event::Overview(overview) => {
-                let mut news = server.overview.as_ref().map(|before| alerts::changes(before, &overview)).unwrap_or_default();
-                // VM Bridge already said why, in its own words.
                 let now = now_ms();
-                news.retain(|notice| !server.notices.iter().any(|(at, said)| said.tag == notice.tag && now - at < 10_000));
+                // VM Bridge says why a VM waits in its own words, just before the overview shows it.
+                let explained = |vm: &str| server.notices.iter().any(|(at, said)| said.tag == vm && now - at < 10_000);
+                let news = server.news.since(server.overview.as_ref(), &overview, explained);
                 if shown && self.vm.as_deref().is_some_and(|id| overview.vm(id).is_none()) {
                     self.vm = None;
                 }
@@ -315,11 +344,27 @@ impl State {
     pub fn set_permission(&mut self, permission: Permission) {
         self.permission = permission;
         self.tell_notifies();
+        if self.servers.iter().any(|server| server.status == Status::Online) {
+            self.want_permission();
+        }
+    }
+
+    /// Has macOS ask the user, once there is something to notify about: a server the app is signed in to. At most once a
+    /// launch, as a dismissed question stays undetermined.
+    fn want_permission(&mut self) {
+        if self.asked || !self.saved.notifications() || self.permission != Permission::NotDetermined {
+            return;
+        }
+        let Some(app) = self.app.clone() else { return };
+        self.asked = true;
+        rune_notify::request_permission(move |permission| app.update(move |state, _| state.set_permission(permission)));
     }
 
     pub fn set_notifications(&mut self, on: bool) {
         self.saved.set_notifications(on);
         self.tell_notifies();
+        self.asked = false;
+        self.want_permission();
         if on && self.permission == Permission::Denied {
             let _ = rune_notify::open_settings();
         }
@@ -328,7 +373,7 @@ impl State {
     fn tell_notifies(&self) {
         let on = self.notifies();
         for link in self.servers.iter().filter_map(|server| server.link.as_ref()) {
-            link.send(Command::Notifies(on));
+            link.set_notifies(on);
         }
     }
 
@@ -397,7 +442,7 @@ impl State {
     /// The panel opened: shows what is true now rather than when the stream last spoke.
     pub fn opened(&mut self) {
         for link in self.servers.iter().filter_map(|server| server.link.as_ref()) {
-            link.send(Command::Refresh);
+            link.refresh();
         }
     }
 
@@ -408,6 +453,8 @@ impl State {
         self.adding = false;
         self.signing_in = false;
         self.pairing = None;
+        // It was asked about the server shown until now.
+        self.confirm = None;
         self.fields.password.clear();
         self.show_tab(Tab::Vms);
         self.saved.set_current(&self.servers[index].origin);
@@ -442,7 +489,7 @@ impl State {
         }
         let server = self.servers.remove(self.current);
         if let Some(link) = server.link {
-            link.send(Command::Close);
+            link.close();
         }
         self.save_servers();
         self.show_server(0);
@@ -460,20 +507,24 @@ impl State {
         }
         self.signing_in = true;
         if let Some(link) = &self.server().link {
-            link.send(Command::SignIn(password));
+            link.sign_in(password);
         }
     }
 
     pub fn sign_out(&mut self) {
         self.show_tab(Tab::Vms);
-        if let Some(link) = &self.server().link {
-            link.send(Command::SignOut);
+        let current = self.current;
+        let server = &mut self.servers[current];
+        server.signed_out(None);
+        if let Some(link) = &server.link {
+            server.leaving = true;
+            link.sign_out();
         }
     }
 
     pub fn retry(&mut self) {
         if let Some(link) = &self.server().link {
-            link.send(Command::Refresh);
+            link.refresh();
         }
     }
 
@@ -494,16 +545,21 @@ impl State {
         });
     }
 
-    /// Sends a request, then runs `then` with its answer. A failure shows at the bottom of the panel.
+    /// Sends a request, then runs `then` with its answer. A failure shows at the bottom of the panel. Neither happens once
+    /// another server is shown.
     fn request(&mut self, call: Call, then: impl FnOnce(&mut State, Value) + Send + 'static) {
         let (Some(app), Some(link)) = (self.app.clone(), self.server().link.clone()) else { return };
         self.busy = true;
+        let id = self.server().id;
         std::thread::spawn(move || {
             let answer = link.client.call(call.method, &call.path, call.body);
             // The event stream brings the change too, but not through every proxy.
-            link.send(Command::Refresh);
+            link.refresh();
             app.update(move |state, _| {
                 state.busy = false;
+                if state.server().id != id {
+                    return;
+                }
                 match answer {
                     Ok(value) => {
                         if let Some(done) = call.done {
@@ -554,7 +610,11 @@ impl State {
 
     pub fn save_budget(&mut self) {
         let typed = self.fields.budget.text.trim().trim_start_matches('$').to_owned();
-        let monthly = if typed.is_empty() { Value::Null } else { typed.parse::<f64>().map_or(Value::String(typed), |usd| json!(usd)) };
+        let monthly = if typed.is_empty() {
+            Value::Null
+        } else {
+            typed.parse::<f64>().ok().filter(|usd| usd.is_finite()).map_or(Value::String(typed), |usd| json!(usd))
+        };
         let said = if monthly.is_null() { "Budget removed" } else { "Budget saved" };
         self.request(Call::put("/budget", json!({ "monthlyUsd": monthly })).done(said), |state, _| state.fields.budget.clear());
     }

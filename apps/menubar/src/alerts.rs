@@ -3,62 +3,82 @@
 use std::collections::HashMap;
 
 use crate::format::{money, percent};
-use crate::model::{Budget, BudgetLevel, Notice, Overview, SessionState, Traffic, VmState};
+use crate::model::{Budget, BudgetLevel, Notice, Overview, SessionState, Traffic, Vm, VmState};
 
 /// A device whose last request failed this recently shows as failing, as in the dashboard.
 const FAILING_MS: i64 = 10 * 60_000;
 
-/// New things between two overviews, as notices. A VM's use its id as their tag, like VM Bridge's own, so clicking one
-/// opens the VM and a newer one replaces it.
-pub fn changes(before: &Overview, after: &Overview) -> Vec<Notice> {
-    let mut notices = Vec::new();
-    let old_sessions: HashMap<&str, SessionState> =
-        before.vms.iter().flat_map(|vm| vm.all_sessions()).map(|session| (session.id, session.activity.state)).collect();
-    for vm in &after.vms {
-        let old = before.vm(&vm.id);
-        for session in vm.all_sessions() {
-            let state = session.activity.state;
-            if old_sessions.get(session.id) == Some(&state) {
-                continue;
+/// Finds what is new in each overview of one VM Bridge.
+#[derive(Default)]
+pub struct News {
+    /// Each VM's problem that was told. A VM waiting for a machine fails again on every try, which is not news.
+    told: HashMap<String, String>,
+}
+
+impl News {
+    /// What changed, as notices. A VM's use its id as their tag, like VM Bridge's own, so clicking one opens the VM and a
+    /// newer one replaces it. `explained` says whether VM Bridge itself just said what is wrong with a VM. Nothing in the
+    /// first overview is news.
+    pub fn since(&mut self, before: Option<&Overview>, after: &Overview, explained: impl Fn(&str) -> bool) -> Vec<Notice> {
+        let mut notices = Vec::new();
+        for vm in &after.vms {
+            match problem(vm) {
+                Some(problem) if self.told.get(&vm.id).is_some_and(|told| told == problem) => {}
+                Some(problem) => {
+                    self.told.insert(vm.id.clone(), problem.to_owned());
+                    if !explained(&vm.id) {
+                        notices.push(Notice { tag: vm.id.clone(), title: format!("{} has a problem", vm.name), body: problem.to_owned() });
+                    }
+                }
+                // Trying again. The problem is over once the VM is up or asleep.
+                None if vm.state.settling() => {}
+                None => drop(self.told.remove(&vm.id)),
             }
-            let what = match state {
-                SessionState::Approval => "needs approval",
-                SessionState::Input => "needs your input",
-                SessionState::Failed => "failed",
-                _ => continue,
-            };
-            // Found already failed, as on a VM that just woke, it is not news.
-            if state == SessionState::Failed && !old_sessions.contains_key(session.id) {
-                continue;
+        }
+        let Some(before) = before else { return Vec::new() };
+        let old_sessions: HashMap<&str, SessionState> =
+            before.vms.iter().flat_map(|vm| vm.all_sessions()).map(|session| (session.id, session.activity.state)).collect();
+        for vm in &after.vms {
+            for session in vm.all_sessions() {
+                let state = session.activity.state;
+                if old_sessions.get(session.id) == Some(&state) {
+                    continue;
+                }
+                let what = match state {
+                    SessionState::Approval => "needs approval",
+                    SessionState::Input => "needs your input",
+                    // Found already failed, as on a VM that just woke, it is not news.
+                    SessionState::Failed if old_sessions.contains_key(session.id) => "failed",
+                    _ => continue,
+                };
+                let project = after.project(session.project_id).map_or(vm.name.as_str(), |project| project.title.as_str());
+                notices.push(Notice { tag: vm.id.clone(), title: format!("{project} {what}"), body: session.title.to_owned() });
             }
-            let project = after.project(session.project_id).map_or(vm.name.as_str(), |project| project.title.as_str());
-            notices.push(Notice { tag: vm.id.clone(), title: format!("{project} {what}"), body: session.title.to_owned() });
         }
-        let failed = vm.state == VmState::Error && old.is_none_or(|old| old.state != VmState::Error);
-        let problem = vm.problem.is_some() && old.is_none_or(|old| old.problem != vm.problem);
-        if failed || problem {
-            let reason = if failed { &vm.error } else { &vm.problem };
-            notices.push(Notice {
-                tag: vm.id.clone(),
-                title: format!("{} has a problem", vm.name),
-                body: reason.clone().unwrap_or_default(),
-            });
+        for provider in &after.providers {
+            let old = before.providers.iter().find(|old| old.id == provider.id);
+            if let Some(problem) = &provider.problem
+                && old.is_none_or(|old| old.problem.as_ref() != Some(problem))
+            {
+                notices.push(Notice {
+                    tag: provider.id.clone(),
+                    title: format!("{} has a problem", provider.label),
+                    body: problem.clone(),
+                });
+            }
         }
-    }
-    for provider in &after.providers {
-        let old = before.providers.iter().find(|old| old.id == provider.id);
-        if let Some(problem) = &provider.problem
-            && old.is_none_or(|old| old.problem.as_ref() != Some(problem))
+        if after.budget.level > before.budget.level
+            && let Some(title) = budget_line(&after.budget)
         {
-            notices.push(Notice { tag: provider.id.clone(), title: format!("{} has a problem", provider.label), body: problem.clone() });
+            notices.push(Notice { tag: "budget".into(), title, body: String::new() });
         }
+        notices
     }
-    if after.budget.level > before.budget.level
-        && let Some(title) = budget_line(&after.budget)
-    {
-        notices.push(Notice { tag: "budget".into(), title, body: String::new() });
-    }
-    notices
+}
+
+/// Why a VM failed, or what last went wrong on one that still runs.
+fn problem(vm: &Vm) -> Option<&str> {
+    vm.error.as_deref().filter(|_| vm.state == VmState::Error).or(vm.problem.as_deref())
 }
 
 fn budget_line(budget: &Budget) -> Option<String> {
@@ -107,7 +127,7 @@ pub fn highlights(overview: &Overview, log: &[Traffic], now: i64) -> Vec<Highlig
             let needs = if session.activity.state == SessionState::Approval { "Needs approval" } else { "Needs your input" };
             lines.push(Highlight { vm: Some(vm.id.clone()), ..line(format!("{needs}: {}", session.title), false, Goes::Vm) });
         }
-        if let Some(problem) = vm.error.as_ref().filter(|_| vm.state == VmState::Error).or(vm.problem.as_ref()) {
+        if let Some(problem) = problem(vm) {
             lines.push(Highlight { vm: Some(vm.id.clone()), ..line(format!("{}: {problem}", vm.name), true, Goes::Vm) });
         }
     }
@@ -149,7 +169,9 @@ mod tests {
     }
 
     fn titles(before: &Overview, after: &Overview) -> Vec<String> {
-        changes(before, after).into_iter().map(|notice| notice.title).collect()
+        let mut news = News::default();
+        assert!(news.since(None, before, |_| false).is_empty(), "the first overview is not news");
+        news.since(Some(before), after, |_| false).into_iter().map(|notice| notice.title).collect()
     }
 
     #[test]
@@ -158,7 +180,6 @@ mod tests {
         assert_eq!(titles(&session("approval"), &session("approval")), [""; 0]);
         assert_eq!(titles(&session("approval"), &session("input")), ["atlas needs your input"]);
         assert_eq!(titles(&session("working"), &session("done")), [""; 0]);
-        assert_eq!(changes(&session("working"), &session("approval"))[0].tag, "vm1");
     }
 
     #[test]
@@ -167,13 +188,33 @@ mod tests {
         assert_eq!(titles(&Overview::default(), &session("failed")), [""; 0]);
     }
 
+    fn vm(state: &str, error: Option<&str>) -> Overview {
+        overview(json!({ "vms": [{ "id": "vm1", "name": "fern", "state": state, "error": error }] }))
+    }
+
     #[test]
-    fn a_vm_problem_and_a_budget_level_are_news_when_they_start() {
-        let vm = |state: &str, error: Option<&str>| {
-            overview(json!({ "vms": [{ "id": "vm1", "name": "fern", "state": state, "error": error }] }))
-        };
-        assert_eq!(titles(&vm("starting", None), &vm("error", Some("No room"))), ["fern has a problem"]);
-        assert_eq!(titles(&vm("error", Some("No room")), &vm("error", Some("Still no room"))), [""; 0]);
+    fn a_vm_waiting_for_a_machine_is_news_once_however_often_it_is_tried() {
+        let mut news = News::default();
+        let (starting, failed) = (vm("starting", None), vm("error", Some("No room")));
+        news.since(None, &starting, |_| false);
+        assert_eq!(news.since(Some(&starting), &failed, |_| false)[0].tag, "vm1");
+        assert!(news.since(Some(&failed), &starting, |_| false).is_empty());
+        assert!(news.since(Some(&starting), &failed, |_| false).is_empty());
+        // Up again, a later failure is another one.
+        let up = vm("ready", None);
+        news.since(Some(&starting), &up, |_| false);
+        assert_eq!(news.since(Some(&up), &failed, |_| false).len(), 1);
+    }
+
+    #[test]
+    fn a_problem_vm_bridge_explained_is_not_told_twice_but_an_approval_is_told() {
+        let mut news = News::default();
+        assert!(news.since(Some(&vm("starting", None)), &vm("error", Some("No room")), |id| id == "vm1").is_empty());
+        assert_eq!(news.since(Some(&session("working")), &session("approval"), |_| true).len(), 1);
+    }
+
+    #[test]
+    fn a_budget_level_is_news_when_it_is_reached() {
         let budget = |amount: f64, level: &str| {
             overview(json!({ "budget": { "monthlyUsd": 50, "stopAtLimit": true, "spent": { "amount": amount }, "level": level } }))
         };

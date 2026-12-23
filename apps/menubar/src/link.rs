@@ -2,8 +2,9 @@
 //! reconnects by itself, and falls back to asking every few seconds where a proxy holds the stream back.
 
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
@@ -33,14 +34,11 @@ pub enum Event {
     Icon(String, Vec<u8>, String),
 }
 
-pub enum Command {
+enum Command {
     SignIn(String),
     SignOut,
-    /// Ask now, as when the panel opens.
     Refresh,
-    /// Whether this app may show notifications.
     Notifies(bool),
-    /// The server was removed from the app.
     Close,
 }
 
@@ -61,18 +59,43 @@ enum Next {
     Close,
 }
 
+/// A server's password in the Keychain. Signing out deletes it at once, even while the connection's thread waits for an
+/// answer, and a sign-in that was still under way then does not save it again.
+struct Kept {
+    origin: String,
+    wanted: AtomicBool,
+    changing: Mutex<()>,
+}
+
+impl Kept {
+    fn save(&self, password: &str) {
+        let _changing = self.changing.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.wanted.load(Ordering::Relaxed) {
+            saved::save_password(&self.origin, password);
+        }
+    }
+
+    fn delete(&self) {
+        let _changing = self.changing.lock().unwrap_or_else(PoisonError::into_inner);
+        saved::forget_password(&self.origin);
+    }
+}
+
 #[derive(Clone)]
 pub struct Link {
     messages: Sender<Message>,
     pub client: Arc<Client>,
+    kept: Arc<Kept>,
 }
 
 impl Link {
     pub fn open(origin: &str, notifies: bool, report: impl Fn(Event) + Send + 'static) -> Self {
         let (messages, inbox) = channel();
         let client = Arc::new(Client::new(origin));
+        let kept = Arc::new(Kept { origin: origin.to_owned(), wanted: AtomicBool::new(true), changing: Mutex::default() });
         let worker = Worker {
             client: client.clone(),
+            kept: kept.clone(),
             messages: messages.clone(),
             inbox,
             report: Box::new(report),
@@ -83,10 +106,47 @@ impl Link {
             icons: HashSet::new(),
         };
         thread::spawn(move || worker.run());
-        Self { messages, client }
+        Self { messages, client, kept }
     }
 
-    pub fn send(&self, command: Command) {
+    pub fn sign_in(&self, password: String) {
+        self.kept.wanted.store(true, Ordering::Relaxed);
+        self.send(Command::SignIn(password));
+    }
+
+    pub fn sign_out(&self) {
+        self.forget();
+        self.send(Command::SignOut);
+    }
+
+    /// The server was removed from the app.
+    pub fn close(&self) {
+        self.forget();
+        self.send(Command::Close);
+    }
+
+    /// Asks now, as when the panel opens.
+    pub fn refresh(&self) {
+        self.send(Command::Refresh);
+    }
+
+    /// Whether this app may show notifications.
+    pub fn set_notifies(&self, on: bool) {
+        self.send(Command::Notifies(on));
+    }
+
+    fn forget(&self) {
+        self.kept.wanted.store(false, Ordering::Relaxed);
+        let kept = self.kept.clone();
+        // The Keychain may take a moment, and this is the main thread.
+        thread::spawn(move || {
+            if !kept.wanted.load(Ordering::Relaxed) {
+                kept.delete();
+            }
+        });
+    }
+
+    fn send(&self, command: Command) {
         // The thread only ends once its server is removed.
         let _ = self.messages.send(Message::Command(command));
     }
@@ -94,6 +154,7 @@ impl Link {
 
 struct Worker {
     client: Arc<Client>,
+    kept: Arc<Kept>,
     messages: Sender<Message>,
     inbox: Receiver<Message>,
     report: Box<dyn Fn(Event) + Send>,
@@ -164,10 +225,10 @@ impl Worker {
         }
     }
 
+    /// Ends the session at VM Bridge. `Link` has deleted the saved password already.
     fn forget(&mut self) {
         self.password = None;
         self.client.logout();
-        saved::forget_password(&self.client.origin);
     }
 
     fn connect(&mut self) -> Next {
@@ -186,13 +247,13 @@ impl Worker {
             };
             match self.client.login(&password) {
                 Ok(()) if self.typed => {
-                    saved::save_password(&self.client.origin, &password);
+                    self.kept.save(&password);
                     self.typed = false;
                 }
                 Ok(()) => {}
                 Err(Failure::Refused(401, _)) => {
                     self.password = None;
-                    saved::forget_password(&self.client.origin);
+                    self.kept.delete();
                     (self.report)(Event::SignedOut(Some("That password is not right.".into())));
                     return Next::Idle;
                 }
@@ -220,11 +281,19 @@ impl Worker {
         self.stream += 1;
         let stream = self.stream;
         let (client, messages, notifies) = (self.client.clone(), self.messages.clone(), self.notifies);
+        let agent = Client::connections();
+        let reading = agent.clone();
         thread::spawn(move || {
-            // Sending fails once the connection's thread is gone, which ends this one too.
-            let _ = client.events(notifies, |line| messages.send(Message::Line(stream, line)).is_ok());
+            let _ = client.events(&reading, notifies, |line| messages.send(Message::Line(stream, line)).is_ok());
             let _ = messages.send(Message::Ended(stream));
         });
+        let next = self.listen(stream);
+        // Ends the stream and its thread. VM Bridge would otherwise go on leaving its notices to this app.
+        agent.shutdown();
+        next
+    }
+
+    fn listen(&mut self, stream: u64) -> Next {
         // Wall-clock time, which goes on while the Mac sleeps.
         let mut heard = SystemTime::now();
         let mut streaming = false;
@@ -319,7 +388,7 @@ mod tests {
 
     use super::*;
 
-    /// A VM Bridge that takes "right" as its password, and ends its first event stream after one notice.
+    /// A VM Bridge that takes "right" as its password. Its event streams bring one notice, then stay open.
     fn bridge() -> (String, Arc<Mutex<Vec<String>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -366,6 +435,10 @@ mod tests {
             _ => {
                 let event = r#"data: {"type":"notice","tag":"vm1","title":"fern is up","body":""}"#;
                 write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{event}\n\n").unwrap();
+                while stream.write_all(b": ping\n\n").is_ok() {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                seen.lock().unwrap().push(format!("closed {request}"));
                 return;
             }
         };
@@ -388,11 +461,11 @@ mod tests {
         let (origin, seen) = bridge();
         let (link, events) = open(&origin, true);
         assert!(matches!(next(&events), Event::SignedOut(None)));
-        link.send(Command::SignIn("wrong".into()));
+        link.sign_in("wrong".into());
         assert!(matches!(next(&events), Event::SignedOut(Some(_))));
         assert_eq!(saved::password(&origin), None);
 
-        link.send(Command::SignIn("right".into()));
+        link.sign_in("right".into());
         assert!(matches!(next(&events), Event::Overview(overview) if overview.vms[0].name == "fern"));
         assert!(matches!(next(&events), Event::Log(_)));
         assert!(matches!(next(&events), Event::Online));
@@ -403,9 +476,26 @@ mod tests {
         // The app starts again, with only the saved password.
         let (link, events) = open(&origin, false);
         assert!(matches!(next(&events), Event::Overview(_)));
-        link.send(Command::SignOut);
+        link.sign_out();
         while !matches!(next(&events), Event::SignedOut(None)) {}
         assert_eq!(saved::password(&origin), None);
+    }
+
+    #[test]
+    fn a_stream_it_moves_on_from_is_closed() {
+        let (origin, seen) = bridge();
+        let (link, events) = open(&origin, true);
+        link.sign_in("right".into());
+        while !matches!(next(&events), Event::Notice(_)) {}
+        link.set_notifies(false);
+        while !matches!(next(&events), Event::Notice(_)) {}
+        // VM Bridge must not go on leaving its notices to an app that stopped showing them.
+        let closed = (0..100).any(|_| {
+            thread::sleep(Duration::from_millis(20));
+            seen.lock().unwrap().contains(&"closed GET /events?notifies=1".to_owned())
+        });
+        assert!(closed);
+        assert!(!seen.lock().unwrap().contains(&"closed GET /events".to_owned()));
     }
 
     #[test]

@@ -53,8 +53,12 @@ fn main() {
     let (clicked, clicked_tray) = (handle.clone(), tray.clone());
     rune_notify::on_click(move |click| {
         let (server, vm) = (click.get("server").unwrap_or_default().to_owned(), click.get("vm").unwrap_or_default().to_owned());
-        clicked.update(move |state, _| state.show_notice(&server, &vm));
-        open(&clicked, &clicked_tray);
+        // Clicks may arrive on any thread, and the panel is placed from the main one.
+        let (app, tray) = (clicked.clone(), clicked_tray.clone());
+        clicked.update(move |state, _| {
+            state.show_notice(&server, &vm);
+            open(&app, &tray);
+        });
     });
 
     let (state_handle, ready_handle, ready_tray) = (handle.clone(), handle, tray.clone());
@@ -72,6 +76,7 @@ fn main() {
         .on_close(|state, _| {
             CLOSED_AT.store(now_ms(), Ordering::Relaxed);
             state.menu = None;
+            state.confirm = None;
         })
         .on_ready(move |_| start(&ready_handle, &ready_tray))
         .run();
@@ -106,7 +111,7 @@ fn start(app: &AppHandle<State>, tray: &SharedTray) {
         Err(error) => eprintln!("vmbridge: no menu bar icon: {error}"),
     }
     app.update(|state, _| state.connect());
-    ask_permission(app);
+    read_permission(app);
     let login = app.clone();
     std::thread::spawn(move || {
         let on = rune::login_item::status().is_enabled();
@@ -114,7 +119,8 @@ fn start(app: &AppHandle<State>, tray: &SharedTray) {
     });
 }
 
-fn ask_permission(app: &AppHandle<State>) {
+/// Reads whether notifications are allowed, which can change in System Settings at any time.
+fn read_permission(app: &AppHandle<State>) {
     let app = app.clone();
     rune_notify::permission(move |permission| app.update(move |state, _| state.set_permission(permission)));
 }
@@ -125,7 +131,7 @@ fn open(app: &AppHandle<State>, tray: &SharedTray) {
     }
     app.open();
     app.update(|state, _| state.opened());
-    ask_permission(app);
+    read_permission(app);
 }
 
 /// The panel's place under the icon, whose rectangle is in desktop pixels, kept on the icon's screen.
