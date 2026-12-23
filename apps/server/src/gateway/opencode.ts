@@ -97,7 +97,7 @@ type Ticket = Destination & {
 };
 
 // A session can last longer than the largest delay supported by setTimeout.
-function closeAtExpiry(expires: number, close: () => void) {
+export function closeAtExpiry(expires: number, close: () => void) {
   if (!Number.isFinite(expires)) return;
   const delay = () => Math.min(Math.max(0, expires - Date.now()), 2_147_483_647);
   const check = () => {

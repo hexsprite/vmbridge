@@ -48,18 +48,23 @@ type Deps = {
   agents?: Partial<Record<AgentKind, LaunchAgent>>;
 };
 
+/** The password a project's sessions are signed with, made on first use. */
+export function projectPassword(store: Store, projectId: string) {
+  const kept = store.openCodePassword(projectId);
+  if (kept) return kept;
+  const password = newToken();
+  store.setOpenCodePassword(projectId, password);
+  return password;
+}
+
 function openCodeAgent({ store, hub }: Deps): LaunchAgent {
   return {
     label: "OpenCode",
     start: (vmId, detail) => hub.fleet.opencode(vmId, detail),
-    address: ({ projectId, vmId, name }) => {
-      let password = store.openCodePassword(projectId);
-      if (!password) {
-        password = newToken();
-        store.setOpenCodePassword(projectId, password);
-      }
-      return { path: `${openCodePrefix}${projectId}/w/${vmId}/${name}`, password: issueSession(password, projectId, { vmId, name }) };
-    },
+    address: ({ projectId, vmId, name }) => ({
+      path: `${openCodePrefix}${projectId}/w/${vmId}/${name}`,
+      password: issueSession(projectPassword(store, projectId), projectId, { vmId, name }),
+    }),
   };
 }
 

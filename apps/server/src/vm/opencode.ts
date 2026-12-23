@@ -8,7 +8,13 @@ import { installOpenCodeCli, openCodeCli, openCodeCliVersion, openCodeDir, put, 
 
 export const opencodePort = 4096;
 const dir = openCodeDir;
-const passwordPath = `${dir}/password`;
+/** The VM's own password, which VM Bridge makes. OpenCode, Codex and the relay to the VM's dev servers all ask for it. */
+export const passwordPath = `${dir}/password`;
+/** Shell lines keeping the password in its file. `runProgram` sends them on stdin, which keeps it out of process arguments. */
+export const keepPassword = (password: string) => `if ! [[ -f ${passwordPath} && "$(<${passwordPath})" == ${quote(password)} ]]; then
+${put}
+${writes({ [passwordPath]: password })}
+fi`;
 
 /**
  * Where `vmbridge opencode` makes a worktree: beside the checkout, under a folder git and the project's own files never
@@ -315,11 +321,7 @@ export async function startOpenCode(box: Box, password: string, cwd: string, det
         "umask 077",
         `[[ -d ${dir} ]] || mkdir -p ${dir}
 chmod 700 ${dir}`,
-        // runProgram supplies this comparison on stdin. Keep the password out of process arguments.
-        `if ! [[ -f ${passwordPath} && "$(<${passwordPath})" == ${quote(password)} ]]; then
-${put}
-${writes({ [passwordPath]: password })}
-fi`,
+        keepPassword(password),
         `. ${root}/env`,
         installOpenCodeCli,
         freshBoot ? "state=down" : `state="$(${probe})"; for _ in 1 2; do [ "$state" = unknown ] || break; sleep 1; state="$(${probe})"; done`,
