@@ -55,6 +55,8 @@ export function* writes(data: string) {
 interface Key {
   order: number;
   data: string;
+  /** Whether it ends inside a paste, where a line's end is text and not Enter. */
+  pasting: boolean;
 }
 
 interface Snapshot extends Wire {
@@ -120,6 +122,8 @@ class VmTerminal {
   /** Whether the window's title says that the program cannot be reached. */
   private signed = false;
   private held: Key[] = [];
+  /** Whether a paste has begun and not ended, with the end of what was typed last, as its marks can come in two pieces. */
+  private paste = { open: false, tail: "" };
   /** Whether the user typed or clicked since the program could last be reached, which wakes its VM. */
   private wanted = false;
   private order = 0;
@@ -391,7 +395,10 @@ class VmTerminal {
     }
     const leaves = this.live && (["c", "d"] as const).some((letter) => isCtrl(data, letter) && this.typing.shows(endsWith[letter]));
     for (const part of writes(data)) {
-      const key = { order: ++this.order, data: part };
+      const seen = this.paste.tail + part;
+      const [begun, ended] = [seen.lastIndexOf("\x1b[200~"), seen.lastIndexOf("\x1b[201~")];
+      this.paste = { open: begun === ended ? this.paste.open : begun > ended, tail: seen.slice(-5) };
+      const key = { order: ++this.order, data: part, pasting: this.paste.open };
       // Before it is sent, so it shows first. A report that comes in one piece with letters is no key.
       const keys = part.replace(reports, "");
       if (keys && !notTyped.test(keys)) void this.typing.sent(key.order, keys);
@@ -411,7 +418,7 @@ class VmTerminal {
   }
 
   /** Sends a key without waiting for the last one's answer. The connection keeps their order. */
-  private send({ order, data }: Key) {
+  private send({ order, data, pasting }: Key) {
     const { connection } = this;
     if (!connection) return;
     this.unanswered.add(order);
@@ -425,7 +432,7 @@ class VmTerminal {
       if (!/nothing was sent/i.test(failure)) return void this.typing.forget();
       const typed = data.replace(reports, "");
       // One that quits must not wait for the VM either: it would quit Claude Code much later, or wake the VM for nobody.
-      if (typed && !notTyped.test(typed) && !quits(typed)) this.held.push({ order, data: typed });
+      if (typed && !notTyped.test(typed) && !quits(typed)) this.held.push({ order, data: typed, pasting });
       else void this.typing.dropped(order);
       if (!notTyped.test(data) && !quits(data)) this.wanted = true;
       this.pause();
@@ -440,10 +447,10 @@ class VmTerminal {
     if (this.signed && !this.suspended) process.stdout.write(this.modes.title());
     this.signed = false;
     // It may have changed while Claude Code could not hear of it.
-    if (this.focus) this.send({ order: ++this.order, data: this.focus });
+    if (this.focus) this.send({ order: ++this.order, data: this.focus, pasting: false });
     const keys = this.held.sort((a, b) => a.order - b.order);
     this.held = [];
-    for (const { order, data } of keys) this.send({ order, data: data.replace(/\r$/, namedEnter) });
+    for (const key of keys) this.send(key.pasting ? key : { ...key, data: key.data.replace(/\r$/, namedEnter) });
   }
 
   /** The program cannot be reached for now. */

@@ -24,10 +24,10 @@ const blocks = /\[[^[\]]*#\d+[^[\]]*\]/g;
 /** What means something else as the first character of a message, such as `!` for shell mode. */
 const special = /^[!?#&]/;
 /** A control sequence cut off by the end of some output. */
-const unfinished = /(?:\x1b(?:\[[0-?]*[ -/]*|[\]PX^_][^\x07\x1b]*\x1b?|[ -/]*)|\x9d[^\x07\x1b\x9c]*\x1b?)$/;
+const unfinished = /(?:\x1b(?:\[[0-?]*[ -/]*|[\]PX^_][^\x07\x1b\x9c]*\x1b?|[ -/]*)|\x9d[^\x07\x1b\x9c]*\x1b?)$/;
 /** The start of one that carries text, which only these end. */
-const carriesText = /^\x1b[\]PX^_]/;
-const mayEnd = /[\x07\x1b]/;
+const carriesText = /^(?:\x1b[\]PX^_]|\x9d)/;
+const mayEnd = /[\x07\x1b\x9c]/;
 /** The longest one waited for, in letters. Terminals take none this long, and what holds it back is the VM's to send. */
 const longest = 16_000_000;
 /** A request to copy, or to read the clipboard. The terminal never gets the VM's own: `copy` decides about it. */

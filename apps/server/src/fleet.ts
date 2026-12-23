@@ -1401,17 +1401,17 @@ export class Fleet extends EventEmitter<FleetEvents> {
   /**
    * Whether an agent may be running on an awake VM now, in OpenCode, `vb codex` or Claude Code's terminal. Asks the VM,
    * so callers ask only when the answer matters. A VM that could not be asked counts as busy, as T3 counts when it cannot
-   * be asked.
+   * be asked. One kept up for an agent after T3 failed is asked too, but there no answer means nobody can use it.
    */
   async openCodeBusy(vmId: string) {
     const backend = this.backend(vmId);
-    const box = backend && this.boxes.get(vmId);
+    const box = backend || this.prepared.has(vmId) ? this.boxes.get(vmId) : undefined;
     if (!box) return false;
     return agentBusy(box, (at) => {
       // Sleep detaches the backend before sampling timers. Ignore outstanding probes from the previous connection.
       if (this.backend(vmId) !== backend) return;
       if (this.store.snapshot<number>(vmId, "opencode_due") !== at) this.store.saveSnapshot(vmId, "opencode_due", at);
-    }).catch(() => true);
+    }).catch(() => Boolean(backend));
   }
 
   /** The VM's own password, made on first use. */

@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import type { ServerWebSocket } from "bun";
-import { portableSettings, resumeArguments } from "../src/codex.ts";
+import { codex, portableSettings, resumeArguments } from "../src/codex.ts";
 import { codexRelay } from "../src/codex-relay.ts";
+import { launchView } from "../src/launch-view.ts";
 
 const closers: (() => void)[] = [];
 
@@ -330,4 +331,12 @@ writable_roots = ["/Users/me"]
     expect(portableSettings('model = "llama"\nmodel_provider = "ollama"\nmodel_reasoning_effort = "low"')).toEqual({ model_reasoning_effort: "low" });
     expect(portableSettings("approval_policy = { granular = { rules = true } }\nweb_search = true")).toEqual({});
   });
+});
+
+test("a session that is no Codex thread is refused while the prompt can still be printed", async () => {
+  let closed = false;
+  const view = { ...launchView({ write: () => true }, []), close: () => ((closed = true), { text: "fix it", cursor: 6, send: true, rest: "" }) };
+  const ready = { path: "/", projectId: "p", vmId: "v", vm: "vm1", name: "ab12", branch: "codex/ab12", base: null, directory: "/", password: "x", sessionId: "last" };
+  await expect(codex.run({ ready, session: { url: "http://127.0.0.1:1", token: "x" }, root: "/", view })).rejects.toThrow("not a Codex session");
+  expect(closed).toBe(false);
 });

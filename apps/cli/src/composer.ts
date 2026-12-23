@@ -44,7 +44,10 @@ export class Composer {
 
   /** Whether the agent can open now, with what is here. */
   get settled() {
-    return this.takesDrafts || this.queued || (!this.pasting && !this.draft.text.trim());
+    // The rest of a paste or key that came in half would go to the agent alone. A single Esc, or one with a bracket, can
+    // be all there is.
+    const partial = this.pasting || this.cut.length > 2;
+    return this.takesDrafts || (!partial && (this.queued || !this.draft.text.trim()));
   }
 
   read(bytes: Buffer) {
