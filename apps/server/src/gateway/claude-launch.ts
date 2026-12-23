@@ -18,8 +18,8 @@ export const quitsClaude = (write: Wire) => isClaudeTerminal(write) && ["c", "d"
 
 export const claudeAgent = (hub: Hub): LaunchAgent => ({
   label: "Claude Code",
-  // Its terminal is T3's.
-  start: (vmId) => hub.fleet.ensure(vmId),
+  // Its terminal is T3's, and `vb` attaches to it as soon as the launch is done.
+  start: async (vmId) => (await hub.fleet.ensure(vmId)).prepareViewer(),
   async address({ projectId, vmId, name, directory, settings }) {
     const pid = await prepareClaude(await hub.fleet.machine(vmId), directory, portableClaudeSettings(settings));
     const { cwd } = hub.out({ cwd: directory }, vmId) as { cwd: string };
