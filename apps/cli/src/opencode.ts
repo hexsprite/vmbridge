@@ -15,8 +15,10 @@ function checkOpenCode() {
 export const openCode: TerminalAgent = {
   kind: "opencode",
   label: "OpenCode",
+  prompt: "none",
   check: () => void checkOpenCode(),
-  async run({ ready, session, root }) {
+  async run({ ready, session, root, view }) {
+    view.close();
     // OpenCode runs here, in this repository's folder. The VM has no such folder, so OpenCode works in the worktree.
     const args = [checkOpenCode(), "--server", new URL(ready.path, session.url).toString()];
     if (ready.sessionId) args.push("--session", ready.sessionId);

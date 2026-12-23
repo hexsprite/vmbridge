@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
+import { EventEmitter } from "node:events";
 import type { OpenCodeWorktree } from "@vmbridge/contracts";
 import { painter } from "../src/launch-view.ts";
-import { ago, keyOf, pickerFrame, worktreeList } from "../src/worktree-picker.ts";
+import { ago, keyOf, pickerFrame, pickWorktree, worktreeList } from "../src/worktree-picker.ts";
 
 const now = Date.parse("2026-11-28T12:00:00Z");
 const worktree = (name: string, minutesAgo: number, extra: Partial<OpenCodeWorktree> = {}): OpenCodeWorktree => ({
@@ -65,10 +66,26 @@ test("keys", () => {
 });
 
 test("without a terminal to pick in, the list says how to open one", () => {
-  expect(worktreeList("forge", [worktree("ab12cd34", 5, { pullRequest: pull, lastPrompt: "Fix it" }), worktree("ef56ab78", 9, { asleep: true })], now)).toEqual([
+  expect(worktreeList("codex", "forge", [worktree("ab12cd34", 5, { pullRequest: pull, lastPrompt: "Fix it" }), worktree("ef56ab78", 9, { asleep: true })], now)).toEqual([
     "Worktrees of forge, last used first:",
     "  ab12cd34  opencode/ab12cd34  #142 open  vm-b593d5 ● running  5m ago  Fix it",
     "  ef56ab78  opencode/ef56ab78  vm-b593d5 ○ asleep  9m ago",
-    "Open one with: vb opencode resume <id>",
+    "Open one with: vb codex resume <id>",
   ]);
+});
+
+test("the list shows what is known at once, and the checked one takes its place with the same worktree selected", async () => {
+  const input = Object.assign(new EventEmitter(), { isTTY: true, setRawMode() {}, pause() {}, resume() {} });
+  let shown = "";
+  const checked = Promise.withResolvers<OpenCodeWorktree[]>();
+  const out = { isTTY: true, columns: 80, write: (text: string) => (shown += text) };
+  const picked = pickWorktree("forge", [worktree("ab12cd34", 5), worktree("ef56ab78", 9)], checked.promise, out, input as unknown as NodeJS.ReadStream);
+  expect(shown).toContain("ef56ab78");
+  input.emit("data", Buffer.from("\x1b[B"));
+  shown = "";
+  checked.resolve([worktree("99999999", 1), worktree("ab12cd34", 5), worktree("ef56ab78", 9, { pullRequest: pull })]);
+  await Bun.sleep(1);
+  expect(Bun.stripANSI(shown)).toMatch(/❯ opencode\/ef56ab78 +#142 open/);
+  input.emit("data", Buffer.from("\r"));
+  expect(await picked).toBe("ef56ab78");
 });

@@ -1,9 +1,9 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentTerminal } from "@vmbridge/contracts";
-import { claudeCode } from "../src/claude.ts";
+import { claudeCode, draftKeys } from "../src/claude.ts";
 import { isCtrl, writes } from "../src/vm-terminal.ts";
 
 interface Request {
@@ -30,7 +30,7 @@ async function until<T>(what: string, answer: () => T | undefined | false | null
 }
 
 /** Runs the terminal client in a pty, with this test in the place of VM Bridge and the VM's T3. */
-function open(terminal: Partial<AgentTerminal> = {}) {
+function open(terminal: Partial<AgentTerminal> = {}, bin = "") {
   const requests: Request[] = [];
   const attaches = () => requests.filter((request) => request.tag === "terminal.attach");
   let socket: Bun.ServerWebSocket<undefined> | null = null;
@@ -63,8 +63,13 @@ function open(terminal: Partial<AgentTerminal> = {}) {
 
   const options = { token: "secret", vm: "vm1", terminal: { ...running, ...terminal } };
   const program = `import { showVmTerminal } from ${JSON.stringify(join(import.meta.dir, "../src/vm-terminal.ts"))};
+const typed = [];
+const keep = (bytes) => typed.push(String(bytes));
+process.stdin.setRawMode(true);
+process.stdin.on("data", keep);
+const ahead = { cancelled: new Promise(() => {}), take: () => (process.stdin.off("data", keep), typed) };
 try {
-  process.exitCode = await showVmTerminal({ url: new URL("http://127.0.0.1:${server.port}/ws"), ...${JSON.stringify(options)} });
+  process.exitCode = await showVmTerminal({ url: new URL("http://127.0.0.1:${server.port}/ws"), ahead, ...${JSON.stringify(options)} });
 } catch (error) {
   console.error(error.message);
   process.exitCode = 1;
@@ -72,7 +77,7 @@ try {
   let shown = "";
   const decoder = new TextDecoder();
   const child = Bun.spawn([process.execPath, "-e", program], {
-    env: { PATH: process.env.PATH ?? "", TERM: "xterm-256color" },
+    env: { PATH: `${bin}:${process.env.PATH}`, TERM: "xterm-256color" },
     terminal: { cols: 80, rows: 24, data: (_, bytes) => void (shown += decoder.decode(bytes, { stream: true })) },
   });
   const pty = child.terminal!;
@@ -115,8 +120,8 @@ try {
 }
 
 /** A client that shows a program which just started. */
-async function started() {
-  const client = open();
+async function started(bin?: string) {
+  const client = open({}, bin);
   await client.attach({ pid: 7, history: "root@vm:~# ", sequence: 1 });
   await until("the command", () => client.typed().length === 1);
   client.event({ type: "output", data: `${marker}\x1b[?25l\x1b[?2004h\x1b[?1000hWelcome`, sequence: 2 });
@@ -163,13 +168,28 @@ test("shows the program and nothing of the shell it starts from, and ends with i
   expect(client.shown()).toEndWith(`Welcome${switchedOff}\r\n`);
 });
 
-test("a prompt typed while the VM was still being found is sent, not only filled in", async () => {
-  const client = open();
-  client.type("fix it\r");
-  await client.attach({ pid: 7, history: "root@vm:~# ", sequence: 1 });
-  client.event({ type: "output", data: `${marker}\x1b[?2004hWelcome`, sequence: 2 });
-  await until("the keys", () => client.typed().length === 2);
-  expect(client.typed()[1]).toBe("fix it\r");
+test("a prompt written during the launch goes in as one text, then its Enter", () => {
+  expect(draftKeys({ text: "", send: false })).toEqual([]);
+  expect(draftKeys({ text: "fix", send: false })).toEqual(["fix"]);
+  expect(draftKeys({ text: "fix\nit", send: true })).toEqual(["\x1b[200~fix\nit\x1b[201~", "\r"]);
+});
+
+test("the Ctrl+C that ends Claude Code ends this at once, without waiting for the VM", async () => {
+  const client = await started();
+  client.type("\x03");
+  await until("Ctrl+C", () => client.typed().includes("\x03"));
+  // Only the second one ends it, and Claude Code says so.
+  client.event({ type: "output", data: "\x1b[2J\x1b[H❯\u00a0\r\n───\r\n  Press Ctrl-C again to exit\x1b[1;3H", sequence: 3 });
+  await client.sees("again to exit");
+  client.vm.answer = () => null;
+  const pressed = performance.now();
+  client.type("\x03");
+  expect(await client.exited()).toBe(0);
+  expect(performance.now() - pressed).toBeLessThan(400);
+  expect(client.requests.slice(-2)).toMatchObject([
+    { tag: "terminal.write", payload: { data: "\x03" } },
+    { tag: "terminal.close", payload: { deleteHistory: true } },
+  ]);
 });
 
 test("says what the VM's shell said when the program does not start", async () => {
@@ -265,6 +285,22 @@ test("a signal gives the terminal back and leaves the program running", async ()
   expect(client.typed()).toHaveLength(1);
   expect(client.requests.some((request) => request.tag === "terminal.close")).toBe(false);
   expect(client.shown()).toEndWith(`${switchedOff}\r\n`);
+});
+
+test("what Claude Code copies lands on this machine's clipboard, and the VM cannot read it", async () => {
+  const bin = mkdtempSync(join(tmpdir(), "vmbridge-copy-"));
+  cleanups.push(() => rmSync(bin, { recursive: true, force: true }));
+  const clipboard = join(bin, "clipboard");
+  writeFileSync(join(bin, "pbcopy"), `#!/bin/sh\ncat >> '${clipboard}'\n`, { mode: 0o755 });
+  const client = await started(bin);
+  const text = `naïve “copy” 日本\n${"long ".repeat(400)}`;
+  const sequence = `\x1b]52;c;${Buffer.from(text).toString("base64")}\x07`;
+  client.event({ type: "output", data: "\x1b]52;c;?\x07", sequence: 3 });
+  // Long ones arrive in pieces.
+  client.event({ type: "output", data: sequence.slice(0, 900), sequence: 4 });
+  client.event({ type: "output", data: sequence.slice(900), sequence: 5 });
+  await until("the copied text", () => existsSync(clipboard) && readFileSync(clipboard, "utf8") === text);
+  expect(client.typed()).toHaveLength(1);
 });
 
 test("joining a running program types nothing and has it draw its screen at this size", async () => {

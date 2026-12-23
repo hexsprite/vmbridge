@@ -3,8 +3,8 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { portableClaudeSettings } from "@vmbridge/contracts";
+import type { Draft } from "./composer.ts";
 import type { TerminalAgent } from "./launch.ts";
-import { showVmTerminal } from "./vm-terminal.ts";
 
 function read(path: string): unknown {
   try {
@@ -15,11 +15,22 @@ function read(path: string): unknown {
   }
 }
 
+/** The keys that put a prompt into Claude Code: a paste when it has lines, so they stay together, and Enter as a key of its own. */
+export function draftKeys({ text, send }: Draft) {
+  const keys = text.includes("\n") ? [`\x1b[200~${text}\x1b[201~`] : text ? [text] : [];
+  return send ? [...keys, "\r"] : keys;
+}
+
+const terminalClient = () => import("./vm-terminal.ts");
+
 export const claudeCode: TerminalAgent = {
   kind: "claude",
   label: "Claude Code",
+  prompt: "draft",
   check() {
     if (!process.stdin.isTTY || !process.stdout.isTTY) throw new Error("Claude Code needs a terminal. Run this in one.");
+    // Loaded while the VM gets ready.
+    void terminalClient();
   },
   settings(root) {
     const user = portableClaudeSettings(read(join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude"), "settings.json")));
@@ -27,8 +38,15 @@ export const claudeCode: TerminalAgent = {
     const repository = portableClaudeSettings(read(join(root, ".claude", "settings.json")));
     return Object.fromEntries(Object.entries(user).filter(([name]) => !Object.hasOwn(repository, name)));
   },
-  run({ ready, session }) {
+  async run({ ready, session, view }) {
+    const { showVmTerminal } = await terminalClient();
     if (!ready.terminal) throw new Error("This VM Bridge is too old for Claude Code in a terminal. Update it with `vb update`.");
-    return showVmTerminal({ url: new URL(ready.path, session.url), token: session.token, terminal: ready.terminal, vm: ready.vm });
+    return showVmTerminal({
+      url: new URL(ready.path, session.url),
+      token: session.token,
+      terminal: ready.terminal,
+      vm: ready.vm,
+      ahead: { take: () => draftKeys(view.close()), cancelled: view.cancelled },
+    });
   },
 };

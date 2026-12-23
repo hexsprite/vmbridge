@@ -62,8 +62,10 @@ const tokenVariable = "VMBRIDGE_CODEX_TOKEN";
 export const codex: TerminalAgent = {
   kind: "codex",
   label: "Codex",
+  prompt: "none",
   check: () => void checkCodex(),
-  async run({ ready, session, root }) {
+  async run({ ready, session, root, view }) {
+    view.close();
     const relay = codexRelay(new URL(ready.path, session.url), { password: ready.password, settings: localSettings() });
     try {
       const child = Bun.spawn(

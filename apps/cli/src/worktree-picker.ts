@@ -1,5 +1,5 @@
-// `vmbridge opencode resume`: the list of a repository's worktrees to pick one from, last used first.
-import type { OpenCodeWorktree, PullRequest } from "@vmbridge/contracts";
+// `vmbridge opencode resume` and its like: the list of a repository's worktrees to pick one from, last used first.
+import type { AgentKind, OpenCodeWorktree, PullRequest } from "@vmbridge/contracts";
 import { line, painter, type Output, type Paint, type Segment, type Tone } from "./launch-view.ts";
 
 /** `just now`, `5m ago`, `3h ago`, `2d ago`. */
@@ -67,30 +67,33 @@ export function keyOf(data: string): Key {
 }
 
 /** Plain lines for a terminal that can't take keys, with the command to open each. */
-export function worktreeList(project: string, worktrees: OpenCodeWorktree[], now: number) {
+export function worktreeList(agent: AgentKind, project: string, worktrees: OpenCodeWorktree[], now: number) {
   return [
     `Worktrees of ${project}, last used first:`,
     ...worktrees.map((worktree) => {
       const parts = [worktree.name, worktree.branch, pullText(worktree.pullRequest), vmText(worktree), ago(now - Date.parse(worktree.lastUsedAt)), worktree.lastPrompt];
       return `  ${parts.filter(Boolean).join("  ")}`;
     }),
-    "Open one with: vb opencode resume <id>",
+    `Open one with: vb ${agent} resume <id>`,
   ];
 }
 
 /**
- * Lets the user pick a worktree with the keyboard. Answers its name, or null when they cancel. The list is cleared
- * afterwards, so what runs next starts where it began.
+ * Lets the user pick a worktree with the keyboard. Answers its name, or null when they cancel. `checked` is the list
+ * as it is now, which takes the place of `worktrees` once it comes. The list is cleared afterwards, so what runs next
+ * starts where it began.
  */
 export function pickWorktree(
   project: string,
   worktrees: OpenCodeWorktree[],
+  checked?: Promise<OpenCodeWorktree[]>,
   out: Output = process.stdout,
   input: NodeJS.ReadStream = process.stdin,
 ): Promise<string | null> {
   const paint = painter(out.getColorDepth?.() ?? 1);
   let selected = 0;
   let drawn = 0;
+  let open = true;
   const draw = (lines: string[]) => {
     const up = drawn ? `\x1b[${drawn}F` : "";
     out.write(`${up}${lines.map((text) => `\x1b[2K${text}\n`).join("")}\x1b[J`);
@@ -101,6 +104,7 @@ export function pickWorktree(
   return new Promise((resolve) => {
     const restore = () => out.write("\x1b[?25h");
     const finish = (name: string | null) => {
+      open = false;
       input.off("data", onKey);
       input.setRawMode?.(false);
       input.pause();
@@ -124,5 +128,16 @@ export function pickWorktree(
     input.resume();
     input.on("data", onKey);
     render();
+    void checked?.then(
+      (fresh) => {
+        if (!open || !fresh.length) return;
+        // The one under the cursor stays there, wherever it is now.
+        const at = fresh.findIndex(({ name }) => name === worktrees[selected]!.name);
+        selected = at >= 0 ? at : Math.min(selected, fresh.length - 1);
+        worktrees = fresh;
+        render();
+      },
+      () => {},
+    );
   });
 }

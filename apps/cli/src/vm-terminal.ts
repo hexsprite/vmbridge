@@ -30,6 +30,8 @@ const readsKeys = "\x1b[?2004h";
 
 /** What a terminal sends by itself: pointer moves and focus changes. */
 const report = /^(?:\x1b\[<(?:3[2-9]|[45]\d|6[0-3]);\d+;\d+[Mm]|\x1b\[[IO])+$/;
+/** Claude Code says this after a first Ctrl+C or Ctrl+D, and the same again ends it. */
+const endsWith = { c: /ctrl.c again to exit/i, d: /ctrl.d again to exit/i };
 /** Reports, and answers to what a program asked the terminal. None of them changes what is typed. */
 const notTyped = /^(?:\x1b\[<(?:3[2-9]|[45]\d|6[0-3]);\d+;\d+[Mm]|\x1b\[[IO]|\x1b\[\?[\d;]*\$?[a-z]|\x1b[\]P][^\x07\x1b]*(?:\x07|\x1b\\))+$/;
 
@@ -78,6 +80,13 @@ interface Options {
   terminal: AgentTerminal;
   /** The VM's name, for the window title while it cannot be reached. */
   vm: string;
+  /** Whoever has the keyboard until the program reads keys. */
+  ahead: {
+    /** Gives it up, and answers what was typed until then. */
+    take(): string[];
+    /** Resolves when the user leaves before that. */
+    cancelled: Promise<void>;
+  };
 }
 
 /** Runs the program in this terminal until it ends or the user leaves. Answers its exit code. */
@@ -120,6 +129,9 @@ class VmTerminal {
   /** Whether the program ended by itself. */
   private finished = false;
   private ended = false;
+  private listening = false;
+  /** Keys sent on this connection that have no answer yet. */
+  private readonly unanswered = new Set<number>();
   private readonly decoder = new TextDecoder();
 
   constructor(private readonly options: Options) {
@@ -130,10 +142,8 @@ class VmTerminal {
   }
 
   run() {
-    const { stdin, stdout } = process;
-    stdin.setRawMode(true);
-    stdin.on("data", this.onInput);
-    stdin.resume();
+    const { stdout } = process;
+    void this.options.ahead.cancelled.then(() => this.done.resolve(130));
     stdout.on("resize", this.onResize);
     // The window is gone. The SIGHUP that comes with it ends this.
     stdout.on("error", () => {});
@@ -144,10 +154,23 @@ class VmTerminal {
     return this.done.promise;
   }
 
+  /** Takes the keyboard from whoever had it while the VM got ready, with what was typed there. */
+  private takeOver() {
+    if (this.listening) return;
+    this.listening = true;
+    const typed = this.options.ahead.take();
+    const { stdin } = process;
+    stdin.setRawMode(true);
+    stdin.on("data", this.onInput);
+    stdin.resume();
+    for (const data of typed) this.typed(data);
+  }
+
   /** Gives the terminal back as it was found. */
   async restore() {
     this.ended = true;
     this.live = false;
+    if (!this.listening) this.options.ahead.take();
     clearTimeout(this.startTimer);
     clearTimeout(this.retryTimer);
     this.connection?.close();
@@ -166,9 +189,7 @@ class VmTerminal {
   }
 
   private readonly onInput = (bytes: Buffer) => {
-    let data = this.decoder.decode(bytes, { stream: true });
-    // Typed before this took the terminal over, which makes a new line of Enter. Claude Code tells the two apart.
-    if (!this.cursor) data = data.replaceAll("\n", "\r");
+    const data = this.decoder.decode(bytes, { stream: true });
     if (data && !this.ended) this.typed(data);
   };
   private readonly onResize = () => {
@@ -205,6 +226,9 @@ class VmTerminal {
       open: () => this.attach(connection),
       lost: () => {
         if (this.ended) return;
+        // Whether the VM took these is not known, so neither is what the input holds.
+        if (this.unanswered.size) void this.typing.forget();
+        this.unanswered.clear();
         this.pause();
         if (!this.cursor && this.tries >= firstTries) return this.done.reject(new Error("Could not open a connection to VM Bridge for the terminal."));
         this.retryTimer = setTimeout(() => this.connect(), Math.min(5_000, 250 * 2 ** this.tries++));
@@ -268,6 +292,7 @@ class VmTerminal {
     this.pause();
     // What ran here before is gone, as after its VM lost its memory in its sleep.
     void this.typing.output(this.leaving());
+    void this.typing.started();
     this.pid = pid;
     this.hidden = "";
     clearTimeout(this.startTimer);
@@ -292,13 +317,16 @@ class VmTerminal {
       clearTimeout(this.startTimer);
       output = this.hidden.slice(at + marker.length);
       this.hidden = null;
-      this.resume();
+      this.takeOver();
+      void this.typing.output(output);
+      return this.resume();
     }
     void this.typing.output(output);
   }
 
   /** Shows a program that drew its screen for another terminal, or while this one missed too much to catch up. */
   private redraw(history: string) {
+    this.takeOver();
     const modes = new TerminalModes();
     modes.see(startModes + history);
     void this.typing.output(modes.on());
@@ -336,14 +364,25 @@ class VmTerminal {
   private typed(data: string) {
     if (this.finished) return;
     if (isCtrl(data, "z")) return void this.suspend();
-    if (this.live) {
-      for (const part of writes(data)) this.send({ order: ++this.order, data: part });
-      return;
-    }
     // Claude Code cannot take it, and there would be no other way out.
-    if (isCtrl(data, "c")) return this.done.resolve(130);
-    if (report.test(data)) return;
-    for (const part of writes(data)) this.held.push({ order: ++this.order, data: part });
+    if (!this.live && isCtrl(data, "c")) return this.done.resolve(130);
+    if (!this.live && report.test(data)) return;
+    const leaves = this.live && (["c", "d"] as const).some((letter) => isCtrl(data, letter) && this.typing.shows(endsWith[letter]));
+    for (const part of writes(data)) {
+      const key = { order: ++this.order, data: part };
+      // Before it is sent, so it shows first.
+      if (!notTyped.test(part)) void this.typing.sent(key.order, part);
+      if (part.includes("\x1b[<")) void this.typing.pointed(part);
+      if (this.live) this.send(key);
+      else this.held.push(key);
+    }
+    // Claude Code takes a moment to end, which is not worth a wait. VM Bridge tidies up once it has.
+    if (leaves) {
+      this.finished = true;
+      this.connection?.request("terminal.close", { ...this.id, deleteHistory: true });
+      return this.done.resolve(0);
+    }
+    if (this.live) return;
     // Input for a sleeping VM wakes it, even input as empty as this. The keys follow once it is back.
     if (this.cursor && this.hidden === null) this.connection?.request("terminal.write", { ...this.id, data: "" });
   }
@@ -352,14 +391,14 @@ class VmTerminal {
   private send({ order, data }: Key) {
     const { connection } = this;
     if (!connection) return;
-    if (!notTyped.test(data)) void this.typing.sent(order, data);
-    if (data.includes("\x1b[<")) void this.typing.pointed(data);
+    this.unanswered.add(order);
     // Only to this program: a new shell in its place must not get what was meant for it.
     connection.request("terminal.write", { ...this.id, data, expectedPid: this.pid }, (frame) => {
+      this.unanswered.delete(order);
       const failure = connection.failure(frame);
       if (!failure) return void this.typing.taken(order);
       // Only a key VM Bridge says it did not send is sent again. Any other may have arrived.
-      if (!/nothing was sent/i.test(failure)) return;
+      if (!/nothing was sent/i.test(failure)) return void this.typing.forget();
       if (!report.test(data)) this.held.push({ order, data });
       this.pause();
     });
@@ -368,6 +407,7 @@ class VmTerminal {
   private resume() {
     if (this.live) return;
     this.live = true;
+    void this.typing.offline(null);
     if (this.signed && !this.suspended) process.stdout.write(this.modes.title());
     this.signed = false;
     const keys = this.held.sort((a, b) => a.order - b.order);
@@ -379,7 +419,8 @@ class VmTerminal {
   private pause() {
     if (!this.live) return;
     this.live = false;
-    void this.typing.forget();
+    // What is typed meanwhile still shows, as it is sent once the program is back.
+    void this.typing.offline(` sends once ${this.options.vm} is back`);
     // Only in the window's title: the screen is the program's. It is not noted as the title the program set.
     this.signed = true;
     if (!this.suspended) process.stdout.write(`\x1b]0;Reconnecting to ${this.options.vm}, Ctrl+C to leave\x07`);
