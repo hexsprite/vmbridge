@@ -4,6 +4,7 @@ import { message } from "../fleet.ts";
 import type { Frame } from "../vm/backend.ts";
 import type { WatchUpgrade } from "../watch/watch.ts";
 import { assetPrefix, bridgeAssetUrl, heldOwner, relayedAsset, uploadPrefix } from "./attachments.ts";
+import { codexSocketPath, type CodexGateway } from "./codex.ts";
 import { bridgeAuth, bridgeScopes, type Hub } from "./hub.ts";
 import { mcpUpPrefix, mcpUpstream } from "./mcp-upstream.ts";
 import { InboundPeers, managerPath, peerPath } from "./inbound-peers.ts";
@@ -95,6 +96,7 @@ const knownPaths = new Set([
   previewStreamPath,
   previewUploadPath,
   previewDownloadPath,
+  codexSocketPath,
 ]);
 
 /**
@@ -155,6 +157,7 @@ export class T3Gateway {
     private readonly clients: Clients,
     /** `vmbridge opencode`, which opens OpenCode in a new worktree and removes it after (see opencode-launch.ts). */
     private readonly openCodeWorktrees?: (request: Request) => Promise<Response>,
+    private readonly codex?: CodexGateway,
   ) {
     this.peers = new InboundPeers(hub);
     this.expiry = setInterval(() => {
@@ -294,6 +297,12 @@ export class T3Gateway {
     }
     if (path === previewStreamPath) return this.previewStream(request, url, relay, seen);
     if (path === previewTunnelPath) return this.previewTunnel(request, url, relay, seen);
+    // `vb codex` sends the session its launch gave it, not the device's token.
+    if (path === codexSocketPath && this.codex) {
+      const response = this.codex.fetch(request, relay);
+      if (response?.status === 401) seen.refusal = { reason: "no worktree of `vb codex` for this session" };
+      return response;
+    }
     // Signed URLs, as on T3: the token in the path is the credential, and clients send no bearer with them.
     if (path.startsWith(uploadPrefix) && request.method === "POST") return this.upload(request, path.slice(uploadPrefix.length), seen);
     const asset = bridgeAssetUrl.exec(path);

@@ -10,7 +10,7 @@ import { busyNotice, choose, maxVmsPerProject, overflowRetryMs, roomiest, type V
 import { primaryVm, type ProjectRow, type Store, type VmRow } from "./store.ts";
 import { sleep, type OpenSocket } from "./runtime.ts";
 import type { Traffic } from "./traffic.ts";
-import { Backend, TokenRejected } from "./vm/backend.ts";
+import { Backend, previewTarget, TokenRejected } from "./vm/backend.ts";
 import type { AgentAuth } from "./agent-auth/profiles.ts";
 import { githubName } from "./gateway/repos.ts";
 import { hasLiveWork, type Shell } from "./gateway/types.ts";
@@ -37,6 +37,7 @@ import {
   worktreeStateProgram,
   type WorktreeState,
 } from "./vm/opencode.ts";
+import { codexBusy, codexPort, startCodex, stopCodex } from "./vm/codex.ts";
 import { syncSkills } from "./vm/skills.ts";
 import { checkoutRoot, cloneProgram, credentialsFingerprint, prepareVm, quote, readCodexAuth, root, runProgram, resolveT3Version, startT3, t3Port, writeCodexAuth, writeCredentials, type VmCredentials } from "./vm/runtime.ts";
 
@@ -133,6 +134,12 @@ export function providerValues(settings: Settings, secrets: Secrets, id: Provide
     if (value) values[field.key] = value;
   }
   return values;
+}
+
+/** Whether an agent may be working on the VM in OpenCode's server or Codex's. T3 says itself whether its own are. */
+async function agentBusy(box: Box, openCodeSchedule?: Parameters<typeof openCodeBusy>[1]) {
+  const busy = await Promise.all([openCodeBusy(box, openCodeSchedule), codexBusy(box)]);
+  return busy.includes(true);
 }
 
 const repoName = (url: string) =>
@@ -702,7 +709,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
         if (wasAsleep || !vm.t3Token) return true;
         const environmentId = descriptor ? (JSON.parse(descriptor) as { environmentId?: string }).environmentId : undefined;
         const shell = await new Backend(vmId, preview, vm.t3Token, this.openSocket, environmentId).json<Shell>("/api/orchestration/shell").catch(() => null);
-        return Boolean(shell && !hasLiveWork(shell)) && !(await openCodeBusy(woken).catch(() => true));
+        return Boolean(shell && !hasLiveWork(shell)) && !(await agentBusy(woken).catch(() => true));
       }, watch, wake);
       watch.done();
       this.touch(vmId);
@@ -820,10 +827,11 @@ export class Fleet extends EventEmitter<FleetEvents> {
     if (restart && vm.opencodePassword) {
       await early?.catch(() => {});
       this.opencodes.delete(vm.id);
-      restart = await stopOpenCode(box).then(
+      // So does Codex's server.
+      restart = await Promise.all([stopOpenCode(box), stopCodex(box)]).then(
         () => true,
         (error: unknown) => {
-          this.failed("stop OpenCode", error, { vmId: vm.id, provider: vm.provider });
+          this.failed("stop OpenCode or Codex", error, { vmId: vm.id, provider: vm.provider });
           return false;
         },
       );
@@ -1274,8 +1282,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
     if (!vm || !box) throw new Error(`VM ${vmId} is not awake.`);
     // Failed scheduled starts must not keep an otherwise idle machine alive.
     const release = this.lease(vmId, { touch: false });
-    const password = vm.opencodePassword ?? newToken();
-    if (!vm.opencodePassword) this.store.updateVm(vmId, { opencodePassword: password });
+    const password = this.vmPassword(vmId);
     const started = performance.now();
     // Asked for once: a preview can expire, and a server made later asks again.
     const preview = this.openCodePreviews.get(box) ?? this.openCodePreview(vm.provider, box);
@@ -1315,18 +1322,60 @@ export class Fleet extends EventEmitter<FleetEvents> {
   }
 
   /**
-   * Whether an agent may be running in OpenCode on an awake VM now. Asks the VM, so callers ask only when the answer
-   * matters. A VM that could not be asked counts as busy, as T3 counts when it cannot be asked.
+   * Whether an agent may be running in OpenCode or `vb codex` on an awake VM now. Asks the VM, so callers ask only when
+   * the answer matters. A VM that could not be asked counts as busy, as T3 counts when it cannot be asked.
    */
   async openCodeBusy(vmId: string) {
     const backend = this.backend(vmId);
     const box = backend && this.boxes.get(vmId);
     if (!box) return false;
-    return openCodeBusy(box, (at) => {
+    return agentBusy(box, (at) => {
       // Sleep detaches the backend before sampling timers. Ignore outstanding probes from the previous connection.
       if (this.backend(vmId) !== backend) return;
       if (this.store.snapshot<number>(vmId, "opencode_due") !== at) this.store.saveSnapshot(vmId, "opencode_due", at);
     }).catch(() => true);
+  }
+
+  /** The VM's own password, made on first use. */
+  private vmPassword(vmId: string) {
+    const kept = this.store.openCodeVm(vmId)?.opencodePassword;
+    if (kept) return kept;
+    const password = newToken();
+    this.store.updateVm(vmId, { opencodePassword: password });
+    return password;
+  }
+
+  /**
+   * Starts Codex's server on an awake VM unless it runs already, with the relay that reaches it. Like OpenCode, it is
+   * never woken for: callers wait for `machine` first.
+   */
+  codex(vmId: string, detail: (text: string) => void = () => {}) {
+    return this.exclusive(`codex:${vmId}`, async () => {
+      const box = this.machineReady(vmId) ? this.boxes.get(vmId) : undefined;
+      if (!box) throw new Error(`VM ${vmId} is not awake.`);
+      const release = this.lease(vmId, { touch: false });
+      const started = performance.now();
+      try {
+        await Promise.all([startCodex(box, this.vmPassword(vmId), detail), this.portPreview(vmId, codexPort)]);
+        this.touch(vmId);
+        this.traffic.record({ kind: "provider", operation: "start Codex", vmId, status: "ok", durationMs: Math.round(performance.now() - started) });
+      } catch (error) {
+        this.traffic.record({ kind: "provider", operation: "start Codex", vmId, status: "error", reason: message(error) });
+        throw error;
+      } finally {
+        release();
+      }
+    });
+  }
+
+  /** Opens a socket to Codex's server on an awake VM. Fails while none runs there. */
+  async codexSocket(vmId: string) {
+    const preview = await this.portPreview(vmId, codexPort);
+    const password = this.store.openCodeVm(vmId)?.opencodePassword;
+    if (!preview || !password) throw new Error(`Codex does not run on VM ${vmId}.`);
+    const target = previewTarget(preview, "/");
+    target.protocol = target.protocol === "https:" ? "wss:" : "ws:";
+    return this.openSocket(target, { ...preview.headers, authorization: `Bearer ${password}` }, 15_000);
   }
 
   /** Extends provider-side auto-stop timers while agents work. */
@@ -1803,9 +1852,9 @@ printf '%s' "$base"`,
 
   /**
    * A provider preview of the dev server on `port` on an awake VM, through the VM's relay (see `devRelayProgram`), or
-   * null while the VM sleeps or OpenCode never ran on it, as the relay answers only with its password. A preview is
-   * kept for the machine it was made on, which a wake replaces, until a minute before it expires. A page's first load
-   * asks for many files at once, and they share one preview.
+   * null while the VM sleeps or neither OpenCode nor Codex ran on it, as the relay answers only with its password. A
+   * preview is kept for the machine it was made on, which a wake replaces, until a minute before it expires. A page's
+   * first load asks for many files at once, and they share one preview.
    */
   async portPreview(vmId: string, port: number): Promise<Preview | null> {
     const vm = this.store.vm(vmId);
@@ -1838,8 +1887,8 @@ printf '%s' "$base"`,
 
   /**
    * Removes a worktree `worktree` made once nothing in it would be lost (see `removeWorktreeProgram`). It stays while an
-   * OpenCode agent runs on the VM, which may be working in it, and when the VM is asleep, which is not worth waking for.
-   * Answers whether it is gone, and the branch a kept one is on when the VM said.
+   * OpenCode or Codex agent runs on the VM, which may be working in it, and when the VM is asleep, which is not worth
+   * waking for. Answers whether it is gone, and the branch a kept one is on when the VM said.
    */
   async removeWorktree(vmId: string, projectId: string, name: string, agent: AgentKind = "opencode"): Promise<{ removed: boolean; branch?: string }> {
     const box = this.boxes.get(vmId);
@@ -1847,7 +1896,7 @@ printf '%s' "$base"`,
     if (!box || !checkout || !worktreeName.test(name)) return { removed: false };
     const release = this.lease(vmId);
     try {
-      if (await openCodeBusy(box)) return { removed: false };
+      if (await agentBusy(box)) return { removed: false };
       const answer = await runProgram(box, removeWorktreeProgram(checkout, name, agent), "Removing a worktree");
       if (answer === "removed") return { removed: true };
       return { removed: false, branch: answer.replace(/^kept ?/, "").trim() || undefined };

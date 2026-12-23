@@ -25,6 +25,8 @@ import type { VmLoad } from "../src/placement.ts";
 import { Store } from "../src/store.ts";
 import type { Traffic } from "../src/traffic.ts";
 import { T3Rejected } from "../src/vm/backend.ts";
+import { codexPort } from "../src/vm/codex.ts";
+import { devRelayHeaders, devRelayPort } from "../src/vm/opencode.ts";
 import { programFiles } from "./vm-program.ts";
 import { testEncryption } from "./key.ts";
 
@@ -137,6 +139,8 @@ function setup(skillRoots?: string[]) {
     startGate: undefined as ReturnType<typeof gate> | undefined,
     activityGate: undefined as ReturnType<typeof gate> | undefined,
   };
+  /** What Codex's server on the VM says of its turns, and how often VM Bridge started and stopped it. */
+  const codex = { answer: "down", starts: 0, stops: 0 };
   /** What each skills sync sent, and the order skill syncs and T3 starts happened in. */
   const synced: { skills: { name: string; files?: unknown[] }[]; instructions: { agent: string; text: string }[] }[] = [];
   const order: string[] = [];
@@ -153,6 +157,11 @@ function setup(skillRoots?: string[]) {
   };
   /** Does what a program `prepareVm` or `writeCredentials` sends does to the files, and reports as `prepareVm` reads it. */
   const runProgram = async (program: string) => {
+    if (program.includes("codex-server/server.pid")) {
+      if (program.includes("app-server --listen")) codex.starts++;
+      else codex.stops++;
+      return ok();
+    }
     if (program.includes("Starting OpenCode") || program.includes("opencode/server.log")) {
       opencode.starts++;
       if (opencode.startGate) await opencode.startGate.promise;
@@ -196,6 +205,7 @@ function setup(skillRoots?: string[]) {
       if (command.includes("well-known")) return server.running ? ok(JSON.stringify({ orchestrationProtocolVersion: 2 })) : failed;
       if (command.startsWith("rm -f ")) for (const path of command.slice(6).split(" ")) delete files[path];
       if (command.includes(" schedule ||")) return ok(opencode.schedule);
+      if (command.includes("codex-server/token")) return ok(codex.answer);
       if (command.includes("/api/session/active")) {
         const answer = opencode.answer ?? (opencode.busy ? "busy" : "idle");
         if (opencode.activityGate) await opencode.activityGate.promise;
@@ -264,7 +274,7 @@ function setup(skillRoots?: string[]) {
     return fleet;
   };
   const fleet = newFleet();
-  return { t3, db, store, settings, secrets, fleet, newFleet, driver, box, events, traffic, recorded, signIns, agents, files, server, t3Install, opencode, skills, synced, order, calls };
+  return { t3, db, store, settings, secrets, fleet, newFleet, driver, box, events, traffic, recorded, signIns, agents, files, server, t3Install, opencode, codex, skills, synced, order, calls };
 }
 
 describe("cancelling project setup", () => {
@@ -1450,6 +1460,52 @@ function idleFleet() {
   return { ...context, hub };
 }
 
+describe("Codex on a VM", () => {
+  test("is reached through the VM's relay with the VM's own password, where OpenCode never ran", async () => {
+    const { fleet, store, box, codex } = setup();
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    expect(store.vm(vm.id)?.opencodePassword).toBeNull();
+    await expect(fleet.codexSocket(vm.id)).rejects.toThrow("Codex does not run");
+    expect(codex.starts).toBe(0);
+
+    const asked: Headers[] = [];
+    const relay = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: (request, server) => (asked.push(request.headers), server.upgrade(request) ? undefined : new Response(null, { status: 400 })),
+      websocket: { message() {} },
+    });
+    servers.push(relay);
+    const ports: number[] = [];
+    box.preview = (async (port: number) => (ports.push(port), { url: `http://127.0.0.1:${relay.port}`, headers: { "x-provider": "key" } })) as typeof box.preview;
+    await fleet.codex(vm.id);
+    const socket = await fleet.codexSocket(vm.id);
+    socket.close();
+    const password = store.vm(vm.id)!.opencodePassword!;
+    expect(ports).toEqual([devRelayPort]);
+    expect(Object.fromEntries(asked[0]!)).toMatchObject({ authorization: `Bearer ${password}`, "x-provider": "key", [devRelayHeaders.port]: String(codexPort), [devRelayHeaders.password]: password });
+  });
+
+  test("keeps every worktree on the VM while a turn runs", async () => {
+    const { fleet, store, codex, calls } = setup();
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    store.insertProject({ id: "p1", url: "https://github.com/acme/app.git", branch: null, title: "app", createdAt: 0 });
+    store.addProjectVm("p1", vm.id);
+    store.setCheckout("p1", vm.id, "/workspace/app");
+    for (const answer of ["busy", "unknown"]) {
+      codex.answer = answer;
+      calls.length = 0;
+      expect(await fleet.removeWorktree(vm.id, "p1", "ab12cd34", "codex")).toEqual({ removed: false });
+      expect(calls).not.toContain("bash -s");
+    }
+    codex.answer = "idle";
+    await fleet.removeWorktree(vm.id, "p1", "ab12cd34", "codex");
+    expect(calls).toContain("bash -s");
+  });
+});
+
 describe("idle sleep", () => {
   const later = () => Date.now() + 24 * 60 * 60_000;
 
@@ -1485,6 +1541,21 @@ describe("idle sleep", () => {
     await hub.sweep(first + 60_000);
     expect(events).toEqual(["create", "wake"]);
     await hub.sweep(first + 24 * 60 * 60_000);
+    expect(events).toEqual(["create", "wake", "sleep"]);
+  });
+
+  test("waits while a turn runs in `vb codex`, or while Codex cannot say, and goes ahead once it is idle", async () => {
+    const { fleet, hub, events, codex } = idleFleet();
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    const day = 24 * 60 * 60_000;
+    for (const [days, answer] of ["busy", "unknown", ""].entries()) {
+      codex.answer = answer;
+      await hub.sweep(later() + days * day);
+      expect(events).toEqual(["create", "wake"]);
+    }
+    codex.answer = "idle";
+    await hub.sweep(later() + 4 * day);
     expect(events).toEqual(["create", "wake", "sleep"]);
   });
 
@@ -1974,6 +2045,22 @@ describe("sign-in changes", () => {
     expect(server.restarts).toBe(1);
     // The next OpenCode request starts it again, with the new key.
     expect(opencode.stops).toBe(1);
+  });
+
+  test("a VM with a turn running in `vb codex` restarts only once it stops, and then stops Codex's server too", async () => {
+    const { fleet, hub, server, signIns, codex } = idleFleet();
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    await fleet.codex(vm.id);
+    codex.answer = "busy";
+    signIns.opencodeApiKey = "oc-new";
+    await hub.credentialsChanged();
+    await hub.sweep();
+    expect([server.restarts, codex.stops]).toEqual([0, 0]);
+
+    codex.answer = "idle";
+    await hub.sweep();
+    expect([server.restarts, codex.stops]).toEqual([1, 1]);
   });
 
   test("an OpenCode that does not answer may be running an agent, so the VM waits to restart", async () => {
