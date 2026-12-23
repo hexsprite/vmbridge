@@ -4,6 +4,9 @@
 /** Modes that are on until a program switches them off: line wrap and the cursor. */
 const usuallyOn = new Set(["7", "25"]);
 
+/** Kitty's keyboard modes are a stack, and this takes the last entry off it. */
+const popKeyboard = "\x1b[<u";
+
 export class TerminalModes {
   /** What switches each mode on again, by what switches it off, in the order they came. */
   private readonly set = new Map<string, string>();
@@ -20,8 +23,8 @@ export class TerminalModes {
           this.note(`\x1b[?${code}${usual}`, end === usual ? null : `\x1b[?${code}${end}`);
         }
       } else if (end === "u" && kind !== "?") {
-        // Kitty's keyboard modes are a stack. Claude Code keeps one entry of its own on it.
-        this.note("\x1b[<u", kind === ">" ? sequence : null);
+        // Claude Code keeps one entry of its own on the stack.
+        this.note(popKeyboard, kind === ">" ? sequence : null);
       } else if (end === "m" && kind === ">") {
         this.note("\x1b[>4m", codes.startsWith("4;") ? sequence : null);
       }
@@ -37,6 +40,11 @@ export class TerminalModes {
 
   on() {
     return [...this.set.values()].join("");
+  }
+
+  /** Takes the program's keyboard modes off the stack, where the program puts them on it anew. Empty when it has none there. */
+  keyboardOff() {
+    return this.set.has(popKeyboard) ? popKeyboard : "";
   }
 
   off() {

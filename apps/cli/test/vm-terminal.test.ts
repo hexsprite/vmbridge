@@ -422,6 +422,20 @@ test("joining a running program types nothing and has it draw its screen at this
   expect(client.shown()).toContain("\x1b[?1049l");
 });
 
+test("a program drawn again after a long drop leaves nothing of its keyboard modes behind", async () => {
+  const client = await started();
+  client.event({ type: "output", data: "\x1b[>5u", sequence: 3 });
+  await client.sees("\x1b[>5u");
+  client.cut();
+  await client.sees("Reconnecting to vm1");
+  await client.attach({ pid: 7, history: "", sequence: 90 });
+  await until("two sizes", () => client.requests.filter((request) => request.tag === "terminal.resize").length === 2);
+  client.child.kill("SIGTERM");
+  expect(await client.exited()).toBe(143);
+  // They are a stack in the terminal: each one put on it has to come off.
+  expect(client.shown().match(/\x1b\[(?:>5|<)u/g)).toEqual(["\x1b[>5u", "\x1b[<u", "\x1b[>5u", "\x1b[<u"]);
+});
+
 test("knows Ctrl+C in every way a terminal sends it, and cuts a long paste between characters", () => {
   for (const data of ["\x03", "\x1b[99;5u", "\x1b[99:67;5u", "\x1b[27;5;99~", "\x1b[99;69u"]) expect(isCtrl(data, "c")).toBe(true);
   for (const data of ["c", "\x1b[99;6u", "\x1b[99;1u", "\x1b[122;5u", "\x03\x03"]) expect(isCtrl(data, "c")).toBe(false);

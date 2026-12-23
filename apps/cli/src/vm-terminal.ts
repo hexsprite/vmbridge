@@ -335,7 +335,7 @@ class VmTerminal {
     this.takeOver();
     const modes = new TerminalModes();
     modes.see(startModes + history);
-    void this.typing.output(modes.on());
+    void this.typing.output(this.modes.keyboardOff() + modes.on());
     this.nudge();
   }
 
