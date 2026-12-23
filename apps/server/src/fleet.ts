@@ -137,7 +137,7 @@ export function providerValues(settings: Settings, secrets: Secrets, id: Provide
   return values;
 }
 
-/** Whether an agent may be working on the VM in OpenCode's server, Codex's or Claude Code's terminals. T3 says itself whether its own are. */
+/** Whether OpenCode, `vb codex` or `vb claude` may be working on the VM. T3 says itself whether its own agents are. */
 async function agentBusy(box: Box, openCodeSchedule?: Parameters<typeof openCodeBusy>[1]) {
   const busy = await Promise.all([openCodeBusy(box, openCodeSchedule), codexBusy(box), claudeBusy(box)]);
   return busy.includes(true);

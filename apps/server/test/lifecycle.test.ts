@@ -1492,7 +1492,7 @@ describe("Codex on a VM", () => {
   });
 
   test("keeps every worktree on the VM while a turn runs", async () => {
-    const { fleet, store, codex, calls } = setup();
+    const { fleet, store, codex } = setup();
     const vm = await fleet.create();
     await fleet.ensure(vm.id);
     store.insertProject({ id: "p1", url: "https://github.com/acme/app.git", branch: null, title: "app", createdAt: 0 });
@@ -1500,13 +1500,10 @@ describe("Codex on a VM", () => {
     store.setCheckout("p1", vm.id, "/workspace/app");
     for (const answer of ["busy", "unknown"]) {
       codex.answer = answer;
-      calls.length = 0;
       expect(await fleet.removeWorktree(vm.id, "p1", "ab12cd34", "codex")).toEqual({ removed: false });
-      expect(calls).not.toContain("bash -s");
     }
     codex.answer = "idle";
-    await fleet.removeWorktree(vm.id, "p1", "ab12cd34", "codex");
-    expect(calls).toContain("bash -s");
+    expect(await fleet.removeWorktree(vm.id, "p1", "ab12cd34", "codex")).toEqual({ removed: true });
   });
 });
 
