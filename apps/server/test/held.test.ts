@@ -47,6 +47,7 @@ function setup() {
     backend: (id: string) => backends.get(id),
     touch: () => {},
     lease: () => () => {},
+    join: () => undefined,
     ensure: async (id: string) => (woken.push(id), backends.get(id)),
     machineAway: (id: string) => !backends.has(id) && away.has(id),
     refusal: () => null,

@@ -110,13 +110,17 @@ async function launch({ store, hub, clones, traffic }: Deps, kind: AgentKind, ag
   const resume = typeof body?.resume === "string" ? body.resume : null;
   const settings = body?.settings && typeof body.settings === "object" && !Array.isArray(body.settings) ? (body.settings as Record<string, unknown>) : {};
   const encoder = new TextEncoder();
+  /** Aborts once nobody waits for this launch, so a VM does not go on waking for it. */
+  const leaving = new AbortController();
   const stream = new ReadableStream<Uint8Array>({
+    // `vb` never picks a launch up again, so this one needs no `leaveMs`.
+    cancel: () => leaving.abort(),
     async start(controller) {
       const send = (event: OpenCodeLaunchEvent) => {
         try {
           controller.enqueue(encoder.encode(`${JSON.stringify(event)}\n`));
         } catch {
-          // The terminal went away. The steps already running finish, and the worktree stays for next time.
+          // The terminal went away. The steps on a VM that is up finish, and the worktree stays for next time.
         }
       };
       const step = (text: string) => send({ step: text });
@@ -149,7 +153,7 @@ async function launch({ store, hub, clones, traffic }: Deps, kind: AgentKind, ag
           // Where it was noted, OpenCode starts as soon as the VM is ready, and answers whether the worktree is there.
           let server: Promise<OpenCodeServer> | undefined;
           const openCode = noted && kind === "opencode" ? (id: string) => (server ??= begin(hub.fleet.opencode(id, progress))) : undefined;
-          const found = await hub.fleet.findWorktree(project.id, resume, step, detail, noted?.vmId, openCode).catch((error: unknown) => {
+          const found = await hub.fleet.findWorktree(project.id, resume, step, detail, noted?.vmId, openCode, leaving.signal).catch((error: unknown) => {
             // Only when it is gone: one git could not open is still there, with its work.
             if (noted && error instanceof WorktreeGone) store.removeOpenCodeWorktree(project.id, resume);
             throw error;
@@ -165,7 +169,7 @@ async function launch({ store, hub, clones, traffic }: Deps, kind: AgentKind, ag
           } else store.addOpenCodeWorktree({ projectId: project.id, vmId, agent: kind, name: resume, branch: foundBranch, base: null });
         } else {
           step(`Finding a VM for ${project.title}`);
-          const placement = await hub.placeOpenCode(project.id, step, detail);
+          const placement = await hub.placeOpenCode(project.id, step, detail, leaving.signal);
           vmId = placement.vmId;
           if (placement.notice) send({ notice: placement.notice });
           void start(vmId);
@@ -201,6 +205,8 @@ async function launch({ store, hub, clones, traffic }: Deps, kind: AgentKind, ag
         traffic.record({ kind: "system", operation: `${agent.label} worktree: ${message(error)}`, vmId, status: "error" });
         send({ error: message(error) });
       }
+      // The launch is over. One that failed said so, and nobody expects its VM later.
+      leaving.abort();
       controller.close();
     },
   });

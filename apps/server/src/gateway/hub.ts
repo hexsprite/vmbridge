@@ -1628,9 +1628,10 @@ export class Hub extends EventEmitter<HubEvents> {
    * The VM for a new OpenCode worktree, placed as a new top-level thread is. It counts toward that VM's load until
    * placement forgets new launches, as OpenCode's sessions are not T3's to report.
    */
-  placeOpenCode(projectId: string, progress: (step: string) => void, detail: (text: string) => void) {
+  placeOpenCode(projectId: string, progress: (step: string) => void, detail: (text: string) => void, leaving?: AbortSignal) {
     return this.fleet.placeThread(projectId, {
       detail,
+      leaving,
       placed: (vmId) => this.launches.set(`opencode:${crypto.randomUUID()}`, { vmId, at: Date.now() }),
       progress,
       forOpenCode: true,
@@ -1728,14 +1729,16 @@ export class Hub extends EventEmitter<HubEvents> {
    * Starts waking a sleeping VM in the background because a client looks about to use it: a thread opened, a key
    * typed in a composer, a file attached. The message that follows then finds it awake or shares the wake already
    * running (`Fleet.ensure`). It holds no lease: the wake marks the VM active, so the idle sweep puts it back to sleep
-   * after the usual idle minutes when no message comes. Never throws; a failed wake is logged by the fleet.
+   * after the usual idle minutes when no message comes. Never throws; a failed wake is logged by the fleet. `leaving`
+   * aborts once the client is gone, when that means nobody needs the VM any more.
    */
-  prewake(vmId: string, reason: string) {
+  prewake(vmId: string, reason: string, leaving?: AbortSignal) {
+    if (this.fleet.join(vmId, leaving)) return;
     // Only asleep: an awake VM needs nothing, a waking one is already on its way, and a failed one waits for a message.
     if (this.store.vm(vmId)?.state !== "sleeping") return;
     if (this.budget && !this.budget.allowsEarlyWake()) return;
     this.traffic.record({ kind: "system", operation: `Waking VM early: ${reason}`, vmId });
-    void this.fleet.ensure(vmId).catch(() => {});
+    void this.fleet.ensure(vmId, leaving).catch(() => {});
   }
 
   /** `prewake` for the VM a thread is on. Not for a thread no VM holds yet, nor an archived one. */
@@ -2047,14 +2050,17 @@ export class Hub extends EventEmitter<HubEvents> {
   }
 
   /**
-   * The provider takes an awake VM's machine back in a couple of minutes: keeps what a sleep would, so its threads stay
-   * readable while it is away. Its turns run on until the machine stops, and T3 goes on with them once it is back.
+   * The provider takes an awake VM's machine back in a couple of minutes. An idle VM goes to sleep, so nothing brings it
+   * back before someone needs it. One at work keeps what a sleep would, so its threads stay readable while it is away:
+   * its turns run on until the machine stops, and T3 goes on with them once it is back.
    */
   private async saveBeforeReclaim(vmId: string) {
     const started = performance.now();
     const backend = this.fleet.backend(vmId);
     const shell = await backend?.json<Shell>("/api/orchestration/shell").catch(() => null);
     if (!backend || !shell) return;
+    await this.sleepVm(vmId, shell);
+    if (this.fleet.backend(vmId) !== backend) return;
     const status = await this.keepForAway(vmId, backend, shell).then(
       () => "ok" as const,
       () => "error" as const,

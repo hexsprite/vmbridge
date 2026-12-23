@@ -1043,9 +1043,10 @@ describe("machines that stop and start without VM Bridge", () => {
     expect(events).toEqual(["wake", "wake", "wake", "wake"]);
   });
 
-  test("a VM AWS warns it takes back is told about once, saves its threads, and holds messages until it is back", async () => {
+  test("a working VM AWS warns it takes back is told about once, saves its threads, and holds messages until it is back", async () => {
     const { fleet, store, driver, box, t3, recorded, hub } = idleFleet();
     fleet.reconnectPausesMs = [1, 1, 1];
+    t3.state.shell = { threads: [{ id: "t1", status: "running" }], archivedThreads: [], projects: [] } as Shell;
     const vm = await fleet.create();
     await fleet.ensure(vm.id);
     const asked: string[][] = [];
@@ -1104,6 +1105,80 @@ describe("machines that stop and start without VM Bridge", () => {
     fleet.retryWaiting(Date.now() + 5_000);
     await Bun.sleep(5);
     expect(store.vmEventTimes(vm.id, "no_capacity", 0)).toHaveLength(1);
+  });
+
+  test("a VM is waited for only while someone needs it, and not again once the last of them left", async () => {
+    const { fleet, store, driver, events } = idleFleet();
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    await fleet.sleep(vm.id);
+    driver.wake = async () => {
+      events.push("wake");
+      throw noRoom();
+    };
+    const tries = async () => {
+      events.length = 0;
+      fleet.retryWaiting(Date.now() + 10 * 60_000);
+      await Bun.sleep(5);
+      return events.length;
+    };
+    const people = [new AbortController(), new AbortController()];
+    await Promise.all(people.map(({ signal }) => expect(fleet.ensure(vm.id, signal)).rejects.toThrow("no capacity")));
+    people[0]!.abort();
+    expect(await tries()).toBe(1);
+    expect(fleet.waitingForMachine(vm.id)).toBe(true);
+    people[1]!.abort();
+    expect(fleet.waitingForMachine(vm.id)).toBe(false);
+    expect(store.vm(vm.id)?.state).toBe("sleeping");
+    expect(await tries()).toBe(0);
+
+    // A message or a click in the dashboard cannot be taken back, so whoever else leaves changes nothing.
+    const passing = new AbortController();
+    await expect(fleet.ensure(vm.id, passing.signal)).rejects.toThrow("no capacity");
+    expect(fleet.join(vm.id)).toBeTruthy();
+    passing.abort();
+    expect(await tries()).toBe(1);
+    expect(fleet.waitingForMachine(vm.id)).toBe(true);
+  });
+
+  test("a machine the provider gives just as the last one leaves goes back to sleep", async () => {
+    const { fleet, store, driver, box, events } = idleFleet();
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    await fleet.sleep(vm.id);
+    driver.wake = async () => {
+      throw noRoom();
+    };
+    const person = new AbortController();
+    await expect(fleet.ensure(vm.id, person.signal)).rejects.toThrow("no capacity");
+    const starting = gate();
+    driver.wake = async () => {
+      events.push("wake");
+      await starting.promise;
+      return box;
+    };
+    events.length = 0;
+    fleet.retryWaiting(Date.now() + 5_000);
+    await until(() => events.includes("wake"));
+    person.abort();
+    starting.release();
+    await until(() => store.vm(vm.id)?.state === "sleeping");
+    expect(events).toEqual(["wake", "sleep"]);
+    expect(fleet.waitingForMachine(vm.id)).toBe(false);
+  });
+
+  test("an idle VM AWS warns it takes back goes to sleep, so nothing brings it back for nobody", async () => {
+    const { fleet, store, driver, events } = idleFleet();
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    Object.assign(driver, { reclaiming: async () => new Set(["sb1"]) });
+    events.length = 0;
+    await fleet.watchReclaims();
+    await until(() => store.vm(vm.id)?.state === "sleeping" && events.includes("sleep"));
+    expect(fleet.machineAway(vm.id)).toBe(false);
+    fleet.retryWaiting(Date.now() + 10 * 60_000);
+    await Bun.sleep(5);
+    expect(events).toEqual(["sleep"]);
   });
 
   test("a sleeping VM whose machine was started outside VM Bridge shows as awake, unless VM Bridge was putting it to sleep", async () => {

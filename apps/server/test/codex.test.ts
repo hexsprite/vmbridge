@@ -39,14 +39,17 @@ function setup({ awake = true } = {}) {
   store.addOpenCodeWorktree({ projectId: "p1", vmId: "vm1", agent: "opencode", name: "ef56ab78", branch: "opencode/ef56ab78", base: "main" });
   const calls = { opened: 0, wakes: 0, starts: 0, touched: 0 };
   let up = awake;
+  /** What ends when the app a wake is for leaves. */
+  const askers: (AbortSignal | undefined)[] = [];
   const fleet = Object.assign(new EventEmitter(), {
+    leaveMs: 5,
     machineReady: () => up,
-    machine: async () => void (calls.wakes++, (up = true)),
+    machine: async (_id: string, _detail: undefined, signal?: AbortSignal) => void (calls.wakes++, askers.push(signal), (up = true)),
     codex: async () => void calls.starts++,
     codexSocket: async () => (calls.opened++, openSocket(new URL(`ws://127.0.0.1:${vm.port}/`), {}, 5_000)),
     touch: () => void calls.touched++,
   }) as unknown as Fleet;
-  return { gateway: new CodexGateway(store, fleet), store, fleet, calls };
+  return { gateway: new CodexGateway(store, fleet), store, fleet, calls, askers };
 }
 
 const session = (project = "p1", worktree: { vmId: string; name: string } | null = { vmId: "vm1", name: "ab12cd34" }, password = projectPassword) =>
@@ -70,7 +73,7 @@ function open(gateway: CodexGateway, password: string | null, takes: () => numbe
     for (let i = 0; i < 400 && received.length < count; i++) await Bun.sleep(5);
     return received;
   };
-  return { response, received, until, closed: closed.promise, send: (frame: string) => viewer!.received(frame) };
+  return { response, received, until, closed: closed.promise, send: (frame: string) => viewer!.received(frame), leave: () => viewer!.closed() };
 }
 
 describe("Codex gateway", () => {
@@ -115,11 +118,16 @@ describe("Codex gateway", () => {
   });
 
   test("wakes a sleeping VM and starts Codex, while what the app sent waits", async () => {
-    const { gateway, calls } = setup({ awake: false });
-    const { send, until } = open(gateway, session());
+    const { gateway, calls, askers } = setup({ awake: false });
+    const { send, until, leave } = open(gateway, session());
     send("first");
     expect(await until(1)).toEqual(["first"]);
     expect(calls).toMatchObject({ opened: 1, wakes: 1, starts: 1 });
+    // Once the app is gone and does not come back, nobody needs the VM.
+    leave();
+    expect(askers[0]?.aborted).toBe(false);
+    await Bun.sleep(20);
+    expect(askers[0]?.aborted).toBe(true);
   });
 
   test("notes a prompt for `resume` and as use of the VM, but not what the app does by itself", async () => {

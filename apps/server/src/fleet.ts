@@ -152,17 +152,28 @@ export interface ThreadPlacement {
   notice: string | null;
 }
 
+/**
+ * Who needs a VM that is not up yet: whoever asked with a signal does until it aborts. Once nobody does, the wake
+ * preparing the VM stops, and so do the tries to get a machine for it.
+ */
+interface Wanted {
+  by: Set<AbortSignal>;
+  /** Someone asked who cannot leave, or the wake has to finish anyway. */
+  kept: boolean;
+  nobody: AbortController;
+}
+
 interface Wake {
   promise: Promise<Backend>;
   /** OpenCode can use the VM before T3 starts. */
   prepared: PromiseWithResolvers<Box>;
-  waiters: number;
-  /** Only a cold wake still preparing the VM can be stopped. */
-  controller?: AbortController;
+  wanted: Wanted;
 }
 
 interface PlacementOptions {
   signal?: AbortSignal;
+  /** Aborts once whoever asked has left. Unlike `signal`, it stops only a wake nobody else needs. */
+  leaving?: AbortSignal;
   /** T3 already knows the project, or registration is about to be sent. */
   onCommit?: () => void;
   /** What the current step is doing now, while a VM wakes. */
@@ -225,7 +236,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
   private readonly reconciledAt = new Map<ProviderId, number>();
   private readonly reconciling = new Map<ProviderId, Promise<void>>();
   /** VMs the provider had no machine for, such as AWS without spot capacity, when VM Bridge last tried each, and how often it tried again. */
-  private readonly waiting = new Map<string, { at: number; tries: number }>();
+  private readonly waiting = new Map<string, { at: number; tries: number; wanted: Wanted }>();
   /** VMs whose machine the provider took back, or is about to, recorded once each until the VM connects again. */
   private readonly reclaimed = new Set<string>();
   private closed = false;
@@ -239,6 +250,9 @@ export class Fleet extends EventEmitter<FleetEvents> {
    * often has capacity again within seconds, then longer waits. The last repeats.
    */
   capacityPausesMs = [5_000, 5_000, 5_000, 60_000, 2 * 60_000];
+
+  /** How long after a connection ended whoever was on it counts as gone. `vb` connects again within a few seconds. */
+  leaveMs = 10_000;
 
   /** Runs once a VM's backend is connected, before anyone else can use it. */
   onConnect: (vmId: string, backend: Backend) => Promise<void> = async () => {};
@@ -544,43 +558,67 @@ export class Fleet extends EventEmitter<FleetEvents> {
     return { version, installing: this.installingT3.has(vm.id) };
   }
 
-  /** Concurrent callers share a wake. Only the last one leaving can stop preparation. */
+  /** Concurrent callers share a wake. Only the last one leaving can stop it (see `Wanted`). */
   ensure(vmId: string, signal?: AbortSignal): Promise<Backend> {
     if (signal?.aborted) return Promise.reject(signal.reason);
     const ready = this.backend(vmId);
     if (ready) return Promise.resolve(ready);
-    let wake = this.connecting.get(vmId);
-    if (!wake || wake.controller?.signal.aborted) {
-      // A new arrival during cancellation waits for cleanup under the VM lock, then starts fresh.
-      const prepared = Promise.withResolvers<Box>();
-      prepared.promise.catch(() => {});
-      const starting: Wake = {
-        prepared,
-        waiters: 0,
-        controller: signal ? new AbortController() : undefined,
-        promise: this.exclusive(vmId, () => this.open(vmId, starting)).finally(() => {
-          if (this.connecting.get(vmId) === starting) this.connecting.delete(vmId);
-        }),
-      };
-      starting.promise.catch(prepared.reject);
-      this.connecting.set(vmId, starting);
-      wake = starting;
+    const wanted = this.join(vmId, signal) ?? this.want(vmId, { by: new Set(), kept: false, nobody: new AbortController() }, signal);
+    const wake = this.connecting.get(vmId);
+    return wake?.wanted === wanted ? wake.promise : this.start(vmId, wanted);
+  }
+
+  /** Counts the caller among those who need a VM that is waking or waits for a machine. Undefined when it does neither. */
+  join(vmId: string, signal?: AbortSignal) {
+    const wanted = this.connecting.get(vmId)?.wanted ?? this.waiting.get(vmId)?.wanted;
+    return wanted && !wanted.nobody.signal.aborted ? this.want(vmId, wanted, signal) : undefined;
+  }
+
+  private want(vmId: string, wanted: Wanted, signal?: AbortSignal) {
+    if (!signal) wanted.kept = true;
+    else if (!wanted.by.has(signal)) {
+      wanted.by.add(signal);
+      signal.addEventListener("abort", () => this.leave(vmId, wanted, signal), { once: true });
     }
-    wake.waiters++;
-    if (!signal || !wake.controller) return wake.promise;
-    const leave = () => {
-      wake.waiters--;
-      if (!wake.waiters && !this.leased(vmId)) wake.controller?.abort();
+    return wanted;
+  }
+
+  private leave(vmId: string, wanted: Wanted, signal: AbortSignal) {
+    wanted.by.delete(signal);
+    if (wanted.kept || wanted.by.size || this.leased(vmId)) return;
+    const waiting = this.waiting.get(vmId)?.wanted === wanted;
+    if (!waiting && this.connecting.get(vmId)?.wanted !== wanted) return;
+    // A wake under way puts the VM back to sleep itself.
+    wanted.nobody.abort();
+    if (!waiting) return;
+    this.waiting.delete(vmId);
+    this.reclaimed.delete(vmId);
+    if (this.store.vm(vmId)?.state !== "error") return;
+    this.setState(vmId, "sleeping");
+    this.emit("wakeFailed", vmId, "Wake cancelled.");
+  }
+
+  /** Starts a wake. One being cancelled finishes its cleanup under the VM lock first. */
+  private start(vmId: string, wanted: Wanted) {
+    const prepared = Promise.withResolvers<Box>();
+    prepared.promise.catch(() => {});
+    const wake: Wake = {
+      prepared,
+      wanted,
+      promise: this.exclusive(vmId, () => this.open(vmId, wake)).finally(() => {
+        if (this.connecting.get(vmId) === wake) this.connecting.delete(vmId);
+      }),
     };
-    signal.addEventListener("abort", leave, { once: true });
-    return wake.promise.finally(() => signal.removeEventListener("abort", leave));
+    wake.promise.catch(prepared.reject);
+    this.connecting.set(vmId, wake);
+    return wake.promise;
   }
 
   /**
    * The VM running and prepared, for OpenCode: it does not wait for T3, which the wake goes on starting meanwhile. What
    * the wake does until then goes to `detail`, and nothing after, so T3's steps never show.
    */
-  async machine(vmId: string, detail?: (text: string) => void): Promise<Box> {
+  async machine(vmId: string, detail?: (text: string) => void, signal?: AbortSignal): Promise<Box> {
     const ready = this.prepared.has(vmId) && this.boxes.get(vmId);
     if (ready) return ready;
     // The wake goes straight on to T3 once prepared, before this stops listening, so nothing after that is passed on.
@@ -590,7 +628,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
     this.on("wakeDetail", forward);
     this.openCodeWakes.add(vmId);
     try {
-      const wake = this.ensure(vmId);
+      const wake = this.ensure(vmId, signal);
       wake.catch(() => {});
       const preparing = this.connecting.get(vmId)?.prepared;
       if (preparing) return await preparing.promise;
@@ -654,9 +692,9 @@ export class Fleet extends EventEmitter<FleetEvents> {
     if (!vm.sandboxId) throw new Error(`VM ${vmId} was never created at the provider.`);
     // Asleep (or never started) until now, so nothing runs there that restarting T3, or putting it back to sleep, could interrupt.
     const wasAsleep = (vm.lastSleptAt ?? 0) >= (vm.lastConnectedAt ?? 0);
-    // A reconnect or a previously queued capacity retry has its own reason to finish.
-    if (!wasAsleep || this.waiting.has(vmId) || this.reclaimed.has(vmId)) wake.controller = undefined;
-    const signal = wake.controller?.signal;
+    // A VM that was up may have work to go on with, so a reconnect finishes whoever leaves.
+    if (!wasAsleep) wake.wanted.kept = true;
+    const signal = wasAsleep ? wake.wanted.nobody.signal : undefined;
     // A just-created VM is already running. Even a queued cancellation must put it to sleep.
     if (vm.state !== "provisioning") signal?.throwIfAborted();
     if (wasAsleep) this.refuse();
@@ -748,7 +786,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
         this.store.recordVmEvent(vm, "reclaim");
       } else if (isNoCapacity(error) && !isTakenBack(error) && !this.waiting.has(vmId)) this.store.recordVmEvent(vm, "no_capacity");
       // Kept trying by `retryWaiting`. Any other failure ends the wait: a person asks again.
-      if (isNoCapacity(error)) this.waiting.set(vmId, { at: Date.now(), tries: this.waiting.get(vmId)?.tries ?? 0 });
+      if (isNoCapacity(error)) this.waiting.set(vmId, { at: Date.now(), tries: this.waiting.get(vmId)?.tries ?? 0, wanted: wake.wanted });
       else this.waiting.delete(vmId);
       // T3 failed after OpenCode started using the VM: it stays up for OpenCode, and the idle sweep puts it to sleep once
       // it has been idle as long as any failed VM.
@@ -777,7 +815,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
     watch = stopwatch("connect", vm.id),
     wake?: Wake,
   ): Promise<Backend> {
-    const signal = wake?.controller?.signal;
+    const signal = wake?.wanted.kept ? undefined : wake?.wanted.nobody.signal;
     signal?.throwIfAborted();
     // Resolve the provider URL while reading credentials and preparing the checkout.
     if (this.openCodeWakes.has(vm.id)) {
@@ -842,7 +880,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
     this.prepared.add(vm.id);
     if (wake) {
       // From here OpenCode can already be using the VM, and T3 startup must finish.
-      wake.controller = undefined;
+      wake.wanted.kept = true;
       wake.prepared.resolve(box);
     }
     this.emit("prepared", vm.id);
@@ -1172,9 +1210,10 @@ export class Fleet extends EventEmitter<FleetEvents> {
   private retry(id: string, now: number, tries: number) {
     // A wake, sleep or other change running now, or one that finished meanwhile.
     if (!this.store.vm(id)?.sandboxId || this.closed || this.locks.has(id) || this.connecting.has(id) || this.backend(id)) return;
-    // Waiting, so the wake says it is back.
-    this.waiting.set(id, { at: now, tries });
-    void this.ensure(id).catch((error: unknown) => {
+    // Waiting, so the wake says it is back. A machine that started without VM Bridge is connected to whoever leaves.
+    const wanted = this.waiting.get(id)?.wanted ?? { by: new Set(), kept: true, nobody: new AbortController() };
+    this.waiting.set(id, { at: now, tries, wanted });
+    void this.start(id, wanted).catch((error: unknown) => {
       // Refused before it reached the provider: nothing to wait for until someone asks again.
       if (error instanceof BudgetReached) this.waiting.delete(id);
     });
@@ -1182,7 +1221,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
 
   /**
    * Looks for awake VMs whose provider is about to take their machine back, as AWS does with a spot instance two minutes
-   * ahead, and tells (`reclaiming`), so their threads are saved while the machine still runs. Nothing is stopped: T3
+   * ahead, and tells (`reclaiming`), so their threads are saved while the machine still runs. No work is stopped: T3
    * goes on with the interrupted turns once the machine is back (see `watchMachines`), which a stopped turn would not.
    */
   async watchReclaims() {
@@ -1205,7 +1244,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
         this.emit("notice", {
           tag: vm.id,
           title: `${label} is taking ${vm.name} back`,
-          body: "In about 2 minutes. Its threads are saved, and its work goes on once it is back.",
+          body: "In about 2 minutes. Its threads are saved, and any work running on it goes on once it is back.",
         });
         this.emit("changed");
       }
@@ -1632,13 +1671,13 @@ export class Fleet extends EventEmitter<FleetEvents> {
    * only until the VM is prepared, and T3 learns of a new checkout once it answers.
    */
   private async setUp(vmId: string, projectId: string, progress: (detail: string) => void, options: PlacementOptions = {}) {
-    const { signal, detail, forOpenCode } = options;
+    const { signal, leaving, detail, forOpenCode } = options;
     signal?.throwIfAborted();
     const project = this.project(projectId);
     let backend: Backend | undefined;
     if (forOpenCode) {
       if (!this.machineReady(vmId)) progress(this.wakeStep(vmId));
-      await this.machine(vmId, detail);
+      await this.machine(vmId, detail, leaving);
     } else {
       const step = this.backend(vmId) ? undefined : this.wakeStep(vmId);
       // Register our interest before publishing progress, which can synchronously cancel this wake.
@@ -1778,6 +1817,7 @@ printf '%s' "$base"`,
     detail?: (text: string) => void,
     vmId?: string,
     openCode?: (vmId: string) => Promise<OpenCodeServer>,
+    leaving?: AbortSignal,
   ): Promise<{ vmId: string; path: string; branch: string | null }> {
     const project = this.project(projectId);
     const entries = project.vms.filter((entry) => {
@@ -1788,7 +1828,7 @@ printf '%s' "$base"`,
     const asleep = entries.filter((entry) => !this.machineReady(entry.vmId));
     for (const entry of worktreeName.test(name) ? [...awake, ...asleep] : []) {
       if (!this.machineReady(entry.vmId)) progress(vmId ? this.wakeStep(entry.vmId) : `Waking ${this.store.vm(entry.vmId)?.name ?? entry.vmId} to look for it`);
-      const box = await this.machine(entry.vmId, detail);
+      const box = await this.machine(entry.vmId, detail, leaving);
       const path = worktreePath(entry.checkoutPath!, name);
       const find = () => {
         const release = this.lease(entry.vmId);

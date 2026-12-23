@@ -46,6 +46,7 @@ function setup(backends: Record<string, Backend | undefined>, settings: Record<s
   const fleet = Object.assign(new EventEmitter(), {
     backend: (id: string) => backends[id],
     connected: () => Object.keys(backends).filter((id) => backends[id]),
+    join: () => undefined,
     ensure: async (id: string) => {
       woken.push(id);
       await wake;

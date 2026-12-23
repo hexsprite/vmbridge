@@ -61,12 +61,14 @@ export class CodexGateway implements LaunchAgent {
       return Response.json({ error: "unauthorized" }, { status: 401 });
     }
     const { projectId, vmId, name } = worktree;
+    const leaving = new AbortController();
     const stream = {
       projectId,
       vmId,
       ...previewRelay(
-        () => this.connect(vmId),
+        () => this.connect(vmId, leaving.signal),
         () => {
+          setTimeout(() => leaving.abort(), this.fleet.leaveMs);
           cancelExpiry?.();
           this.relays.delete(stream);
         },
@@ -100,7 +102,7 @@ export class CodexGateway implements LaunchAgent {
   }
 
   /** A socket to Codex on the VM, waking the VM and starting Codex when it does not answer. */
-  private async connect(vmId: string) {
+  private async connect(vmId: string, leaving: AbortSignal) {
     if (this.fleet.machineReady(vmId)) {
       const socket = await this.fleet.codexSocket(vmId).catch(() => null);
       if (socket) {
@@ -108,7 +110,7 @@ export class CodexGateway implements LaunchAgent {
         return socket;
       }
     }
-    await this.fleet.machine(vmId);
+    await this.fleet.machine(vmId, undefined, leaving);
     await this.fleet.codex(vmId);
     return this.fleet.codexSocket(vmId);
   }

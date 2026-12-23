@@ -336,8 +336,22 @@ describe("launching other agents", () => {
       const response = await handle(new Request(`http://bridge.test/api/vmbridge/${agent}`, { method: "POST", body: JSON.stringify(body) }));
       return (await response.text()).trim().split("\n").map((line) => JSON.parse(line) as OpenCodeLaunchEvent);
     };
-    return { store, handle, calls, post };
+    return { store, hub, handle, calls, post };
   };
+
+  test("needs its VM until the terminal leaves, or the launch fails", async () => {
+    const { hub, handle, post } = setup();
+    let leaving: AbortSignal | undefined;
+    const placing = Promise.withResolvers<never>();
+    hub.placeOpenCode = (_project, _step, _detail, signal) => ((leaving = signal), placing.promise);
+    const response = await handle(new Request("http://bridge.test/api/vmbridge/codex", { method: "POST", body: JSON.stringify({ remote: "x" }) }));
+    expect(leaving?.aborted).toBe(false);
+    await response.body!.cancel();
+    expect(leaving?.aborted).toBe(true);
+    placing.reject(new Error("No capacity."));
+    expect((await post("codex", { remote: "x" })).at(-1)).toEqual({ error: "No capacity." });
+    expect(leaving?.aborted).toBe(true);
+  });
 
   test("starts the agent its address names, in a worktree noted as that agent's", async () => {
     const { store, handle, calls, post } = setup();

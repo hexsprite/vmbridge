@@ -39,6 +39,7 @@ function setup(files?: FileTrees, budget?: ConstructorParameters<typeof Hub>[5])
     connected: () => [...backends.keys()],
     touch: () => {},
     lease: () => () => {},
+    join: () => undefined,
     ensure: (id: string) => {
       woken.push(id);
       return new Promise<Backend>(() => {});
