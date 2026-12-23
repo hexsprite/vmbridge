@@ -1,6 +1,6 @@
 // `vmbridge opencode` and its like for other agents: from a local repository to the agent running in a fresh worktree on
 // one of its project's VMs.
-import { agentKinds, type AgentKind, type OpenCodeLaunchEvent, type OpenCodeWorktrees, type PullRequest } from "@vmbridge/contracts";
+import { agentKinds, type AgentKind, type AgentTerminal, type OpenCodeLaunchEvent, type OpenCodeWorktrees, type PullRequest } from "@vmbridge/contracts";
 import { newToken } from "../auth/tokens.ts";
 import { message, WorktreeGone } from "../fleet.ts";
 import { fetchPullRequest } from "../github.ts";
@@ -28,6 +28,12 @@ export interface LaunchTarget {
   settings: Record<string, unknown>;
 }
 
+interface LaunchAddress {
+  path: string;
+  password: string;
+  terminal?: AgentTerminal;
+}
+
 /** What a launch needs from an agent besides the VM and the worktree. */
 export interface LaunchAgent {
   /** As people know it, such as "OpenCode". */
@@ -35,7 +41,7 @@ export interface LaunchAgent {
   /** Gets the agent ready on an awake VM. It runs beside the worktree being made, so it cannot count on the folder. */
   start(vmId: string, detail: (text: string) => void): Promise<unknown>;
   /** Where the terminal reaches it, under VM Bridge's address, and the password it asks for. Called once all is ready. */
-  address(target: LaunchTarget): { path: string; password: string } | Promise<{ path: string; password: string }>;
+  address(target: LaunchTarget): LaunchAddress | Promise<LaunchAddress>;
 }
 
 type Deps = {

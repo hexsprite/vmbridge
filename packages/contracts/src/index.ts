@@ -1,4 +1,5 @@
 // Types shared by the VM Bridge server and its web dashboard. The admin API returns these shapes.
+export { portableClaudeSettings } from "./claude-settings.ts";
 
 export const providerIds = ["agent37", "aws", "boat", "boxd", "daytona", "e2b", "freestyle", "instabox", "kubi", "microsandbox", "railway", "superserve", "vast", "bead"] as const;
 export type ProviderId = (typeof providerIds)[number];
@@ -900,8 +901,24 @@ export type OpenCodeLaunchEvent =
         base: string | null;
         /** The OpenCode session last prompted in it, when it was opened again and has one. */
         sessionId: string | null;
+        /** Where an agent without a server of its own runs, such as Claude Code. */
+        terminal?: AgentTerminal;
       };
     };
+
+/** A terminal on the VM an agent runs in, reached with T3's terminal requests at the ready event's `path`. */
+export interface AgentTerminal {
+  threadId: string;
+  terminalId: string;
+  /** The worktree, as clients name it. */
+  cwd: string;
+  /** Starts the agent from the terminal's shell, in the shell's place. */
+  command: string;
+  /** What the terminal prints just before the agent's own output. Everything up to it is the shell's. */
+  marker: string;
+  /** The agent's process when it already runs in the terminal. The shell that starts it has the same one. */
+  pid: number | null;
+}
 
 /** A pull request on GitHub, by the state it shows there. */
 export interface PullRequest {

@@ -8,6 +8,7 @@ import type { Passwords } from "./auth/password.ts";
 import { type Encryption, openEncryption, type KeySource } from "./encryption.ts";
 import { Fleet } from "./fleet.ts";
 import { PullRequests, fetchPullRequestStatus } from "./github.ts";
+import { claudeAgent } from "./gateway/claude-launch.ts";
 import { Clones } from "./gateway/clones.ts";
 import { CodexGateway } from "./gateway/codex.ts";
 import { FileTrees } from "./gateway/files.ts";
@@ -92,7 +93,7 @@ export function openBridge(runtime: BridgeRuntime) {
   });
   const rpc = new Rpc(hub, clones, branches, traffic, () => secrets.has("github.token"), files, new Terminals(hub), runtime.peers?.(hub));
   const codex = new CodexGateway(store, fleet);
-  const launcher = openCodeLauncher({ store, hub, clones, traffic, githubToken: () => secrets.get("github.token"), agents: { codex } });
+  const launcher = openCodeLauncher({ store, hub, clones, traffic, githubToken: () => secrets.get("github.token"), agents: { codex, claude: claudeAgent(hub) } });
   const gateway = new T3Gateway(hub, rpc, clients, launcher, codex);
   const opencode = new OpenCodeGateway(
     store,
