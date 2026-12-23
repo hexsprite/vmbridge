@@ -280,10 +280,12 @@ export class Typing {
     const rest = line.translateToString(true, cursorX);
     const block = Boolean(line.getCell(cursorX)?.isInverse());
     // Claude Code's suggestions are dim, but for the cursor on their first letter.
-    const cells = Array.from(rest, (_, index) => line.getCell(cursorX + index)!);
+    const cells = Array.from({ length: this.screen.cols - cursorX }, (_, index) => line.getCell(cursorX + index)!);
     const dim = cells.filter((cell, index) => cell.getChars().trim() && (index > 0 || !block));
     const ghost = dim.length > 0 && dim.every((cell) => cell.isDim());
-    return { before: line.translateToString(false, 2, cursorX), after: ghost ? "" : rest.trimEnd(), row: cursorY - top, block, ghost: ghost ? rest.length : 0 };
+    // A wide character's second cell has no text and no width.
+    const end = cells.findLastIndex((cell) => cell.getChars().trim() || !cell.getWidth()) + 1;
+    return { before: line.translateToString(false, 2, cursorX), after: ghost ? "" : rest.trimEnd(), row: cursorY - top, block, ghost: ghost ? end : 0 };
   }
 
   /** The line after each key in turn, up to the first whose effect is not known. The first entry is the line before any. */
@@ -352,20 +354,20 @@ export class Typing {
     const wanted = lines[index] ?? line;
     const next = this.keys[index - (shown ?? 0)];
     const note = this.waiting !== null && next?.data === "\r" && textOf(wanted).trim() && textOf(wanted).length + this.waiting.length <= room ? this.waiting : "";
-    if (same(wanted, line) && !note) return missing ? this.drawCursor() : "";
-    return this.draw({ ...line, block: line.block || missing }, wanted, note);
+    const drawing = same(wanted, line) && !note ? null : this.draw({ ...line, block: line.block || missing }, wanted, note);
+    return drawing ?? (missing ? this.drawCursor() : "");
   }
 
   /** Draws the cursor on what is there. */
   private drawCursor() {
     const buffer = this.screen.buffer.active;
     const x = buffer.cursorX;
-    this.drawn = { from: x, to: x + 1, at: x };
-    const cell = buffer.getLine(buffer.baseY + buffer.cursorY)!.getCell(x)!;
-    return `${written({ ...lookOf(cell), inverse: true })}\x1b[0m${across(-1)}`;
+    const look = lookOf(buffer.getLine(buffer.baseY + buffer.cursorY)!.getCell(x)!);
+    this.drawn = { from: x, to: x + look.width, at: x };
+    return `${written({ ...look, inverse: true })}\x1b[0m${across(-look.width)}`;
   }
 
-  /** Draws `wanted` over `line`, with the cursor where it belongs. Moves only sideways: the terminal may have scrolled differently. */
+  /** Draws `wanted` over `line`, with the cursor where it belongs. Moves only sideways: the terminal may have scrolled differently. Null when that would cover text whose cells cannot be counted in letters. */
   private draw(line: Shown, wanted: Line, note: string) {
     const buffer = this.screen.buffer.active;
     const cells = buffer.getLine(buffer.baseY + buffer.cursorY)!;
@@ -377,6 +379,8 @@ export class Typing {
     let end = 0;
     while (end < Math.min(text.length, old.length) - start && text.at(-1 - end) === old.at(-1 - end)) end++;
     const from = line.block ? Math.min(start, cursor, line.before.length) : start;
+    const covered = old.slice(from) + text.slice(from);
+    if (covered && !narrow.test(covered)) return null;
     const to = Math.min(Math.max(text.length + note.length, line.before.length + Math.max(line.after.length, line.ghost)) + 1, this.screen.cols - left);
     let drawn = "";
     for (let x = from; x < to; x++) {
@@ -404,7 +408,10 @@ export class Typing {
     const buffer = this.screen.buffer.active;
     const line = buffer.getLine(buffer.baseY + buffer.cursorY)!;
     let cells = "";
-    for (let x = from; x < to; x++) cells += written(lookOf(line.getCell(x)!));
+    for (let x = from; x < to; x++) {
+      const look = lookOf(line.getCell(x)!);
+      if (look.width) cells += written(look);
+    }
     return `${across(from - at)}${cells}${nextColors(this.screen)}${across(buffer.cursorX - to)}`;
   }
 }

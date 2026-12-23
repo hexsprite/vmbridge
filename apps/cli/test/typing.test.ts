@@ -54,8 +54,8 @@ function setup({ prompt = "❯\u00a0", roundTrip = 60 } = {}) {
     async input() {
       await flush(user);
       const { cursorX, cursorY, baseY } = user.buffer.active;
-      const line = user.buffer.active.getLine(baseY + cursorY)!.translateToString(false);
-      return `${line.slice(0, cursorX)}|${line.slice(cursorX)}`.trimEnd().replace("\u00a0", " ");
+      const line = user.buffer.active.getLine(baseY + cursorY)!;
+      return `${line.translateToString(false, 0, cursorX)}|${line.translateToString(false, cursorX)}`.trimEnd().replace("\u00a0", " ");
     },
     /** Whether the user sees a block where the cursor is. */
     async cursor() {
@@ -292,6 +292,38 @@ test("a title whose last two characters come apart goes to the terminal in one p
   await terminal.draw("\\");
   expect(terminal.written()).toContain("\x1b]0;Claude\x1b\\");
   expect(await terminal.input()).toBe("❯ hey|");
+});
+
+test("letters with separate accents right of the cursor do no harm", async () => {
+  const terminal = await ready();
+  await terminal.draw(`${"e\u0301".repeat(20)}\x1b[20D`);
+  await terminal.type("i");
+  await terminal.draw("\x1b[2D");
+  await terminal.typing.forget();
+  await terminal.same();
+});
+
+test("a suggestion in wide characters comes back as it was", async () => {
+  const terminal = setup();
+  await terminal.typing.started();
+  await terminal.open();
+  await terminal.draw("\x1b[2m你好吗\x1b[0m\x1b[6D");
+  await terminal.type("o");
+  expect(await terminal.input()).toBe("❯ o|");
+  await terminal.typing.forget();
+  await terminal.same();
+});
+
+test("a wide character under the cursor stays in place while the VM is away", async () => {
+  const terminal = await ready();
+  await terminal.answer("你好\x1b[2D");
+  await terminal.typing.offline(" sends once vm1 is back");
+  await terminal.typing.focus(true);
+  expect(await terminal.input()).toBe("❯ h你|好");
+  await terminal.type("\r");
+  expect(await terminal.input()).toStartWith("❯ h你|好");
+  await terminal.typing.forget();
+  await terminal.same();
 });
 
 test("a lost connection takes predicted letters off, and nothing is predicted until one is drawn again", async () => {
