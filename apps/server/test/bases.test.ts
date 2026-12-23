@@ -51,7 +51,7 @@ function fakeBox(id: string) {
   const ok = (stdout = "") => ({ ok: true, exitCode: 0, stdout, stderr: "", output: stdout });
   return {
     id,
-    run: async (command: string) => (command.includes("well-known") ? ok(JSON.stringify({ orchestrationProtocolVersion: 2 })) : ok()),
+    run: async (command: string) => (command.includes("well-known") ? ok(`t3 ${btoa(JSON.stringify({ orchestrationProtocolVersion: 2 }))}`) : ok()),
     files: { write: async () => {}, read: async (path: string) => (path.includes("/t3-session-") ? "token" : Promise.reject(new Error("No such file."))) },
     process: () => ({ stop: async () => {} }),
   } as unknown as Box;

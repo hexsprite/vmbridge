@@ -333,7 +333,16 @@ exec t3 --base-dir ${t3DataDir} --host 0.0.0.0 --port ${t3Port} --no-browser
 
 /** Prints T3's environment descriptor, or exits 1 when no server answers. */
 const probeScript = `fetch("http://127.0.0.1:${t3Port}/.well-known/t3/environment",{signal:AbortSignal.timeout(10000)}).then(r=>r.ok?r.text():Promise.reject()).then(t=>process.stdout.write(t),()=>process.exit(1))`;
-const probe = `. ${root}/env && node -e ${quote(probeScript)}`;
+
+/**
+ * Shell lines reporting the running T3 server, read by `t3Status`. The start script records the sign-ins and version
+ * before its server answers, so they are read after the probe: read before it, they could be the previous server's.
+ */
+const t3Report = [
+  `if answer="$(node -e ${quote(probeScript)})"; then echo "t3 $(printf '%s' "$answer" | base64 | tr -d '\\n')"; fi`,
+  `[ ! -f ${startedCredentialsPath} ] || echo "started $(cat ${startedCredentialsPath})"`,
+  `[ ! -f ${startedVersionPath} ] || echo "version $(cat ${startedVersionPath})"`,
+];
 
 /** T3's settings file, which it reloads whenever the file changes. */
 const t3SettingsPath = `${t3DataDir}/userdata/settings.json`;
@@ -496,6 +505,25 @@ export interface PreparedVm {
   t3: T3Status;
 }
 
+/** The `key value` lines a program in the VM printed. */
+function readReport(stdout: string) {
+  const report = new Map<string, string>();
+  for (const line of stdout.split("\n")) {
+    const space = line.indexOf(" ");
+    if (space > 0) report.set(line.slice(0, space), line.slice(space + 1));
+  }
+  return report;
+}
+
+const decoded = (value: string | undefined) => (value === undefined ? null : Buffer.from(value, "base64").toString());
+
+/** What `t3Report` printed. */
+const t3Status = (report: Map<string, string>): T3Status => ({
+  descriptor: decoded(report.get("t3")),
+  credentials: report.get("started") ?? null,
+  version: report.get("version") || null,
+});
+
 /**
  * Brings a VM up to date in one exec, on every wake and connect: writes the sign-ins and scripts, runs setup unless the
  * VM's stamp says it already did for this T3 version, and reports what the connect needs next (see `PreparedVm`).
@@ -535,27 +563,17 @@ export async function prepareVm(box: Box, t3Version: string, credentials: VmCred
   }
   lines.push(
     `[ ! -f ${root}/skills.json ] || echo "skills $(base64 < ${root}/skills.json | tr -d '\\n')"`,
-    `if answer="$(node -e ${quote(probeScript)})"; then echo "t3 $(printf '%s' "$answer" | base64 | tr -d '\\n')"; fi`,
-    `[ ! -f ${startedCredentialsPath} ] || echo "started $(cat ${startedCredentialsPath})"`,
-    `[ ! -f ${startedVersionPath} ] || echo "version $(cat ${startedVersionPath})"`,
+    ...t3Report,
   );
   const stdout = await runProgram(box, lines.join("\n"), "VM setup", 10 * 60_000, signal);
-  const report = new Map<string, string>();
-  for (const line of stdout.split("\n")) {
-    const space = line.indexOf(" ");
-    if (space > 0) report.set(line.slice(0, space), line.slice(space + 1));
-  }
-  const decoded = (key: string) => {
-    const value = report.get(key);
-    return value === undefined ? null : Buffer.from(value, "base64").toString();
-  };
+  const report = readReport(stdout);
   const codexAuth = report.has("codex") ? await readCodexAuth(box) : null;
   // The VM kept its own file, which can be another account's. Without reading it nobody would notice, so this fails.
   if (report.has("codex") && !codexAuth) throw new Error("Could not read the VM's Codex sign-in. Try again.");
   return {
     codexAuth,
-    skillsManifest: decoded("skills"),
-    t3: { descriptor: decoded("t3"), credentials: report.get("started") ?? null, version: report.get("version") ?? null },
+    skillsManifest: decoded(report.get("skills")),
+    t3: t3Status(report),
   };
 }
 
@@ -638,14 +656,10 @@ async function issueT3Session(box: Box) {
   }
 }
 
-/** Asks the VM all of it at once: each is a round trip, and the server records the other two before it answers. */
-async function readT3(box: Box): Promise<T3Status> {
-  const [answer, credentials, version] = await Promise.all([
-    box.run(probe, { timeoutMs: 15_000 }),
-    box.files.read(startedCredentialsPath).catch(() => null),
-    box.files.read(startedVersionPath).catch(() => ""),
-  ]);
-  return { descriptor: answer.ok ? answer.stdout : null, credentials, version: version.trim() || null };
+/** Asks the VM all of it in one command, as each is a round trip. */
+async function readT3(box: Box) {
+  const { stdout } = await box.run([`. ${root}/env`, ...t3Report].join("\n"), { timeoutMs: 15_000 });
+  return t3Status(readReport(stdout));
 }
 
 /**

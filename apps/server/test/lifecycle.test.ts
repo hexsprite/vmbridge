@@ -157,6 +157,13 @@ function setup(skillRoots?: string[]) {
     files[startedPath] = /^VMBRIDGE_CREDENTIALS=(.*)$/m.exec(server.env)?.[1] ?? "";
     files[startedVersionPath] = t3Install.version;
   };
+  /** What the VM reports of its T3 server, as `t3Report` prints it. */
+  const t3Report = () =>
+    [
+      server.running && `t3 ${btoa(JSON.stringify({ orchestrationProtocolVersion: 2 }))}`,
+      files[startedPath] !== undefined && `started ${files[startedPath]}`,
+      files[startedVersionPath] !== undefined && `version ${files[startedVersionPath]}`,
+    ].filter(Boolean);
   /** Does what a program `prepareVm` or `writeCredentials` sends does to the files, and reports as `prepareVm` reads it. */
   const runProgram = async (program: string) => {
     if (program.includes("codex-server/server.pid")) {
@@ -194,13 +201,8 @@ function setup(skillRoots?: string[]) {
       t3Install.version = version;
       t3Install.installs++;
     }
-    const report = [
-      files["/workspace/.vmbridge/skills.json"] !== undefined && `skills ${btoa(files["/workspace/.vmbridge/skills.json"])}`,
-      server.running && `t3 ${btoa(JSON.stringify({ orchestrationProtocolVersion: 2 }))}`,
-      files[startedPath] !== undefined && `started ${files[startedPath]}`,
-      files[startedVersionPath] !== undefined && `version ${files[startedVersionPath]}`,
-    ];
-    return ok(report.filter(Boolean).join("\n"));
+    const skillsManifest = files["/workspace/.vmbridge/skills.json"];
+    return ok([...(skillsManifest === undefined ? [] : [`skills ${btoa(skillsManifest)}`]), ...t3Report()].join("\n"));
   };
   const box = {
     id: "sb1",
@@ -213,7 +215,7 @@ function setup(skillRoots?: string[]) {
         files[session] = "token\n";
         return ok();
       }
-      if (command.includes("well-known")) return server.running ? ok(JSON.stringify({ orchestrationProtocolVersion: 2 })) : failed;
+      if (command.includes("well-known")) return ok(t3Report().join("\n"));
       if (command.startsWith("rm -f ")) for (const path of command.slice(6).split(" ")) delete files[path];
       if (command.includes(" schedule ||")) return ok(opencode.schedule);
       if (command.includes("codex-server/token")) return ok(codex.answer);

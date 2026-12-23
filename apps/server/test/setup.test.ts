@@ -45,6 +45,8 @@ const fakeNpm = [
 let dir: string;
 let t3: ReturnType<typeof Bun.serve>;
 let t3Up: boolean;
+/** Runs when the fake T3 server is asked, before it answers. */
+let onProbe: () => void;
 /** Every command run on the fake VM, its stdin and what it printed. */
 let runs: { command: string; stdin?: string; stdout: string; stderr: string }[];
 let env: Record<string, string>;
@@ -71,11 +73,12 @@ const box = {
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "vmbridge-setup-"));
   t3Up = false;
+  onProbe = () => {};
   runs = [];
   t3 = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
-    fetch: () => (t3Up ? Response.json({ orchestrationProtocolVersion: 2 }) : new Response(null, { status: 503 })),
+    fetch: () => (onProbe(), t3Up ? Response.json({ orchestrationProtocolVersion: 2 }) : new Response(null, { status: 503 })),
   });
   const bin = join(dir, "bin");
   mkdirSync(bin);
@@ -322,6 +325,20 @@ describe("VM setup", () => {
     writeFileSync(vmFile("codex/auth.json"), auth("2026-01-02T00:00:00Z"));
     const unreadable = { ...box, files: { read: async () => Promise.reject(new Error("The download broke off.")) } } as unknown as Box;
     await expect(prepareVm(unreadable, "1.0.0", { codexAuthJson: auth("2026-01-01T00:00:00Z") }, "fingerprint")).rejects.toThrow("Codex sign-in");
+  });
+
+  test("a T3 server that takes over while VM Bridge asks is reported with its own sign-ins and version", async () => {
+    t3Up = true;
+    await prepareVm(box, "1.0.0", {}, "fingerprint");
+    const record = (credentials: string, version: string) => {
+      writeFileSync(vmFile("t3/credentials"), credentials);
+      writeFileSync(vmFile("t3/version"), version);
+    };
+    mkdirSync(vmFile("t3"), { recursive: true });
+    record("old", "0.9.0");
+    // As the start script does: it records both, then its server answers.
+    onProbe = () => record("new", "1.0.0");
+    expect(await startT3(box, "token")).toMatchObject({ credentials: "new", version: "1.0.0" });
   });
 
   test("a new T3 session token is never printed: it comes back in a file only the VM's user can read, then removed", async () => {
