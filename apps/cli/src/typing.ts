@@ -3,12 +3,12 @@
 // The VM's output goes to the terminal as it is. A copy of its screen is kept here (the terminal cannot be asked what it
 // shows), and the predicted text is drawn over the input line. Before any more output it is taken off again, so the app,
 // which only sends what changed, always draws on the screen it expects. What is special about each app is in `TerminalApp`.
-import { Terminal } from "@xterm/headless";
-import { blank, lookOf, nextColors, written } from "./cells.ts";
+import { Terminal, type IBufferCell } from "@xterm/headless";
+import { blank, lookOf, nextColors, written, type Look } from "./cells.ts";
 import { claudeApp } from "./claude.ts";
 import { edit, keysOf, plain, type Line } from "./line-edit.ts";
 import { Selecting, settledMs } from "./selecting.ts";
-import type { Box, TerminalApp, View } from "./terminal-app.ts";
+import type { Box, Point, TerminalApp, View } from "./terminal-app.ts";
 
 /** The app has drawn a key this long after the VM took it, unless it is busy. */
 const settleMs = 60;
@@ -40,6 +40,8 @@ interface Shown extends Line {
   block: boolean;
   /** How many cells after the text hold a suggestion, which typing replaces. */
   ghost: number;
+  /** How a cell without text looks. */
+  empty: Look;
 }
 
 interface Key {
@@ -110,7 +112,7 @@ export class Typing {
     private readonly app: TerminalApp = claudeApp,
   ) {
     this.screen = new Terminal({ ...size, allowProposedApi: true, scrollback: 0 });
-    this.selecting = new Selecting(this.screen, app.margin);
+    this.selecting = new Selecting(this.screen, app);
     this.unknown();
     this.screen.parser.registerOscHandler(52, (data) => {
       copy(data);
@@ -174,7 +176,7 @@ export class Typing {
   pointed(data: string) {
     return this.next(() => {
       // Without a margin it marks other things in and below its input than above.
-      const end = this.app.margin ? this.screen.rows : (this.box?.top ?? 1) - 1;
+      const end = this.app.margin || this.app.marksText ? this.screen.rows : (this.box?.top ?? 1) - 1;
       if (!this.selecting.pointed(data, end)) return;
       this.redraw();
       this.later(settledMs);
@@ -235,10 +237,10 @@ export class Typing {
     });
   }
 
-  /** Whether the VM's screen shows this near its bottom. */
+  /** Whether the VM's screen shows this under the cursor or at its bottom. */
   shows(text: RegExp) {
-    const buffer = this.screen.buffer.active;
-    return [1, 2, 3, 4].some((below) => text.test(buffer.getLine(buffer.baseY + buffer.cursorY + below)?.translateToString(true) ?? ""));
+    const { cursorY, rows, text: row } = this.view();
+    return [1, 2, 3, 4].map((below) => cursorY + below).concat(rows - 2, rows - 1).some((y) => text.test(row(y)));
   }
 
   /** What the input holds with all that was typed, or null when that is not certain. */
@@ -303,11 +305,11 @@ export class Typing {
     if (this.waiting !== null && !this.vim) this.confirmed = true;
   }
 
-  /** The bottom of the screen names vim's insert mode while letters go into the input. */
+  /** The screen names vim's insert mode under the input while letters go into it. */
   private inserting() {
     const { insertMode } = this.app;
     const { text, rows, cursorY } = this.view();
-    for (let y = cursorY + 2; insertMode && y < rows; y++) if (text(y).includes(insertMode)) return true;
+    for (let y = cursorY + 1; insertMode && y < rows; y++) if (text(y).includes(insertMode)) return true;
     return false;
   }
 
@@ -329,13 +331,18 @@ export class Typing {
     // Spaces at its end cannot be told from the blank cell the app's cursor is on.
     const rest = line.translateToString(true, cursorX, box.right);
     const block = Boolean(line.getCell(cursorX)?.isInverse());
-    // Suggestions are dim, but for the cursor on their first letter.
+    const at = ({ x, y }: Point) => lookOf(buffer.getLine(buffer.baseY + y)!.getCell(x)!);
+    const empty = box.looks ? { ...at(box.looks.text), text: " " } : blank;
+    const color = box.looks && at(box.looks.suggestion).color;
+    /** Suggestions are dim. An app that paints text has a color for them, or writes them in italics. */
+    const isSuggested = (cell: IBufferCell) => Boolean(cell.isDim()) || (color !== undefined && (Boolean(cell.isItalic()) || (color !== empty.color && lookOf(cell).color === color)));
+    // The cursor can be on their first letter.
     const cells = Array.from({ length: box.right - cursorX }, (_, index) => line.getCell(cursorX + index)!);
-    const dim = cells.filter((cell, index) => cell.getChars().trim() && (index > 0 || !block));
-    const ghost = dim.length > 0 && dim.every((cell) => cell.isDim());
+    const suggested = cells.filter((cell, index) => cell.getChars().trim() && (index > 0 || !block));
+    const ghost = suggested.length > 0 && suggested.every(isSuggested);
     // A wide character's second cell has no text and no width.
     const end = cells.findLastIndex((cell) => cell.getChars().trim() || !cell.getWidth()) + 1;
-    return { before: line.translateToString(false, box.left, cursorX), after: ghost ? "" : rest.trimEnd(), box, row: cursorY - box.top, block, ghost: ghost ? end : 0 };
+    return { before: line.translateToString(false, box.left, cursorX), after: ghost ? "" : rest.trimEnd(), box, row: cursorY - box.top, block, ghost: ghost ? end : 0, empty };
   }
 
   /** The line after each key in turn, up to the first whose effect is not known. The first entry is the line before any. */
@@ -383,8 +390,8 @@ export class Typing {
       const oldest = this.keys[shown];
       const known = shown + 1 < lines.length;
       if (oldest?.takenAt !== undefined && now - oldest.takenAt >= (known ? lateMs : settleMs)) {
-        // Esc leaves the input as it is, but for vim's modes.
-        const inInput = this.confirmed && plain(oldest.data) === "\x1b" && !this.vim;
+        // Esc leaves the input as it is, but for vim's modes, unless the app says something else about it.
+        const inInput = !this.app.takesLetters && this.confirmed && plain(oldest.data) === "\x1b" && !this.vim;
         this.unknown(oldest.data);
         this.confirmed ||= inInput;
         return "";
@@ -442,7 +449,7 @@ export class Typing {
       const cell = x < text.length && source >= 0 ? cells.getCell(left + source) : undefined;
       const inNote = x >= text.length + 1 && note !== "";
       const letter = inNote ? note[x - text.length - 1] : text[x];
-      drawn += written({ ...(cell ? lookOf(cell) : blank), text: letter ?? " ", inverse: line.block && x === cursor, dim: inNote });
+      drawn += written({ ...(cell ? lookOf(cell) : line.empty), text: letter ?? " ", inverse: line.block && x === cursor, dim: inNote });
     }
     this.drawn = { from: left + from, to: left + to, at: left + cursor };
     return `${across(from - line.before.length)}${drawn}\x1b[0m${this.back(left + to, left + cursor)}`;

@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { isCtrl, type AgentTerminal } from "@vmbridge/contracts";
 import { claudeCode, draftKeys } from "../src/claude.ts";
 import { writes } from "../src/vm-terminal.ts";
+import { usual } from "./grok-screens.ts";
 import { padded, plain, regular } from "./pi-screens.ts";
 
 interface Request {
@@ -30,8 +31,11 @@ async function until<T>(what: string, answer: () => T | undefined | false | null
   throw new Error(`Waited too long for ${what}.`);
 }
 
-/** Runs the terminal client in a pty, with this test in the place of VM Bridge and the VM's T3. Pi's has the size of `pi-screens.ts`. */
-function open(terminal: Partial<AgentTerminal> = {}, bin = "", env: Record<string, string> = {}, app: "claude" | "pi" = "claude", early = false) {
+/** The size of the terminal for each app. Pi's and Grok's are those of their recorded screens. */
+const sizes = { claude: { cols: 80, rows: 24 }, pi: { cols: 40, rows: 10 }, grok: { cols: 60, rows: 14 } };
+
+/** Runs the terminal client in a pty, with this test in the place of VM Bridge and the VM's T3. */
+function open(terminal: Partial<AgentTerminal> = {}, bin = "", env: Record<string, string> = {}, app: keyof typeof sizes = "claude", early = false) {
   const requests: Request[] = [];
   const attaches = () => requests.filter((request) => request.tag === "terminal.attach");
   let socket: Bun.ServerWebSocket<undefined> | null = null;
@@ -85,7 +89,7 @@ try {
   const decoder = new TextDecoder();
   const child = Bun.spawn([process.execPath, "-e", program], {
     env: { PATH: `${bin}:${process.env.PATH}`, TERM: "xterm-256color", ...env },
-    terminal: { ...(app === "pi" ? { cols: 40, rows: 10 } : { cols: 80, rows: 24 }), data: (_, bytes) => void (shown += decoder.decode(bytes, { stream: true })) },
+    terminal: { ...sizes[app], data: (_, bytes) => void (shown += decoder.decode(bytes, { stream: true })) },
   });
   const pty = child.terminal!;
   const flags = pty.localFlags;
@@ -144,6 +148,16 @@ async function startedPi(screen = plain.started) {
   await until("the command", () => client.typed().length === 1);
   client.event({ type: "output", data: marker + screen, sequence: 2 });
   await client.sees("fake");
+  return client;
+}
+
+/** A client that shows Grok, which just started. */
+async function startedGrok() {
+  const client = open({}, "", {}, "grok");
+  await client.attach({ pid: 7, history: "root@vm:~# ", sequence: 1 });
+  await until("the command", () => client.typed().length === 1);
+  client.event({ type: "output", data: marker + usual.started, sequence: 2 });
+  await client.sees("Resume session");
   return client;
 }
 
@@ -760,4 +774,40 @@ test("names Pi when it does not start", async () => {
   client.event({ type: "exited", exitCode: 127, exitSignal: null, sequence: 3 });
   expect(await client.exited()).toBe(1);
   expect(client.shown()).toContain("Pi did not start on vm1.");
+});
+
+test("Grok gets the answer it waits for with the command that starts it, and this terminal names its keys", async () => {
+  const client = await startedGrok();
+  expect(client.typed()).toEqual([` ${command}\r\x1b[?62c`]);
+  expect(client.shown()).toContain("\x1b[?2004h\x1b[=1u");
+});
+
+test("the key after an Enter does not come right behind it, which Grok would take for a new line", async () => {
+  const client = await startedGrok();
+  for (const [at, key] of ["h", "\r", "i", "j"].entries()) {
+    client.type(key);
+    await until(`key ${at + 1}`, () => client.typed().length === at + 2);
+  }
+  expect(client.typed().slice(1)).toEqual(["h", "\r", "\x1b[Ii", "j"]);
+});
+
+test("the second Ctrl+Q takes Grok's screen away at once, and Grok need not wait for this terminal's answer as it ends", async () => {
+  const client = await startedGrok();
+  client.type("\x1b[113;5u");
+  client.event({ type: "output", data: usual.answered + usual.asking, sequence: 3 });
+  await client.sees("press again");
+  await Bun.sleep(50);
+  expect(client.shown()).not.toContain("\x1b[?1049l");
+  client.type("\x1b[113;5u");
+  await client.sees("\x1b[?1049l");
+  // It takes no answer from before its question, so there are a few.
+  await until("the answers", () => client.typed().filter((data) => data === "\x1b[?62c").length === 3);
+  // The question can come apart from the end of its screen.
+  const cut = usual.quit.indexOf("\x1b[c");
+  client.event({ type: "output", data: usual.quit.slice(0, cut), sequence: 4 });
+  client.event({ type: "output", data: usual.quit.slice(cut), sequence: 5 });
+  expect(await client.exited()).toBe(0);
+  const left = client.shown().slice(client.shown().indexOf("\x1b[?1049l"));
+  expect(left).toContain("> hello");
+  expect(left).not.toMatch(/Resume this|--resume|\x1b\[c/);
 });

@@ -32,6 +32,8 @@ const copyMs = 30_000;
 const firstTries = 5;
 /** How long to wait for what an app prints after it was told to quit, when nothing of it comes. */
 const goodbyeMs = 2_000;
+/** How long after a key that quits an app its last question is answered ahead. It takes no answer from before that question. */
+const answerAheadMs = [20, 60, 150];
 /** What leaves a screen of the app's own for the usual one, where it says goodbye. */
 const leavesScreen = "\x1b[?1049l";
 
@@ -43,7 +45,6 @@ const namedEnter = "\x1b[13u";
 
 /** What the terminal says about the mouse, about the user coming to its window or leaving it, and about keys let go. */
 const reports = new RegExp(`\\x1b\\[(?:<\\d+;\\d+;\\d+[Mm]|[IO])|${released.source}`, "g");
-const quits = (data: string) => isCtrl(data, "c") || isCtrl(data, "d");
 
 /** Cuts text into writes that fit, never inside a character of two units. */
 export function* writes(data: string) {
@@ -71,6 +72,9 @@ interface Key {
 }
 
 const withNamedEnter = (key: Key) => (key.pasting ? key : { ...key, data: key.data.replace(/\r$/, namedEnter) });
+
+/** The key it ends with, as a terminal without modes for the keyboard sends it. Empty inside a paste. */
+const lastKey = ({ data, pasting }: Key) => (pasting ? "" : plain(keysOf(data).at(-1) ?? ""));
 
 interface Snapshot extends Wire {
   status: string;
@@ -159,6 +163,8 @@ class VmTerminal {
   private suspended = false;
   /** Whether the program ended by itself. */
   private finished = false;
+  /** Whether the last key sent was an Enter. */
+  private entered = false;
   /** When Ctrl+C last reached the program's input. */
   private interruptedAt = -Infinity;
   /** What it wrote since it was told to quit, up to its goodbye. Null when it was not, and from the goodbye on. */
@@ -350,7 +356,7 @@ class VmTerminal {
     this.hidden = "";
     clearTimeout(this.startTimer);
     this.startTimer = setTimeout(() => this.done.reject(this.notStarted()), startLimitMs);
-    this.connection?.request("terminal.write", { ...this.id, data: ` ${command}\r`, expectedPid: pid }, (frame) => {
+    this.connection?.request("terminal.write", { ...this.id, data: ` ${command}\r${this.app.asks?.answer ?? ""}`, expectedPid: pid }, (frame) => {
       // Not typed, so the next attach types it.
       if (this.connection?.failure(frame)) this.pid = null;
     });
@@ -368,7 +374,7 @@ class VmTerminal {
       const at = this.hidden.indexOf(marker);
       if (at < 0 || !this.hidden.includes(this.app.readsKeys, at)) return;
       clearTimeout(this.startTimer);
-      output = this.hidden.slice(at + marker.length);
+      output = this.hidden.slice(at + marker.length).replace(this.app.readsKeys, `$&${this.app.asks?.modes ?? ""}`);
       this.hidden = null;
       // What ran here before is gone, as after its VM lost its memory in its sleep. Its screen stayed until now, for
       // the user to go on typing in.
@@ -385,7 +391,15 @@ class VmTerminal {
       return this.started(output);
     }
     this.started(output);
-    if (this.goodbyeTimer) this.waitForGoodbye();
+    if (this.goodbyeTimer) {
+      this.waitForGoodbye();
+      const { asks } = this.app;
+      // The terminal's own answer could come after it was given back, into the user's shell.
+      if (asks && output.includes(asks.question)) {
+        output = output.replace(asks.question, "");
+        this.answer(asks.answer);
+      }
+    }
     if (this.quitting !== null) {
       // Its own screen is gone here already. What it says on the usual one comes after it left that.
       this.quitting += output;
@@ -466,11 +480,18 @@ class VmTerminal {
   private quit() {
     this.live = false;
     this.waitForGoodbye();
+    const { asks } = this.app;
+    if (asks) for (const wait of answerAheadMs) setTimeout(() => this.answer(asks.answer), wait);
     // Without a screen of its own, the goodbye goes under what it wrote.
     if (!this.modes.has(leavesScreen)) return;
     this.quitting = "";
     void this.typing.forget();
     void this.typing.output(this.leaving());
+  }
+
+  /** Answers what the program asked its terminal. */
+  private answer(data: string) {
+    if (!this.finished && !this.ended) this.send([{ order: ++this.order, data, pasting: false }]);
   }
 
   private waitForGoodbye() {
@@ -485,10 +506,10 @@ class VmTerminal {
     if (this.finished) return;
     // Letting go of them often comes in one piece with them.
     const pressed = data.replace(released, "");
-    if (this.goodbyeTimer) return quits(pressed) ? this.done.resolve(0) : undefined;
+    if (this.goodbyeTimer) return this.quitLetter(pressed) ? this.done.resolve(0) : undefined;
     if (isCtrl(pressed, "z")) return void this.suspend();
     // The program cannot take them, and there would be no other way out.
-    if (!this.live && quits(pressed)) return this.done.resolve(130);
+    if (!this.live && this.quitLetter(pressed)) return this.done.resolve(130);
     const focus = data.match(/\x1b\[[IO]/g)?.at(-1);
     if (focus) {
       this.focus = focus;
@@ -528,9 +549,14 @@ class VmTerminal {
     this.wake();
   }
 
+  /** The letter of a key that can end the program. */
+  private quitLetter(key: string) {
+    return (this.app.quitLetters ?? ["c", "d"]).find((letter) => isCtrl(key, letter));
+  }
+
   /** Whether this key ends the program. Asked before it is sent. */
   private ends(key: string) {
-    const letter = (["c", "d"] as const).find((letter) => isCtrl(key, letter));
+    const letter = this.quitLetter(key);
     if (!letter) return false;
     const input = this.typing.input();
     const now = performance.now();
@@ -560,10 +586,10 @@ class VmTerminal {
    */
   private fitting() {
     let length = 0;
-    for (const [at, { data, pasting }] of this.held.entries()) {
-      length += data.length;
+    for (const [at, key] of this.held.entries()) {
+      length += key.data.length;
       if (at && length > writeLimit) return at;
-      const last = pasting ? "" : plain(keysOf(data).at(-1) ?? "");
+      const last = lastKey(key);
       if (last === "\r" && this.starting !== null) return at;
       if (last === "\r" || last === "\x1b") return at + 1;
     }
@@ -577,8 +603,12 @@ class VmTerminal {
     const data = keys.map((key) => key.data).join("");
     for (const { order } of keys) this.unanswered.add(order);
     if (!notTyped.test(data)) this.usedAt = performance.now();
+    const { afterEnter = "" } = this.app;
+    // A long paste is cut into writes of the full length, which have no room for more.
+    const input = this.entered && data.length + afterEnter.length <= writeLimit ? afterEnter + data : data;
+    this.entered = lastKey(keys.at(-1)!) === "\r";
     // Only to this program: a new shell in its place must not get what was meant for it.
-    connection.request("terminal.write", { ...this.id, data, expectedPid: this.pid }, (frame) => {
+    connection.request("terminal.write", { ...this.id, data: input, expectedPid: this.pid }, (frame) => {
       for (const { order } of keys) this.unanswered.delete(order);
       const failure = connection.failure(frame);
       if (!failure) {
@@ -596,9 +626,10 @@ class VmTerminal {
   private kept(keys: Key[]) {
     return keys.flatMap((key) => {
       const data = key.data.replace(reports, "");
-      if (!notTyped.test(key.data) && !quits(key.data)) this.wanted = true;
+      const quits = this.quitLetter(data);
+      if (!notTyped.test(key.data) && !quits) this.wanted = true;
       // One that quits must not wait for the VM either: it would quit the program much later, or wake the VM for nobody.
-      if (data && !notTyped.test(data) && !quits(data)) return [{ ...key, data }];
+      if (data && !notTyped.test(data) && !quits) return [{ ...key, data }];
       void this.typing.dropped(key.order);
       return [];
     });

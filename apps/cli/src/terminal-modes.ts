@@ -1,4 +1,4 @@
-// What a program switched on in the terminal, such as mouse reports or a screen of its own, read from its output. The
+// What a program switched on in the terminal, such as mouse reports or a cursor of its own, read from its output. The
 // terminal is given back with all of it off, and gets it again when the program does.
 
 /** Modes that are on until a program switches them off: line wrap and the cursor. */
@@ -6,6 +6,13 @@ const usuallyOn = new Set(["7", "25"]);
 
 /** Kitty's keyboard modes are a stack, and this takes the last entry off it. */
 const popKeyboard = "\x1b[<u";
+
+/** What else stays as a program leaves it, with what takes it back: the cursor's color and shape, and the mark of a program at work. */
+const lasting: [off: string, pattern: RegExp][] = [
+  ["\x1b]112\x07", /\x1b\](?:112|12;([^?\x07\x1b]+))(?:\x07|\x1b\\)/g],
+  ["\x1b[0 q", /\x1b\[0?([1-9]?) q/g],
+  ["\x1b]9;4;0;0\x07", /\x1b\]9;4;0?([1-9]?)[^\x07\x1b]*(?:\x07|\x1b\\)/g],
+];
 
 export class TerminalModes {
   /** What switches each mode on again, by what switches it off, in the order they came. */
@@ -16,12 +23,15 @@ export class TerminalModes {
 
   /** Reads whole sequences only: a sequence must not be split over two calls. */
   see(output: string) {
-    for (const [sequence, kind, codes = "", end] of output.matchAll(/\x1b\[([?<>])([\d;]*)([hlum])/g)) {
+    for (const [sequence, kind, codes = "", end] of output.matchAll(/\x1b\[([?<>=])([\d;]*)([hlum])/g)) {
       if (kind === "?" && (end === "h" || end === "l")) {
         for (const code of codes.split(";")) {
           const usual = usuallyOn.has(code) ? "h" : "l";
           this.note(`\x1b[?${code}${usual}`, end === usual ? null : `\x1b[?${code}${end}`);
         }
+      } else if (end === "u" && kind === "=") {
+        // Those of the entry that is there.
+        this.note("\x1b[=0u", Number(codes) ? sequence : null);
       } else if (end === "u" && kind !== "?") {
         // A program keeps one entry of its own on the stack.
         this.note(popKeyboard, kind === ">" ? sequence : null);
@@ -29,6 +39,7 @@ export class TerminalModes {
         this.note("\x1b[>4m", codes.startsWith("4;") ? sequence : null);
       }
     }
+    for (const [off, pattern] of lasting) for (const [sequence, on] of output.matchAll(pattern)) this.note(off, on ? sequence : null);
     const title = output.matchAll(/\x1b\][02];([^\x07\x1b]*)(?:\x07|\x1b\\)/g).toArray().at(-1);
     if (title) this.named = title[1]!;
   }

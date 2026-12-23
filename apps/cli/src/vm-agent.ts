@@ -1,4 +1,4 @@
-// What the agents have in common whose own app runs in a terminal on a VM: Claude Code and Pi.
+// What the agents have in common whose own app runs in a terminal on a VM: Claude Code, Pi and Grok Build.
 import type { TerminalAgent } from "./launch.ts";
 import { Connection } from "./rpc-connection.ts";
 import type { TerminalApp } from "./terminal-app.ts";

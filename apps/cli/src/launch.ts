@@ -1,5 +1,5 @@
-// What `vmbridge opencode`, `codex`, `claude` and `pi` share: a worktree of this repository on one of VM Bridge's VMs with
-// an agent ready in it, the agent's app in this terminal, then tidying up.
+// What `vmbridge opencode`, `codex`, `claude`, `pi` and `grok` share: a worktree of this repository on one of VM Bridge's
+// VMs with an agent ready in it, the agent's app in this terminal, then tidying up.
 import type { LaunchKind, OpenCodeLaunchEvent, OpenCodeWorktrees } from "@vmbridge/contracts";
 import { launchView, oneLine, type LaunchView, type Prompt, type Ready } from "./launch-view.ts";
 import { ask, type SignIn } from "./sign-in.ts";

@@ -7,6 +7,7 @@ import { pidFile, restartSignal, runningPid, stopProcess } from "./process.ts";
 import { protectLog, service, serviceAddresses } from "./service.ts";
 import { claudeCode } from "./claude.ts";
 import { codex } from "./codex.ts";
+import { grok } from "./grok.ts";
 import { launch, resume, type TerminalAgent } from "./launch.ts";
 import { openCode } from "./opencode.ts";
 import { pi } from "./pi.ts";
@@ -36,6 +37,8 @@ Usage:
   vmbridge claude resume [<id>]                        Open a worktree again, picked from a list
   vmbridge pi [--branch <name>]                        Open Pi on a VM, in a new worktree of this repository
   vmbridge pi resume [<id>]                            Open a worktree again, picked from a list
+  vmbridge grok [--branch <name>]                      Open Grok Build on a VM, in a new worktree of this repository
+  vmbridge grok resume [<id>]                          Open a worktree again, picked from a list
   vmbridge login <pairing link>                        Sign this terminal in to VM Bridge on another machine
 
 \`vb\` is a short name for \`vmbridge\`.
@@ -215,7 +218,7 @@ async function stop() {
 }
 
 /** The agents that open on a VM, each its own command. */
-const terminalAgents: TerminalAgent[] = [openCode, codex, claudeCode, pi];
+const terminalAgents: TerminalAgent[] = [openCode, codex, claudeCode, pi, grok];
 
 async function main() {
   const { values, positionals } = parseArgs({

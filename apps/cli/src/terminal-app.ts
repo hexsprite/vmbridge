@@ -1,5 +1,5 @@
 // What differs between the agents whose own app runs in a terminal on a VM. `vm-terminal.ts` shows such an app here and
-// `typing.ts` predicts what is typed in it. To add another agent, describe it as `claude.ts` and `pi.ts` do.
+// `typing.ts` predicts what is typed in it. To add another agent, describe it as `claude.ts`, `pi.ts` and `grok.ts` do.
 import type { Draft } from "./composer.ts";
 import type { Line } from "./line-edit.ts";
 
@@ -22,9 +22,19 @@ export interface Box {
   right: number;
   /** The column that text can reach without a new row. */
   wraps: number;
-  /** Whether a list is open that takes the Enter. */
+  /** Whether Enter does, or may do, something else than send the text, as with a list open. */
   picking?: boolean;
+  /** Cells with the colors of typed text and of a suggestion, for an app that paints both. Others leave text as it is and dim suggestions. */
+  looks?: { text: Point; suggestion: Point };
 }
+
+export interface Point {
+  x: number;
+  y: number;
+}
+
+/** Letters that can end an app together with Ctrl. */
+export type QuitLetter = "c" | "d" | "q";
 
 export interface TerminalApp {
   /** As people know it. */
@@ -38,13 +48,22 @@ export interface TerminalApp {
   readsKeys: string;
   /** It writes this once it takes an Enter, when that is later. One that comes before leaves the text in its input unsent. */
   takesEnter?: string;
+  /**
+   * What it asks the terminal as it starts and as it ends, for an app that waits for the answer. The terminal's own would
+   * come from far away, so `answer` is sent ahead. `modes` are what it would switch on after the real one.
+   */
+  asks?: { question: string; answer: string; modes: string };
+  /** What to send between an Enter and the next key, for an app that takes them as a new line and more text when they arrive together. */
+  afterEnter?: string;
   /** The keys that put a prompt into its input. */
   draftKeys(draft: Draft): string[];
+  /** The letters that can end it. C and D when not given. */
+  quitLetters?: QuitLetter[];
   /**
    * Whether Ctrl and this letter end it now. `shows` tells whether something is right under the input, `input` is what
    * that holds, or null when that is not certain, and `since` is how long ago it last got the same key there.
    */
-  quits(letter: "c" | "d", now: { shows(text: RegExp): boolean; input: string | null; since: number }): boolean;
+  quits(letter: QuitLetter, now: { shows(text: RegExp): boolean; input: string | null; since: number }): boolean;
   /** Set when it prints something for the user as it ends: the first words of its advice on how to come back, which `vb` gives itself. Nothing follows that. */
   advice?: string;
   /**
@@ -66,4 +85,6 @@ export interface TerminalApp {
   hidesCursor?: boolean;
   /** What it puts before text and does not mark in a selection. Without this it marks all it wrote, blanks too. */
   margin?: RegExp;
+  /** The text of a row, as the second group, after what the first one holds. For an app that marks no more than that in a selection, by swapping its two colors. */
+  marksText?: RegExp;
 }

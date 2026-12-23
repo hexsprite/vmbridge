@@ -17,9 +17,6 @@ function read(path: string): unknown {
   }
 }
 
-/** Claude Code says this after a first Ctrl+C or Ctrl+D, and the same again ends it. */
-const endsWith = { c: /ctrl.c again to exit/i, d: /ctrl.d again to exit/i };
-
 /** The keys that put a prompt into Claude Code: a paste when it has lines, so they stay together, and Enter as a key of its own. */
 export function draftKeys({ text, cursor, send, rest }: Draft) {
   const put = (part: string) => (part.includes("\n") ? `\x1b[200~${part}\x1b[201~` : part);
@@ -51,7 +48,8 @@ export const claudeApp: TerminalApp = {
   // A prompt and its Enter that wait for it from before are taken as one text, which fills the input but is not sent.
   readsKeys: "\x1b[?2004h",
   draftKeys,
-  quits: (letter, { shows }) => shows(endsWith[letter]),
+  // It says this after the first one.
+  quits: (letter, { shows }) => shows(new RegExp(`ctrl.${letter} again to exit`, "i")),
   // Only the input is a `❯` between two rules.
   box({ cols, cursorX, cursorY, text }) {
     let top = cursorY;
