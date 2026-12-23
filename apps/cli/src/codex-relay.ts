@@ -70,7 +70,7 @@ class Connection {
   /** What the app sent before the VM's side took it. Null once it has, so frames go straight on. */
   private held: string[] | null = [];
   /** Since when the VM is being woken for what is held. */
-  private wakingSince = 0;
+  private wakingSince = Date.now();
   private retry?: Timer;
   /** Looks for typing while the VM sleeps. */
   private look?: Timer;
@@ -170,7 +170,8 @@ class Connection {
   /** Opens the VM's side. When the app already had one, says hello again and opens its threads before going on. */
   private async connect() {
     this.held ??= [];
-    const { hello } = this;
+    // A hello still held goes out with the rest, so the app gets its answer.
+    const hello = this.hello && !this.held.includes(this.hello) ? this.hello : undefined;
     const vm = new WebSocket(this.target, { headers: { authorization: `Bearer ${this.options.password}` } });
     this.vm = vm;
     this.heardAt = Date.now();
@@ -245,6 +246,9 @@ class Connection {
     this.vm = undefined;
     this.own.clear();
     this.saving.clear();
+    // VM Bridge takes the connection before the VM is up. The app sends nothing after its hello until Codex answers it,
+    // so without an answer the hello can go out again.
+    if (!this.held && this.hello && [...this.asked.values()].includes("initialize")) this.held = [this.hello];
     // Nothing held has left this machine, so it can wait for the next try. The app would not know that, and would leave
     // it to the user to send the prompt again.
     if (this.held && Date.now() - this.wakingSince < wakeLimitMs) {

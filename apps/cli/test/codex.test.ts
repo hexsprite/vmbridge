@@ -233,6 +233,19 @@ describe("Codex relay", () => {
     expect(vm.connections.flatMap(({ frames }) => frames).filter((frame) => parse(frame).method === "turn/start")).toHaveLength(1);
   });
 
+  test("an app whose first connection is refused waits, and says hello once to the VM that starts", async () => {
+    const { vm, relay } = await start();
+    vm.wake.refused = 1;
+    const codex = await app(relay);
+    const hello = codex.send("initialize", { clientInfo: { name: "codex-tui" } });
+    await until(() => vm.connections.length === 1);
+    await Bun.sleep(2_100);
+    expect(await codex.answer(hello)).toMatchObject({ result: { of: "initialize" } });
+    expect(codex.state.closed).toBe(false);
+    expect(vm.connections).toHaveLength(2);
+    expect(vm.methods()).toEqual(["initialize"]);
+  });
+
   test("a connection lost while a turn runs or a prompt has no answer reaches the app, which connects again itself", async () => {
     for (const lose of ["turn", "prompt", "resumed turn"]) {
       const { vm, codex } = await opened();
