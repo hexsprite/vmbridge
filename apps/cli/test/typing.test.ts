@@ -314,6 +314,17 @@ test("a suggestion in wide characters comes back as it was", async () => {
   await terminal.same();
 });
 
+test("letters after wide characters stop before the end of the line too", async () => {
+  const terminal = setup();
+  await terminal.typing.started();
+  await terminal.open();
+  await terminal.draw("你".repeat(15));
+  await terminal.type(..."abcdefghijkl");
+  expect(await terminal.input()).toBe(`❯ ${"你".repeat(15)}abcd|`);
+  await terminal.typing.forget();
+  await terminal.same();
+});
+
 test("a wide character under the cursor stays in place while the VM is away", async () => {
   const terminal = await ready();
   await terminal.answer("你好\x1b[2D");

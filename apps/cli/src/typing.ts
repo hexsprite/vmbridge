@@ -360,7 +360,8 @@ export class Typing {
     // Claude Code took its cursor off when the user left, and cannot hear that they are back.
     const missing = !line.block && this.waiting !== null && this.focused;
     if (!this.confirmed) return missing ? this.drawCursor() : "";
-    const room = this.screen.cols - edge - 2;
+    // In letters, so less what the wide ones left of the cursor take beyond that.
+    const room = this.screen.cols - edge - (this.screen.buffer.active.cursorX - line.before.length);
     const index = lines.findLastIndex((expected, index) => index >= (shown ?? drawn[0] ?? 0) && textOf(expected).length <= room);
     const wanted = lines[index] ?? line;
     const next = this.keys[index - (shown ?? 0)];
@@ -378,7 +379,10 @@ export class Typing {
     return `${written({ ...look, inverse: true })}\x1b[0m${across(-look.width)}`;
   }
 
-  /** Draws `wanted` over `line`, with the cursor where it belongs. Moves only sideways: the terminal may have scrolled differently. Null when that would cover text whose cells cannot be counted in letters. */
+  /**
+   * Draws `wanted` over `line`, with the cursor where it belongs. Moves only sideways: the terminal may have scrolled
+   * differently. Null when that would cover text whose cells cannot be counted in letters.
+   */
   private draw(line: Shown, wanted: Line, note: string) {
     const buffer = this.screen.buffer.active;
     const cells = buffer.getLine(buffer.baseY + buffer.cursorY)!;
