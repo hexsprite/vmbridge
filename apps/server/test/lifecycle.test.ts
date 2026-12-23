@@ -1141,6 +1141,51 @@ describe("machines that stop and start without VM Bridge", () => {
     expect(fleet.waitingForMachine(vm.id)).toBe(true);
   });
 
+  test("a message held while a VM is waited for keeps it waited for once whoever woke it left", async () => {
+    const { fleet, store, driver, hub } = idleFleet();
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    store.setThreadVm("t1", vm.id);
+    await fleet.sleep(vm.id);
+    driver.wake = async () => {
+      throw noRoom();
+    };
+    const person = new AbortController();
+    await expect(fleet.ensure(vm.id, person.signal)).rejects.toThrow("no capacity");
+    hub.holdCommand({ type: "message.dispatch", commandId: "m1", threadId: "t1", message: { text: "go on" } });
+    person.abort();
+    expect(fleet.waitingForMachine(vm.id)).toBe(true);
+    hub.close();
+  });
+
+  test("someone back before the machine is up shares the wake they left, and one back while it is stopped gets a new one", async () => {
+    const { fleet, store, driver, box, events, hub } = idleFleet();
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    await fleet.sleep(vm.id);
+    const [starting, stopping] = [gate(), gate()];
+    driver.wake = async () => (events.push("wake"), await starting.promise, box);
+    driver.sleep = async () => (events.push("sleep"), await stopping.promise, {});
+    events.length = 0;
+    const visits = [new AbortController(), new AbortController(), new AbortController()] as const;
+    const type = (visit: AbortController) => hub.prewake(vm.id, "terminal input", visit.signal);
+    type(visits[0]);
+    await until(() => events.includes("wake"));
+    visits[0].abort();
+    type(visits[1]);
+    expect(fleet.stoppingWake(vm.id)).toBe(false);
+    visits[1].abort();
+    starting.release();
+    await until(() => events.includes("sleep"));
+    type(visits[2]);
+    // Typing on asks again, and shares the new wake.
+    type(visits[2]);
+    stopping.release();
+    await until(() => store.vm(vm.id)?.state === "ready");
+    expect(events).toEqual(["wake", "sleep", "wake"]);
+    hub.close();
+  });
+
   test("a machine the provider gives just as the last one leaves goes back to sleep", async () => {
     const { fleet, store, driver, box, events } = idleFleet();
     const vm = await fleet.create();
@@ -1461,6 +1506,69 @@ describe("placing new threads", () => {
     expect(fleet.backend(primary)).toBeUndefined();
     t3Answers.release();
     await until(() => Boolean(fleet.backend(primary)));
+  });
+
+  test("a VM created for a launch that left meanwhile is still set up, so the idle sweep can put it to sleep", async () => {
+    const { fleet, store, driver, box, events } = setup();
+    fleet.onConnect = async () => {};
+    store.insertProject({ id: "p1", url: "https://github.com/acme/app.git", branch: null, title: "app", createdAt: 0 });
+    const creating = gate();
+    driver.create = async () => (events.push("create"), await creating.promise, box);
+    const leaving = new AbortController();
+    const placement = fleet.placeThread("p1", { placed: () => {}, progress: () => {}, forOpenCode: true, leaving: leaving.signal });
+    placement.catch(() => {});
+    await until(() => events.includes("create"));
+    leaving.abort();
+    creating.release();
+    await expect(placement).rejects.toThrow();
+    await until(() => store.vms()[0]?.state === "ready");
+    expect(store.vms()).toHaveLength(1);
+  });
+
+  test("a launch right after one that left shares its wake", async () => {
+    const { primary, fleet, store, driver, box, events } = await placed();
+    await fleet.sleep(primary);
+    await Bun.sleep(2);
+    const starting = gate();
+    driver.wake = async () => (events.push("wake"), await starting.promise, box);
+    events.length = 0;
+    const launch = (leaving: AbortSignal) => fleet.placeThread("p1", { placed: () => {}, progress: () => {}, forOpenCode: true, leaving });
+    const [first, second] = [new AbortController(), new AbortController()];
+    const left = launch(first.signal);
+    left.catch(() => {});
+    await until(() => events.includes("wake"));
+    first.abort();
+    const placement = launch(second.signal);
+    await expect(left).rejects.toThrow();
+    await Bun.sleep(5);
+    starting.release();
+    expect((await placement).vmId).toBe(primary);
+    await until(() => store.vm(primary)?.state === "ready");
+    expect(events).toEqual(["wake"]);
+  });
+
+  test("a launch that leaves while its VM wakes does not go on to another VM", async () => {
+    const { primary, turns, fleet, store, driver, box, events, placeThread } = await placed();
+    turns.set(primary, 9);
+    const second = (await placeThread()).vmId;
+    expect(second).not.toBe(primary);
+    await fleet.sleep(second);
+    await Bun.sleep(2);
+    const starting = gate();
+    driver.wake = async () => (events.push("wake"), await starting.promise, box);
+    events.length = 0;
+    const leaving = new AbortController();
+    const placement = fleet.placeThread("p1", { placed: () => {}, progress: () => {}, forOpenCode: true, leaving: leaving.signal });
+    placement.catch(() => {});
+    await until(() => events.includes("wake"));
+    // Full by now, so the next choice would be a new VM.
+    turns.set(second, 9);
+    leaving.abort();
+    starting.release();
+    await expect(placement).rejects.toThrow();
+    await until(() => store.vm(second)?.state === "sleeping");
+    expect(events).toEqual(["wake", "sleep"]);
+    expect(store.vms()).toHaveLength(2);
   });
 
   test("T3 failing after OpenCode took the VM leaves it awake for OpenCode", async () => {

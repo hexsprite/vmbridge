@@ -590,8 +590,9 @@ export class Hub extends EventEmitter<HubEvents> {
     if (payload.type === "message.dispatch") {
       this.traffic.record({ kind: "system", operation: "Message held until the VM is back", vmId: vm.id });
       this.emit("wake", vm.id);
-      // An away VM comes back by itself. A failed wake shows in the thread, and the next message tries again.
-      if (!this.fleet.machineAway(vm.id)) void this.fleet.ensure(vm.id).catch(() => {});
+      // An away VM comes back by itself, now for this message too, whoever else leaves. A failed wake shows in the
+      // thread, and the next message tries again.
+      if (!this.fleet.join(vm.id) && !this.fleet.machineAway(vm.id)) void this.fleet.ensure(vm.id).catch(() => {});
     }
     void this.replayHeld(vm.id);
     return this.sequence;
@@ -1734,8 +1735,8 @@ export class Hub extends EventEmitter<HubEvents> {
    */
   prewake(vmId: string, reason: string, leaving?: AbortSignal) {
     if (this.fleet.join(vmId, leaving)) return;
-    // Only asleep: an awake VM needs nothing, a waking one is already on its way, and a failed one waits for a message.
-    if (this.store.vm(vmId)?.state !== "sleeping") return;
+    // Only asleep, or about to be: an awake VM needs nothing, and a failed one waits for a message.
+    if (this.store.vm(vmId)?.state !== "sleeping" && !this.fleet.stoppingWake(vmId)) return;
     if (this.budget && !this.budget.allowsEarlyWake()) return;
     this.traffic.record({ kind: "system", operation: `Waking VM early: ${reason}`, vmId });
     void this.fleet.ensure(vmId, leaving).catch(() => {});

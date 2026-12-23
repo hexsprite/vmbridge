@@ -160,6 +160,8 @@ interface Wanted {
   by: Set<AbortSignal>;
   /** Someone asked who cannot leave, or the wake has to finish anyway. */
   kept: boolean;
+  /** The provider is starting the machine, which cannot be cut short: only once it is up does it matter who is left. */
+  starting?: boolean;
   nobody: AbortController;
 }
 
@@ -574,18 +576,29 @@ export class Fleet extends EventEmitter<FleetEvents> {
     return wanted && !wanted.nobody.signal.aborted ? this.want(vmId, wanted, signal) : undefined;
   }
 
+  /** Whether the wake running now is only being stopped, as everyone who needed it left. */
+  stoppingWake(vmId: string) {
+    return this.connecting.get(vmId)?.wanted.nobody.signal.aborted ?? false;
+  }
+
   private want(vmId: string, wanted: Wanted, signal?: AbortSignal) {
     if (!signal) wanted.kept = true;
     else if (!wanted.by.has(signal)) {
       wanted.by.add(signal);
-      signal.addEventListener("abort", () => this.leave(vmId, wanted, signal), { once: true });
+      signal.addEventListener(
+        "abort",
+        () => {
+          wanted.by.delete(signal);
+          this.stopUnwanted(vmId, wanted);
+        },
+        { once: true },
+      );
     }
     return wanted;
   }
 
-  private leave(vmId: string, wanted: Wanted, signal: AbortSignal) {
-    wanted.by.delete(signal);
-    if (wanted.kept || wanted.by.size || this.leased(vmId)) return;
+  private stopUnwanted(vmId: string, wanted: Wanted) {
+    if (wanted.starting || wanted.kept || wanted.by.size || this.leased(vmId)) return;
     const waiting = this.waiting.get(vmId)?.wanted === wanted;
     if (!waiting && this.connecting.get(vmId)?.wanted !== wanted) return;
     // A wake under way puts the VM back to sleep itself.
@@ -616,7 +629,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
 
   /**
    * The VM running and prepared, for OpenCode: it does not wait for T3, which the wake goes on starting meanwhile. What
-   * the wake does until then goes to `detail`, and nothing after, so T3's steps never show.
+   * the wake does until then goes to `detail`, and nothing after, so T3's steps never show. Fails at once when `signal`
+   * aborts, so a launch that left does not hold up the next one, which can share the wake.
    */
   async machine(vmId: string, detail?: (text: string) => void, signal?: AbortSignal): Promise<Box> {
     const ready = this.prepared.has(vmId) && this.boxes.get(vmId);
@@ -631,7 +645,12 @@ export class Fleet extends EventEmitter<FleetEvents> {
       const wake = this.ensure(vmId, signal);
       wake.catch(() => {});
       const preparing = this.connecting.get(vmId)?.prepared;
-      if (preparing) return await preparing.promise;
+      if (preparing) {
+        if (!signal) return await preparing.promise;
+        const left = Promise.withResolvers<never>();
+        signal.addEventListener("abort", () => left.reject(signal.reason), { once: true });
+        return await Promise.race([preparing.promise, left.promise]);
+      }
       await wake;
       const box = this.boxes.get(vmId);
       if (!box) throw new Error(`VM ${vmId} is not awake.`);
@@ -717,14 +736,20 @@ export class Fleet extends EventEmitter<FleetEvents> {
         box = this.boxes.get(vmId);
         signal.throwIfAborted();
       }
-      box = await driver.wake({
-        key: vm.id,
-        size: sizeOf(vm.provider, vm.size),
-        labels: this.labels(),
-        ports: vmPorts,
-        sandboxId: vm.sandboxId,
-        checkpoint: vm.checkpoint,
-      });
+      wake.wanted.starting = true;
+      try {
+        box = await driver.wake({
+          key: vm.id,
+          size: sizeOf(vm.provider, vm.size),
+          labels: this.labels(),
+          ports: vmPorts,
+          sandboxId: vm.sandboxId,
+          checkpoint: vm.checkpoint,
+        });
+      } finally {
+        wake.wanted.starting = false;
+        this.stopUnwanted(vmId, wake.wanted);
+      }
       watch.lap("provider wake");
       // Restoring a checkpoint makes a new sandbox. It holds the files now, so the checkpoint can go.
       if (box.id !== vm.sandboxId) {
@@ -1511,13 +1536,15 @@ export class Fleet extends EventEmitter<FleetEvents> {
       progress: (detail: string) => void;
     },
   ): Promise<ThreadPlacement> {
-    const { only, placed, progress, forOpenCode, signal } = options;
+    const { only, placed, progress, forOpenCode, signal, leaving } = options;
     return this.exclusive(`project:${projectId}`, async () => {
       const primary = await this.placePrimary(projectId, progress, options);
       // VMs that failed to wake or set up during this placement.
       const failed = new Set<string>();
       for (;;) {
         signal?.throwIfAborted();
+        // A wake stopped because the launch left is no failed VM to replace with another.
+        leaving?.throwIfAborted();
         const project = this.project(projectId);
         const choice = this.threadChoice(project, primary, failed, only);
         if (!choice) throw new Error("None of this project's VMs could start, and VM Bridge could not add one.");
@@ -1534,6 +1561,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
             return { vmId, notice: null };
           } catch (error) {
             signal?.throwIfAborted();
+            leaving?.throwIfAborted();
             this.overflowFailedAt.set(projectId, Date.now());
             if (vmId) failed.add(vmId);
             this.traffic.record({ kind: "system", operation: `add a VM for ${project.title}: ${message(error)}`, vmId, status: "error" });
@@ -1594,8 +1622,9 @@ export class Fleet extends EventEmitter<FleetEvents> {
   }
 
   private async placePrimary(projectId: string, progress: (detail: string) => void, options: PlacementOptions): Promise<string> {
-    const { signal } = options;
+    const { signal, leaving } = options;
     signal?.throwIfAborted();
+    leaving?.throwIfAborted();
     const project = this.project(projectId);
     const primary = primaryVm(project);
     if (primary?.checkoutPath) {
@@ -1677,7 +1706,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
     let backend: Backend | undefined;
     if (forOpenCode) {
       if (!this.machineReady(vmId)) progress(this.wakeStep(vmId));
-      await this.machine(vmId, detail, leaving);
+      // A VM just created runs already, and only one that was set up goes to sleep once idle: that is not cut short.
+      await this.machine(vmId, detail, this.store.vm(vmId)?.state === "provisioning" ? undefined : leaving);
     } else {
       const step = this.backend(vmId) ? undefined : this.wakeStep(vmId);
       // Register our interest before publishing progress, which can synchronously cancel this wake.

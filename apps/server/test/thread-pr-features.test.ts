@@ -74,6 +74,7 @@ function setup({ awake = {}, asleep = {}, configs = {}, shells = {}, wake }: Opt
       leases++;
       return () => leases--;
     },
+    join: () => undefined,
     machineAway: () => false,
     refusal: () => null,
   }) as unknown as Fleet;
