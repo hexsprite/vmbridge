@@ -13,6 +13,7 @@ export const refusedWindowMs = 10_000;
 export const refusedGroups = 20;
 /** How often a session in use shows up in the log. Shorter than the dashboard's map shows a request for, so it stays lit. */
 export const sessionEveryMs = 5_000;
+/** Of RPC and of HTTP requests each. */
 const keptRequests = 500;
 const keptEvents = 300;
 const operationLength = 200;
@@ -33,13 +34,14 @@ interface ErrorRow {
  * Provider and system failures also go to the console and, with a database, to the `errors` table, so background
  * failures (a VM or snapshot that could not be deleted, a failed sleep) survive a restart and flag their VM or provider.
  *
- * RPC and HTTP requests are kept apart from provider and system events, so a burst of requests cannot push startup,
- * pairing or a failure out of the log.
+ * RPC, HTTP, and provider and system events are each kept apart. A burst of requests cannot push startup, pairing or a
+ * failure out of the log, nor can sessions in use push out the failed HTTP request a device's warning comes from.
  */
 export class Traffic {
   private nextId = 1;
   private readonly listeners = new Set<Listener>();
-  private readonly requests: TrafficEvent[] = [];
+  private readonly rpc: TrafficEvent[] = [];
+  private readonly http: TrafficEvent[] = [];
   private readonly events: TrafficEvent[] = [];
   private readonly refusedBatch = new Map<string, { path: string; reason: string; clientId?: string; count: number }>();
   private refusedTimer?: ReturnType<typeof setTimeout>;
@@ -63,17 +65,16 @@ export class Traffic {
 
   /** Oldest first. */
   get recent(): TrafficEvent[] {
-    return [...this.events, ...this.requests].sort((a, b) => a.id - b.id);
+    return [...this.events, ...this.rpc, ...this.http].sort((a, b) => a.id - b.id);
   }
 
   record(event: Omit<TrafficEvent, "id" | "at">): void {
     const entry: TrafficEvent = { ...event, id: this.nextId++, at: Date.now(), operation: event.operation.slice(0, operationLength) };
     // Short enough to show next to a VM or provider.
     if (entry.reason) entry.reason = entry.reason.trim().split("\n")[0]!.slice(0, 300);
-    const request = entry.kind === "rpc" || entry.kind === "http";
-    const list = request ? this.requests : this.events;
+    const list = entry.kind === "rpc" ? this.rpc : entry.kind === "http" ? this.http : this.events;
     list.push(entry);
-    if (list.length > (request ? keptRequests : keptEvents)) list.shift();
+    if (list.length > (list === this.events ? keptEvents : keptRequests)) list.shift();
     if (entry.kind === "provider" || entry.kind === "system") this.keep(entry);
     for (const listener of this.listeners) listener(entry);
   }

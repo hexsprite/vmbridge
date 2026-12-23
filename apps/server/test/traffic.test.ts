@@ -86,6 +86,13 @@ describe("request noise", () => {
     expect(operations).toHaveLength(502);
   });
 
+  test("busy sessions do not push a device's failed request, which its warning comes from, out of the log", () => {
+    const traffic = new Traffic();
+    traffic.record({ kind: "http", operation: "GET /api/projects", clientId: "desk", status: "error" });
+    for (let i = 0; i < 2000; i++) traffic.session({ operation: "Codex session", clientId: "mac", vmId: "vm1" })();
+    expect(traffic.recent[0]).toMatchObject({ clientId: "desk", status: "error" });
+  });
+
   test("a session in use is one entry each window, however much passes", () => {
     const now = spyOn(Date, "now").mockReturnValue(1_000_000);
     try {

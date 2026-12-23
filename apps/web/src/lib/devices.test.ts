@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import type { ClientInfo, TrafficEvent } from "@vmbridge/contracts";
+import { trimTraffic } from "../api.ts";
 import { failingDevices, failingMs, failingReason } from "./devices.ts";
 
 const now = 1_800_000_000_000;
@@ -20,4 +21,10 @@ test("only devices whose requests are failing are listed for the banner, not one
   const failed = event({ at: now - 60_000, status: "error", reason: "expired ticket" });
   const away = device({ id: "phone", name: "Phone", lastConnectedAt: now - 60 * 60_000 });
   expect(failingDevices([device({}), away], [failed], now)).toEqual([{ id: "desk", name: "Desk", reason: "expired ticket" }]);
+});
+
+test("requests of other devices' busy sessions do not clear a device's warning", () => {
+  const failed = event({ at: now - 60_000, status: "error", reason: "expired ticket" });
+  const busy = Array.from({ length: 1000 }, (_, i) => event({ id: i + 2, kind: "rpc", operation: "Codex session", clientId: "mac" }));
+  expect(failingReason("desk", trimTraffic([failed, ...busy]), now)).toBe("expired ticket");
 });

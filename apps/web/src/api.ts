@@ -37,14 +37,18 @@ const trafficLimit = 300;
 /** How long to wait before opening the event stream again after each failure in a row. */
 const retryDelaysMs = [3_000, 5_000, 10_000, 15_000, 30_000];
 
-/** The latest `trafficLimit` requests and as many other events, so a burst of requests cannot hide startup or a failure. */
-function trimTraffic(events: TrafficEvent[]) {
-  let requests = 0;
+/**
+ * The latest `trafficLimit` RPC requests, HTTP requests and other events each, as VM Bridge keeps them: a burst of
+ * requests cannot hide startup or a failure, nor busy sessions the failed request a device's warning comes from.
+ */
+export function trimTraffic(events: TrafficEvent[]) {
+  let rpc = 0;
+  let http = 0;
   let others = 0;
   const kept: TrafficEvent[] = [];
   for (let i = events.length - 1; i >= 0; i--) {
     const event = events[i]!;
-    const count = event.kind === "rpc" || event.kind === "http" ? ++requests : ++others;
+    const count = event.kind === "rpc" ? ++rpc : event.kind === "http" ? ++http : ++others;
     if (count <= trafficLimit) kept.push(event);
   }
   return kept.reverse();
