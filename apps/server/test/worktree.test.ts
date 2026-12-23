@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { devRelayHeaders, devRelayScript, findWorktreeProgram, fixWorktreeLinks, listWorktreesProgram, readWorktreeState, removeWorktreeProgram, worktreePath, worktreeStateProgram } from "../src/vm/opencode.ts";
+import { devRelayHeaders, devRelayScript, findWorktreeProgram, fixWorktreeLinks, listWorktreesProgram, makeWorktreeProgram, readWorktreeState, removeWorktreeProgram, worktreePath, worktreeStateProgram } from "../src/vm/opencode.ts";
 import { cloneProgram, quote } from "../src/vm/runtime.ts";
 import { openDatabase } from "../src/bun/sqlite.ts";
 import type { OpenCodeLaunchEvent, OpenCodeWorktrees } from "@vmbridge/contracts";
@@ -42,6 +42,34 @@ cd app && ${git} commit --quiet --allow-empty -m first && git push --quiet origi
 }
 
 const branches = (checkout: string) => sh("git branch --format='%(refname:short)'", checkout).trim().split("\n");
+
+describe("making a worktree", () => {
+  test("launches at once all get one from origin's newest commit", async () => {
+    const { checkout } = setUp("ab12cd34");
+    // Pushes come from elsewhere, so every launch's fetch has the same branches to move.
+    const elsewhere = join(checkout, "../elsewhere");
+    sh(`git clone --quiet ${quote(join(checkout, "../origin.git"))} ${quote(elsewhere)}`);
+    const push = (message: string) => {
+      sh(`git -c user.name=t -c user.email=t@t commit --quiet --allow-empty -m ${message}
+git push --quiet origin main main:one main:two main:three`, elsewhere);
+      return sh("git rev-parse HEAD", elsewhere);
+    };
+    const make = async (name: string) => {
+      const program = `set -euo pipefail\n${makeWorktreeProgram(checkout, name, `codex/${name}`, "main")}`;
+      const child = Bun.spawn(["bash", "-c", program], { stderr: "pipe" });
+      const [base, error] = await Promise.all([child.stdout.text(), child.stderr.text()]);
+      return base || error;
+    };
+    push("first");
+    sh("git fetch --quiet origin", checkout);
+    for (const round of [1, 2, 3]) {
+      const newest = push(`round-${round}`);
+      const names = ["a", "b", "c"].map((letter) => `${letter}${round}aaaa`);
+      expect(await Promise.all(names.map(make))).toEqual(["main", "main", "main"]);
+      for (const name of names) expect(sh("git rev-parse HEAD", worktreePath(checkout, name))).toBe(newest);
+    }
+  });
+});
 
 describe("removing a vmbridge opencode worktree", () => {
   test("goes with its branch when it holds nothing", () => {

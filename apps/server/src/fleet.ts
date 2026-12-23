@@ -20,8 +20,8 @@ import { Bases } from "./vm/bases.ts";
 import { newToken } from "./auth/tokens.ts";
 import {
   findWorktreeProgram,
-  fixWorktreeLinks,
   listWorktreesProgram,
+  makeWorktreeProgram,
   openCodeBusy,
   openCodeSchedule,
   OpenCodeServer,
@@ -1807,22 +1807,12 @@ export class Fleet extends EventEmitter<FleetEvents> {
     const name = randomBytes(4).toString("hex");
     const path = worktreePath(checkout, name);
     const branch = `${agent}/${name}`;
-    const named = base ? `git rev-parse --verify --quiet ${quote(`refs/remotes/origin/${base}`)} >/dev/null && base=${quote(base)}` : "";
     const release = this.lease(vmId);
     try {
       const used = await runProgram(
         box,
         `. ${checkoutRoot}/.vmbridge/env
-cd ${quote(checkout)}
-GIT_TERMINAL_PROMPT=0 git fetch --quiet origin
-base=""
-${named}
-[ -n "$base" ] || base="$(git symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's|^origin/||')"
-[ -n "$base" ] || base="$(git rev-parse --abbrev-ref HEAD)"
-mkdir -p ${quote(path.slice(0, path.lastIndexOf("/")))}
-git worktree add --quiet -b ${quote(branch)} ${quote(path)} "origin/$base" >&2
-${fixWorktreeLinks(quote(checkout), quote(path))}
-printf '%s' "$base"`,
+${makeWorktreeProgram(checkout, name, branch, base)}`,
         "Making a worktree",
       );
       return { name, path, branch, base: used };
