@@ -29,6 +29,9 @@ const opens = /^thread\/(start|resume|fork)$/;
 /** A connection that says nothing for this long, not even to a ping, is gone. */
 const silentMs = 25_000;
 const pingMs = 10_000;
+/** How long to go on trying to wake the VM for a prompt. A spot instance can be refused for a minute after it stopped. */
+const wakeLimitMs = 3 * 60_000;
+const wakeRetryMs = 2_000;
 /** What Codex's server takes in one frame. */
 const maxFrame = 16 * 1024 * 1024;
 
@@ -47,6 +50,9 @@ class Connection {
   private readonly timer = setInterval(() => this.check(), pingMs);
   /** What the app sent before the VM's side took it. Null once it has, so frames go straight on. */
   private held: string[] | null = [];
+  /** Since when the VM is being woken for what is held. */
+  private wakingSince = 0;
+  private retry?: Timer;
   /** The app's first frame, which starts any connection to Codex. */
   private hello?: string;
   /** Requests of the app that Codex has not answered, by what they ask. */
@@ -72,7 +78,11 @@ class Connection {
     const { id, method, params } = message;
     if (!this.vm) {
       if (method && reads.test(method)) return this.refuse(id);
-      void this.connect();
+      // While it waits to try again, what is held only grows.
+      if (!this.held) {
+        this.wakingSince = Date.now();
+        void this.connect();
+      }
     }
     this.hello ??= frame;
     if (method && id !== undefined) this.asked.set(id, method);
@@ -89,6 +99,7 @@ class Connection {
 
   end() {
     clearInterval(this.timer);
+    clearTimeout(this.retry);
     const { vm } = this;
     this.vm = undefined;
     vm?.close();
@@ -167,6 +178,12 @@ class Connection {
     if (this.vm !== vm) return;
     this.vm = undefined;
     this.own.clear();
+    // Nothing held has left this machine, so it can wait for the next try. The app would not know that, and would leave
+    // it to the user to send the prompt again.
+    if (this.held && Date.now() - this.wakingSince < wakeLimitMs) {
+      this.retry = setTimeout(() => void this.connect(), wakeRetryMs);
+      return;
+    }
     if (this.held || this.active.size > 0 || [...this.asked.values()].some((method) => !reads.test(method))) return this.app.terminate();
     for (const id of this.asked.keys()) this.refuse(id);
     this.asked.clear();

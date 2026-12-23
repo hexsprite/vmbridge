@@ -29,13 +29,21 @@ function bridge() {
   /** Requests left without an answer. */
   const silent = new Set<string>();
   const thread = { status: "idle" };
+  /** How many more connections end at once, as when the provider refuses to start the VM. */
+  const wake = { refused: 0 };
   const server = Bun.serve<{ authorization: string | null }>({
     hostname: "127.0.0.1",
     port: 0,
     fetch: (request, server) => (server.upgrade(request, { data: { authorization: request.headers.get("authorization") } }) ? undefined : new Response(null, { status: 400 })),
     websocket: {
       maxPayloadLength: 32 * 1024 * 1024,
-      open: (socket) => void connections.push({ socket, frames: [], authorization: socket.data.authorization }),
+      open(socket) {
+        connections.push({ socket, frames: [], authorization: socket.data.authorization });
+        if (wake.refused > 0) {
+          wake.refused--;
+          socket.close(1011, "The VM did not start");
+        }
+      },
       message(socket, data) {
         const frame = String(data);
         connections.find((connection) => connection.socket === socket)!.frames.push(frame);
@@ -53,6 +61,7 @@ function bridge() {
     connections,
     silent,
     thread,
+    wake,
     last,
     methods: () => last().frames.map((frame) => parse(frame).method),
     say: (method: string, params: object) => last().socket.send(JSON.stringify({ method, params })),
@@ -152,6 +161,20 @@ describe("Codex relay", () => {
     expect(vm.methods()).toEqual(["initialize", "initialized", "thread/resume", "turn/start"]);
     // The app hears the answer to its prompt and nothing of the relay's own requests.
     expect(codex.received).toHaveLength(before + 1);
+  });
+
+  test("a prompt for a VM that does not start at first waits, and goes out once when it does", async () => {
+    const { vm, codex } = await opened();
+    vm.last().socket.close(1001, "The VM went to sleep");
+    await until(() => vm.last().socket.readyState === WebSocket.CLOSED);
+    await Bun.sleep(20);
+    vm.wake.refused = 1;
+    const prompt = codex.send("turn/start", { threadId: "t1" });
+    await until(() => vm.connections.length === 2);
+    await Bun.sleep(2_100);
+    expect(await codex.answer(prompt)).toMatchObject({ result: { of: "turn/start" } });
+    expect(codex.state.closed).toBe(false);
+    expect(vm.connections.flatMap(({ frames }) => frames).filter((frame) => parse(frame).method === "turn/start")).toHaveLength(1);
   });
 
   test("a connection lost while a turn runs or a prompt has no answer reaches the app, which connects again itself", async () => {
