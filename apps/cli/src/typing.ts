@@ -4,7 +4,7 @@
 // shows), and the predicted text is drawn over the input line. Before any more output it is taken off again, so Claude
 // Code, which only sends what changed, always draws on the screen it expects.
 import { Terminal } from "@xterm/headless";
-import { blank, lookOf, written } from "./cells.ts";
+import { blank, lookOf, nextColors, written } from "./cells.ts";
 import { edit, keysOf, plain, type Line } from "./line-edit.ts";
 import { Selecting, settledMs } from "./selecting.ts";
 
@@ -396,7 +396,7 @@ export class Typing {
     return this.takeOff() + this.selecting.takeOff();
   }
 
-  /** Puts back what the predicted text covers, and the cursor where Claude Code left it. */
+  /** Puts back what the predicted text covers, and the cursor and colors as Claude Code left them. */
   private takeOff() {
     if (!this.drawn) return "";
     const { from, to, at } = this.drawn;
@@ -405,7 +405,7 @@ export class Typing {
     const line = buffer.getLine(buffer.baseY + buffer.cursorY)!;
     let cells = "";
     for (let x = from; x < to; x++) cells += written(lookOf(line.getCell(x)!));
-    return `${across(from - at)}${cells}\x1b[0m${across(buffer.cursorX - to)}`;
+    return `${across(from - at)}${cells}${nextColors(this.screen)}${across(buffer.cursorX - to)}`;
   }
 }
 

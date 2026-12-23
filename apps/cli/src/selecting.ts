@@ -4,7 +4,7 @@
 // the part of the mark that the VM's screen does not have yet, and takes it off again before any more output, as
 // `Typing` does with predicted text. What a mark looks like is learned from Claude Code's first one.
 import type { Terminal } from "@xterm/headless";
-import { lookOf, written, type Look } from "./cells.ts";
+import { lookOf, nextColors, written, type Look } from "./cells.ts";
 
 /** This long after the last move, the VM's screen is right. */
 export const settledMs = 400;
@@ -176,7 +176,7 @@ export class Selecting {
     return this.paint(changed);
   }
 
-  /** Writes cells where they belong and puts the cursor back. */
+  /** Writes cells where they belong and puts the cursor and colors back. */
   private paint(cells: Cell[]) {
     if (!cells.length) return "";
     let text = "";
@@ -188,6 +188,6 @@ export class Selecting {
       next = { x: x + look.width, y };
     }
     const { cursorX, cursorY } = this.screen.buffer.active;
-    return `${text}\x1b[0m\x1b[${cursorY + 1};${cursorX + 1}H`;
+    return `${text}${nextColors(this.screen)}\x1b[${cursorY + 1};${cursorX + 1}H`;
   }
 }

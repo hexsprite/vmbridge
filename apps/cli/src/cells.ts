@@ -1,5 +1,5 @@
 // How the cells of the VM's screen look, and how they are written to this terminal.
-import type { IBufferCell } from "@xterm/headless";
+import type { IBufferCell, Terminal } from "@xterm/headless";
 
 /** The colors are the codes that switch them on, empty for the terminal's own. */
 export interface Look {
@@ -19,10 +19,8 @@ export const blank: Look = { text: " ", width: 1, bold: false, italic: false, un
 
 const rgb = (color: number) => [color >> 16, (color >> 8) & 255, color & 255].join(";");
 
-export function lookOf(cell: IBufferCell): Look {
+function styleOf(cell: Omit<IBufferCell, "getChars" | "getCode" | "getWidth">) {
   return {
-    text: cell.getChars() || " ",
-    width: cell.getWidth(),
     bold: Boolean(cell.isBold()),
     italic: Boolean(cell.isItalic()),
     underline: Boolean(cell.isUnderline()),
@@ -33,7 +31,18 @@ export function lookOf(cell: IBufferCell): Look {
   };
 }
 
+export const lookOf = (cell: IBufferCell): Look => ({ text: cell.getChars() || " ", width: cell.getWidth(), ...styleOf(cell) });
+
 export function written({ text, bold, italic, underline, dim, inverse, color, background }: Look) {
   const marks = `${bold ? ";1" : ""}${dim ? ";2" : ""}${italic ? ";3" : ""}${underline ? ";4" : ""}${inverse ? ";7" : ""}`;
   return `\x1b[0${marks}${color}${background}m${text}`;
+}
+
+/**
+ * Switches on the colors of the VM's next text, which may be in the middle of a colored one. xterm has no public way to
+ * ask for them.
+ */
+export function nextColors(screen: Terminal) {
+  const { _core } = screen as unknown as { _core: { _inputHandler: { _curAttrData: IBufferCell } } };
+  return written({ ...blank, ...styleOf(_core._inputHandler._curAttrData), text: "" });
 }

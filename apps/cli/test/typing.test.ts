@@ -268,6 +268,17 @@ test("letters show from the first one in a Claude Code that just started", async
   expect(await terminal.input()).toBe("❯ h|");
 });
 
+test("the VM's text keeps its color when letters are predicted in the middle of it", async () => {
+  const terminal = await ready();
+  await terminal.draw("\x1b7\x1b[1;1H\x1b[1;38;5;211mClau");
+  await terminal.draw("\x1b[3;4H");
+  await terminal.type("e");
+  expect(await terminal.input()).toBe("❯ he|");
+  await terminal.draw("\x1b[1;5Hde\x1b[0m\x1b8");
+  await terminal.typing.forget();
+  await terminal.same();
+});
+
 test("a lost connection takes predicted letters off, and nothing is predicted until one is drawn again", async () => {
   const terminal = await ready();
   await terminal.type("e");
