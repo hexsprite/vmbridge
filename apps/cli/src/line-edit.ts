@@ -10,13 +10,23 @@ export interface Line {
 /** One key of what a terminal sent: a control sequence, Alt and a letter, a run of text, or a control character. */
 const keys = /\x1b\[[0-?]*[ -/]*[@-~]|\x1bO[ -~]|\x1b[^[\]O]|[^\x00-\x1f\x7f-\x9f]+|[^]/g;
 
-export const keysOf = (data: string) => data.match(keys) ?? [];
+/** A key let go, which terminals only report to a program that asks. It does nothing to the text. */
+export const released = /\x1b\[[\d:]*;\d+:3(?:;[\d:]*)?[A-Za-z~]/g;
 
-/** Ctrl and a letter, or Alt and one, as the keyboard modes that name each key send them (`CSI code ; modifiers u`). Those keys have small codes. */
-const named = /^\x1b\[(\d{1,3})(?::\d*)*(?:;(\d+)(?::1)?)?u$/;
+export const keysOf = (data: string) => data.replace(released, "").match(keys) ?? [];
+
+/** Ctrl and a letter, or Alt and one, as the keyboard modes that name each key send them (`CSI code ; modifiers u`). Those keys have small codes. A `:2` says that it repeats. */
+const named = /^\x1b\[(\d{1,3})(?::\d*)*(?:;(\d+)(?::[12])?)?u$/;
+/** An arrow, Home, End or Delete as those modes send it, also where a terminal without them names no modifiers. */
+const moving = /^\x1b\[(\d+);(\d+)(?::[12])?([A-H~])$/;
 
 /** The key as a terminal without those modes sends it, or the same text when it has no such form. */
 export function plain(key: string) {
+  const [, number, modified, end] = moving.exec(key) ?? [];
+  if (end) {
+    const held = (Number(modified) - 1) & 63;
+    return `\x1b[${held || end === "~" ? number : ""}${held ? `;${held + 1}` : ""}${end}`;
+  }
   const [, code, modifiers = "1"] = named.exec(key) ?? [];
   if (!code) return key;
   // Past the first six bits are Caps Lock and Num Lock.

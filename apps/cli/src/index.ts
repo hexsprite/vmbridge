@@ -9,6 +9,7 @@ import { claudeCode } from "./claude.ts";
 import { codex } from "./codex.ts";
 import { launch, resume, type TerminalAgent } from "./launch.ts";
 import { openCode } from "./opencode.ts";
+import { pi } from "./pi.ts";
 import { login } from "./sign-in.ts";
 
 // Loaded by the commands that need it, so the ones that open an agent start at once.
@@ -33,6 +34,8 @@ Usage:
   vmbridge codex resume [<id>]                         Open a worktree again, picked from a list
   vmbridge claude [--branch <name>]                    Open Claude Code on a VM, in a new worktree of this repository
   vmbridge claude resume [<id>]                        Open a worktree again, picked from a list
+  vmbridge pi [--branch <name>]                        Open Pi on a VM, in a new worktree of this repository
+  vmbridge pi resume [<id>]                            Open a worktree again, picked from a list
   vmbridge login <pairing link>                        Sign this terminal in to VM Bridge on another machine
 
 \`vb\` is a short name for \`vmbridge\`.
@@ -212,7 +215,7 @@ async function stop() {
 }
 
 /** The agents that open on a VM, each its own command. */
-const terminalAgents: TerminalAgent[] = [openCode, codex, claudeCode];
+const terminalAgents: TerminalAgent[] = [openCode, codex, claudeCode, pi];
 
 async function main() {
   const { values, positionals } = parseArgs({

@@ -23,7 +23,7 @@ export class TerminalModes {
           this.note(`\x1b[?${code}${usual}`, end === usual ? null : `\x1b[?${code}${end}`);
         }
       } else if (end === "u" && kind !== "?") {
-        // Claude Code keeps one entry of its own on the stack.
+        // A program keeps one entry of its own on the stack.
         this.note(popKeyboard, kind === ">" ? sequence : null);
       } else if (end === "m" && kind === ">") {
         this.note("\x1b[>4m", codes.startsWith("4;") ? sequence : null);
@@ -36,6 +36,11 @@ export class TerminalModes {
   private note(off: string, on: string | null) {
     this.set.delete(off);
     if (on !== null) this.set.set(off, on);
+  }
+
+  /** Whether this sequence would switch something off. */
+  has(off: string) {
+    return this.set.has(off);
   }
 
   on() {

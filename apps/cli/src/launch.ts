@@ -1,13 +1,13 @@
-// What `vmbridge opencode`, `vmbridge codex` and `vmbridge claude` share: a worktree of this repository on one of VM
-// Bridge's VMs with an agent ready in it, the agent's app in this terminal, then tidying up.
-import type { AgentKind, OpenCodeLaunchEvent, OpenCodeWorktrees } from "@vmbridge/contracts";
+// What `vmbridge opencode`, `codex`, `claude` and `pi` share: a worktree of this repository on one of VM Bridge's VMs with
+// an agent ready in it, the agent's app in this terminal, then tidying up.
+import type { LaunchKind, OpenCodeLaunchEvent, OpenCodeWorktrees } from "@vmbridge/contracts";
 import { launchView, oneLine, type LaunchView, type Prompt, type Ready } from "./launch-view.ts";
 import { ask, type SignIn } from "./sign-in.ts";
 import { pickWorktree, worktreeList } from "./worktree-picker.ts";
 
 /** One agent as this terminal opens it. */
 export interface TerminalAgent {
-  kind: AgentKind;
+  kind: LaunchKind;
   /** As people know it, such as "OpenCode". It matches the server's step names. */
   label: string;
   /** Whether its first prompt can be written while it gets ready. */

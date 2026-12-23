@@ -1,10 +1,14 @@
-// Shows a program that runs in a terminal on a VM, Claude Code, in this terminal as if it ran here.
+// Shows a program that runs in a terminal on a VM, an agent's own app, in this terminal as if it ran here.
 //
 // T3 on the VM hosts the terminal, and VM Bridge passes T3's terminal requests on. The program outlives the connection:
-// after a drop, or the VM's sleep, this attaches again from the last output it got.
+// after a drop, or the VM's sleep, this attaches again from the last output it got. What is special about each app is in
+// `TerminalApp`.
 import { isCtrl, notTyped, type AgentTerminal } from "@vmbridge/contracts";
+import { claudeApp } from "./claude.ts";
 import { copyFromSequence } from "./clipboard.ts";
+import { released } from "./line-edit.ts";
 import { Connection, type Wire } from "./rpc-connection.ts";
+import type { TerminalApp } from "./terminal-app.ts";
 import { TerminalModes } from "./terminal-modes.ts";
 import { Typing } from "./typing.ts";
 
@@ -14,32 +18,25 @@ const writeLimit = 65_536;
 const historyBytes = 200_000;
 /** The shell takes a moment to become the program, longer on a VM that just woke. */
 const startLimitMs = 60_000;
-/** Claude Code misses a size that changes back sooner than a few milliseconds. */
+/** An app misses a size that changes back sooner than a few milliseconds. */
 const redrawPauseMs = 50;
-/** Claude Code copies when told to, by a key or the mouse. This leaves time for a slow VM and a long text. */
+/** An app copies when told to, by a key or the mouse. This leaves time for a slow VM and a long text. */
 const copyMs = 30_000;
 /** How many times to try before the first connection counts as failed. Later ones are tried until the user leaves. */
 const firstTries = 5;
-
-/** What Claude Code switches on as it starts and does not again when asked to draw its screen: see `TerminalModes`. */
-const startModes = "\x1b[?25l\x1b[?2004h\x1b[?2031h\x1b[?1004h\x1b[>5u";
-
-/**
- * Claude Code switches this on as it starts to read keys. A prompt and its Enter that wait for it from before are taken
- * as one text, which fills the input but is not sent.
- */
-const readsKeys = "\x1b[?2004h";
+/** How long to wait for what an app prints after it was told to quit, when nothing of it comes. */
+const goodbyeMs = 2_000;
+/** What leaves a screen of the app's own for the usual one, where it says goodbye. */
+const leavesScreen = "\x1b[?1049l";
 
 /**
  * Enter as the keyboard modes that name each key send it. After a plain one that arrives together with text, as when
- * Claude Code is slow on a VM that just woke, the text stays in the input unsent.
+ * the app is slow on a VM that just woke, the text stays in the input unsent.
  */
 const namedEnter = "\x1b[13u";
 
-/** Claude Code says this after a first Ctrl+C or Ctrl+D, and the same again ends it. */
-const endsWith = { c: /ctrl.c again to exit/i, d: /ctrl.d again to exit/i };
-/** What the terminal says about the mouse, and about the user coming to its window or leaving it. */
-const reports = /\x1b\[(?:<\d+;\d+;\d+[Mm]|[IO])/g;
+/** What the terminal says about the mouse, about the user coming to its window or leaving it, and about keys let go. */
+const reports = new RegExp(`\\x1b\\[(?:<\\d+;\\d+;\\d+[Mm]|[IO])|${released.source}`, "g");
 const quits = (data: string) => isCtrl(data, "c") || isCtrl(data, "d");
 
 /** Cuts text into writes that fit, never inside a character of two units. */
@@ -50,6 +47,14 @@ export function* writes(data: string) {
     yield data.slice(start, end);
     start = end;
   }
+}
+
+/** Where `phrase` starts in `text`, or may start when the end cut it off. The length of the text when it does not. */
+function startOf(phrase: string, text: string) {
+  const at = text.indexOf(phrase);
+  if (at >= 0) return at;
+  for (let left = Math.min(phrase.length, text.length); left > 0; left--) if (text.endsWith(phrase.slice(0, left))) return text.length - left;
+  return text.length;
 }
 
 interface Key {
@@ -80,6 +85,8 @@ interface Options {
   terminal: AgentTerminal;
   /** The VM's name, for the window title while it cannot be reached. */
   vm: string;
+  /** What the program is. Claude Code when not given. */
+  app?: TerminalApp;
   /** Whoever has the keyboard until the program reads keys. They keep it, and what was typed, when this fails before. */
   ahead: {
     /** Gives it up, and answers what was typed until then. */
@@ -136,19 +143,29 @@ class VmTerminal {
   private suspended = false;
   /** Whether the program ended by itself. */
   private finished = false;
+  /** When Ctrl+C last reached the program's input. */
+  private interruptedAt = -Infinity;
+  /** What it wrote since it was told to quit, up to its goodbye. Null when it was not, and from the goodbye on. */
+  private quitting: string | null = null;
+  /** The end of its output, held back while it may be the start of its advice. */
+  private advice = "";
+  private goodbyeTimer?: Timer;
   private ended = false;
   private listening = false;
   /** Keys sent on this connection that have no answer yet. */
   private readonly unanswered = new Set<number>();
   private readonly decoder = new TextDecoder();
+  private readonly app: TerminalApp;
 
   constructor(private readonly options: Options) {
+    this.app = options.app ?? claudeApp;
     const { threadId, terminalId, pid } = options.terminal;
     this.id = { threadId, terminalId };
     this.pid = pid;
-    this.typing = new Typing(this.size, (text) => this.write(text), (sequence) => {
+    const copy = (sequence: string) => {
       if (performance.now() - this.usedAt < copyMs) copyFromSequence(sequence, (text) => this.write(text));
-    });
+    };
+    this.typing = new Typing(this.size, (text) => this.write(text), copy, this.app);
   }
 
   run() {
@@ -182,6 +199,7 @@ class VmTerminal {
     this.live = false;
     clearTimeout(this.startTimer);
     clearTimeout(this.retryTimer);
+    clearTimeout(this.goodbyeTimer);
     this.connection?.close();
     await this.typing.stop();
     const { stdin, stdout } = process;
@@ -235,6 +253,7 @@ class VmTerminal {
       open: () => this.attach(connection),
       lost: () => {
         if (this.ended) return;
+        if (this.goodbyeTimer) return this.done.resolve(0);
         // Whether the VM took these is not known, so neither is what the input holds.
         if (this.unanswered.size) void this.typing.forget();
         this.unanswered.clear();
@@ -321,7 +340,7 @@ class VmTerminal {
 
   private notStarted() {
     const shown = Bun.stripANSI(this.hidden ?? "").trim().slice(-300);
-    return new Error(`Claude Code did not start on ${this.options.vm}.${shown ? ` The VM said: ${shown}` : ""}`);
+    return new Error(`${this.app.label} did not start on ${this.options.vm}.${shown ? ` The VM said: ${shown}` : ""}`);
   }
 
   private print(output: string) {
@@ -329,7 +348,7 @@ class VmTerminal {
       const { marker } = this.options.terminal;
       this.hidden += output;
       const at = this.hidden.indexOf(marker);
-      if (at < 0 || !this.hidden.includes(readsKeys, at)) return;
+      if (at < 0 || !this.hidden.includes(this.app.readsKeys, at)) return;
       clearTimeout(this.startTimer);
       output = this.hidden.slice(at + marker.length);
       this.hidden = null;
@@ -341,19 +360,46 @@ class VmTerminal {
       void this.typing.output(output);
       return this.resume();
     }
-    void this.typing.output(output);
+    if (this.goodbyeTimer) this.waitForGoodbye();
+    if (this.quitting !== null) {
+      // Its own screen is gone here already. What it says on the usual one comes after it left that.
+      this.quitting += output;
+      const at = this.quitting.indexOf(leavesScreen);
+      if (at < 0) return;
+      output = this.quitting.slice(at + leavesScreen.length);
+      this.quitting = null;
+    }
+    this.show(output);
+  }
+
+  /** Shows output, but for the program's advice on how to come back. That is the last it says, so this ends with it. */
+  private show(output: string) {
+    const { advice } = this.app;
+    if (!advice) return void this.typing.output(output);
+    const text = this.advice + output;
+    const at = startOf(advice, text);
+    this.advice = text.slice(at);
+    if (at) void this.typing.output(text.slice(0, at));
+    const after = this.advice.slice(advice.length);
+    // Elsewhere, as in a conversation, the words do not end their line like this.
+    if (/^(?:\x1b\[[\d;]*m)*(?:\r*\n|(?:\r+|\x1b[[\d;]*)?$)/.test(after)) {
+      if (after.includes("\n")) this.finish(0);
+      return;
+    }
+    void this.typing.output(this.advice);
+    this.advice = "";
   }
 
   /** Shows a program that drew its screen for another terminal, or while this one missed too much to catch up. */
   private redraw(history: string) {
     this.takeOver();
     const modes = new TerminalModes();
-    modes.see(startModes + history);
+    modes.see(this.app.startModes(history) + history);
     void this.typing.output(this.modes.keyboardOff() + modes.on());
     this.nudge();
   }
 
-  /** Makes Claude Code draw everything again, as it does when its size changes. */
+  /** Makes the program draw everything again, as it does when its size changes. */
   private nudge() {
     const { cols, rows } = this.localSize();
     this.connection?.request("terminal.resize", { ...this.id, cols, rows: Math.max(1, Math.min(rows, this.rows) - 1) }, () => {
@@ -373,19 +419,38 @@ class VmTerminal {
     if (this.hidden !== null) return this.done.reject(this.notStarted());
     this.finished = true;
     this.live = false;
-    // The VM forgets the terminal, so opening this worktree again starts a new one. Not worth a long wait.
-    const leave = () => this.done.resolve(code);
-    setTimeout(leave, 2_000).unref();
-    this.connection?.request("terminal.close", { ...this.id, deleteHistory: true }, leave);
+    // The VM forgets the terminal, so opening this worktree again starts a new one. Not worth a wait.
+    this.connection?.request("terminal.close", { ...this.id, deleteHistory: true });
+    this.done.resolve(code);
+  }
+
+  /** The program was told to quit, and any more input would only hold it up. The user need not watch its screen until it says goodbye. */
+  private quit() {
+    this.live = false;
+    this.waitForGoodbye();
+    // Without a screen of its own, the goodbye goes under what it wrote.
+    if (!this.modes.has(leavesScreen)) return;
+    this.quitting = "";
+    void this.typing.forget();
+    void this.typing.output(this.leaving());
+  }
+
+  private waitForGoodbye() {
+    clearTimeout(this.goodbyeTimer);
+    // It may have done something else with the key. Then it goes on without this terminal.
+    this.goodbyeTimer = setTimeout(() => this.done.resolve(0), goodbyeMs);
   }
 
   // Keys
 
   private typed(data: string) {
     if (this.finished) return;
-    if (isCtrl(data, "z")) return void this.suspend();
-    // Claude Code cannot take them, and there would be no other way out.
-    if (!this.live && quits(data)) return this.done.resolve(130);
+    // Letting go of them often comes in one piece with them.
+    const pressed = data.replace(released, "");
+    if (this.goodbyeTimer) return quits(pressed) ? this.done.resolve(0) : undefined;
+    if (isCtrl(pressed, "z")) return void this.suspend();
+    // The program cannot take them, and there would be no other way out.
+    if (!this.live && quits(pressed)) return this.done.resolve(130);
     const focus = data.match(/\x1b\[[IO]/g)?.at(-1);
     if (focus) {
       this.focus = focus;
@@ -396,7 +461,7 @@ class VmTerminal {
       // A click wakes the VM, but the screen it was meant for is gone by then.
       data = data.replace(reports, "");
     }
-    const leaves = this.live && (["c", "d"] as const).some((letter) => isCtrl(data, letter) && this.typing.shows(endsWith[letter]));
+    const leaves = this.live && this.ends(pressed);
     for (const part of writes(data)) {
       const seen = this.paste.tail + part;
       const [begun, ended] = [seen.lastIndexOf("\x1b[200~"), seen.lastIndexOf("\x1b[201~")];
@@ -409,7 +474,8 @@ class VmTerminal {
       if (this.live) this.send(key);
       else this.held.push(key);
     }
-    // Claude Code takes a moment to end, which is not worth a wait. VM Bridge tidies up once it has.
+    if (leaves && this.app.advice) return this.quit();
+    // The program takes a moment to end, which is not worth a wait. VM Bridge tidies up once it has.
     if (leaves) {
       this.finished = true;
       this.connection?.request("terminal.close", { ...this.id, deleteHistory: true });
@@ -418,6 +484,17 @@ class VmTerminal {
     if (this.live) return;
     this.wanted = true;
     this.wake();
+  }
+
+  /** Whether this key ends the program. Asked before it is sent. */
+  private ends(key: string) {
+    const letter = (["c", "d"] as const).find((letter) => isCtrl(key, letter));
+    if (!letter) return false;
+    const input = this.typing.input();
+    const now = performance.now();
+    const ends = this.app.quits(letter, { shows: (text) => this.typing.shows(text), input, since: now - this.interruptedAt });
+    if (letter === "c") this.interruptedAt = input === null ? -Infinity : now;
+    return ends;
   }
 
   /** Sends a key without waiting for the last one's answer. The connection keeps their order. */
@@ -434,7 +511,7 @@ class VmTerminal {
       // Only a key VM Bridge says it did not send is sent again. Any other may have arrived.
       if (!/nothing was sent/i.test(failure)) return void this.typing.forget();
       const typed = data.replace(reports, "");
-      // One that quits must not wait for the VM either: it would quit Claude Code much later, or wake the VM for nobody.
+      // One that quits must not wait for the VM either: it would quit the program much later, or wake the VM for nobody.
       if (typed && !notTyped.test(typed) && !quits(typed)) this.held.push({ order, data: typed, pasting });
       else void this.typing.dropped(order);
       if (!notTyped.test(data) && !quits(data)) this.wanted = true;
@@ -449,7 +526,7 @@ class VmTerminal {
     void this.typing.offline(null);
     if (this.signed && !this.suspended) process.stdout.write(this.modes.title());
     this.signed = false;
-    // It may have changed while Claude Code could not hear of it.
+    // It may have changed while the program could not hear of it.
     if (this.focus) this.send({ order: ++this.order, data: this.focus, pasting: false });
     const keys = this.held.sort((a, b) => a.order - b.order);
     this.held = [];
@@ -467,7 +544,7 @@ class VmTerminal {
     if (!this.suspended) process.stdout.write(`\x1b]0;Reconnecting to ${this.options.vm}, Ctrl+C to leave\x07`);
   }
 
-  /** Ctrl+Z stops this process, as it does Claude Code on this machine, and `fg` shows it again. */
+  /** Ctrl+Z stops this process, as it does the program on this machine, and `fg` shows it again. */
   private async suspend() {
     if (this.suspended) return;
     await this.typing.forget();

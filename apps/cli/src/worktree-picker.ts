@@ -1,5 +1,5 @@
 // `vmbridge opencode resume` and its like: the list of a repository's worktrees to pick one from, last used first.
-import type { AgentKind, OpenCodeWorktree, PullRequest } from "@vmbridge/contracts";
+import type { LaunchKind, OpenCodeWorktree, PullRequest } from "@vmbridge/contracts";
 import { line, oneLine, painter, type Output, type Paint, type Segment, type Tone } from "./launch-view.ts";
 
 /** `just now`, `5m ago`, `3h ago`, `2d ago`. */
@@ -67,7 +67,7 @@ export function keyOf(data: string): Key {
 }
 
 /** Plain lines for a terminal that can't take keys, with the command to open each. */
-export function worktreeList(agent: AgentKind, project: string, worktrees: OpenCodeWorktree[], now: number) {
+export function worktreeList(agent: LaunchKind, project: string, worktrees: OpenCodeWorktree[], now: number) {
   return [
     `Worktrees of ${project}, last used first:`,
     ...worktrees.map((worktree) => {

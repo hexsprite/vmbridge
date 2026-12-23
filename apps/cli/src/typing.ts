@@ -1,28 +1,24 @@
-// Shows what is typed in Claude Code's input at once, before the VM answers, and corrects it when it does.
+// Shows what is typed in the input of an app on a VM at once, before the VM answers, and corrects it when it does.
 //
 // The VM's output goes to the terminal as it is. A copy of its screen is kept here (the terminal cannot be asked what it
-// shows), and the predicted text is drawn over the input line. Before any more output it is taken off again, so Claude
-// Code, which only sends what changed, always draws on the screen it expects.
+// shows), and the predicted text is drawn over the input line. Before any more output it is taken off again, so the app,
+// which only sends what changed, always draws on the screen it expects. What is special about each app is in `TerminalApp`.
 import { Terminal } from "@xterm/headless";
 import { blank, lookOf, nextColors, written } from "./cells.ts";
+import { claudeApp } from "./claude.ts";
 import { edit, keysOf, plain, type Line } from "./line-edit.ts";
 import { Selecting, settledMs } from "./selecting.ts";
+import type { Box, TerminalApp, View } from "./terminal-app.ts";
 
-/** Claude Code has drawn a key this long after the VM took it, unless it is busy. */
+/** The app has drawn a key this long after the VM took it, unless it is busy. */
 const settleMs = 60;
 /** A key whose effect is still not on the screen this long after the VM took it did something else. */
 const lateMs = 400;
-/** Claude Code wraps its input a little before the right edge. Text that comes near it is not predicted. */
-const edge = 4;
 
 /** Letters that take one cell each. */
 const narrow = /^[ -~\u00a1-\u00ac\u00ae-\u024f]+$/;
-/** A short paste on one line goes into the input as it is. The path of a picture does not. */
-const pasted = /^\x1b\[200~((?!.*\.(?:png|jpe?g|gif|webp)\b)[ -~]{1,200})\x1b\[201~$/i;
 /** A long pasted text or a picture, as in `[Pasted text #1 +9 lines]`. The cursor passes one in a single step, and a backspace deletes all of it. */
 const blocks = /\[[^[\]]*#\d+[^[\]]*\]/g;
-/** What means something else as the first character of a message, such as `!` for shell mode. */
-const special = /^[!?#&]/;
 /** A control sequence cut off by the end of some output. */
 const unfinished = /(?:\x1b(?:\[[0-?]*[ -/]*|[\]PX^_][^\x07\x1b\x9c]*\x1b?|[ -/]*)|\x9d[^\x07\x1b\x9c]*\x1b?)$/;
 /** The start of one that carries text, which only these end. */
@@ -35,11 +31,12 @@ const clipboard = /(?:\x1b\]|\x9d)0*52;[^\x07\x18\x1a\x1b\x9c]*(?:\x07|\x9c|\x1b
 /** How long the input line may look unlike anything expected before that counts: a big change arrives in pieces. */
 const oddMs = 50;
 
-/** Claude Code's input line where the cursor is. */
+/** The app's input line where the cursor is. */
 interface Shown extends Line {
-  /** How many lines into the input it is. */
+  /** The input it is in, and how many lines into it. */
+  box: Box;
   row: number;
-  /** Whether Claude Code draws its own cursor there. */
+  /** Whether the app draws a cursor of its own there. */
   block: boolean;
   /** How many cells after the text hold a suggestion, which typing replaces. */
   ghost: number;
@@ -49,7 +46,7 @@ interface Key {
   id: number;
   /** One key as the terminal sent it here, or a short pasted text. */
   data: string;
-  /** When the VM's terminal took it. Claude Code draws it after. */
+  /** When the VM's terminal took it. The app draws it after. */
   takenAt?: number;
 }
 
@@ -57,20 +54,16 @@ const textOf = ({ before, after }: Line) => before + after;
 /** Spaces at the end of a line cannot be seen. */
 const same = (a: Line, b: Line) => a.before === b.before && a.after.trimEnd() === b.after.trimEnd();
 
-/** The input line after one key, or null when Claude Code may do something else with it. */
-function afterKey(line: Line, row: number, key: string): Line | null {
+/** The input line after one key, or null when the app may do something else with it. */
+function afterKey(app: TerminalApp, line: Line, { row, box }: Shown, key: string): Line | null {
   const text = textOf(line);
-  if (plain(key) === "\r") {
-    // A command, a file picked from its menu, or a new line after a backslash. The box of a longer input shrinks.
-    if (row > 0 || !text.trim() || /^\/|\\$|(^|\s)@\S*$/.test(text)) return null;
-    return { before: "", after: "" };
-  }
+  if (app.empties(plain(key), line, row, box)) return { before: "", after: "" };
   const next = edit(line, key);
   if (!next) return null;
   // Characters of two cells are only left alone: columns are counted in letters here.
   const touched = textOf(line).slice(Math.min(line.before.length, next.before.length));
   if (touched && !narrow.test(touched)) return null;
-  if (textOf(next).length > text.length) return narrow.test(key) && (text || !special.test(key)) ? next : null;
+  if (textOf(next).length > text.length) return narrow.test(key) && (text || !app.special?.test(key)) ? next : null;
   const from = Math.min(line.before.length, next.before.length);
   const to = textOf(next).length === text.length ? Math.max(line.before.length, next.before.length) : from + text.length - textOf(next).length;
   for (const block of text.matchAll(blocks)) if (block.index < to && block.index + block[0].length > from) return null;
@@ -88,29 +81,35 @@ export class Typing {
   private base: Shown | null = null;
   /** Whether typed letters go into the input, rather than to a list, or to vim's commands. */
   private confirmed = false;
-  /** Whether Claude Code's input has vim's modes. */
+  /** Whether the input has vim's modes. */
   private vim = false;
+  /** Where the input was last seen. */
+  private box: Box | null = null;
   /** Predicted text on the terminal: it starts at column `from` of the line and covers up to `to`, with the cursor at `at`. */
   private drawn: { from: number; to: number; at: number } | null = null;
   /** What to say after a prompt that waits for the VM. Null while the VM can be reached. */
   private waiting: string | null = null;
-  /** Whether a narrower window wrapped the lines while the VM was away. Where the cursor went is not known until Claude Code draws again. */
+  /** Whether a narrower window wrapped the lines while the VM was away. Where the cursor went is not known until the app draws again. */
   private wrapped = false;
   /** Whether the user is in this window, once the terminal has said so. */
   private focused = false;
   private cutOff = "";
   private oddSince: number | null = null;
   private work = Promise.resolve();
+  /** Steps that wait for the one before them. */
+  private waitingSteps = 0;
   private stopped = false;
 
   constructor(
     size: { cols: number; rows: number },
     private readonly write: (text: string) => void,
-    /** Gets what Claude Code asks the terminal to copy: see `copyFromSequence`. */
+    /** Gets what the app asks the terminal to copy: see `copyFromSequence`. */
     copy: (sequence: string) => void = () => {},
+    private readonly app: TerminalApp = claudeApp,
   ) {
     this.screen = new Terminal({ ...size, allowProposedApi: true, scrollback: 0 });
-    this.selecting = new Selecting(this.screen);
+    this.selecting = new Selecting(this.screen, app.margin);
+    this.unknown();
     this.screen.parser.registerOscHandler(52, (data) => {
       copy(data);
       return true;
@@ -143,7 +142,7 @@ export class Typing {
   sent(id: number, data: string) {
     return this.next(() => {
       // What is typed fast comes in one piece, also a prompt's last letter and its Enter.
-      for (const key of pasted.exec(data)?.slice(1) ?? keysOf(data)) this.keys.push({ id, data: key });
+      for (const key of this.app.pasted.exec(data)?.slice(1) ?? keysOf(data)) this.keys.push({ id, data: key });
       this.redraw();
     });
   }
@@ -156,7 +155,7 @@ export class Typing {
     });
   }
 
-  /** The user came to this window or left it. Claude Code shows its cursor only while they are in it. */
+  /** The user came to this window or left it. Some apps show their cursor only while they are in it. */
   focus(focused: boolean) {
     return this.next(() => {
       this.focused = focused;
@@ -167,7 +166,9 @@ export class Typing {
   /** The mouse was moved or pressed: `data` is what the terminal said about it. */
   pointed(data: string) {
     return this.next(() => {
-      if (!this.selecting.pointed(data)) return;
+      // Without a margin it marks other things in and below its input than above.
+      const end = this.app.margin ? this.screen.rows : (this.box?.top ?? 1) - 1;
+      if (!this.selecting.pointed(data, end)) return;
       this.redraw();
       this.later(settledMs);
     });
@@ -184,7 +185,7 @@ export class Typing {
     });
   }
 
-  /** Claude Code just started, so letters go into its input. */
+  /** The app just started, so letters go into its input. */
   started() {
     return this.next(() => {
       this.write(this.takeAllOff());
@@ -203,7 +204,7 @@ export class Typing {
     });
   }
 
-  /** Keys may have been lost, or the screen is about to be drawn again: predicts nothing until Claude Code answers anew. */
+  /** Keys may have been lost, or the screen is about to be drawn again: predicts nothing until the app answers anew. */
   forget() {
     return this.next(() => {
       this.write(this.takeAllOff());
@@ -214,8 +215,8 @@ export class Typing {
 
   resize(cols: number, rows: number) {
     return this.next(() => {
-      // The terminal has already moved its text around. Claude Code draws everything again, unless its VM is away. Then
-      // what was typed stays as it is in a narrower window.
+      // The terminal has already moved its text around. The app draws everything again, unless its VM is away. Then what
+      // was typed stays as it is in a narrower window.
       if (this.waiting !== null && cols < this.screen.cols) this.wrapped = true;
       if (this.waiting !== null && !this.wrapped) this.write(this.takeAllOff());
       this.drawn = null;
@@ -233,12 +234,21 @@ export class Typing {
     return [1, 2, 3, 4].some((below) => text.test(buffer.getLine(buffer.baseY + buffer.cursorY + below)?.translateToString(true) ?? ""));
   }
 
-  /** What moves the cursor from the input to a new line under everything Claude Code drew. */
+  /** What the input holds with all that was typed, or null when that is not certain. */
+  input() {
+    if (this.waitingSteps || !this.base || this.base.row > 0 || this.oddSince !== null) return null;
+    const lines = this.expected(this.base);
+    return lines.length > this.keys.length ? textOf(lines.at(-1)!) : null;
+  }
+
+  /** What moves the cursor from the input to a new line under everything the app drew. */
   pastEnd() {
-    const buffer = this.screen.buffer.active;
-    let last = this.screen.rows - 1;
-    while (last > buffer.cursorY && !buffer.getLine(buffer.baseY + last)?.translateToString(true)) last--;
-    return "\r\n".repeat(last - buffer.cursorY + 1);
+    const { text, rows, cursorX, cursorY } = this.view();
+    let last = rows - 1;
+    while (last > cursorY && !text(last)) last--;
+    // An app that said goodbye has left it there.
+    if (last === cursorY && cursorX === 0 && !text(cursorY)) return "";
+    return "\r\n".repeat(last - cursorY + 1);
   }
 
   /** Takes predicted text off for good. */
@@ -249,7 +259,8 @@ export class Typing {
 
   /** One thing at a time: the terminal and the copy of the VM's screen must not get ahead of each other. */
   private next(step: () => void | Promise<void>) {
-    return (this.work = this.work.then(() => (this.stopped ? undefined : step())));
+    this.waitingSteps++;
+    return (this.work = this.work.then(() => (this.stopped ? undefined : step())).finally(() => void this.waitingSteps--));
   }
 
   private later(ms: number) {
@@ -274,10 +285,10 @@ export class Typing {
     }
   }
 
-  private unknown() {
+  private unknown(after = "") {
     this.base = null;
     this.oddSince = null;
-    this.confirmed = false;
+    this.confirmed = this.app.takesLetters?.(after) ?? false;
   }
 
   /** A VM that is away cannot confirm where letters go by drawing one. An input on the screen is enough then, unless vim's commands could take them. */
@@ -287,36 +298,37 @@ export class Typing {
 
   /** The bottom of the screen names vim's insert mode while letters go into the input. */
   private inserting() {
-    const buffer = this.screen.buffer.active;
-    for (let y = buffer.cursorY + 2; y < this.screen.rows; y++) {
-      if (buffer.getLine(buffer.baseY + y)?.translateToString(true).includes("-- INSERT --")) return true;
-    }
+    const { insertMode } = this.app;
+    const { text, rows, cursorY } = this.view();
+    for (let y = cursorY + 2; insertMode && y < rows; y++) if (text(y).includes(insertMode)) return true;
     return false;
   }
 
-  /**
-   * Claude Code's input line, when the cursor is in its last one. Null in menus, dialogs, questions, shell mode and
-   * everywhere else: only the input is a `❯` between two rules.
-   */
+  private view(): View {
+    const { cols, rows, buffer } = this.screen;
+    const { baseY, cursorX, cursorY } = buffer.active;
+    return { cols, rows, cursorX, cursorY, text: (row) => (row < 0 ? "" : (buffer.active.getLine(baseY + row)?.translateToString(true) ?? "")) };
+  }
+
+  /** The app's input line, when the cursor is in its last one. */
   private line(): Shown | null {
     const buffer = this.screen.buffer.active;
-    const at = (y: number) => buffer.getLine(buffer.baseY + y);
-    const text = (y: number) => at(y)?.translateToString(true) ?? "";
     const { cursorX, cursorY } = buffer;
-    let top = cursorY;
-    while (top > 0 && text(top).startsWith("  ")) top--;
-    if (!text(top).startsWith("❯\u00a0") || !text(top - 1).startsWith("─") || !text(cursorY + 1).startsWith("─") || cursorX < 2) return null;
-    const line = at(cursorY)!;
-    // Spaces at its end cannot be told from the blank cell Claude Code's cursor is on.
-    const rest = line.translateToString(true, cursorX);
+    const box = this.app.box(this.view(), this.box);
+    // Half a frame says nothing about where the input is.
+    if (!this.screen.modes.synchronizedOutputMode) this.box = box;
+    if (!box) return null;
+    const line = buffer.getLine(buffer.baseY + cursorY)!;
+    // Spaces at its end cannot be told from the blank cell the app's cursor is on.
+    const rest = line.translateToString(true, cursorX, box.right);
     const block = Boolean(line.getCell(cursorX)?.isInverse());
-    // Claude Code's suggestions are dim, but for the cursor on their first letter.
-    const cells = Array.from({ length: this.screen.cols - cursorX }, (_, index) => line.getCell(cursorX + index)!);
+    // Suggestions are dim, but for the cursor on their first letter.
+    const cells = Array.from({ length: box.right - cursorX }, (_, index) => line.getCell(cursorX + index)!);
     const dim = cells.filter((cell, index) => cell.getChars().trim() && (index > 0 || !block));
     const ghost = dim.length > 0 && dim.every((cell) => cell.isDim());
     // A wide character's second cell has no text and no width.
     const end = cells.findLastIndex((cell) => cell.getChars().trim() || !cell.getWidth()) + 1;
-    return { before: line.translateToString(false, 2, cursorX), after: ghost ? "" : rest.trimEnd(), row: cursorY - top, block, ghost: ghost ? end : 0 };
+    return { before: line.translateToString(false, box.left, cursorX), after: ghost ? "" : rest.trimEnd(), box, row: cursorY - box.top, block, ghost: ghost ? end : 0 };
   }
 
   /** The line after each key in turn, up to the first whose effect is not known. The first entry is the line before any. */
@@ -324,15 +336,15 @@ export class Typing {
     const lines: Line[] = [base];
     for (const { data } of this.keys) {
       // A prompt that waits for the VM stays in sight.
-      if (this.waiting !== null && data === "\r") break;
-      const line = afterKey(lines.at(-1)!, base.row, data);
+      if (this.waiting !== null && plain(data) === "\r") break;
+      const line = afterKey(this.app, lines.at(-1)!, base, data);
       if (!line) break;
       lines.push(line);
     }
     return lines;
   }
 
-  /** Compares the screen with what was predicted. Answers what draws the keys Claude Code has yet to show. */
+  /** Compares the screen with what was predicted. Answers what draws the keys the app has yet to show. */
   private update(): string {
     const now = performance.now();
     const line = this.line();
@@ -359,15 +371,15 @@ export class Typing {
       if (line?.row !== this.base.row) return "";
     } else this.oddSince = null;
     const shown = drawn.findLast((index) => index === 0 || this.keys[index - 1]!.takenAt !== undefined);
-    // Undefined when Claude Code drew it before the VM said it took the key, whose answer is right behind.
+    // Undefined when the app drew it before the VM said it took the key, whose answer is right behind.
     if (shown !== undefined) {
       const oldest = this.keys[shown];
       const known = shown + 1 < lines.length;
       if (oldest?.takenAt !== undefined && now - oldest.takenAt >= (known ? lateMs : settleMs)) {
         // Esc leaves the input as it is, but for vim's modes.
         const inInput = this.confirmed && plain(oldest.data) === "\x1b" && !this.vim;
-        this.unknown();
-        this.confirmed = inInput;
+        this.unknown(oldest.data);
+        this.confirmed ||= inInput;
         return "";
       }
       if (shown > 0) this.confirmed = true;
@@ -376,15 +388,15 @@ export class Typing {
       this.base = { ...line, after: lines[shown]!.after };
     }
     if (this.screen.modes.synchronizedOutputMode) return "";
-    // Claude Code took its cursor off when the user left, and cannot hear that they are back.
-    const missing = !line.block && this.waiting !== null && this.focused;
+    // The app took its cursor off when the user left, and cannot hear that they are back.
+    const missing = Boolean(this.app.hidesCursor) && !line.block && this.waiting !== null && this.focused;
     if (!this.confirmed) return missing ? this.drawCursor() : "";
     // In letters, so less what the wide ones left of the cursor take beyond that.
-    const room = this.screen.cols - edge - (this.screen.buffer.active.cursorX - line.before.length);
+    const room = line.box.wraps - (this.screen.buffer.active.cursorX - line.before.length);
     const index = lines.findLastIndex((expected, index) => index >= (shown ?? drawn[0] ?? 0) && textOf(expected).length <= room);
     const wanted = lines[index] ?? line;
     const next = this.keys[index - (shown ?? 0)];
-    const note = this.waiting !== null && next?.data === "\r" && textOf(wanted).trim() && textOf(wanted).length + this.waiting.length <= room ? this.waiting : "";
+    const note = this.waiting !== null && next && plain(next.data) === "\r" && textOf(wanted).trim() && textOf(wanted).length + this.waiting.length <= room ? this.waiting : "";
     const drawing = same(wanted, line) && !note ? null : this.draw({ ...line, block: line.block || missing }, wanted, note);
     return drawing ?? (missing ? this.drawCursor() : "");
   }
@@ -415,7 +427,7 @@ export class Typing {
     const from = line.block ? Math.min(start, cursor, line.before.length) : start;
     const covered = old.slice(from) + text.slice(from);
     if (covered && !narrow.test(covered)) return null;
-    const to = Math.min(Math.max(text.length + note.length, line.before.length + Math.max(line.after.length, line.ghost)) + 1, this.screen.cols - left);
+    const to = Math.min(Math.max(text.length + note.length, line.before.length + Math.max(line.after.length, line.ghost)) + 1, line.box.right - left);
     let drawn = "";
     for (let x = from; x < to; x++) {
       // Text that stays keeps its colors, and a new letter takes those of the one before it.
@@ -426,7 +438,7 @@ export class Typing {
       drawn += written({ ...(cell ? lookOf(cell) : blank), text: letter ?? " ", inverse: line.block && x === cursor, dim: inNote });
     }
     this.drawn = { from: left + from, to: left + to, at: left + cursor };
-    return `${across(from - line.before.length)}${drawn}\x1b[0m${across(cursor - to)}`;
+    return `${across(from - line.before.length)}${drawn}\x1b[0m${this.back(left + to, left + cursor)}`;
   }
 
   /** Predicted text is drawn last, and it comes off first. */
@@ -434,7 +446,7 @@ export class Typing {
     return this.takeOff() + this.selecting.takeOff();
   }
 
-  /** Puts back what the predicted text covers, and the cursor and colors as Claude Code left them. */
+  /** Puts back what the predicted text covers, and the cursor and colors as the app left them. */
   private takeOff() {
     if (!this.drawn) return "";
     const { from, to, at } = this.drawn;
@@ -446,7 +458,12 @@ export class Typing {
       const look = lookOf(line.getCell(x)!);
       if (look.width) cells += written(look);
     }
-    return `${across(from - at)}${cells}${nextColors(this.screen)}${across(buffer.cursorX - to)}`;
+    return `${across(from - at)}${cells}${nextColors(this.screen)}${this.back(to, buffer.cursorX)}`;
+  }
+
+  /** Moves the cursor from where text ended. After the last column it still waits there, as the next letter would go to a new row. */
+  private back(from: number, to: number) {
+    return from < this.screen.cols ? across(to - from) : `\x1b[${to + 1}G`;
   }
 }
 

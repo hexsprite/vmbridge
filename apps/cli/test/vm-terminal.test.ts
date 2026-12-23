@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { isCtrl, type AgentTerminal } from "@vmbridge/contracts";
 import { claudeCode, draftKeys } from "../src/claude.ts";
 import { writes } from "../src/vm-terminal.ts";
+import { padded, plain, regular } from "./pi-screens.ts";
 
 interface Request {
   id: string;
@@ -29,8 +30,8 @@ async function until<T>(what: string, answer: () => T | undefined | false | null
   throw new Error(`Waited too long for ${what}.`);
 }
 
-/** Runs the terminal client in a pty, with this test in the place of VM Bridge and the VM's T3. */
-function open(terminal: Partial<AgentTerminal> = {}, bin = "", env: Record<string, string> = {}) {
+/** Runs the terminal client in a pty, with this test in the place of VM Bridge and the VM's T3. Pi's has the size of `pi-screens.ts`. */
+function open(terminal: Partial<AgentTerminal> = {}, bin = "", env: Record<string, string> = {}, app: "claude" | "pi" = "claude") {
   const requests: Request[] = [];
   const attaches = () => requests.filter((request) => request.tag === "terminal.attach");
   let socket: Bun.ServerWebSocket<undefined> | null = null;
@@ -63,13 +64,14 @@ function open(terminal: Partial<AgentTerminal> = {}, bin = "", env: Record<strin
 
   const options = { token: "secret", vm: "vm1", terminal: { ...running, ...terminal } };
   const program = `import { showVmTerminal } from ${JSON.stringify(join(import.meta.dir, "../src/vm-terminal.ts"))};
+import { ${app}App as app } from ${JSON.stringify(join(import.meta.dir, `../src/${app}.ts`))};
 const typed = [];
 const keep = (bytes) => typed.push(String(bytes));
 process.stdin.setRawMode(true);
 process.stdin.on("data", keep);
 const ahead = { cancelled: new Promise(() => {}), take: () => (process.stdin.off("data", keep), typed) };
 try {
-  process.exitCode = await showVmTerminal({ url: new URL("http://127.0.0.1:${server.port}/ws"), ahead, ...${JSON.stringify(options)} });
+  process.exitCode = await showVmTerminal({ url: new URL("http://127.0.0.1:${server.port}/ws"), app, ahead, ...${JSON.stringify(options)} });
 } catch (error) {
   console.error(error.message);
   process.exitCode = 1;
@@ -78,7 +80,7 @@ try {
   const decoder = new TextDecoder();
   const child = Bun.spawn([process.execPath, "-e", program], {
     env: { PATH: `${bin}:${process.env.PATH}`, TERM: "xterm-256color", ...env },
-    terminal: { cols: 80, rows: 24, data: (_, bytes) => void (shown += decoder.decode(bytes, { stream: true })) },
+    terminal: { ...(app === "pi" ? { cols: 40, rows: 10 } : { cols: 80, rows: 24 }), data: (_, bytes) => void (shown += decoder.decode(bytes, { stream: true })) },
   });
   const pty = child.terminal!;
   const flags = pty.localFlags;
@@ -127,6 +129,16 @@ async function started(bin?: string, env?: Record<string, string>) {
   client.event({ type: "output", data: `${marker}\x1b[?25l\x1b[?2004h\x1b[?1000hWelcome`, sequence: 2 });
   await client.sees("Welcome");
   expect(client.raw()).toBe(true);
+  return client;
+}
+
+/** A client that shows Pi, which just started. */
+async function startedPi(screen = plain.started) {
+  const client = open({}, "", {}, "pi");
+  await client.attach({ pid: 7, history: "root@vm:~# ", sequence: 1 });
+  await until("the command", () => client.typed().length === 1);
+  client.event({ type: "output", data: marker + screen, sequence: 2 });
+  await client.sees("fake");
   return client;
 }
 
@@ -563,4 +575,100 @@ test("takes the user's portable settings along, except those the repository sets
   writeFileSync(join(dir, "config/settings.json"), models({ opus: { effortLevel: "high" }, sonnet: { effortLevel: "low", autoCompactWindow: "auto" }, haiku: { effortLevel: "low" } }));
   writeFileSync(join(dir, ".claude/settings.json"), models({ sonnet: { effortLevel: "high" }, haiku: { effortLevel: "medium" } }));
   expect(claudeCode.settings!(dir)).toEqual({ modelSettings: { opus: { effortLevel: "high" }, sonnet: { autoCompactWindow: "auto" } } });
+});
+
+test("Ctrl+D takes Pi's screen away at once, and what Pi leaves behind stays without its advice on how to come back", async () => {
+  const client = await startedPi();
+  client.type("\x1b[100;5u\x1b[100;5:3u");
+  await client.sees("\x1b[?1049l");
+  expect(client.typed()).toHaveLength(2);
+  // Pi is gone for the user, so nothing more goes to it.
+  client.type("x");
+  // The advice can come in pieces.
+  const cut = plain.quit.indexOf("To resume") + 6;
+  client.event({ type: "output", data: plain.quit.slice(0, 300), sequence: 3 });
+  client.event({ type: "output", data: plain.quit.slice(300, cut), sequence: 4 });
+  await client.sees("stand-in model.");
+  expect(client.child.exitCode).toBe(null);
+  client.vm.answer = () => null;
+  client.event({ type: "output", data: plain.quit.slice(cut), sequence: 5 });
+  expect(await client.exited()).toBe(0);
+  expect(client.typed()).toHaveLength(2);
+  expect(client.requests.at(-1)).toMatchObject({ tag: "terminal.close", payload: { deleteHistory: true } });
+  const left = client.shown().slice(client.shown().indexOf("\x1b[?1049l"));
+  expect(left).toContain("Hello from the stand-in model.");
+  expect(left).not.toMatch(/To res|agent-dir/);
+  // Its screen is taken away once: again would put the cursor back to where it was before.
+  expect(client.shown().split("\x1b[?1049l")).toHaveLength(2);
+});
+
+test("Pi ends with the second of two quick Ctrl+C, and neither the first nor one that empties the input takes its screen away", async () => {
+  const client = await startedPi(padded.started);
+  client.type("h");
+  client.event({ type: "output", data: padded.h, sequence: 3 });
+  await Bun.sleep(100);
+  client.type("\x03");
+  client.event({ type: "output", data: padded.cleared, sequence: 4 });
+  await Bun.sleep(500);
+  client.type("\x03");
+  await Bun.sleep(50);
+  expect(client.typed().slice(1)).toEqual(["h", "\x03", "\x03"]);
+  expect(client.shown()).not.toContain("\x1b[?1049l");
+  client.type("\x03");
+  await client.sees("\x1b[?1049l");
+  // Whoever has no time for the goodbye leaves with another.
+  client.type("\x03");
+  expect(await client.exited()).toBe(0);
+});
+
+test("leaves after a moment when Pi says no goodbye, and at once when the connection is lost", async () => {
+  const [silent, lost] = await Promise.all([startedPi(), startedPi(regular.started)]);
+  const pressed = performance.now();
+  silent.type("\x04");
+  lost.type("\x04");
+  await until("Ctrl+D", () => lost.typed().length === 2);
+  lost.cut();
+  expect(await lost.exited()).toBe(0);
+  expect(performance.now() - pressed).toBeLessThan(1_000);
+  expect(await silent.exited()).toBe(0);
+  expect(performance.now() - pressed).toBeLessThan(3_000);
+});
+
+test("Pi's advice ends this also when Pi quit by a command, but not the same words in a conversation", async () => {
+  const client = await startedPi();
+  client.event({ type: "output", data: "\x1b[2;1H To resume this session: open the list", sequence: 3 });
+  await client.sees("To resume this session: open the list");
+  client.event({ type: "output", data: "\x1b[3;1H To resume", sequence: 4 });
+  client.event({ type: "output", data: " work", sequence: 5 });
+  await client.sees("To resume work");
+  expect(client.child.exitCode).toBe(null);
+  client.event({ type: "output", data: plain.quit, sequence: 6 });
+  expect(await client.exited()).toBe(0);
+  expect(client.shown()).not.toContain("agent-dir");
+});
+
+test("a key let go does not wake the VM and is not sent once it is back", async () => {
+  const client = await startedPi();
+  client.vm.answer = () => "This terminal's VM is not connected, so nothing was sent.";
+  client.type("\x1b[97;1:3u");
+  await client.sees("Reconnecting to vm1");
+  client.type("\x1b[98;1:3u");
+  await Bun.sleep(50);
+  client.vm.answer = () => "";
+  client.cut();
+  await client.attach({ pid: 7, history: "", incremental: true, sequence: 2 });
+  client.type("c\x1b[99;1:3u");
+  await until("the next key", () => client.typed().length === 3);
+  expect(client.typed().slice(1)).toEqual(["\x1b[97;1:3u", "c\x1b[99;1:3u"]);
+  expect(client.requests.some(({ tag, payload }) => tag === "terminal.write" && payload.data === "")).toBe(false);
+});
+
+test("names Pi when it does not start", async () => {
+  const client = open({}, "", {}, "pi");
+  await client.attach({ pid: 7, history: "root@vm:~# ", sequence: 1 });
+  await until("the command", () => client.typed().length === 1);
+  client.event({ type: "output", data: "bash: pi: command not found\r\n", sequence: 2 });
+  client.event({ type: "exited", exitCode: 127, exitSignal: null, sequence: 3 });
+  expect(await client.exited()).toBe(1);
+  expect(client.shown()).toContain("Pi did not start on vm1.");
 });

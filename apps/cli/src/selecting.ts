@@ -1,8 +1,8 @@
-// Shows a selection in Claude Code as the pointer moves, rather than once the VM has drawn it.
+// Shows a selection in an app on a VM as the pointer moves, rather than once the VM has drawn it.
 //
-// Claude Code marks what is dragged over, and copies it when the button is let go. Both stay its own. This only draws
+// The app marks what is dragged over, and copies it when the button is let go. Both stay its own. This only draws
 // the part of the mark that the VM's screen does not have yet, and takes it off again before any more output, as
-// `Typing` does with predicted text. What a mark looks like is learned from Claude Code's first one.
+// `Typing` does with predicted text. What a mark looks like is learned from the app's first one.
 import type { Terminal } from "@xterm/headless";
 import { lookOf, nextColors, written, type Look } from "./cells.ts";
 
@@ -10,8 +10,6 @@ import { lookOf, nextColors, written, type Look } from "./cells.ts";
 export const settledMs = 400;
 /** A second press this soon at the same place selects a word, and a third one a line. */
 const doubleMs = 500;
-/** What Claude Code puts before text, and does not mark. */
-const margin = /^[\s⎿⏺●❯]*/;
 /** The terminal's report of a button or a move, while an app has asked for them. */
 const mouse = /\x1b\[<(\d+);(\d+);(\d+)([Mm])/g;
 
@@ -42,21 +40,27 @@ export class Selecting {
   private before: Look[][] = [];
   /** Cells the last selection marked, until the VM's screen shows that the press took them off. */
   private stale: Point[] = [];
-  /** What a mark changes in a cell. Null until Claude Code drew one. */
+  /** What a mark changes in a cell. Null until the app drew one. */
   private mark: Partial<Look> | null = null;
   /** The cells drawn over the VM's. */
   private drawn: Point[] = [];
 
-  constructor(private readonly screen: Terminal) {}
+  constructor(
+    private readonly screen: Terminal,
+    /** What the app puts before text and does not mark: see `TerminalApp`. */
+    private readonly margin?: RegExp,
+  ) {}
 
-  /** Mouse reports from the terminal. Answers whether the selection has to be drawn again. */
-  pointed(data: string) {
+  /** Mouse reports from the terminal. `end` is the row where the text ends that can be selected. Answers whether the selection has to be drawn again. */
+  pointed(data: string, end: number) {
     let dragged = false;
-    for (const [, button, column, row, end] of data.matchAll(mouse)) {
+    for (const [, button, column, row, kind] of data.matchAll(mouse)) {
       const point = { x: Number(column) - 1, y: Math.min(Number(row), this.screen.rows) - 1 };
       // Neither letting go nor moving on changes what is marked.
-      if (end === "m" || button === "35") continue;
-      if (button === "0") this.press(point);
+      if (kind === "m" || button === "35") continue;
+      if (button === "0") this.press(point, end);
+      // How far one goes that leaves the text is for the app to say.
+      else if (button === "32" && this.drag && point.y >= end) dragged = true;
       else if (button === "32" && this.drag) {
         const { from, top, bottom } = this.drag;
         this.drag = { from, to: point, top: Math.min(top, point.y), bottom: Math.max(bottom, point.y), movedAt: performance.now() };
@@ -66,22 +70,25 @@ export class Selecting {
     return dragged;
   }
 
-  private press(point: Point) {
+  private press(point: Point, end: number) {
     const now = performance.now();
     const again = point.x === this.pressed.x && point.y === this.pressed.y && now - this.pressed.at < doubleMs;
     this.pressed = { ...point, at: now };
     const last = this.before;
     this.stale = [];
-    this.before = Array.from({ length: this.screen.rows }, (_, y) =>
-      this.row(y).map((look, x) => {
-        const old = last[y]?.[x];
-        if (!this.isMarked(look) || !old || old.text !== look.text || this.isMarked(old)) return look;
+    this.before = Array.from({ length: this.screen.rows }, (_, y) => {
+      const row = this.row(y);
+      // Text that came with its mark is no selection, but a note such as the one that something was copied.
+      if (row.some((look, x) => this.isMarked(look) && last[y]?.[x]?.text !== look.text)) return row;
+      return row.map((look, x) => {
+        if (!this.isMarked(look) || this.isMarked(last[y]![x]!)) return look;
         this.stale.push({ x, y });
-        return old;
-      }),
-    );
-    // Claude Code only selects on a screen of its own. Elsewhere the terminal does.
-    const selects = !again && this.screen.buffer.active.type === "alternate" && this.screen.modes.mouseTrackingMode !== "none";
+        return last[y]![x]!;
+      });
+    });
+    // Apps only select on a screen of their own. Elsewhere the terminal does. One without a margin can have a scroll bar at the right.
+    const active = point.y < end && (this.margin || point.x < this.screen.cols - 1);
+    const selects = !again && active && this.screen.buffer.active.type === "alternate" && this.screen.modes.mouseTrackingMode !== "none";
     const rows = [point, ...this.stale].map(({ y }) => y);
     this.drag = selects ? { from: point, to: point, top: Math.min(...rows), bottom: Math.max(...rows), movedAt: -Infinity } : null;
   }
@@ -121,7 +128,7 @@ export class Selecting {
     const cells: Cell[] = [];
     for (let y = drag.top; y <= drag.bottom; y++) {
       const row = this.row(y);
-      // The text has moved under the pointer. Only Claude Code knows what is selected now.
+      // The text has moved under the pointer. Only the app knows what is selected now.
       if (row.some(({ text }, x) => text !== before[y]?.[x]?.text)) {
         this.drag = null;
         return "";
@@ -131,7 +138,7 @@ export class Selecting {
 
     const { buffer } = this.screen;
     if (this.stale.some(({ x, y }) => !this.isMarked(lookOf(buffer.active.getLine(y)!.getCell(x)!)))) this.stale = [];
-    // Claude Code has marked up to the furthest marked cell. What it skipped on the way there is not part of a selection.
+    // The app has marked up to the furthest marked cell. What it skipped on the way there is not part of a selection.
     let [start, end] = [drag.from, drag.from];
     const marked = new Set<Cell>();
     let known = false;
@@ -156,19 +163,21 @@ export class Selecting {
     /** Where a row's text starts, or null when it has none. */
     const textAt = (y: number) => {
       const text = before[y]!.map((look) => look.text).join("");
-      return text.trim() ? margin.exec(text)![0].length : null;
+      return text.trim() ? this.margin!.exec(text)![0].length : null;
     };
     // Lines next to each other mostly share a margin, and one that starts further in is indented.
-    const usual = textAt(drag.from.y) ?? 2;
+    const usual = this.margin ? (textAt(drag.from.y) ?? 2) : 0;
     const margins = new Map<number, number>();
-    for (let y = drag.top; y <= drag.bottom; y++) margins.set(y, Math.min(textAt(y) ?? usual, usual));
+    for (let y = drag.top; this.margin && y <= drag.bottom; y++) margins.set(y, Math.min(textAt(y) ?? usual, usual));
+    /** Whether the app marks this cell of a selection. Without a margin, that is one it wrote something in. */
+    const marks = ({ x, y }: Point) => (this.margin ? x >= margins.get(y)! : buffer.active.getLine(y)!.getCell(x)!.getCode() !== 0);
     const changed: Cell[] = [];
     for (const cell of cells) {
       const { x, y } = cell;
       const old = before[y]![x]!;
       if (!isInside(cell)) {
         if (marked.has(cell)) changed.push({ x, y, look: old });
-      } else if (!marked.has(cell) && x >= margins.get(y)! && (!known || isBefore(cell, start) || isBefore(end, cell))) {
+      } else if (!marked.has(cell) && marks(cell) && (!known || isBefore(cell, start) || isBefore(end, cell))) {
         changed.push({ x, y, look: { ...old, ...this.mark } });
       }
     }
