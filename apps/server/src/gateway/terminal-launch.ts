@@ -20,9 +20,11 @@ const launchAgent = (hub: Hub, program: TerminalProgram): LaunchAgent => ({
   label: program.label,
   // Its terminal is T3's, and `vb` attaches to it as soon as the launch is done.
   async start(vmId, detail) {
-    const backend = await hub.fleet.ensure(vmId);
-    backend.prepareViewer();
-    await installProgram(await hub.fleet.machine(vmId), program, detail);
+    await Promise.all([
+      hub.fleet.ensure(vmId).then((backend) => backend.prepareViewer()),
+      // T3 takes seconds to start on a new VM or one that was stopped.
+      hub.fleet.machine(vmId).then((box) => installProgram(box, program, detail)),
+    ]);
   },
   async address({ projectId, vmId, name, directory, settings }) {
     const pid = await prepareProgram(await hub.fleet.machine(vmId), program, directory, settings);
