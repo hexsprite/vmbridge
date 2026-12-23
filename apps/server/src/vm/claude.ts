@@ -19,7 +19,9 @@ const startScript = (worktree: string) => {
   const folder = folderOf(worktree);
   // Claude Code keeps a folder's conversations under its path, with everything but letters and digits as dashes.
   const conversations = worktree.replace(/[^a-zA-Z0-9]/g, "-");
-  return `. ${root}/env
+  return `# VM Bridge runs commands on a VM with these set, and T3's terminals inherit them. Either one turns off all color.
+unset NO_COLOR CI
+. ${root}/env
 cd ${quote(worktree)} || exit 1
 export VMBRIDGE_CLAUDE=${quote(folder)}
 echo $$ > ${quote(`${folder}/pid`)}

@@ -129,14 +129,16 @@ describe("starting Claude Code on a VM", () => {
   test("starts it in the worktree with those settings, and goes on with the last conversation when there is one", async () => {
     const { at, box, config, conversations, folder, write } = vm();
     await prepareClaude(box, worktree, { model: "opus" });
-    write("/workspace/bin/claude", '#!/bin/bash\nprintf "%s|" "$PWD" "$VMBRIDGE_CLAUDE" "$$" "$@"\n');
+    write("/workspace/bin/claude", '#!/bin/bash\nprintf "%s|" "$PWD" "$VMBRIDGE_CLAUDE" "$$" "color:$NO_COLOR$CI" "$@"\n');
     Bun.spawnSync(["chmod", "+x", at("/workspace/bin/claude")]);
     const start = () => {
-      const child = Bun.spawnSync(["bash", at(`${folder}/start.sh`)], { env: { PATH: `${at("/workspace/bin")}:${process.env.PATH}` } });
+      const child = Bun.spawnSync(["bash", at(`${folder}/start.sh`)], { env: { PATH: `${at("/workspace/bin")}:${process.env.PATH}`, NO_COLOR: "1", CI: "1" } });
       const [before, after] = child.stdout.toString().split(claudeMarker);
       expect(before).toBe("");
-      const [cwd, inherited, pid, ...args] = after!.split("|").slice(0, -1);
+      const [cwd, inherited, pid, color, ...args] = after!.split("|").slice(0, -1);
       expect([cwd, inherited]).toEqual([at(worktree), at(folder)]);
+      // Either of these would have Claude Code draw without color.
+      expect(color).toBe("color:");
       expect(readFileSync(at(`${folder}/pid`), "utf8").trim()).toBe(pid!);
       return args;
     };
