@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { SandboxError, type Preview } from "@opencoredev/sandbox-sdk";
-import type { ProviderId, ProviderSetup, VmSize, VmState } from "@vmbridge/contracts";
+import type { AgentKind, ProviderId, ProviderSetup, VmSize, VmState } from "@vmbridge/contracts";
 import { hasScreen, hasSize, providers, sizeOf, type Box, type Driver } from "./providers/index.ts";
 import { isNoCapacity, isTakenBack, type CreateVm, type SignIn } from "./providers/types.ts";
 import { BudgetReached } from "./budget.ts";
@@ -1672,16 +1672,16 @@ export class Fleet extends EventEmitter<FleetEvents> {
   }
 
   /**
-   * Makes a worktree on a new `opencode/<name>` branch in the project's checkout on this awake VM, from origin's `base`
+   * Makes a worktree on a new `<agent>/<name>` branch in the project's checkout on this awake VM, from origin's `base`
    * when it has that branch, else origin's default branch. Returns the branch it started from.
    */
-  async worktree(vmId: string, projectId: string, base: string | null): Promise<{ name: string; path: string; branch: string; base: string }> {
+  async worktree(vmId: string, projectId: string, base: string | null, agent: AgentKind = "opencode"): Promise<{ name: string; path: string; branch: string; base: string }> {
     const box = this.boxes.get(vmId);
     const checkout = this.project(projectId).vms.find((entry) => entry.vmId === vmId)?.checkoutPath;
     if (!box || !checkout) throw new Error(`VM ${vmId} is not ready.`);
     const name = randomBytes(4).toString("hex");
     const path = worktreePath(checkout, name);
-    const branch = `opencode/${name}`;
+    const branch = `${agent}/${name}`;
     const named = base ? `git rev-parse --verify --quiet ${quote(`refs/remotes/origin/${base}`)} >/dev/null && base=${quote(base)}` : "";
     const release = this.lease(vmId);
     try {
@@ -1841,14 +1841,14 @@ printf '%s' "$base"`,
    * OpenCode agent runs on the VM, which may be working in it, and when the VM is asleep, which is not worth waking for.
    * Answers whether it is gone, and the branch a kept one is on when the VM said.
    */
-  async removeWorktree(vmId: string, projectId: string, name: string): Promise<{ removed: boolean; branch?: string }> {
+  async removeWorktree(vmId: string, projectId: string, name: string, agent: AgentKind = "opencode"): Promise<{ removed: boolean; branch?: string }> {
     const box = this.boxes.get(vmId);
     const checkout = this.project(projectId).vms.find((entry) => entry.vmId === vmId)?.checkoutPath;
     if (!box || !checkout || !worktreeName.test(name)) return { removed: false };
     const release = this.lease(vmId);
     try {
       if (await openCodeBusy(box)) return { removed: false };
-      const answer = await runProgram(box, removeWorktreeProgram(checkout, name), "Removing a worktree");
+      const answer = await runProgram(box, removeWorktreeProgram(checkout, name, agent), "Removing a worktree");
       if (answer === "removed") return { removed: true };
       return { removed: false, branch: answer.replace(/^kept ?/, "").trim() || undefined };
     } finally {

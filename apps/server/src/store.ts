@@ -1,6 +1,6 @@
 import { EventEmitter } from "node:events";
 import type { Sql } from "./sql.ts";
-import type { ProviderId, SpotCapacity, VmSize, VmState } from "@vmbridge/contracts";
+import type { AgentKind, ProviderId, SpotCapacity, VmSize, VmState } from "@vmbridge/contracts";
 import { Encryption, EncryptionKeyError } from "./encryption.ts";
 import type { Plaintext } from "./settings.ts";
 
@@ -57,6 +57,8 @@ export interface ProjectRow {
 export interface OpenCodeWorktreeRow {
   projectId: string;
   vmId: string;
+  /** The agent it was made for: `vb opencode`, `vb codex` or `vb claude`. */
+  agent: AgentKind;
   name: string;
   branch: string;
   base: string | null;
@@ -442,17 +444,17 @@ export class Store extends EventEmitter<{ openCodeRevoked: [projectId: string] }
   }
 
   /** Notes a worktree, unless it is noted already. `at` is when it was made and last used, now unless given. */
-  addOpenCodeWorktree(row: Pick<OpenCodeWorktreeRow, "projectId" | "vmId" | "name" | "branch" | "base">, at = Date.now()) {
+  addOpenCodeWorktree(row: Pick<OpenCodeWorktreeRow, "projectId" | "vmId" | "name" | "branch" | "base"> & { agent?: AgentKind }, at = Date.now()) {
     this.db.run(
-      "INSERT OR IGNORE INTO opencode_worktrees (project_id, vm_id, name, branch, base, created_at, last_used_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-      row.projectId, row.vmId, row.name, row.branch, row.base, at, at,
+      "INSERT OR IGNORE INTO opencode_worktrees (project_id, vm_id, agent, name, branch, base, created_at, last_used_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      row.projectId, row.vmId, row.agent ?? "opencode", row.name, row.branch, row.base, at, at,
     );
   }
 
-  /** A project's OpenCode worktrees, last used first. */
+  /** A project's worktrees, of every agent, last used first. */
   openCodeWorktrees(projectId: string): OpenCodeWorktreeRow[] {
     return this.db.all<OpenCodeWorktreeRow>(
-      `SELECT project_id AS projectId, vm_id AS vmId, name, branch, base, session_id AS sessionId, last_prompt AS lastPrompt,
+      `SELECT project_id AS projectId, vm_id AS vmId, agent, name, branch, base, session_id AS sessionId, last_prompt AS lastPrompt,
         created_at AS createdAt, last_used_at AS lastUsedAt
       FROM opencode_worktrees WHERE project_id = ? ORDER BY last_used_at DESC`,
       projectId,

@@ -5,9 +5,11 @@ import { parseArgs } from "node:util";
 import { compiled, linkManager, dashboardKey, dataDir, defaultPort, start, version } from "@vmbridge/server";
 import { pidFile, restartSignal, runningPid, stopProcess } from "./process.ts";
 import { protectLog, service, serviceAddresses } from "./service.ts";
-import { login, openCode, resumeOpenCode } from "./opencode.ts";
+import { launch, resume, type TerminalAgent } from "./launch.ts";
+import { openCode } from "./opencode.ts";
 import { placementMcp } from "./placement-mcp.ts";
 import { prepareLink } from "./peer-runs.ts";
+import { login } from "./sign-in.ts";
 import { update, updateFromDashboard } from "./update.ts";
 
 const help = `VM Bridge ${version}
@@ -202,6 +204,9 @@ async function stop() {
   if (stoppedService) console.log("The background service starts again at next login, or now with `vmbridge service install`.");
 }
 
+/** The agents that open on a VM, each its own command. */
+const terminalAgents: TerminalAgent[] = [openCode];
+
 async function main() {
   const { values, positionals } = parseArgs({
     allowPositionals: true,
@@ -223,6 +228,13 @@ async function main() {
   if (values.help) return console.log(help);
   if (values.version) return console.log(version);
 
+  const agent = terminalAgents.find((entry) => entry.kind === command);
+  if (agent) {
+    if (subcommand === "resume") return resume(agent, positionals[2]);
+    if (subcommand) throw new Error(`Unknown command: vmbridge ${command} ${subcommand}. Run vmbridge --help.`);
+    return launch(agent, { branch: values.branch });
+  }
+
   switch (command) {
     case "run":
       return run(serverOptions(values));
@@ -239,10 +251,6 @@ async function main() {
       return console.log(linkManager(subcommand, positionals[2]));
     case "password":
       return ensureKey({ force: true });
-    case "opencode":
-      if (subcommand === "resume") return resumeOpenCode(positionals[2]);
-      if (subcommand) throw new Error(`Unknown command: vmbridge opencode ${subcommand}. Run vmbridge --help.`);
-      return openCode({ branch: values.branch });
     case "login":
       return login(subcommand);
     case "service":

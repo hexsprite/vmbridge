@@ -5,10 +5,10 @@ import { join } from "node:path";
 import { devRelayHeaders, devRelayScript, findWorktreeProgram, fixWorktreeLinks, listWorktreesProgram, readWorktreeState, removeWorktreeProgram, worktreePath, worktreeStateProgram } from "../src/vm/opencode.ts";
 import { cloneProgram, quote } from "../src/vm/runtime.ts";
 import { openDatabase } from "../src/bun/sqlite.ts";
-import type { OpenCodeWorktrees } from "@vmbridge/contracts";
+import type { OpenCodeLaunchEvent, OpenCodeWorktrees } from "@vmbridge/contracts";
 import type { Clones } from "../src/gateway/clones.ts";
 import type { Hub } from "../src/gateway/hub.ts";
-import { openCodeLauncher, syncWaitMs, syncWorktrees } from "../src/gateway/opencode-launch.ts";
+import { openCodeLauncher, syncWaitMs, syncWorktrees, type LaunchAgent } from "../src/gateway/opencode-launch.ts";
 import { Traffic } from "../src/traffic.ts";
 import { Store } from "../src/store.ts";
 import { testEncryption } from "./key.ts";
@@ -302,5 +302,72 @@ describe("closing vmbridge opencode", () => {
     removal.resolve({ removed: true });
     await Bun.sleep(0);
     expect(store.openCodeWorktrees("p1")).toEqual([]);
+  });
+});
+
+describe("launching other agents", () => {
+  const setup = () => {
+    const db = openDatabase(":memory:");
+    const store = new Store(db, testEncryption);
+    const project = { id: "p1", url: "https://example.com/acme/app.git", branch: null, title: "app", createdAt: 0 };
+    store.insertProject(project);
+    store.insertVm({ id: "vm1", provider: "boat", name: "vm1", size: "2x4", state: "ready", createdAt: 0 });
+    store.addProjectVm("p1", "vm1");
+    const calls: unknown[] = [];
+    const fleet = {
+      worktree: async (...args: unknown[]) => {
+        calls.push(["worktree", ...args]);
+        return { name: "ab12cd34", path: "/workspace/.worktrees/app/ab12cd34", branch: "codex/ab12cd34", base: "main" };
+      },
+      worktreesOn: async () => null,
+    } as unknown as Hub["fleet"];
+    const hub = { fleet, placeOpenCode: async () => ({ vmId: "vm1" }) } as unknown as Hub;
+    const clones = { add: () => project, find: () => project } as unknown as Clones;
+    const codex: LaunchAgent = {
+      label: "Codex",
+      start: async (vmId) => void calls.push(["start", vmId]),
+      address: (target) => {
+        calls.push(["address", target.directory, target.settings]);
+        return { path: `/codex/${target.name}`, password: "secret" };
+      },
+    };
+    const handle = openCodeLauncher({ store, hub, clones, traffic: new Traffic(db), githubToken: () => undefined, agents: { codex } });
+    const post = async (agent: string, body: object) => {
+      const response = await handle(new Request(`http://bridge.test/api/vmbridge/${agent}`, { method: "POST", body: JSON.stringify(body) }));
+      return (await response.text()).trim().split("\n").map((line) => JSON.parse(line) as OpenCodeLaunchEvent);
+    };
+    return { store, handle, calls, post };
+  };
+
+  test("starts the agent its address names, in a worktree noted as that agent's", async () => {
+    const { store, handle, calls, post } = setup();
+    const events = await post("codex", { remote: "x", branch: "main", settings: { model: "m" } });
+    expect(events).toContainEqual({ step: "Starting Codex" });
+    expect(events.at(-1)).toMatchObject({ ready: { path: "/codex/ab12cd34", password: "secret", branch: "codex/ab12cd34", sessionId: null } });
+    expect(calls).toEqual([["start", "vm1"], ["worktree", "vm1", "p1", "main", "codex"], ["address", "/workspace/.worktrees/app/ab12cd34", { model: "m" }]]);
+    expect(store.openCodeWorktrees("p1").map(({ name, agent }) => ({ name, agent }))).toEqual([{ name: "ab12cd34", agent: "codex" }]);
+    // Each agent lists only its own.
+    const names = async (agent: string) =>
+      ((await (await handle(new Request(`http://bridge.test/api/vmbridge/${agent}?remote=x`))).json()) as OpenCodeWorktrees).worktrees.map((worktree) => worktree.name);
+    expect(await names("codex")).toEqual(["ab12cd34"]);
+    expect(await names("opencode")).toEqual([]);
+  });
+
+  test("does not open another agent's worktree, and has no address for an agent that cannot be launched", async () => {
+    const { store, handle, calls, post } = setup();
+    store.addOpenCodeWorktree({ projectId: "p1", vmId: "vm1", agent: "opencode", name: "ef56ab78", branch: "opencode/ef56ab78", base: null });
+    expect(await post("codex", { remote: "x", resume: "ef56ab78" })).toEqual([{ error: "ef56ab78 was made for another agent. Open it with `vb opencode resume ef56ab78`." }]);
+    expect(calls).toEqual([]);
+    expect((await handle(new Request("http://bridge.test/api/vmbridge/claude", { method: "POST", body: "{}" }))).status).toBe(404);
+  });
+
+  test("finds an unnoted worktree's agent from the branch it started on", async () => {
+    const { store } = setup();
+    const found = [
+      { name: "aaaa1111", branch: "claude/aaaa1111", changedAt: 1 },
+      { name: "bbbb2222", branch: "fix/login", changedAt: 1 },
+    ];
+    await syncWorktrees(store, { fleet: { worktreesOn: async () => found } as unknown as Hub["fleet"] }, "p1");
+    expect(Object.fromEntries(store.openCodeWorktrees("p1").map((row) => [row.name, row.agent]))).toEqual({ aaaa1111: "claude", bbbb2222: "opencode" });
   });
 });

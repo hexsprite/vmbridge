@@ -1,5 +1,6 @@
 // `opencode serve` on a VM, beside T3, for stock OpenCode clients that connect through VM Bridge (see gateway/opencode.ts).
 import type { Preview } from "@opencoredev/sandbox-sdk";
+import type { AgentKind } from "@vmbridge/contracts";
 import type { Box } from "../providers/index.ts";
 import type { OpenSocket } from "../runtime.ts";
 import { previewTarget } from "./backend.ts";
@@ -182,13 +183,13 @@ export function readWorktreeState(output: string): WorktreeState | null {
 }
 
 /**
- * Removes a worktree and its `opencode/<name>` branch once nothing would be lost: no uncommitted or untracked files,
+ * Removes a worktree and its `<agent>/<name>` branch once nothing would be lost: no uncommitted or untracked files,
  * and no commit that is not on the remote. Prints `removed`, or `kept` and the branch it is on, which an agent may have
  * changed.
  */
-export function removeWorktreeProgram(checkout: string, name: string) {
+export function removeWorktreeProgram(checkout: string, name: string, agent: AgentKind = "opencode") {
   const path = quote(worktreePath(checkout, name));
-  const branch = quote(`refs/heads/opencode/${name}`);
+  const branch = quote(`refs/heads/${agent}/${name}`);
   const keep = `{ printf 'kept %s' "$(git -C ${path} branch --show-current)"; exit 0; }`;
   // Work counts as safe only when git says so: a check git cannot run keeps the worktree.
   return `pushed() { local ahead; ahead="$(git -C "$1" rev-list -1 "$2" --not --remotes 2>/dev/null)" && [ -z "$ahead" ]; }
@@ -203,7 +204,7 @@ fi
 git worktree prune
 # Its branch goes only once a remote has all of it, so commits left there when an agent switched away, or when the
 # folder went first, stay in the checkout.
-if pushed . ${branch}; then git branch -D ${quote(`opencode/${name}`)} >/dev/null 2>&1 || true; fi
+if pushed . ${branch}; then git branch -D ${quote(`${agent}/${name}`)} >/dev/null 2>&1 || true; fi
 printf removed`;
 }
 const pidPath = `${dir}/server.pid`;

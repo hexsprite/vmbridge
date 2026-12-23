@@ -871,7 +871,7 @@ export interface OpenCodeConnection {
   pairing: { code: string; urls: string[]; expiresInSeconds: number } | null;
 }
 
-/** One line of `POST /api/vmbridge/opencode`'s answer, for `vmbridge opencode`: a step, a warning, then ready or an error. */
+/** One line of `POST /api/vmbridge/<agent>`'s answer, for `vmbridge opencode` and its like for other agents: a step, a warning, then ready or an error. */
 export type OpenCodeLaunchEvent =
   | { step: string }
   /** What the current step is doing now, such as which part of a wake. The next step replaces it. */
@@ -880,7 +880,7 @@ export type OpenCodeLaunchEvent =
   | { error: string }
   | {
       ready: {
-        /** The OpenCode address, under the VM Bridge address the request went to. */
+        /** The agent's address, under the VM Bridge address the request went to. */
         path: string;
         password: string;
         projectId: string;
@@ -891,7 +891,7 @@ export type OpenCodeLaunchEvent =
         vm: string;
         /** The VM's provider, as people know it, such as "Boat". */
         provider: string;
-        /** The worktree's name, which `DELETE /api/vmbridge/opencode` takes with the two ids to remove it. */
+        /** The worktree's name, which `DELETE /api/vmbridge/<agent>` takes with the two ids to remove it. */
         name: string;
         /** The worktree on the VM. */
         directory: string;
@@ -931,7 +931,7 @@ export interface OpenCodeWorktreeStatus {
 /** A worktree `vmbridge opencode resume` can open again, as `GET /api/vmbridge/opencode?remote=` lists them. */
 export interface OpenCodeWorktree {
   name: string;
-  /** The branch it is on, as its VM last said. It starts as `opencode/<name>`, and an agent may switch it. */
+  /** The branch it is on, as its VM last said. It starts as `<agent>/<name>`, and an agent may switch it. */
   branch: string;
   base: string | null;
   vm: string;

@@ -476,6 +476,8 @@ export const migrations = [
   `,
   `ALTER TABLE vm_snapshots ADD COLUMN opencode_due TEXT;`,
   moveLegacySizes(),
+  // `vmbridge codex` and `vmbridge claude` make worktrees too. Those from before are all OpenCode's.
+  `ALTER TABLE opencode_worktrees ADD COLUMN agent TEXT NOT NULL DEFAULT 'opencode';`,
 ];
 
 /**

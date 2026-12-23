@@ -1,6 +1,6 @@
 import { createInterface } from "node:readline";
 import { providerIds } from "@vmbridge/contracts";
-import { savedSignIn } from "./opencode.ts";
+import { savedSignIn } from "./sign-in.ts";
 
 type Id = string | number;
 type ObjectValue = Record<string, unknown>;
