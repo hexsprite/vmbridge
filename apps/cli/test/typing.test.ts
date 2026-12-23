@@ -331,22 +331,22 @@ test("the terminal never gets the VM's own requests to copy or to read the clipb
   expect(new Set(copied)).toEqual(new Set([`c;${text}`, "c;?"]));
 });
 
-test("a long copy that comes in many pieces is quick, and one that never ends does not hold the output back", async () => {
+test.each([["\x1b]", "\x07"], ["\x9d", "\x9c"], ["\x1b]", "\x9c"]])("a long copy that comes in many pieces is quick, and one that never ends does not hold the output back: %j to %j", async (opens, ends) => {
   const copied: string[] = [];
   let written = "";
   const typing = new Typing(size, (text) => void (written += text), (sequence) => copied.push(sequence));
   const piece = "A".repeat(4_096);
   const before = process.cpuUsage();
-  void typing.output("\x1b]52;c;");
+  void typing.output(`${opens}52;c;`);
   for (let i = 0; i < 1_500; i++) void typing.output(piece);
-  await typing.output("\x07after");
+  await typing.output(`${ends}after`);
   // Searched again with every piece, this takes several seconds. Only this process's own work counts, however busy the
   // machine is.
   const { user, system } = process.cpuUsage(before);
   expect((user + system) / 1_000).toBeLessThan(1_500);
   expect(copied.map((sequence) => sequence.length)).toEqual([2 + 1_500 * piece.length]);
   expect(written).toBe("after");
-  void typing.output("\x1b]52;c;");
+  void typing.output(`${opens}52;c;`);
   for (let i = 0; i < 17; i++) void typing.output("A".repeat(1_000_000));
   await typing.output("back");
   expect(written).toEndWith("back");
