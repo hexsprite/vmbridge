@@ -364,7 +364,7 @@ describe("launching other agents", () => {
       const response = await handle(new Request(`http://bridge.test/api/vmbridge/${agent}`, { method: "POST", body: JSON.stringify(body) }), "mac");
       return (await response.text()).trim().split("\n").map((line) => JSON.parse(line) as OpenCodeLaunchEvent);
     };
-    return { store, hub, handle, calls, post };
+    return { store, hub, codex, handle, calls, post };
   };
 
   test("needs its VM until the terminal leaves, or the launch fails", async () => {
@@ -393,6 +393,17 @@ describe("launching other agents", () => {
       ((await (await handle(new Request(`http://bridge.test/api/vmbridge/${agent}?remote=x`))).json()) as OpenCodeWorktrees).worktrees.map((worktree) => worktree.name);
     expect(await names("codex")).toEqual(["ab12cd34"]);
     expect(await names("opencode")).toEqual([]);
+  });
+
+  test("asks for the address while the agent still starts, and is ready once both are", async () => {
+    const { codex, post } = setup();
+    const asked = Promise.withResolvers<void>();
+    // Would never start if the address waited for it.
+    codex.start = () => asked.promise;
+    codex.address = ({ name }) => (asked.resolve(), { path: `/codex/${name}`, password: "secret" });
+    expect((await post("codex", { remote: "x" })).at(-1)).toMatchObject({ ready: { path: "/codex/ab12cd34" } });
+    codex.start = async () => Promise.reject(new Error("Codex did not start."));
+    expect((await post("codex", { remote: "x" })).at(-1)).toEqual({ error: "Codex did not start." });
   });
 
   test("does not open another agent's worktree, and has no address for an agent that cannot be launched", async () => {

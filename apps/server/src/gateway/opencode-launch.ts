@@ -42,7 +42,10 @@ export interface LaunchAgent {
   label: string;
   /** Gets the agent ready on an awake VM. It runs beside the worktree being made, so it cannot count on the folder. */
   start(vmId: string, detail: (text: string) => void): Promise<unknown>;
-  /** Where the terminal reaches it, under VM Bridge's address, and the password it asks for. Called once all is ready. */
+  /**
+   * Where the terminal reaches it, under VM Bridge's address, and the password it asks for. Called once the worktree is
+   * there, while `start` may still run.
+   */
   address(target: LaunchTarget): LaunchAddress | Promise<LaunchAddress>;
 }
 
@@ -187,8 +190,8 @@ async function launch({ store, hub, clones, traffic }: Deps, kind: AgentKind, ag
         step(`Starting ${agent.label}`);
         showOpening = true;
         if (openingDetail) detail(openingDetail);
-        await (opening ?? start(vmId));
-        const address = await agent.address({ projectId: project.id, vmId, name: worktree.name, directory: worktree.path, settings, clientId });
+        const target = { projectId: project.id, vmId, name: worktree.name, directory: worktree.path, settings, clientId };
+        const [address] = await Promise.all([agent.address(target), opening ?? start(vmId)]);
         traffic.record({ kind: "system", operation: `${agent.label} worktree for ${project.title}`, vmId, status: "ok", durationMs: Math.round(performance.now() - started) });
         const vm = store.vm(vmId);
         const github = githubName(project.url);
