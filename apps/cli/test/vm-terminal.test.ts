@@ -31,16 +31,17 @@ async function until<T>(what: string, answer: () => T | undefined | false | null
 }
 
 /** Runs the terminal client in a pty, with this test in the place of VM Bridge and the VM's T3. Pi's has the size of `pi-screens.ts`. */
-function open(terminal: Partial<AgentTerminal> = {}, bin = "", env: Record<string, string> = {}, app: "claude" | "pi" = "claude") {
+function open(terminal: Partial<AgentTerminal> = {}, bin = "", env: Record<string, string> = {}, app: "claude" | "pi" = "claude", early = false) {
   const requests: Request[] = [];
   const attaches = () => requests.filter((request) => request.tag === "terminal.attach");
   let socket: Bun.ServerWebSocket<undefined> | null = null;
   /** Why a request fails. An empty text lets it through, and null leaves it without an answer. */
-  const vm = { answer: (_request: Request): string | null => "", refuse: false };
+  const vm = { answer: (_request: Request): string | null => "", refuse: false, asked: 0 };
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
     fetch(request, server) {
+      vm.asked++;
       if (!vm.refuse && request.headers.get("authorization") === "Bearer secret" && server.upgrade(request)) return;
       return new Response(null, { status: 503 });
     },
@@ -64,14 +65,18 @@ function open(terminal: Partial<AgentTerminal> = {}, bin = "", env: Record<strin
 
   const options = { token: "secret", vm: "vm1", terminal: { ...running, ...terminal } };
   const program = `import { showVmTerminal } from ${JSON.stringify(join(import.meta.dir, "../src/vm-terminal.ts"))};
+import { Connection } from ${JSON.stringify(join(import.meta.dir, "../src/rpc-connection.ts"))};
 import { ${app}App as app } from ${JSON.stringify(join(import.meta.dir, `../src/${app}.ts`))};
 const typed = [];
 const keep = (bytes) => typed.push(String(bytes));
 process.stdin.setRawMode(true);
 process.stdin.on("data", keep);
 const ahead = { cancelled: new Promise(() => {}), take: () => (process.stdin.off("data", keep), typed) };
+const url = new URL("http://127.0.0.1:${server.port}/ws");
+const connection = ${early} ? new Connection(url, "secret") : undefined;
+if (connection) await Bun.sleep(300);
 try {
-  process.exitCode = await showVmTerminal({ url: new URL("http://127.0.0.1:${server.port}/ws"), app, ahead, ...${JSON.stringify(options)} });
+  process.exitCode = await showVmTerminal({ url, connection, app, ahead, ...${JSON.stringify(options)} });
 } catch (error) {
   console.error(error.message);
   process.exitCode = 1;
@@ -178,6 +183,18 @@ test("shows the program and nothing of the shell it starts from, and ends with i
   expect(performance.now() - ended).toBeLessThan(1_500);
   expect(client.requests.at(-1)).toMatchObject({ tag: "terminal.close", payload: { deleteHistory: true } });
   expect(client.shown()).toEndWith(`Welcome${switchedOff}\r\n`);
+});
+
+test("uses the connection made while the VM got ready, or makes another when that one is lost by then", async () => {
+  for (const refuse of [false, true]) {
+    const client = open({}, "", {}, "claude", true);
+    client.vm.refuse = refuse;
+    await until("the early connection", () => client.vm.asked === 1);
+    client.vm.refuse = false;
+    await client.attach({ pid: 7, history: "root@vm:~# ", sequence: 1 });
+    await until("the command", () => client.typed().length === 1);
+    expect(client.vm.asked).toBe(refuse ? 2 : 1);
+  }
 });
 
 test("a prompt written during the launch goes in as one text, then its Enter", () => {

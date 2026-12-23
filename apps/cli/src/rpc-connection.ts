@@ -8,6 +8,11 @@ interface Request {
   waitingSince?: number;
 }
 
+interface Listener {
+  open(): void;
+  lost(): void;
+}
+
 /** How long nothing may come before this asks for a sign of life, then before the connection counts as lost. */
 const quiet = { ask: 10_000, lost: 25_000 };
 /** The same while a request waits for its answer, as when the user types. */
@@ -19,27 +24,31 @@ export class Connection {
   private readonly requests = new Map<string, Request>();
   private serial = 0;
   private closed = false;
+  private on?: Listener;
   // The clock, not `performance.now()`, which stands still while a laptop sleeps.
   private heardAt = Date.now();
   private readonly timer = setInterval(() => this.check(), 1_000);
 
-  constructor(
-    url: URL,
-    token: string,
-    private readonly on: { open(): void; lost(): void },
-  ) {
+  constructor(url: URL, token: string) {
     const address = new URL(url);
     address.protocol = url.protocol === "https:" ? "wss:" : "ws:";
     address.searchParams.set("orchestrationProtocol", "2");
     this.socket = new WebSocket(address, { headers: { authorization: `Bearer ${token}` } });
     this.socket.addEventListener("open", () => {
       this.heardAt = Date.now();
-      if (!this.closed) on.open();
+      if (!this.closed) this.on?.open();
     });
     this.socket.addEventListener("message", (event) => this.receive(JSON.parse(String(event.data)) as Wire));
     // Before it is open, both come.
     this.socket.addEventListener("error", () => this.lose());
     this.socket.addEventListener("close", () => this.lose());
+  }
+
+  /** Tells `on` from now on, and at once what it missed: a connection can be opened before anyone needs it. */
+  use(on: Listener) {
+    this.on = on;
+    if (this.closed) on.lost();
+    else if (this.socket.readyState === WebSocket.OPEN) on.open();
   }
 
   /** Sends a request unless the connection is gone. `answer` gets every frame of the answer. */
@@ -70,7 +79,7 @@ export class Connection {
   lose() {
     if (this.closed) return;
     this.close();
-    this.on.lost();
+    this.on?.lost();
   }
 
   private receive(frame: Wire) {

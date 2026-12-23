@@ -82,6 +82,8 @@ interface Options {
   /** VM Bridge's address for T3's requests, and its token. */
   url: URL;
   token: string;
+  /** One opened there already, while the VM got ready. */
+  connection?: Connection;
   terminal: AgentTerminal;
   /** The VM's name, for the window title while it cannot be reached. */
   vm: string;
@@ -177,7 +179,7 @@ class VmTerminal {
     process.on("SIGTERM", this.onTerminate);
     process.on("SIGHUP", this.onHangup);
     process.on("exit", this.switchBack);
-    this.connect();
+    this.connect(this.options.connection);
     return this.done.promise;
   }
 
@@ -248,8 +250,9 @@ class VmTerminal {
 
   // The connection
 
-  private connect() {
-    const connection = new Connection(this.options.url, this.options.token, {
+  private connect(connection = new Connection(this.options.url, this.options.token)) {
+    this.connection = connection;
+    connection.use({
       open: () => this.attach(connection),
       lost: () => {
         if (this.ended) return;
@@ -262,7 +265,6 @@ class VmTerminal {
         this.retryTimer = setTimeout(() => this.connect(), Math.min(5_000, 250 * 2 ** this.tries++));
       },
     });
-    this.connection = connection;
   }
 
   private attach(connection: Connection) {

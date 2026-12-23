@@ -16,6 +16,8 @@ export interface TerminalAgent {
   check?(): unknown;
   /** This machine's settings for the agent, which its session on the VM starts with. */
   settings?(root: string): Record<string, unknown>;
+  /** Called once VM Bridge has taken the launch, for what need not wait for the VM. */
+  begin?(session: SignIn): void;
   /**
    * Runs the agent's app in this terminal until it closes. The terminal is the view's until `view.close`, which answers
    * the prompt written there. Answers the app's exit code.
@@ -114,6 +116,7 @@ async function open(
   const start = async () => {
     const [{ root, remote, branch }] = await Promise.all([repo, agent.check?.()]);
     const { session, response } = await ask(path, { method: "POST", body: JSON.stringify({ remote, ...target(branch), settings: agent.settings?.(root) }) });
+    agent.begin?.(session);
     return { root, session, ready: await follow(response, view) };
   };
   const { root, session, ready } = await start().catch((error: unknown) => {
