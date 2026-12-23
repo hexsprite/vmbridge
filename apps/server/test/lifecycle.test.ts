@@ -978,6 +978,8 @@ describe("machines that stop and start without VM Bridge", () => {
     fleet.on("wakeFailed", () => failures++);
     const back: string[] = [];
     fleet.on("back", (id) => back.push(id));
+    const notices: string[] = [];
+    fleet.on("notice", ({ title }) => notices.push(title));
 
     await expect(fleet.ensure(vm.id)).rejects.toThrow("no capacity");
     expect(store.vm(vm.id)).toMatchObject({ state: "error", error: "AWS has no capacity for this instance right now. VM Bridge keeps trying and tells you when it is up." });
@@ -998,6 +1000,8 @@ describe("machines that stop and start without VM Bridge", () => {
     await until(() => Boolean(fleet.backend(vm.id)));
     expect(back).toEqual([vm.id]);
     expect(fleet.waitingForMachine(vm.id)).toBe(false);
+    // One notice when the wait starts, however many tries it takes, and one when it ends.
+    expect(notices).toEqual([`boxd is taking longer to start ${vm.name}`, `${vm.name} is up`]);
   });
 
   test("a spot instance AWS takes back mid-turn is not put to sleep, and connects again once AWS starts it", async () => {

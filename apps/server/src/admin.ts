@@ -17,7 +17,7 @@ import {
 } from "@vmbridge/contracts";
 import { analyticsReport } from "./analytics.ts";
 import { InvalidSignIn, type AgentAuth, type TokenInput } from "./agent-auth/profiles.ts";
-import { InvalidPassword, TooManyAttempts, type DashboardAuth } from "./auth/dashboard.ts";
+import { InvalidPassword, isLoopback, TooManyAttempts, type DashboardAuth } from "./auth/dashboard.ts";
 import { testAddress } from "./connection-test.ts";
 import { fetchGitHubAccount, fetchGitHubRepos, GitHubRejected, type PullRequests } from "./github.ts";
 import type { Clients } from "./auth/clients.ts";
@@ -143,8 +143,15 @@ export class Admin {
   /** The dashboard's install of a new release is running. A second Update click while it runs does nothing. */
   private installing = false;
   private installError: string | null = null;
+  /** Event streams of the menu bar app on this machine that show notices as notifications themselves. */
+  private notifiers = 0;
 
   constructor(private readonly deps: AdminDeps) {}
+
+  /** The menu bar app is showing notices on this machine, so VM Bridge need not. */
+  get notified() {
+    return this.notifiers > 0;
+  }
 
   async fetch(request: Request, origin: RequestOrigin): Promise<Response> {
     const path = new URL(request.url).pathname.slice("/admin/api".length);
@@ -235,7 +242,11 @@ export class Admin {
       }
       return json({ ok: true }, 202);
     }
-    if (path === "/events" && method === "GET") return this.events(request);
+    if (path === "/events" && method === "GET") {
+      // Only an app on this machine stands in for its notifications: one on another machine shows them there.
+      const notifies = new URL(request.url).searchParams.get("notifies") === "1" && isLoopback(address);
+      return this.events(request, notifies);
+    }
     if (path === "/traffic" && method === "GET") return json(this.deps.traffic.recent);
     if (path === "/usage" && method === "GET") {
       const { from, to } = timeRange(request);
@@ -942,7 +953,7 @@ export class Admin {
   }
 
   /** Server-sent events: every traffic event, a fresh overview whenever the fleet changes, and notices to show. */
-  private events(request: Request) {
+  private events(request: Request, notifies: boolean) {
     const { traffic, fleet, hub, auth } = this.deps;
     const encoder = new TextEncoder();
     let cleanup = () => {};
@@ -982,7 +993,9 @@ export class Admin {
         // The cookie was checked when the stream opened. Stop sending once that session ends.
         const unwatch = auth.watch(request, close);
         sendOverview();
+        if (notifies) this.notifiers++;
         cleanup = () => {
+          if (notifies) this.notifiers--;
           clearTimeout(timer);
           clearInterval(heartbeat);
           unsubscribe();
