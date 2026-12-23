@@ -47,14 +47,13 @@ function localSettings() {
 }
 
 /** Codex's app, recent enough to work on another machine. OpenAI calls that experimental, so it asks the app itself. */
-function checkCodex() {
+async function checkCodex() {
   const found = Bun.which("codex");
   if (!found) throw new Error("Codex is not installed. Install it with `npm install -g @openai/codex`, then run this again.");
-  const ask = (option: string) => Bun.spawnSync([found, option], { stderr: "pipe" }).stdout.toString();
-  if (!ask("--help").includes("--remote-auth-token-env")) {
-    throw new Error(`This is ${ask("--version").trim() || "an unknown Codex"}, which cannot work on a VM. Update Codex, then run this again.`);
+  const ask = (option: string) => Bun.spawn([found, option], { stdout: "pipe", stderr: "ignore" }).stdout.text();
+  if (!(await ask("--help")).includes("--remote-auth-token-env")) {
+    throw new Error(`This is ${(await ask("--version")).trim() || "an unknown Codex"}, which cannot work on a VM. Update Codex, then run this again.`);
   }
-  return found;
 }
 
 const tokenVariable = "VMBRIDGE_CODEX_TOKEN";
@@ -62,17 +61,18 @@ const tokenVariable = "VMBRIDGE_CODEX_TOKEN";
 export const codex: TerminalAgent = {
   kind: "codex",
   label: "Codex",
-  prompt: "none",
-  check: () => void checkCodex(),
+  prompt: "finished",
+  check: checkCodex,
   async run({ ready, session, root, view }) {
-    view.close();
     const relay = codexRelay(new URL(ready.path, session.url), { password: ready.password, settings: localSettings(), directory: ready.directory });
+    const { text } = view.close();
     try {
       const child = Bun.spawn(
         [
-          checkCodex(),
+          "codex",
           ...(ready.sessionId ? ["resume", ready.sessionId] : []),
           ...["--remote", relay.url, "--remote-auth-token-env", tokenVariable, "--cd", ready.directory],
+          ...(text.trim() ? ["--", text] : []),
         ],
         { cwd: root, env: { ...process.env, [tokenVariable]: relay.token }, stdio: ["inherit", "inherit", "inherit"] },
       );
