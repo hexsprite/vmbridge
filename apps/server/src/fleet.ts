@@ -1983,8 +1983,9 @@ ${makeWorktreeProgram(checkout, name, branch, base)}`,
       // OpenCode's and Codex's prompts pass through VM Bridge, which notes them on the way.
       const prompt = program ? lastPrompt(box, program, path).catch(() => undefined) : undefined;
       const kept = async (branch?: string) => ({ removed: false, branch, prompt: await prompt });
-      if (await agentBusy(box)) return kept();
+      // One the user left while it was starting still runs commands, which must not count as an agent at work.
       if (program && !(await forgetProgram(box, program, path))) return kept();
+      if (await agentBusy(box)) return kept();
       const answer = await runProgram(box, removeWorktreeProgram(checkout, name, agent), "Removing a worktree");
       if (answer === "removed") return { removed: true };
       return kept(answer.replace(/^kept ?/, "").trim() || undefined);

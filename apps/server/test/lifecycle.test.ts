@@ -184,7 +184,12 @@ function setup(skillRoots?: string[]) {
       opencode.stops++;
       return ok();
     }
-    if (program.includes("-terminals")) return ok(program.includes("printf open") ? (claude.open ? "open" : "") : claude.busy ? "busy" : "idle");
+    if (program.includes("-terminals")) {
+      if (!program.includes("printf open")) return ok(claude.busy ? "busy" : "idle");
+      // It answers once one that was left has ended.
+      if (!claude.open) claude.busy = false;
+      return ok(claude.open ? "open" : "");
+    }
     if (program.includes("git worktree remove")) return ok("removed");
     Object.assign(files, programFiles(program));
     for (const [, paths] of program.matchAll(/^rm -f (.+)$/gm)) for (const path of paths!.split(" ")) delete files[path];
@@ -1973,7 +1978,9 @@ describe("idle sleep", () => {
     await hub.sweep(first + 24 * 60 * 60_000);
     expect(events).toEqual(["create", "wake", "sleep"]);
 
+    // Left while it was starting, with its first commands still running.
     claude.open = false;
+    claude.busy = true;
     await fleet.ensure(vm.id);
     expect(await fleet.removeWorktree(vm.id, "p1", "ab12cd34", "claude")).toEqual({ removed: true });
   });
