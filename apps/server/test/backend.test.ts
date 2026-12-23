@@ -37,6 +37,7 @@ test("a terminal's own socket opens where the provider keeps the authorization h
   expect((await backend.connectViewer()).open).toBe(true);
   expect(cookies).toEqual([expect.stringMatching(/^t3_session_.+=t3-token$/), cookies[0]!]);
   await backend.close();
+});
 
 test("a viewer opened ahead goes to the first terminal, and one that dropped is opened again", async () => {
   const sockets: WebSocket[] = [];
