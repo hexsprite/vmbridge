@@ -293,6 +293,50 @@ test("a new shell in the program's place starts it again and gets none of its ke
   expect(client.shown()).not.toContain("root@vm");
 });
 
+test("typing goes on in the old screen until Claude Code has started again on a VM that lost its memory", async () => {
+  const client = await started();
+  const rule = "─".repeat(80);
+  client.event({ type: "output", data: `\x1b[H\x1b[2J\r\n${rule}\r\n❯\u00a0\r\n${rule}\x1b[1A\x1b[3G`, sequence: 3 });
+  await client.sees("❯");
+  client.vm.answer = () => "This terminal's VM is not connected, so nothing was sent.";
+  client.type("a");
+  await client.sees("Reconnecting to vm1");
+  await client.sees("\x1b[0ma");
+
+  client.vm.answer = () => "";
+  client.cut();
+  await client.attach({ pid: 8, history: "root@vm:~# ", sessionGeneration: "g2", sequence: 1 });
+  await until("the command", () => client.typed().length === 3);
+  client.type("b");
+  await client.sees("\x1b[0mb");
+  expect(client.shown()).not.toContain(switchedOff);
+
+  client.event({ type: "output", data: `${marker}\x1b[?2004hAgain`, sequence: 2 });
+  await client.sees("Again");
+  expect(client.shown()).toContain(switchedOff);
+  await until("both keys", () => client.typed().length === 5);
+  expect(client.typed().slice(3)).toEqual(["a", "b"]);
+});
+
+test("Claude Code hears whether the user is in the window once the VM is back, and nothing of their clicks meanwhile", async () => {
+  const client = await started();
+  client.type("\x1b[O");
+  await until("word that the user left", () => client.typed().length === 2);
+  client.vm.answer = () => "This terminal's VM is not connected, so nothing was sent.";
+  client.type("\x1b[I\x1b[<0;10;10M");
+  await client.sees("Reconnecting to vm1");
+  client.type("\x1b[<0;10;10m");
+  await Bun.sleep(50);
+  client.type("a");
+  await Bun.sleep(50);
+
+  client.vm.answer = () => "";
+  client.cut();
+  await client.attach({ pid: 7, history: " back", incremental: true, sequence: 2 });
+  await until("the key", () => client.typed().includes("a"));
+  expect(client.typed().slice(3)).toEqual(["\x1b[I", "a"]);
+});
+
 test("Ctrl+C leaves while the VM cannot be reached, and gives the terminal back", async () => {
   const client = await started();
   client.vm.refuse = true;

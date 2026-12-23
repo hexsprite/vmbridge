@@ -87,6 +87,8 @@ export class Typing {
   private drawn: { from: number; to: number; at: number } | null = null;
   /** What to say after a prompt that waits for the VM. Null while the VM can be reached. */
   private waiting: string | null = null;
+  /** Whether the user is in this window, once the terminal has said so. */
+  private focused = false;
   private cutOff = "";
   private oddSince: number | null = null;
   private work = Promise.resolve();
@@ -130,6 +132,22 @@ export class Typing {
     });
   }
 
+  /** What was sent as `id` never got to the VM and is not sent again. */
+  dropped(id: number) {
+    return this.next(() => {
+      this.keys = this.keys.filter((key) => key.id !== id);
+      this.redraw();
+    });
+  }
+
+  /** The user came to this window or left it. Claude Code shows its cursor only while they are in it. */
+  focus(focused: boolean) {
+    return this.next(() => {
+      this.focused = focused;
+      this.redraw();
+    });
+  }
+
   /** The mouse was moved or pressed: `data` is what the terminal said about it. */
   pointed(data: string) {
     return this.next(() => {
@@ -164,6 +182,7 @@ export class Typing {
   offline(note: string | null) {
     return this.next(() => {
       this.waiting = note;
+      this.trustInput();
       this.redraw();
     });
   }
@@ -179,11 +198,14 @@ export class Typing {
 
   resize(cols: number, rows: number) {
     return this.next(() => {
-      // The terminal has already moved its text around. Claude Code draws everything again.
+      // The terminal has already moved its text around. Claude Code draws everything again, unless its VM is away.
+      if (this.waiting !== null) this.write(this.takeAllOff());
       this.drawn = null;
       this.selecting.forget();
       this.unknown();
+      this.trustInput();
       this.screen.resize(cols, rows);
+      if (this.waiting !== null) this.redraw();
     });
   }
 
@@ -225,6 +247,11 @@ export class Typing {
     this.base = null;
     this.oddSince = null;
     this.confirmed = false;
+  }
+
+  /** A VM that is away cannot confirm where letters go by drawing one. An input on the screen is enough then, unless vim's commands could take them. */
+  private trustInput() {
+    if (this.waiting !== null && !this.vim) this.confirmed = true;
   }
 
   /** The bottom of the screen names vim's insert mode while letters go into the input. */
@@ -316,13 +343,26 @@ export class Typing {
       // The screen does not show spaces at the end.
       this.base = { ...line, after: lines[shown]!.after };
     }
-    if (!this.confirmed || this.screen.modes.synchronizedOutputMode) return "";
+    if (this.screen.modes.synchronizedOutputMode) return "";
+    // Claude Code took its cursor off when the user left, and cannot hear that they are back.
+    const missing = !line.block && this.waiting !== null && this.focused;
+    if (!this.confirmed) return missing ? this.drawCursor() : "";
     const room = this.screen.cols - edge - 2;
     const index = lines.findLastIndex((expected, index) => index >= (shown ?? drawn[0] ?? 0) && textOf(expected).length <= room);
     const wanted = lines[index] ?? line;
     const next = this.keys[index - (shown ?? 0)];
     const note = this.waiting !== null && next?.data === "\r" && textOf(wanted).trim() && textOf(wanted).length + this.waiting.length <= room ? this.waiting : "";
-    return same(wanted, line) && !note ? "" : this.draw(line, wanted, note);
+    if (same(wanted, line) && !note) return missing ? this.drawCursor() : "";
+    return this.draw({ ...line, block: line.block || missing }, wanted, note);
+  }
+
+  /** Draws the cursor on what is there. */
+  private drawCursor() {
+    const buffer = this.screen.buffer.active;
+    const x = buffer.cursorX;
+    this.drawn = { from: x, to: x + 1, at: x };
+    const cell = buffer.getLine(buffer.baseY + buffer.cursorY)!.getCell(x)!;
+    return `${written({ ...lookOf(cell), inverse: true })}\x1b[0m${across(-1)}`;
   }
 
   /** Draws `wanted` over `line`, with the cursor where it belongs. Moves only sideways: the terminal may have scrolled differently. */

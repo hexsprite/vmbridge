@@ -52,6 +52,12 @@ function setup({ prompt = "❯\u00a0", roundTrip = 60 } = {}) {
       const line = user.buffer.active.getLine(baseY + cursorY)!.translateToString(false);
       return `${line.slice(0, cursorX)}|${line.slice(cursorX)}`.trimEnd().replace("\u00a0", " ");
     },
+    /** Whether the user sees a block where the cursor is. */
+    async cursor() {
+      await flush(user);
+      const { cursorX, cursorY, baseY } = user.buffer.active;
+      return Boolean(user.buffer.active.getLine(baseY + cursorY)!.getCell(cursorX)!.isInverse());
+    },
     /** Fails unless the user sees exactly what the VM drew. */
     async same() {
       await Promise.all([flush(user), flush(vm)]);
@@ -217,6 +223,41 @@ test("while the VM is away typing goes on, and a prompt that waits says so", asy
   expect(await terminal.input()).toBe("❯ |");
   await terminal.answer("\b\x1b[K");
   await terminal.same();
+});
+
+test("while the VM is away letters show though it never drew one, and after the window changed its size", async () => {
+  const terminal = setup();
+  await terminal.open();
+  await terminal.typing.offline(" sends once vm1 is back");
+  await terminal.type("h");
+  expect(await terminal.input()).toBe("❯ h|");
+  await terminal.typing.resize(size.cols, size.rows);
+  expect(await terminal.input()).toBe("❯ h|");
+  await terminal.type("i");
+  expect(await terminal.input()).toBe("❯ hi|");
+});
+
+test("a key that never got to the VM does not hold back the letters after it", async () => {
+  const terminal = await ready();
+  await terminal.typing.offline(" sends once vm1 is back");
+  await terminal.type("\x1b[<0;10;5M", "i");
+  expect(await terminal.input()).toBe("❯ h|");
+  await terminal.typing.dropped(2);
+  expect(await terminal.input()).toBe("❯ hi|");
+});
+
+test("the cursor is there for a user who comes back to the window while the VM is away", async () => {
+  const terminal = await ready();
+  await terminal.typing.offline(" sends once vm1 is back");
+  expect(await terminal.cursor()).toBe(false);
+  await terminal.typing.focus(true);
+  expect(await terminal.cursor()).toBe(true);
+  await terminal.type("i");
+  expect(await terminal.input()).toBe("❯ hi|");
+  expect(await terminal.cursor()).toBe(true);
+  await terminal.type("\x7f");
+  await terminal.typing.focus(false);
+  expect(await terminal.cursor()).toBe(false);
 });
 
 test("letters show from the first one in a Claude Code that just started", async () => {

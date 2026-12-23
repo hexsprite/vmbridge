@@ -36,6 +36,8 @@ const namedEnter = "\x1b[13u";
 
 /** Claude Code says this after a first Ctrl+C or Ctrl+D, and the same again ends it. */
 const endsWith = { c: /ctrl.c again to exit/i, d: /ctrl.d again to exit/i };
+/** What the terminal says about the mouse, and about the user coming to its window or leaving it. */
+const reports = /\x1b\[(?:<\d+;\d+;\d+[Mm]|[IO])/g;
 const quits = (data: string) => isCtrl(data, "c") || isCtrl(data, "d");
 
 /** Cuts text into writes that fit, never inside a character of two units. */
@@ -117,6 +119,8 @@ class VmTerminal {
   private signed = false;
   private held: Key[] = [];
   private order = 0;
+  /** The last the terminal said about the user coming to its window or leaving it. */
+  private focus?: string;
   private startTimer?: Timer;
   private retryTimer?: Timer;
   private suspended = false;
@@ -291,9 +295,6 @@ class VmTerminal {
   private start(pid: number) {
     const { command } = this.options.terminal;
     this.pause();
-    // What ran here before is gone, as after its VM lost its memory in its sleep.
-    void this.typing.output(this.leaving());
-    void this.typing.started();
     this.pid = pid;
     this.hidden = "";
     clearTimeout(this.startTimer);
@@ -318,6 +319,10 @@ class VmTerminal {
       clearTimeout(this.startTimer);
       output = this.hidden.slice(at + marker.length);
       this.hidden = null;
+      // What ran here before is gone, as after its VM lost its memory in its sleep. Its screen stayed until now, for
+      // the user to go on typing in.
+      void this.typing.output(this.leaving());
+      void this.typing.started();
       this.takeOver();
       void this.typing.output(output);
       return this.resume();
@@ -367,7 +372,16 @@ class VmTerminal {
     if (isCtrl(data, "z")) return void this.suspend();
     // Claude Code cannot take them, and there would be no other way out.
     if (!this.live && quits(data)) return this.done.resolve(130);
-    if (!this.live && notTyped.test(data)) return;
+    const focus = data.match(/\x1b\[[IO]/g)?.at(-1);
+    if (focus) {
+      this.focus = focus;
+      void this.typing.focus(focus === "\x1b[I");
+    }
+    if (!this.live) {
+      if (notTyped.test(data)) return;
+      // A click wakes the VM, but the screen it was meant for is gone by then.
+      data = data.replace(reports, "");
+    }
     const leaves = this.live && (["c", "d"] as const).some((letter) => isCtrl(data, letter) && this.typing.shows(endsWith[letter]));
     for (const part of writes(data)) {
       const key = { order: ++this.order, data: part };
@@ -398,8 +412,10 @@ class VmTerminal {
       if (!failure) return void this.typing.taken(order);
       // Only a key VM Bridge says it did not send is sent again. Any other may have arrived.
       if (!/nothing was sent/i.test(failure)) return void this.typing.forget();
+      const typed = data.replace(reports, "");
       // One that quits must not wait for the VM either: it would quit Claude Code much later, or wake the VM for nobody.
-      if (!notTyped.test(data) && !quits(data)) this.held.push({ order, data });
+      if (typed && !notTyped.test(typed) && !quits(typed)) this.held.push({ order, data: typed });
+      else void this.typing.dropped(order);
       this.pause();
     });
   }
@@ -410,6 +426,8 @@ class VmTerminal {
     void this.typing.offline(null);
     if (this.signed && !this.suspended) process.stdout.write(this.modes.title());
     this.signed = false;
+    // It may have changed while Claude Code could not hear of it.
+    if (this.focus) this.send({ order: ++this.order, data: this.focus });
     const keys = this.held.sort((a, b) => a.order - b.order);
     this.held = [];
     for (const { order, data } of keys) this.send({ order, data: data === "\r" ? namedEnter : data });
