@@ -55,7 +55,8 @@ See [docs/railway.md](docs/railway.md).
 1. Run `vmbridge` and open the setup link it prints.
 2. Set a dashboard password, add a provider and sign in your agents.
 3. Under **Settings**, **Devices**, create a pairing link and paste it into T3 Code as a remote
-   environment. For OpenCode, run `vb opencode` in a repository instead.
+   environment. For OpenCode or Codex in a terminal, run `vb opencode` or `vb codex` in a
+   repository instead.
 
 ## Commands
 
@@ -68,6 +69,8 @@ vmbridge service uninstall                        Remove the background service
 vmbridge password                                 Set a new dashboard password
 vmbridge opencode [--branch <name>]               Open OpenCode on a VM, in a new worktree
 vmbridge opencode resume [<id>]                   Open a worktree again, picked from a list
+vmbridge codex [--branch <name>]                  Open Codex on a VM, in a new worktree
+vmbridge codex resume [<id>]                      Open a worktree again, picked from a list
 vmbridge login <pairing link>                     Sign this terminal in to another VM Bridge
 ```
 
