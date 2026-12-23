@@ -11,7 +11,7 @@ function look(terminal: Terminal) {
   const buffer = terminal.buffer.active;
   const cells = Array.from({ length: size.rows * size.cols }, (_, index) => {
     const cell = buffer.getLine(buffer.baseY + Math.floor(index / size.cols))!.getCell(index % size.cols)!;
-    return [cell.getChars() || " ", cell.getFgColorMode(), cell.getFgColor(), cell.getBgColorMode(), cell.getBgColor(), cell.isInverse(), cell.isDim()].join();
+    return [cell.getChars() || " ", cell.getFgColorMode(), cell.getFgColor(), cell.getBgColorMode(), cell.getBgColor(), cell.isInverse(), cell.isDim(), cell.isStrikethrough()].join();
   });
   return { cells, x: buffer.cursorX, y: buffer.cursorY };
 }
@@ -273,9 +273,9 @@ test("letters show from the first one in a Claude Code that just started", async
   expect(await terminal.input()).toBe("❯ h|");
 });
 
-test("the VM's text keeps its color when letters are predicted in the middle of it", async () => {
+test("the VM's text keeps its color and strikethrough when letters are predicted in the middle of it", async () => {
   const terminal = await ready();
-  await terminal.draw("\x1b7\x1b[1;1H\x1b[1;38;5;211mClau");
+  await terminal.draw("\x1b7\x1b[1;1H\x1b[1;9;38;5;211mClau");
   await terminal.draw("\x1b[3;4H");
   await terminal.type("e");
   expect(await terminal.input()).toBe("❯ he|");
