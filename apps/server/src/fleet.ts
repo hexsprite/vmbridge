@@ -202,8 +202,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
   private readonly registrations = new Map<string, Promise<void>>();
   /** OpenCode on awake VMs, from its first use until the VM goes offline. */
   private readonly opencodes = new Map<string, OpenCodeServer | Promise<OpenCodeServer>>();
-  /** VMs being woken for OpenCode (see `machine`), whose server starts while the wake prepares the VM. */
-  private readonly openCodeWakes = new Set<string>();
+  /** VMs being woken for OpenCode, with how many callers of `machine` wait: its server starts while the wake prepares the VM. */
+  private readonly openCodeWakes = new Map<string, number>();
   /** Machines woken from a sleep that ends their processes, so nothing of OpenCode runs there until VM Bridge starts it. */
   private readonly restarted = new WeakSet<Box>();
   /** OpenCode's preview, asked for as a wake for OpenCode starts: a new boxd route takes many seconds to answer. */
@@ -633,6 +633,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
    * aborts, so a launch that left does not hold up the next one, which can share the wake.
    */
   async machine(vmId: string, detail?: (text: string) => void, signal?: AbortSignal): Promise<Box> {
+    signal?.throwIfAborted();
     const ready = this.prepared.has(vmId) && this.boxes.get(vmId);
     if (ready) return ready;
     // The wake goes straight on to T3 once prepared, before this stops listening, so nothing after that is passed on.
@@ -640,7 +641,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       if (id === vmId && !this.prepared.has(vmId)) detail?.(text);
     };
     this.on("wakeDetail", forward);
-    this.openCodeWakes.add(vmId);
+    this.openCodeWakes.set(vmId, (this.openCodeWakes.get(vmId) ?? 0) + 1);
     try {
       const wake = this.ensure(vmId, signal);
       wake.catch(() => {});
@@ -657,7 +658,9 @@ export class Fleet extends EventEmitter<FleetEvents> {
       return box;
     } finally {
       this.off("wakeDetail", forward);
-      this.openCodeWakes.delete(vmId);
+      const others = (this.openCodeWakes.get(vmId) ?? 1) - 1;
+      if (others) this.openCodeWakes.set(vmId, others);
+      else this.openCodeWakes.delete(vmId);
     }
   }
 
@@ -1143,7 +1146,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
     return this.exclusive(vmId, async () => {
       // Put to sleep, it no longer waits for a machine. The idle sweep leaves waiting VMs alone (see `waitingForMachine`).
       this.waiting.delete(vmId);
-      this.reclaimed.delete(vmId);
+      // Kept while `idle` may still refuse, so the VM's provider taking it back is not told about twice.
+      if (!idle) this.reclaimed.delete(vmId);
       const vm = this.store.vm(vmId);
       const backend = this.backends.get(vmId);
       // A checkpoint means the sandbox is already gone, such as after a failed wake put the VM back to sleep.
@@ -1154,6 +1158,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       if (idle && backend?.open && !(await idle(backend))) return;
       // Nothing may wait between this check and taking the backend away, or new work could start on a closing socket.
       if (idle && this.leased(vmId)) return;
+      this.reclaimed.delete(vmId);
       this.backends.delete(vmId);
       // Not ready from here, so a wake asked for while the sleep finishes waits for it and wakes the VM again.
       this.prepared.delete(vmId);

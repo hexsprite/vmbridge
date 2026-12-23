@@ -1226,6 +1226,19 @@ describe("machines that stop and start without VM Bridge", () => {
     expect(events).toEqual(["sleep"]);
   });
 
+  test("a VM AWS warns it takes back while OpenCode works stays up, and is told about once", async () => {
+    const { fleet, store, driver, events, opencode, recorded } = idleFleet();
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    Object.assign(driver, { reclaiming: async () => new Set(["sb1"]) });
+    opencode.busy = true;
+    await fleet.watchReclaims();
+    await until(() => recorded.some((event) => event.operation === "Save threads before the VM is taken back"));
+    await fleet.watchReclaims();
+    expect(store.vmEventTimes(vm.id, "reclaim", 0)).toHaveLength(1);
+    expect(events).toEqual(["create", "wake"]);
+  });
+
   test("a sleeping VM whose machine was started outside VM Bridge shows as awake, unless VM Bridge was putting it to sleep", async () => {
     const { fleet, driver, events } = idleFleet();
     let machine = "paused";
@@ -1523,6 +1536,34 @@ describe("placing new threads", () => {
     await expect(placement).rejects.toThrow();
     await until(() => store.vms()[0]?.state === "ready");
     expect(store.vms()).toHaveLength(1);
+  });
+
+  test("a caller leaving a shared wake gets no VM, and OpenCode still starts early for the one who stays", async () => {
+    const { fleet, driver, box, opencode, events } = setup();
+    fleet.onConnect = async () => {};
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    await fleet.opencode(vm.id);
+    await fleet.sleep(vm.id);
+    await Bun.sleep(2);
+    const starting = gate();
+    driver.wake = async () => (events.push("wake"), await starting.promise, box);
+    events.length = 0;
+    const staying = fleet.machine(vm.id, undefined, new AbortController().signal);
+    await until(() => events.includes("wake"));
+    const person = new AbortController();
+    const leaving = fleet.machine(vm.id, undefined, person.signal);
+    person.abort();
+    await expect(leaving).rejects.toThrow();
+    // Gone before it even asked, as when it left during the step before.
+    const gone = fleet.machine(vm.id, undefined, person.signal).then(
+      () => "got the VM",
+      () => "rejected",
+    );
+    starting.release();
+    await staying;
+    expect(await gone).toBe("rejected");
+    await until(() => opencode.starts === 2);
   });
 
   test("a launch right after one that left shares its wake", async () => {
