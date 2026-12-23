@@ -1,9 +1,15 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import type { ServerWebSocket } from "bun";
-import { portableSettings } from "../src/codex.ts";
+import { portableSettings, resumeArguments } from "../src/codex.ts";
 import { codexRelay } from "../src/codex-relay.ts";
 
 const closers: (() => void)[] = [];
+
+test("a worktree opens its last thread again, and nothing else VM Bridge names becomes an argument", () => {
+  expect(resumeArguments(null)).toEqual([]);
+  expect(resumeArguments("01996a3e-7c1f-7d52-9b1e-3f6d2c8a4b10")).toEqual(["resume", "01996a3e-7c1f-7d52-9b1e-3f6d2c8a4b10"]);
+  for (const other of ["--config=x", "-c", "last", "01996a3e-7c1f-7d52-9b1e-3f6d2c8a4b10 --yolo"]) expect(() => resumeArguments(other)).toThrow("not a Codex session");
+});
 afterEach(() => {
   for (const close of closers.splice(0)) close();
 });

@@ -58,6 +58,13 @@ async function checkCodex() {
 
 const tokenVariable = "VMBRIDGE_CODEX_TOKEN";
 
+/** The app's arguments that open the thread last prompted in a worktree. Anything but a thread's id could be an option. */
+export function resumeArguments(sessionId: string | null | undefined) {
+  if (!sessionId) return [];
+  if (!/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(sessionId)) throw new Error("VM Bridge sent something that is not a Codex session.");
+  return ["resume", sessionId];
+}
+
 export const codex: TerminalAgent = {
   kind: "codex",
   label: "Codex",
@@ -70,7 +77,7 @@ export const codex: TerminalAgent = {
       const child = Bun.spawn(
         [
           "codex",
-          ...(ready.sessionId ? ["resume", ready.sessionId] : []),
+          ...resumeArguments(ready.sessionId),
           ...["--remote", relay.url, "--remote-auth-token-env", tokenVariable, "--cd", ready.directory],
           ...(text.trim() ? ["--", text] : []),
         ],

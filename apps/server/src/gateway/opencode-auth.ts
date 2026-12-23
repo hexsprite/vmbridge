@@ -16,7 +16,7 @@ function sign(password: string, payload: string) {
 
 // A stock client can lose the entire path when it builds an absolute API URL. Keep its target in the
 // credential, including across bridge restarts. Rotating the project password invalidates all sessions.
-// `clientId` is the device it was made for, when known. It only says whose traffic this is in the log.
+// `clientId` is the device it was made for, when known. `vb codex` works only while that device is paired.
 export function issueSession(password: string, projectId: string, worktree: Worktree | null, clientId?: string) {
   const expires = Date.now() + sessionSeconds * 1000;
   const payload = Buffer.from(JSON.stringify({ projectId, worktree, expires, clientId })).toString("base64url");

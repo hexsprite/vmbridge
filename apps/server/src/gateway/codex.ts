@@ -1,5 +1,6 @@
 // `vb codex`: the user's own Codex app, on the Codex server VM Bridge runs on a VM. Each connection is one WebSocket
 // relayed as it is, so this knows nothing of what they say to each other but the prompts.
+import type { Clients } from "../auth/clients.ts";
 import type { Fleet } from "../fleet.ts";
 import type { Store } from "../store.ts";
 import type { Traffic } from "../traffic.ts";
@@ -12,6 +13,9 @@ import { previewRelay } from "./preview.ts";
 /** One address for every worktree: the signed session says which, so an address cannot be changed to reach another. */
 export const codexSocketPath = "/api/vmbridge/codex/socket";
 
+/** A thread's id. It becomes an argument of the app on the user's computer when they open the worktree again. */
+const threadId = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
 /** The thread and text of a prompt the app sends, or null for anything else it does. */
 function prompt(data: Parameters<Viewer["received"]>[0]) {
   const text = typeof data === "string" ? data : new TextDecoder().decode(data);
@@ -22,7 +26,7 @@ function prompt(data: Parameters<Viewer["received"]>[0]) {
       params?: { threadId?: unknown; outputSchema?: unknown; input?: { type?: unknown; text?: unknown }[] };
     };
     // The app has Codex name a thread in a turn of its own, which asks for JSON as no prompt does.
-    if (method !== "turn/start" || typeof params?.threadId !== "string" || params.outputSchema) return null;
+    if (method !== "turn/start" || typeof params?.threadId !== "string" || !threadId.test(params.threadId) || params.outputSchema) return null;
     const said = params.input?.find((item) => item.type === "text")?.text;
     return { sessionId: params.threadId, text: typeof said === "string" ? said : null };
   } catch {
@@ -32,12 +36,13 @@ function prompt(data: Parameters<Viewer["received"]>[0]) {
 
 export class CodexGateway implements LaunchAgent {
   readonly label = "Codex";
-  private readonly relays = new Set<{ projectId: string; vmId: string; end(code: number, reason: string): void }>();
+  private readonly relays = new Set<{ projectId: string; vmId: string; clientId: string; end(code: number, reason: string): void }>();
 
   constructor(
     private readonly store: Store,
     private readonly fleet: Fleet,
     private readonly traffic: Traffic,
+    private readonly clients: Pick<Clients, "valid">,
   ) {
     const end = (which: { projectId?: string; vmId?: string }, reason: string) => {
       for (const relay of this.relays) if (relay.vmId === which.vmId || relay.projectId === which.projectId) relay.end(1001, reason);
@@ -54,21 +59,30 @@ export class CodexGateway implements LaunchAgent {
     return { path: codexSocketPath, password: issueSession(projectPassword(this.store, projectId), projectId, { vmId, name }, clientId) };
   }
 
+  /** Ends the connections of devices that were removed or whose sign-in expired. */
+  checkDevices() {
+    for (const relay of this.relays) if (!this.clients.valid(relay.clientId)) relay.end(1008, "Device removed");
+  }
+
   /** The app's socket. It opens at once and what the app sends waits, as a sleeping VM can take a minute to answer. */
   fetch(request: Request, relay: WatchUpgrade): Response | undefined {
     const session = authenticate(this.store, null, request.headers.get("authorization")?.match(/^Bearer (.+)$/)?.[1] ?? "");
+    // A session outlasts its device's sign-in, so the device must still be paired.
+    const clientId = session?.clientId;
+    if (!clientId || !this.clients.valid(clientId)) return Response.json({ error: "unauthorized" }, { status: 401 });
     // The worktree must still be there, on a VM the project still has.
-    const worktree = session?.worktree && this.store.openCodeWorktrees(session.projectId).find((row) => row.name === session.worktree?.name);
+    const worktree = session.worktree && this.store.openCodeWorktrees(session.projectId).find((row) => row.name === session.worktree?.name);
     if (!worktree || worktree.agent !== "codex" || worktree.vmId !== session.worktree?.vmId || !this.store.project(session.projectId)?.vms.some((entry) => entry.vmId === worktree.vmId)) {
       return Response.json({ error: "unauthorized" }, { status: 401 });
     }
     const { projectId, vmId, name } = worktree;
     // Counts only what the VM sends, as what the app sends may never reach it. Codex answers what it gets.
-    const passed = this.traffic.session({ operation: "Codex session", clientId: session.clientId, vmId });
+    const passed = this.traffic.session({ operation: "Codex session", clientId, vmId });
     const leaving = new AbortController();
     const stream = {
       projectId,
       vmId,
+      clientId,
       ...previewRelay(
         () => this.connect(vmId, leaving.signal),
         () => {

@@ -92,7 +92,7 @@ export function openBridge(runtime: BridgeRuntime) {
     if (store.vm(vmId)?.state === "sleeping") void files.refresh(store.projects().filter((project) => project.vms.some((entry) => entry.vmId === vmId)));
   });
   const rpc = new Rpc(hub, clones, branches, traffic, () => secrets.has("github.token"), files, new Terminals(hub), runtime.peers?.(hub));
-  const codex = new CodexGateway(store, fleet, traffic);
+  const codex = new CodexGateway(store, fleet, traffic, clients);
   const launcher = openCodeLauncher({ store, hub, clones, traffic, githubToken: () => secrets.get("github.token"), agents: { codex, claude: claudeAgent(hub) } });
   const gateway = new T3Gateway(hub, rpc, clients, launcher, codex);
   const opencode = new OpenCodeGateway(

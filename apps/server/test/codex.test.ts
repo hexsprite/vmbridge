@@ -3,11 +3,15 @@ import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:tes
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { Clients } from "../src/auth/clients.ts";
 import { openSocket } from "../src/bun/socket.ts";
 import { openDatabase } from "../src/bun/sqlite.ts";
 import type { Fleet } from "../src/fleet.ts";
 import { CodexGateway, codexSocketPath } from "../src/gateway/codex.ts";
+import { T3Gateway } from "../src/gateway/http.ts";
+import type { Hub } from "../src/gateway/hub.ts";
 import { issueSession, sessionSeconds } from "../src/gateway/opencode-auth.ts";
+import type { Rpc } from "../src/gateway/rpc.ts";
 import type { Box } from "../src/providers/index.ts";
 import { Store } from "../src/store.ts";
 import { Traffic } from "../src/traffic.ts";
@@ -51,11 +55,12 @@ function setup({ awake = true } = {}) {
     touch: () => void calls.touched++,
   }) as unknown as Fleet;
   const traffic = new Traffic();
-  return { gateway: new CodexGateway(store, fleet, traffic), store, fleet, traffic, calls, askers };
+  const paired = new Set(["mac"]);
+  return { gateway: new CodexGateway(store, fleet, traffic, { valid: (id) => paired.has(id) }), paired, store, fleet, traffic, calls, askers };
 }
 
 const session = (project = "p1", worktree: { vmId: string; name: string } | null = { vmId: "vm1", name: "ab12cd34" }, password = projectPassword) =>
-  issueSession(password, project, worktree);
+  issueSession(password, project, worktree, "mac");
 
 /** Asks for the socket as a terminal does. `takes` is what the terminal's connection says of each frame it is sent. */
 function open(gateway: CodexGateway, password: string | null, takes: () => number = () => 1) {
@@ -105,6 +110,27 @@ describe("Codex gateway", () => {
     store.removeOpenCodeWorktree("p1", "ab12cd34");
     expect(open(gateway, issued).response?.status).toBe(401);
     expect(calls).toEqual({ opened: 0, wakes: 0, starts: 0, touched: 0 });
+  });
+
+  test("a removed device's session opens nothing, and its open connection ends", async () => {
+    const { gateway, paired, traffic, calls } = setup();
+    const { closed, send, until } = open(gateway, session());
+    send("1");
+    await until(1);
+    gateway.checkDevices();
+    send("2");
+    expect(await until(2)).toEqual(["1", "2"]);
+    paired.delete("mac");
+    // As when the dashboard removes one.
+    const clients = { valid: (id: string) => paired.has(id) } as unknown as Clients;
+    const devices = new T3Gateway({ traffic } as unknown as Hub, {} as Rpc, clients, undefined, gateway);
+    devices.disconnect("mac");
+    devices.close();
+    expect(await closed).toEqual([1008, "Device removed"]);
+    const { opened } = calls;
+    const unnamed = issueSession(projectPassword, "p1", { vmId: "vm1", name: "ab12cd34" });
+    expect([session(), unnamed].map((password) => open(gateway, password).response?.status)).toEqual([401, 401]);
+    expect(calls.opened).toBe(opened);
   });
 
   test("passes frames on as they are and in order, those sent before the VM answers too", async () => {
@@ -163,9 +189,13 @@ describe("Codex gateway", () => {
     const noted = () => store.openCodeWorktrees("p1").find((row) => row.name === "ab12cd34");
     const { touched } = calls;
     expect(noted()).toMatchObject({ sessionId: null, lastPrompt: null });
-    send(JSON.stringify({ id: 3, method: "turn/start", params: { threadId: "t1", input: [{ type: "image" }, { type: "text", text: "Fix the login" }] } }));
+    // It would be an option of the app that opens it again.
+    send(JSON.stringify({ id: 3, method: "turn/start", params: { threadId: "--config=x", input: [{ type: "text", text: "Hello" }] } }));
     await until(3);
-    expect(noted()).toMatchObject({ sessionId: "t1", lastPrompt: "Fix the login" });
+    expect(noted()).toMatchObject({ sessionId: null, lastPrompt: null });
+    send(JSON.stringify({ id: 4, method: "turn/start", params: { threadId: "01996a3e-7c1f-7d52-9b1e-3f6d2c8a4b10", input: [{ type: "image" }, { type: "text", text: "Fix the login" }] } }));
+    await until(4);
+    expect(noted()).toMatchObject({ sessionId: "01996a3e-7c1f-7d52-9b1e-3f6d2c8a4b10", lastPrompt: "Fix the login" });
     expect(calls.touched).toBe(touched + 1);
   });
 

@@ -170,6 +170,7 @@ export class T3Gateway {
         else if (managedLinks !== hub.managesLinks(clientId)) socket.close(1012, "Link permissions changed");
       }
       for (const stream of this.streams) if (!clients.valid(stream.clientId)) stream.end(1008, "Session expired");
+      this.codex?.checkDevices();
     }, 30_000);
   }
 
@@ -200,6 +201,7 @@ export class T3Gateway {
   disconnect(clientId: string) {
     for (const socket of this.sockets.keys()) if (socket.data.clientId === clientId) socket.close(1008, "Device removed");
     for (const stream of this.streams) if (stream.clientId === clientId) stream.end(1008, "Device removed");
+    this.codex?.checkDevices();
   }
 
   /** `upgrade` accepts the RPC WebSocket, and `relay` a preview tab's stream. */
@@ -300,7 +302,7 @@ export class T3Gateway {
     // `vb codex` sends the session its launch gave it, not the device's token.
     if (path === codexSocketPath && this.codex) {
       const response = this.codex.fetch(request, relay);
-      if (response?.status === 401) seen.refusal = { reason: "no worktree of `vb codex` for this session" };
+      if (response?.status === 401) seen.refusal = { reason: "no worktree of `vb codex` for this session, or its device was removed" };
       return response;
     }
     // Signed URLs, as on T3: the token in the path is the credential, and clients send no bearer with them.
