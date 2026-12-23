@@ -77,8 +77,9 @@ vmbridge login <pairing link>                     Sign this terminal in to anoth
 ```
 
 `vb codex` and `vb claude` take your settings along, such as the model, effort and permission mode.
-Environment variables, hooks, MCP servers, plugins and permission rules stay on your computer. Both go
-on working on the VM when your laptop closes, and `resume` opens them again.
+Your own environment variables, hooks, MCP servers, plugins and permission rules stay on your computer.
+Those the repository sets, as in its `.claude/settings.json`, are part of its files and apply on the VM.
+Both go on working on the VM when your laptop closes, and `resume` opens them again.
 
 Data lives in `~/.vmbridge` (set `VMBRIDGE_HOME` to move it).
 
