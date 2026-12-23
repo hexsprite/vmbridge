@@ -24,7 +24,7 @@ const blocks = /\[[^[\]]*#\d+[^[\]]*\]/g;
 /** What means something else as the first character of a message, such as `!` for shell mode. */
 const special = /^[!?#&]/;
 /** A control sequence cut off by the end of some output. */
-const unfinished = /\x1b(?:\[[0-?]*[ -/]*|[\]PX^_][^\x07\x1b]*|[ -/]*)$/;
+const unfinished = /\x1b(?:\[[0-?]*[ -/]*|[\]PX^_][^\x07\x1b]*\x1b?|[ -/]*)$/;
 /** How long the input line may look unlike anything expected before that counts: a big change arrives in pieces. */
 const oddMs = 50;
 

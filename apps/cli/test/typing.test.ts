@@ -23,7 +23,11 @@ function look(terminal: Terminal) {
 function setup({ prompt = "❯\u00a0", roundTrip = 60 } = {}) {
   const user = new Terminal({ ...size, allowProposedApi: true, scrollback: 0 });
   const vm = new Terminal({ ...size, allowProposedApi: true, scrollback: 0 });
-  const typing = new Typing(size, (text) => user.write(text));
+  let written = "";
+  const typing = new Typing(size, (text) => {
+    written += text;
+    user.write(text);
+  });
   let sent = 0;
   let taken = 0;
   const flush = (terminal: Terminal) => new Promise<void>((resolve) => terminal.write("", resolve));
@@ -34,6 +38,7 @@ function setup({ prompt = "❯\u00a0", roundTrip = 60 } = {}) {
   return {
     typing,
     draw,
+    written: () => written,
     async open() {
       await draw(`\x1b[H\x1b[2J  Claude Code\r\n\x1b[2m${rule}\x1b[0m\r\n${prompt}\r\n\x1b[2m${rule}\x1b[0m\r\n  ? for shortcuts\x1b[2A\x1b[3G`);
     },
@@ -277,6 +282,16 @@ test("the VM's text keeps its color when letters are predicted in the middle of 
   await terminal.draw("\x1b[1;5Hde\x1b[0m\x1b8");
   await terminal.typing.forget();
   await terminal.same();
+});
+
+test("a title whose last two characters come apart goes to the terminal in one piece", async () => {
+  const terminal = await ready();
+  await terminal.type("e");
+  await terminal.draw("\x1b]0;Claude\x1b");
+  await terminal.type("y");
+  await terminal.draw("\\");
+  expect(terminal.written()).toContain("\x1b]0;Claude\x1b\\");
+  expect(await terminal.input()).toBe("❯ hey|");
 });
 
 test("a lost connection takes predicted letters off, and nothing is predicted until one is drawn again", async () => {
