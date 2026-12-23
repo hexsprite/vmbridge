@@ -23,9 +23,9 @@ type Deps = { store: Store; hub: Hub; clones: Clones; traffic: Traffic; githubTo
  * the terminal app closes, removes that worktree unless it holds work. GET lists a repository's worktrees.
  */
 export function openCodeLauncher(deps: Deps) {
-  return async (request: Request): Promise<Response> => {
+  return async (request: Request, clientId: string): Promise<Response> => {
     if (request.method === "GET") return await list(deps, request);
-    if (request.method === "POST") return launch(deps, request);
+    if (request.method === "POST") return launch(deps, request, clientId);
     if (request.method === "DELETE") return finish(deps, request);
     return new Response("Method Not Allowed", { status: 405 });
   };
@@ -37,7 +37,7 @@ export function openCodeLauncher(deps: Deps) {
  * the terminal shows each as it happens. The last line has the OpenCode address under this server and its password, or
  * the error.
  */
-async function launch({ store, hub, clones, traffic }: Deps, request: Request) {
+async function launch({ store, hub, clones, traffic }: Deps, request: Request, clientId: string) {
   const body = (await request.json().catch(() => null)) as { remote?: unknown; branch?: unknown; resume?: unknown } | null;
   const remote = typeof body?.remote === "string" ? body.remote : "";
   const branch = typeof body?.branch === "string" && branchName(body.branch) ? body.branch : null;
@@ -118,7 +118,7 @@ async function launch({ store, hub, clones, traffic }: Deps, request: Request) {
         send({
           ready: {
             path: `${openCodePrefix}${project.id}/w/${vmId}/${worktree.name}`,
-            password: issueSession(password, project.id, { vmId, name: worktree.name }),
+            password: issueSession(password, project.id, { vmId, name: worktree.name }, clientId),
             projectId: project.id,
             project: project.title,
             repositoryUrl: github ? `https://github.com/${github}` : null,

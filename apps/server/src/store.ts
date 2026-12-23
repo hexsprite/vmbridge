@@ -418,7 +418,13 @@ export class Store extends EventEmitter<{ openCodeRevoked: [projectId: string] }
     } else byProject.delete(projectId);
   }
 
-  private revokeOpenCode(projectId: string) {
+  /** Whether a device has not been removed. Its OpenCode sessions outlast its own sign-in, so that can have expired. */
+  pairedDevice(clientId: string) {
+    return this.db.one("SELECT 1 FROM clients WHERE id = ? AND revoked_at IS NULL", clientId) !== undefined;
+  }
+
+  /** Ends what is open to a project's OpenCode and has every client's access checked again. */
+  revokeOpenCode(projectId: string) {
     this.openCodeGrants.delete(projectId);
     this.emit("openCodeRevoked", projectId);
   }

@@ -268,7 +268,7 @@ describe("the resume list", () => {
     const clones = { find: () => project } as unknown as Clones;
     const handle = openCodeLauncher({ store, hub: { fleet } as Hub, clones, traffic: new Traffic(db), githubToken: () => undefined });
     const ask = async () => {
-      const response = await handle(new Request("http://bridge.test/api/vmbridge/opencode?remote=x"));
+      const response = await handle(new Request("http://bridge.test/api/vmbridge/opencode?remote=x"), "device");
       return ((await response.json()) as OpenCodeWorktrees).worktrees.map((worktree) => worktree.name);
     };
 
@@ -296,7 +296,7 @@ describe("closing vmbridge opencode", () => {
     const fleet = { removeWorktree: () => removal.promise } as unknown as Hub["fleet"];
     const handle = openCodeLauncher({ store, hub: { fleet } as Hub, clones: {} as never, traffic: new Traffic(db), githubToken: () => undefined });
     const body = JSON.stringify({ projectId: "p1", vmId: "vm1", name: "ab12cd34" });
-    const response = await handle(new Request("http://bridge.test/api/vmbridge/opencode", { method: "DELETE", body }));
+    const response = await handle(new Request("http://bridge.test/api/vmbridge/opencode", { method: "DELETE", body }), "device");
     expect(response.status).toBe(202);
     expect(store.openCodeWorktrees("p1")).toHaveLength(1);
     removal.resolve({ removed: true });
