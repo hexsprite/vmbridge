@@ -50,9 +50,15 @@ export function SetupScriptDialog({ repo, saved, onSave, onClose }: { repo: stri
   const reading = useAction();
   const saving = useAction();
   useEffect(() => {
-    void reading.run(async () => setFile((await api<{ file: string | null }>(`/repo-setup?${new URLSearchParams({ repo })}`)).file));
+    void reading.run(async () => {
+      const read = await api<{ file: string | null }>(`/repo-setup?${new URLSearchParams({ repo })}`);
+      // As the text field has it, so an unchanged file compares equal.
+      setFile(read.file?.replaceAll("\r\n", "\n") ?? null);
+    });
   }, [repo]);
   const text = draft ?? saved ?? file ?? "";
+  // Until the file is read, there is no telling whether a script only repeats it. Without an answer, saving is up to the user.
+  const unread = file === undefined && !reading.error;
   const save = (script: string | undefined) =>
     void saving
       .run(async () => {
@@ -69,7 +75,7 @@ export function SetupScriptDialog({ repo, saved, onSave, onClose }: { repo: stri
         <div className="-mx-1 flex min-h-0 flex-col gap-2 overflow-y-auto p-1">
           <ScriptEditor
             aria-label="Setup script"
-            placeholder={file === undefined && reading.busy ? "Loading" : "sudo apt-get update\nsudo apt-get install -y ffmpeg"}
+            placeholder={unread ? "Loading" : "sudo apt-get update\nsudo apt-get install -y ffmpeg"}
             value={text}
             readOnly={saving.busy}
             onChange={(event) => setDraft(event.target.value)}
@@ -90,7 +96,7 @@ export function SetupScriptDialog({ repo, saved, onSave, onClose }: { repo: stri
               Use vb-init.sh
             </Button>
           )}
-          <Button type="button" disabled={saving.busy || draft === undefined} onClick={() => save(text.trim() && text.trim() !== file?.trim() ? text : undefined)}>
+          <Button type="button" disabled={saving.busy || unread || draft === undefined} onClick={() => save(text.trim() && text !== file ? text : undefined)}>
             Save
           </Button>
         </DialogFooter>

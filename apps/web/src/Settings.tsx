@@ -394,7 +394,8 @@ function RepoRules({ overview }: { overview: Overview }) {
           repo={editing}
           saved={rules.find((rule) => same(rule.repo, editing))?.setupScript}
           onSave={(setupScript) => change(editing, { setupScript })}
-          onClose={() => setEditing(null)}
+          // A save can finish after the dialog closed and another repository's opened, which stays open.
+          onClose={() => setEditing((open) => (open === editing ? null : open))}
         />
       )}
     </Section>
