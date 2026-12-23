@@ -78,7 +78,8 @@ vmbridge login <pairing link>                     Sign this terminal in to anoth
 
 `vb codex` and `vb claude` take your settings along, such as the model, effort and permission mode.
 Your own environment variables, hooks, MCP servers, plugins and permission rules stay on your computer.
-Those the repository sets, as in its `.claude/settings.json`, are part of its files and apply on the VM.
+Those the repository sets, as in its `.claude/settings.json`, are part of its files and apply on the VM, so
+open only repositories you trust.
 Both go on working on the VM when your laptop closes, and `resume` opens them again.
 
 Data lives in `~/.vmbridge` (set `VMBRIDGE_HOME` to move it).
@@ -93,7 +94,7 @@ Open a project's OpenCode address from the dashboard and sign in as `opencode` w
 password. An authenticated `POST /api/pair` also creates a single-use code valid for five minutes.
 Opening `/auth/connect/<code>` in a browser signs it in. An API client receives a session token instead.
 Changing the project password revokes those sessions. Projects on one VM share the same OpenCode
-server and filesystem. The project and worktree select the default directory.
+and Codex servers and filesystem. The project and worktree select the default directory.
 
 On a shared hostname, the browser opens one project at a time at `/`. The dashboard stays at
 `/dashboard`. For separate browser sessions, service workers and machine links that drop the project
