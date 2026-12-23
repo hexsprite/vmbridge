@@ -151,6 +151,12 @@ const boxdProvider: ProviderDefinition = {
   },
 };
 
+/**
+ * How long Instabox may take to save a snapshot. It copies the whole disk: about 4 minutes in a live run with 1 GB of a
+ * repository's tools, close to the SDK's 5 minute limit, past which the snapshot is still saved but nobody deletes it.
+ */
+const instaboxSnapshotMs = minutes(20);
+
 const instaboxProvider: ProviderDefinition = {
   id: "instabox",
   label: "Instabox",
@@ -166,9 +172,11 @@ const instaboxProvider: ProviderDefinition = {
   sizes: [shape(2, 4), shape(4, 8), shape(8, 16), shape(16, 32), shape(32, 64)],
   defaultSize: "4x8",
   open(config) {
+    const apiKey = required(config, "apiKey", "Instabox API key");
+    const patient = sdkDriver({ id: "instabox", provider: instabox({ apiKey, operationTimeoutMs: instaboxSnapshotMs }), sleep: "pause" });
     const driver = sdkDriver({
       id: "instabox",
-      provider: instabox({ apiKey: required(config, "apiKey", "Instabox API key") }),
+      provider: instabox({ apiKey }),
       sleep: "pause",
       // Instabox allows 5 to 30 minutes. Use the longest as a safety net behind VM Bridge's own sleep.
       create: { idleTimeoutMs: minutes(30) },
@@ -179,6 +187,7 @@ const instaboxProvider: ProviderDefinition = {
         driver.create(input, from).catch((error: unknown) => {
           throw instaboxError(error);
         }),
+      snapshot: async (box) => patient.snapshot!(await patient.connect(box.id)),
     };
   },
 };
