@@ -138,7 +138,11 @@ test("shows the program and nothing of the shell it starts from, and ends with i
   client.event({ type: "output", data: ` ${command}\r\n${marker.slice(0, 4)}`, sequence: 2 });
   await Bun.sleep(50);
   expect(client.typed()).toHaveLength(1);
-  client.event({ type: "output", data: `${marker.slice(4)}\x1b[?25l\x1b[?2004h\x1b[?1000hWelcome`, sequence: 3 });
+  // Nor may Claude Code before it reads keys: it would not send a prompt that waits for it together with its Enter.
+  client.event({ type: "output", data: `${marker.slice(4)}\x1b[?25l\x1b[?20`, sequence: 3 });
+  await Bun.sleep(50);
+  expect(client.typed()).toHaveLength(1);
+  client.event({ type: "output", data: "04h\x1b[?1000hWelcome", sequence: 4 });
   await client.sees("Welcome");
   await until("the keys", () => client.typed().length === 2);
   expect(client.typed()[1]).toBe("hi");
@@ -157,6 +161,15 @@ test("shows the program and nothing of the shell it starts from, and ends with i
   expect(performance.now() - ended).toBeLessThan(1_500);
   expect(client.requests.at(-1)).toMatchObject({ tag: "terminal.close", payload: { deleteHistory: true } });
   expect(client.shown()).toEndWith(`Welcome${switchedOff}\r\n`);
+});
+
+test("a prompt typed while the VM was still being found is sent, not only filled in", async () => {
+  const client = open();
+  client.type("fix it\r");
+  await client.attach({ pid: 7, history: "root@vm:~# ", sequence: 1 });
+  client.event({ type: "output", data: `${marker}\x1b[?2004hWelcome`, sequence: 2 });
+  await until("the keys", () => client.typed().length === 2);
+  expect(client.typed()[1]).toBe("fix it\r");
 });
 
 test("says what the VM's shell said when the program does not start", async () => {
@@ -221,7 +234,7 @@ test("a new shell in the program's place starts it again and gets none of its ke
   await Bun.sleep(50);
   expect(client.typed()).toHaveLength(2);
   expect(client.requests.at(-1)!.payload).toMatchObject({ data: ` ${command}\r`, expectedPid: 8 });
-  client.event({ type: "output", data: `${marker}Again`, sequence: 2 });
+  client.event({ type: "output", data: `${marker}\x1b[?2004hAgain`, sequence: 2 });
   await until("the keys", () => client.typed().length === 3);
   expect(client.requests.at(-1)!.payload).toMatchObject({ data: "rm -rf x\r", expectedPid: 8 });
 

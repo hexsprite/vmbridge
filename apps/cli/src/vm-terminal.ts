@@ -21,6 +21,12 @@ const firstTries = 5;
 /** What Claude Code switches on as it starts and does not again when asked to draw its screen: see `TerminalModes`. */
 const startModes = "\x1b[?25l\x1b[?2004h\x1b[?2031h\x1b[?1004h\x1b[>5u";
 
+/**
+ * Claude Code switches this on as it starts to read keys. A prompt and its Enter that wait for it from before are taken
+ * as one text, which fills the input but is not sent.
+ */
+const readsKeys = "\x1b[?2004h";
+
 /** What a terminal sends by itself: pointer moves and focus changes. */
 const report = /^(?:\x1b\[<(?:3[2-9]|[45]\d|6[0-3]);\d+;\d+[Mm]|\x1b\[[IO])+$/;
 /** Reports, and answers to what a program asked the terminal. None of them changes what is typed. */
@@ -93,7 +99,7 @@ class VmTerminal {
   private tries = 0;
   /** The process this terminal shows. The shell it starts from has the same one. */
   private pid: number | null;
-  /** Output held back as it is still the shell's. Null once the program printed its marker. */
+  /** Output held back until the program reads keys. What comes before its marker is the shell's. Null after that. */
   private hidden: string | null = null;
   /** Where the output shown ends, for the next attach. Null until the first one. */
   private cursor: { sessionGeneration?: string; afterSequence?: number } | null = null;
@@ -159,7 +165,9 @@ class VmTerminal {
   }
 
   private readonly onInput = (bytes: Buffer) => {
-    const data = this.decoder.decode(bytes, { stream: true });
+    let data = this.decoder.decode(bytes, { stream: true });
+    // Typed before this took the terminal over, which makes a new line of Enter. Claude Code tells the two apart.
+    if (!this.cursor) data = data.replaceAll("\n", "\r");
     if (data && !this.ended) this.typed(data);
   };
   private readonly onResize = () => {
@@ -253,7 +261,7 @@ class VmTerminal {
     if (this.hidden === null) this.resume();
   }
 
-  /** Types the command that turns the VM's shell into the program, and shows nothing until it has. */
+  /** Types the command that turns the VM's shell into the program, and shows nothing and shows nothing until it has. */
   private start(pid: number) {
     const { command } = this.options.terminal;
     this.pause();
@@ -279,7 +287,7 @@ class VmTerminal {
       const { marker } = this.options.terminal;
       this.hidden += output;
       const at = this.hidden.indexOf(marker);
-      if (at < 0) return;
+      if (at < 0 || !this.hidden.includes(readsKeys, at)) return;
       clearTimeout(this.startTimer);
       output = this.hidden.slice(at + marker.length);
       this.hidden = null;
