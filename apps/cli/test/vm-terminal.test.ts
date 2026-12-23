@@ -169,9 +169,17 @@ test("shows the program and nothing of the shell it starts from, and ends with i
 });
 
 test("a prompt written during the launch goes in as one text, then its Enter", () => {
-  expect(draftKeys({ text: "", send: false })).toEqual([]);
-  expect(draftKeys({ text: "fix", send: false })).toEqual(["fix"]);
-  expect(draftKeys({ text: "fix\nit", send: true })).toEqual(["\x1b[200~fix\nit\x1b[201~", "\r"]);
+  const keys = (text: string, cursor = text.length, send = false, rest = "") => draftKeys({ text, cursor, send, rest });
+  expect(keys("")).toEqual([]);
+  expect(keys("fix")).toEqual(["fix"]);
+  expect(keys("fix\nit", 3, true)).toEqual(["\x1b[200~fix\nit\x1b[201~", "\r"]);
+  // Not sent yet, the cursor stays where it was, and what was cut off goes on.
+  const left = "\x1b[D";
+  expect(keys("ab", 1)).toEqual(["b", left, "a"]);
+  expect(keys("a👩‍👩‍👧\nb", 1)).toEqual(["\x1b[200~👩‍👩‍👧\nb\x1b[201~", left.repeat(3), "a"]);
+  // First in the input, this would switch to shell mode.
+  expect(keys("a!b", 1)).toEqual(["a!b", left.repeat(2)]);
+  expect(keys("fix", 3, false, "\x1b[200~")).toEqual(["fix", "\x1b[200~"]);
 });
 
 test("an Enter that waited with other keys goes out as a key of its own, which Claude Code cannot take for part of the text", async () => {
@@ -478,10 +486,10 @@ test("takes the user's portable settings along, except those the repository sets
   writeFileSync(join(dir, "config/settings.json"), JSON.stringify(user));
   writeFileSync(join(dir, ".claude/settings.json"), JSON.stringify({ model: "sonnet", hooks: {} }));
   expect(claudeCode.settings!(dir)).toEqual({ theme: "dark", permissions: { defaultMode: "plan" } });
-});
 
   // Each setting of each model counts on its own.
   const models = (modelSettings: object) => JSON.stringify({ modelSettings });
   writeFileSync(join(dir, "config/settings.json"), models({ opus: { effortLevel: "high" }, sonnet: { effortLevel: "low", autoCompactWindow: "auto" }, haiku: { effortLevel: "low" } }));
   writeFileSync(join(dir, ".claude/settings.json"), models({ sonnet: { effortLevel: "high" }, haiku: { effortLevel: "medium" } }));
   expect(claudeCode.settings!(dir)).toEqual({ modelSettings: { opus: { effortLevel: "high" }, sonnet: { autoCompactWindow: "auto" } } });
+});

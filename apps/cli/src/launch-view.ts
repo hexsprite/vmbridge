@@ -223,6 +223,8 @@ export function launchView(out: Output, waiting: string[], now = () => Date.now(
   return out.isTTY ? liveView(out, waiting, now, input.isTTY ? prompt : "none", input) : plainView(out, now);
 }
 
+const noDraft: Draft = { text: "", cursor: 0, send: false, rest: "" };
+
 /** One line per step with whole seconds since the start, and no escape codes. Details are left out. */
 function plainView(out: Output, now: () => number): LaunchView {
   const started = now();
@@ -237,7 +239,7 @@ function plainView(out: Output, now: () => number): LaunchView {
       out.write(`${at()}  Ready: ${branch}${base ? ` from ${base}` : ""} on ${vm}\n\n`);
     },
     written: () => Promise.resolve(),
-    close: () => ({ text: "", send: false }),
+    close: () => noDraft,
     cancelled: new Promise(() => {}),
   };
 }
@@ -364,7 +366,7 @@ function liveView(out: Output, waiting: string[], now: () => number, prompt: Pro
     close() {
       if (open) draw(result ?? []);
       stop();
-      return composer?.draft ?? { text: "", send: false };
+      return composer?.draft ?? noDraft;
     },
     cancelled: cancelled.promise,
   };

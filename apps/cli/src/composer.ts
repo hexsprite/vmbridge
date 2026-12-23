@@ -5,12 +5,18 @@ import { edit, keysOf, plain, type Line } from "./line-edit.ts";
 /** What was typed by the time the agent could take it. */
 export interface Draft {
   text: string;
+  /** Where in the text the cursor is. */
+  cursor: number;
   /** Whether Enter was pressed, so it goes out as it is. */
   send: boolean;
+  /** Opens a paste again that has not ended, and starts a key that came in half: the agent gets what follows. */
+  rest: string;
 }
 
 const pasteStart = "\x1b[200~";
 const pasteEnd = "\x1b[201~";
+/** A key cut in two by the end of a read. */
+const cutKey = /\x1b(?:\[[0-?]*[ -/]*|O)?$/;
 /** How many lines of a long prompt show, the last ones. */
 const shownLines = 6;
 
@@ -18,6 +24,8 @@ export class Composer {
   private line: Line = { before: "", after: "" };
   private queued = false;
   private pasting = false;
+  /** The start of a key whose end has not come yet. */
+  private cut = "";
   private first = true;
   private readonly decoder = new TextDecoder();
 
@@ -28,12 +36,15 @@ export class Composer {
   ) {}
 
   get draft(): Draft {
-    return { text: this.line.before + this.line.after, send: this.queued };
+    const { before, after } = this.line;
+    // Outside a paste, a single Esc is most likely the key, which does nothing here.
+    const cut = this.pasting || this.cut !== "\x1b" ? this.cut : "";
+    return { text: before + after, cursor: before.length, send: this.queued, rest: (this.pasting ? pasteStart : "") + cut };
   }
 
   /** Whether the agent can open now, with what is here. */
   get settled() {
-    return this.takesDrafts || this.queued || !this.draft.text.trim();
+    return this.takesDrafts || this.queued || (!this.pasting && !this.draft.text.trim());
   }
 
   read(bytes: Buffer) {
@@ -41,7 +52,10 @@ export class Composer {
     // Typed before this read the keys, which made a new line of Enter.
     if (this.first) data = data.replaceAll("\n", "\r");
     this.first = false;
-    for (const key of keysOf(data)) this.key(key);
+    // After the Esc key comes another key, while the rest of a cut one is two characters or more.
+    if (this.cut !== "\x1b" || /^[[O]./.test(data)) data = this.cut + data;
+    this.cut = cutKey.exec(data)?.[0] ?? "";
+    for (const key of keysOf(data.slice(0, data.length - this.cut.length))) this.key(key);
     this.on.change();
   }
 
@@ -51,8 +65,10 @@ export class Composer {
   }
 
   private key(key: string) {
-    if (key === pasteStart) this.pasting = true;
-    else if (key === pasteEnd) this.pasting = false;
+    if (key === pasteStart) {
+      this.pasting = true;
+      this.queued = false;
+    } else if (key === pasteEnd) this.pasting = false;
     else if (this.pasting) this.insert(key.replace("\r", "\n"));
     else if (key === "\n" || key === "\x1b\r") this.insert("\n");
     else if (key === "\r") this.enter();

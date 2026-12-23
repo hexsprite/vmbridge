@@ -37,17 +37,17 @@ test("line editing follows the keys, in the forms of old and new terminals, and 
 test("a prompt is sent with Enter, gets lines three ways, and typing on takes the Enter back", () => {
   const { prompt, type } = composer();
   type("fix\\\rthe\x1b\rbug\x1b[200~\r\nnow\x1b[201~");
-  expect(prompt.draft).toEqual({ text: "fix\nthe\nbug\n\nnow", send: false });
+  expect(prompt.draft).toMatchObject({ text: "fix\nthe\nbug\n\nnow", send: false });
   type("\r");
   expect(prompt.draft.send).toBe(true);
   type("!");
-  expect(prompt.draft).toEqual({ text: "fix\nthe\nbug\n\nnow!", send: false });
+  expect(prompt.draft).toMatchObject({ text: "fix\nthe\nbug\n\nnow!", send: false });
 });
 
 test("Enter pressed before the prompt had the keyboard still sends", () => {
   const { prompt, type } = composer();
   type("fix it\n");
-  expect(prompt.draft).toEqual({ text: "fix it", send: true });
+  expect(prompt.draft).toMatchObject({ text: "fix it", send: true });
 });
 
 test("Ctrl+C clears the prompt first, then leaves", () => {
@@ -67,6 +67,41 @@ test("Codex opens with a finished prompt or none, and never takes a command for 
   expect(prompt.settled).toBe(true);
   type("\x15/model\r");
   expect([prompt.settled, prompt.draft.send]).toEqual([false, false]);
+});
+
+test("a key cut in two by the end of a read is still that key, and Esc is one of its own", () => {
+  const { prompt, type } = composer();
+  type("ab\x1b[");
+  type("D");
+  type("\x1b");
+  type("[DX");
+  expect(prompt.draft).toEqual({ text: "Xab", cursor: 1, send: false, rest: "" });
+  type("\x1b");
+  expect(prompt.draft.rest).toBe("");
+  type("c");
+  expect(prompt.draft.text).toBe("Xcab");
+  // The agent gets the end of this one.
+  type("\x1b[1;");
+  expect(prompt.draft.rest).toBe("\x1b[1;");
+});
+
+test("a paste that has not ended goes on as one in the agent, and Codex waits for its end", () => {
+  const { prompt, type } = composer();
+  type("\x1b[200~first");
+  expect(prompt.draft).toEqual({ text: "first", cursor: 5, send: false, rest: "\x1b[200~" });
+  type("\rsecond\x1b[20");
+  expect(prompt.draft).toMatchObject({ text: "first\nsecond", rest: "\x1b[200~\x1b[20" });
+  type("1~");
+  expect(prompt.draft).toMatchObject({ text: "first\nsecond", rest: "" });
+
+  const codex = composer(false);
+  codex.type("\x1b[200~");
+  expect(codex.prompt.settled).toBe(false);
+  codex.type("fix\x1b[201~\r");
+  expect(codex.prompt.settled).toBe(true);
+  // More of the prompt is on its way.
+  codex.type("\x1b[200~");
+  expect(codex.prompt.settled).toBe(false);
 });
 
 test("a long prompt wraps by cells and shows its end", () => {
@@ -95,7 +130,7 @@ test("the launch keeps the prompt on screen until the agent takes it, then gives
   input.emit("data", Buffer.from(" it\r"));
   await settled;
   written = "";
-  expect(view.close()).toEqual({ text: "fix it", send: true });
+  expect(view.close()).toMatchObject({ text: "fix it", send: true });
   expect(Bun.stripANSI(written)).toContain("Ready in");
   expect(Bun.stripANSI(written)).not.toContain("fix it");
   expect([input.raw, input.listenerCount("data")]).toEqual([false, 0]);

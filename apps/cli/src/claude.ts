@@ -16,9 +16,14 @@ function read(path: string): unknown {
 }
 
 /** The keys that put a prompt into Claude Code: a paste when it has lines, so they stay together, and Enter as a key of its own. */
-export function draftKeys({ text, send }: Draft) {
-  const keys = text.includes("\n") ? [`\x1b[200~${text}\x1b[201~`] : text ? [text] : [];
-  return send ? [...keys, "\r"] : keys;
+export function draftKeys({ text, cursor, send, rest }: Draft) {
+  const put = (part: string) => (part.includes("\n") ? `\x1b[200~${part}\x1b[201~` : part);
+  const after = text.slice(cursor);
+  const back = "\x1b[D".repeat([...new Intl.Segmenter().segment(after)].length);
+  // The text after the cursor goes in first, then the rest before it, which leaves the cursor in its place even when
+  // Claude Code shows a long paste as one short block. Not after a `!` or `?`, which mean something else at the start.
+  const parts = /^[!?]/.test(after) ? [put(text), back] : [put(after), back, put(text.slice(0, cursor))];
+  return [...(send ? [put(text), "\r"] : parts), rest].filter(Boolean);
 }
 
 /** `settings` without what `others` sets too, down to one setting of one model. */
