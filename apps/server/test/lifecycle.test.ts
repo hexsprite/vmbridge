@@ -1865,6 +1865,29 @@ describe("idle sleep", () => {
     release();
   });
 
+  test("is dropped when a prompt comes while the VM is asked whether an agent is at work", async () => {
+    const { fleet, hub, opencode, events } = idleFleet();
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    await fleet.opencode(vm.id);
+    opencode.activityGate = gate();
+    events.length = 0;
+    const asked = Promise.withResolvers<void>();
+    const { openCodeBusy } = fleet;
+    fleet.openCodeBusy = (id) => {
+      asked.resolve();
+      return openCodeBusy.call(fleet, id);
+    };
+    await Bun.sleep(2);
+    const swept = hub.sweep(later());
+    await asked.promise;
+    fleet.touch(vm.id);
+    opencode.activityGate.release();
+    await swept;
+    expect(events).toEqual([]);
+    expect(fleet.backend(vm.id)).toBeDefined();
+  });
+
   test("waits while an agent runs in OpenCode, which counts as activity, and goes ahead an idle period after it stops", async () => {
     const { fleet, hub, store, events, opencode } = idleFleet();
     const vm = await fleet.create();

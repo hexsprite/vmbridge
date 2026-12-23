@@ -1994,7 +1994,7 @@ export class Hub extends EventEmitter<HubEvents> {
       // An update holds the VM awake until it is done.
       if (this.fleet.leased(vmId) || now - (vm.lastActivityAt ?? vm.createdAt) < idleMs) continue;
       this.traffic.record({ kind: "system", operation: `Idle ${this.settings.get("idleMinutes")} min, sleeping VM`, vmId });
-      await this.sleepVm(vmId, shell);
+      await this.sleepVm(vmId, shell, vm.lastActivityAt);
     }
   }
 
@@ -2070,8 +2070,11 @@ export class Hub extends EventEmitter<HubEvents> {
     this.traffic.record({ kind: "system", operation: "Save threads before the VM is taken back", vmId, status, durationMs: Math.round(performance.now() - started) });
   }
 
-  /** Puts an idle VM to sleep, saving its changed threads first so they stay readable. */
-  private async sleepVm(vmId: string, known?: Shell) {
+  /**
+   * Puts an idle VM to sleep, saving its changed threads first so they stay readable. `usedAt` is when it was last used
+   * as whoever found it idle read it.
+   */
+  private async sleepVm(vmId: string, known?: Shell, usedAt = this.store.vm(vmId)?.lastActivityAt) {
     const shell = known ?? (await this.fleet.backend(vmId)?.json<Shell>("/api/orchestration/shell").catch(() => null));
     if (!shell || hasLiveWork(shell) || this.fleet.leased(vmId)) return;
     await this.fleet
@@ -2080,6 +2083,8 @@ export class Hub extends EventEmitter<HubEvents> {
         // Caching took a while: work may have started on the VM meanwhile.
         const latest = await live.json<Shell>("/api/orchestration/shell");
         if (hasLiveWork(latest) || (await this.fleet.openCodeBusy(vmId))) return false;
+        // A prompt or a key that came after an agent was asked is work it did not know of.
+        if (this.store.vm(vmId)?.lastActivityAt !== usedAt) return false;
         const own = this.owned(vmId, latest);
         this.reported.set(vmId, own);
         this.store.saveSnapshot(vmId, "shell", own);
