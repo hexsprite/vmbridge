@@ -130,6 +130,16 @@ describe("Codex gateway", () => {
     expect(traffic.recent).toEqual([{ id: 1, at: expect.any(Number), kind: "rpc", operation: "Codex session", clientId: "mac", vmId: "vm1", status: "ok" }]);
   });
 
+  test("does not show as traffic of a VM that never answered", async () => {
+    const { gateway, traffic, fleet } = setup();
+    fleet.codexSocket = () => Promise.reject(new Error("Codex did not answer."));
+    fleet.codex = () => Promise.reject(new Error("Codex did not start."));
+    const { send, closed } = open(gateway, session());
+    send("first");
+    expect(await closed).toEqual([1011, "Unavailable"]);
+    expect(traffic.recent).toEqual([]);
+  });
+
   test("wakes a sleeping VM and starts Codex, while what the app sent waits", async () => {
     const { gateway, calls, askers } = setup({ awake: false });
     const { send, until, leave } = open(gateway, session());

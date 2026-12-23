@@ -63,6 +63,7 @@ export class CodexGateway implements LaunchAgent {
       return Response.json({ error: "unauthorized" }, { status: 401 });
     }
     const { projectId, vmId, name } = worktree;
+    // Counts only what the VM sends, as what the app sends may never reach it. Codex answers what it gets.
     const passed = this.traffic.session({ operation: "Codex session", clientId: session.clientId, vmId });
     const leaving = new AbortController();
     const stream = {
@@ -92,7 +93,6 @@ export class CodexGateway implements LaunchAgent {
           close: (code, reason) => socket.close(code, reason),
         }),
       received: (data) => {
-        passed();
         stream.viewer.received(data);
         // A prompt counts as use of the VM. The rest does not, as the app asks for its usage limits every minute.
         const use = prompt(data);
