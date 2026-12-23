@@ -40,7 +40,7 @@ interface Shown extends Line {
 
 interface Key {
   id: number;
-  /** What was sent, as the terminal sent it here. */
+  /** One key as the terminal sent it here, or a short pasted text. */
   data: string;
   /** When the VM's terminal took it. Claude Code draws it after. */
   takenAt?: number;
@@ -127,7 +127,8 @@ export class Typing {
   /** The user typed `data`, sent or to be sent as `id`. */
   sent(id: number, data: string) {
     return this.next(() => {
-      this.keys.push({ id, data });
+      // What is typed fast comes in one piece, also a prompt's last letter and its Enter.
+      for (const key of pasted.exec(data)?.slice(1) ?? keysOf(data)) this.keys.push({ id, data: key });
       this.redraw();
     });
   }
@@ -161,8 +162,7 @@ export class Typing {
   taken(id: number) {
     const at = performance.now();
     return this.next(() => {
-      const key = this.keys.find((entry) => entry.id === id);
-      if (key) key.takenAt = at;
+      for (const key of this.keys) if (key.id === id) key.takenAt = at;
       this.redraw();
       this.later(settleMs);
       this.later(lateMs);
@@ -294,8 +294,7 @@ export class Typing {
     for (const { data } of this.keys) {
       // A prompt that waits for the VM stays in sight.
       if (this.waiting !== null && data === "\r") break;
-      let line: Line | null = lines.at(-1)!;
-      for (const key of keysOf(pasted.exec(data)?.[1] ?? data)) line &&= afterKey(line, base.row, key);
+      const line = afterKey(lines.at(-1)!, base.row, data);
       if (!line) break;
       lines.push(line);
     }

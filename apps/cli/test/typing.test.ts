@@ -326,6 +326,16 @@ test("a wide character under the cursor stays in place while the VM is away", as
   await terminal.same();
 });
 
+test("while the VM is away a prompt stays when its Enter comes together with its last letter", async () => {
+  const terminal = await ready();
+  await terminal.typing.offline(" sends once vm1 is back");
+  await terminal.type("i\r");
+  expect(await terminal.input()).toBe("❯ hi|  sends once vm1 is back");
+  await terminal.typing.offline(null);
+  await terminal.answer("\b\x1b[K");
+  await terminal.same();
+});
+
 test("a lost connection takes predicted letters off, and nothing is predicted until one is drawn again", async () => {
   const terminal = await ready();
   await terminal.type("e");
