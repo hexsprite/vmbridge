@@ -45,6 +45,13 @@ test("the frame marks the selected worktree, with its branch, pull request, whet
   expect(lines[2]!.length).toBe(lines[4]!.length);
 });
 
+test("control characters in a prompt or a branch do not reach the terminal", () => {
+  const odd = worktree("ab12cd34", 5, { branch: "fix/\x1b[2Ja", lastPrompt: "Fix\nthe\x1b]0;title\x07 login\x9b2J" });
+  const shown = [...pickerFrame("forge", [odd], 0, now, 80, painter(1)), ...worktreeList("codex", "forge", [odd], now)];
+  expect(shown.join("")).not.toMatch(/\p{Cc}/u);
+  expect(shown.join("")).toContain("Fix the ]0;title  login 2J");
+});
+
 test("a long branch gives way, so its pull request, VM and time stay whole", () => {
   const long = worktree("ab12cd34", 5, { branch: "feat/a-very-long-branch-name-that-goes-on-and-on", pullRequest: { ...pull, state: "merged" } });
   const [, , row] = pickerFrame("forge", [long], 0, now, 80, painter(1));

@@ -286,7 +286,8 @@ async function main() {
 }
 
 main().catch((error: unknown) => {
-  console.error(error instanceof Error ? error.message : String(error));
+  // It may quote a VM, whose control characters would act on this terminal.
+  console.error((error instanceof Error ? error.message : String(error)).replace(/[^\P{Cc}\n]/gu, ""));
   process.exit(1);
 });
 

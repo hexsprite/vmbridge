@@ -72,3 +72,24 @@ await launch(claudeCode, {}).catch((error) => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("an error from a VM is printed without its control characters", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "vmbridge-launch-"));
+  let shown = "";
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response(`${JSON.stringify({ error: "No \x1b]0;title\x07room\nTry again" })}\n`) });
+  try {
+    for (const args of [["init", "-q"], ["remote", "add", "origin", "https://github.com/acme/forge.git"]]) Bun.spawnSync(["git", ...args], { cwd: dir });
+    writeFileSync(join(dir, "cli.json"), JSON.stringify({ url: server.url.origin, token: "secret" }));
+    const child = Bun.spawn([process.execPath, join(import.meta.dir, "../src/index.ts"), "claude"], {
+      cwd: dir,
+      env: { PATH: process.env.PATH, HOME: dir, VMBRIDGE_HOME: dir, CLAUDE_CONFIG_DIR: dir },
+      terminal: { cols: 80, rows: 24, data: (_, bytes) => void (shown += Buffer.from(bytes).toString()) },
+    });
+    expect(await child.exited).toBe(1);
+    await Bun.sleep(20);
+    expect(Bun.stripANSI(shown)).toEndWith("No ]0;titleroom\r\nTry again\r\n");
+  } finally {
+    await server.stop(true);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

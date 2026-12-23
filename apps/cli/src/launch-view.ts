@@ -97,12 +97,16 @@ export function painter(depth: number) {
 
 export type Paint = ReturnType<typeof painter>;
 
+/** Text that came from a VM, such as a prompt or an error, may hold control characters, which would act on this terminal. */
+export const oneLine = (text: string) => text.replace(/\p{Cc}/gu, " ");
+
 /** Joins segments into one line no wider than `width`, cutting the text, never the colours, with an ellipsis. */
 export function line(segments: Segment[], width: number, paint: Paint) {
   let room = width;
   let out = "";
-  for (const [tone, text] of segments) {
+  for (const [tone, given] of segments) {
     if (room <= 0) break;
+    const text = oneLine(given);
     const chars = [...text];
     const fits = chars.length <= room;
     out += paint(tone, fits ? text : `${chars.slice(0, Math.max(0, room - 1)).join("")}…`);
@@ -231,12 +235,12 @@ function plainView(out: Output, now: () => number): LaunchView {
   const at = () => `${Math.round((now() - started) / 1000)}s`.padStart(4);
   return {
     update(event) {
-      if ("step" in event) out.write(`${at()}  ${event.step}\n`);
-      else if ("notice" in event) out.write(`${at()}  Note: ${event.notice}\n`);
+      if ("step" in event) out.write(`${at()}  ${oneLine(event.step)}\n`);
+      else if ("notice" in event) out.write(`${at()}  Note: ${oneLine(event.notice)}\n`);
     },
     fail() {},
     ready({ branch, base, vm }) {
-      out.write(`${at()}  Ready: ${branch}${base ? ` from ${base}` : ""} on ${vm}\n\n`);
+      out.write(`${at()}  Ready: ${oneLine(`${branch}${base ? ` from ${base}` : ""} on ${vm}`)}\n\n`);
     },
     written: () => Promise.resolve(),
     close: () => noDraft,

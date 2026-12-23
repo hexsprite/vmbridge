@@ -1,6 +1,6 @@
 // `vmbridge opencode resume` and its like: the list of a repository's worktrees to pick one from, last used first.
 import type { AgentKind, OpenCodeWorktree, PullRequest } from "@vmbridge/contracts";
-import { line, painter, type Output, type Paint, type Segment, type Tone } from "./launch-view.ts";
+import { line, oneLine, painter, type Output, type Paint, type Segment, type Tone } from "./launch-view.ts";
 
 /** `just now`, `5m ago`, `3h ago`, `2d ago`. */
 export function ago(ms: number) {
@@ -72,7 +72,7 @@ export function worktreeList(agent: AgentKind, project: string, worktrees: OpenC
     `Worktrees of ${project}, last used first:`,
     ...worktrees.map((worktree) => {
       const parts = [worktree.name, worktree.branch, pullText(worktree.pullRequest), vmText(worktree), ago(now - Date.parse(worktree.lastUsedAt)), worktree.lastPrompt];
-      return `  ${parts.filter(Boolean).join("  ")}`;
+      return `  ${oneLine(parts.filter(Boolean).join("  "))}`;
     }),
     `Open one with: vb ${agent} resume <id>`,
   ];
