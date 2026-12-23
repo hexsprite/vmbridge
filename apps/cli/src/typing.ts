@@ -120,7 +120,7 @@ export class Typing {
       // Taking it off reads the screen as it was before this output.
       const before = this.takeAllOff();
       await new Promise<void>((resolve) => this.screen.write(whole, resolve));
-      this.write(before + whole + this.selecting.update() + this.update());
+      this.write(before + whole + this.overlay());
     });
   }
 
@@ -239,8 +239,20 @@ export class Typing {
   }
 
   private redraw() {
-    const text = this.takeAllOff() + this.selecting.update() + this.update();
+    const text = this.takeAllOff() + this.overlay();
     if (text) this.write(text);
+  }
+
+  /** What to draw over the VM's screen. A fault in it must not stop the VM's output, or giving the terminal back. */
+  private overlay() {
+    try {
+      return this.selecting.update() + this.update();
+    } catch {
+      this.drawn = null;
+      this.keys = [];
+      this.unknown();
+      return "";
+    }
   }
 
   private unknown() {

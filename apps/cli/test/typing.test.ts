@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { Terminal } from "@xterm/headless";
 import { TerminalModes } from "../src/terminal-modes.ts";
 import { Typing } from "../src/typing.ts";
@@ -334,6 +334,21 @@ test("while the VM is away a prompt stays when its Enter comes together with its
   await terminal.typing.offline(null);
   await terminal.answer("\b\x1b[K");
   await terminal.same();
+});
+
+test("a fault in predicting costs the predicted letters, not the VM's output", async () => {
+  const terminal = await ready();
+  await terminal.type("e");
+  const line = spyOn(terminal.typing as unknown as { line(): null }, "line").mockImplementation(() => {
+    throw new Error("a screen nobody thought of");
+  });
+  await terminal.answer("ey");
+  await terminal.same();
+  line.mockRestore();
+  await terminal.type("o");
+  await terminal.answer("o");
+  await terminal.type("u");
+  expect(await terminal.input()).toBe("❯ heyou|");
 });
 
 test("a lost connection takes predicted letters off, and nothing is predicted until one is drawn again", async () => {
