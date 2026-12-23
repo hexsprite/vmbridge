@@ -141,6 +141,8 @@ function setup(skillRoots?: string[]) {
   };
   /** What Codex's server on the VM says of its turns, and how often VM Bridge started and stopped it. */
   const codex = { answer: "down", starts: 0, stops: 0 };
+  /** What Claude Code does in vb's terminals on the VM. */
+  const claude = { open: false, busy: false };
   /** What each skills sync sent, and the order skill syncs and T3 starts happened in. */
   const synced: { skills: { name: string; files?: unknown[] }[]; instructions: { agent: string; text: string }[] }[] = [];
   const order: string[] = [];
@@ -173,6 +175,8 @@ function setup(skillRoots?: string[]) {
       opencode.stops++;
       return ok();
     }
+    if (program.includes("claude-terminals")) return ok(program.includes("printf open") ? (claude.open ? "open" : "") : claude.busy ? "busy" : "idle");
+    if (program.includes("git worktree remove")) return ok("removed");
     Object.assign(files, programFiles(program));
     for (const [, paths] of program.matchAll(/^rm -f (.+)$/gm)) for (const path of paths!.split(" ")) delete files[path];
     const incoming = Object.entries(files).find(([path]) => path.startsWith("/workspace/.vmbridge/codex/auth.json.incoming-"));
@@ -274,7 +278,7 @@ function setup(skillRoots?: string[]) {
     return fleet;
   };
   const fleet = newFleet();
-  return { t3, db, store, settings, secrets, fleet, newFleet, driver, box, events, traffic, recorded, signIns, agents, files, server, t3Install, opencode, codex, skills, synced, order, calls };
+  return { t3, db, store, settings, secrets, fleet, newFleet, driver, box, events, traffic, recorded, signIns, agents, files, server, t3Install, opencode, codex, claude, skills, synced, order, calls };
 }
 
 describe("cancelling project setup", () => {
@@ -1557,6 +1561,30 @@ describe("idle sleep", () => {
     codex.answer = "idle";
     await hub.sweep(later() + 4 * day);
     expect(events).toEqual(["create", "wake", "sleep"]);
+  });
+
+  test("waits while Claude Code works in vb's terminal, whose worktree stays as long as it is open", async () => {
+    const { fleet, hub, store, events, claude } = idleFleet();
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    store.insertProject({ id: "p1", url: "https://github.com/acme/app.git", branch: null, title: "app", createdAt: 0 });
+    store.addProjectVm("p1", vm.id);
+    store.setCheckout("p1", vm.id, "/workspace/app");
+    claude.open = claude.busy = true;
+    const first = later();
+    await hub.sweep(first);
+    expect(events).toEqual(["create", "wake"]);
+    expect(await fleet.removeWorktree(vm.id, "p1", "ab12cd34", "claude")).toEqual({ removed: false });
+
+    // At its prompt it does not hold the VM, but its worktree is still in use.
+    claude.busy = false;
+    expect(await fleet.removeWorktree(vm.id, "p1", "ab12cd34", "claude")).toEqual({ removed: false });
+    await hub.sweep(first + 24 * 60 * 60_000);
+    expect(events).toEqual(["create", "wake", "sleep"]);
+
+    claude.open = false;
+    await fleet.ensure(vm.id);
+    expect(await fleet.removeWorktree(vm.id, "p1", "ab12cd34", "claude")).toEqual({ removed: true });
   });
 
   test("a failed scheduled wake retries and starts OpenCode without waiting for T3", async () => {

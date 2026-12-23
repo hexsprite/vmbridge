@@ -11,6 +11,7 @@ import { primaryVm, type ProjectRow, type Store, type VmRow } from "./store.ts";
 import { sleep, type OpenSocket } from "./runtime.ts";
 import type { Traffic } from "./traffic.ts";
 import { Backend, previewTarget, TokenRejected } from "./vm/backend.ts";
+import { claudeBusy, forgetClaude } from "./vm/claude.ts";
 import type { AgentAuth } from "./agent-auth/profiles.ts";
 import { githubName } from "./gateway/repos.ts";
 import { hasLiveWork, type Shell } from "./gateway/types.ts";
@@ -136,9 +137,9 @@ export function providerValues(settings: Settings, secrets: Secrets, id: Provide
   return values;
 }
 
-/** Whether an agent may be working on the VM in OpenCode's server or Codex's. T3 says itself whether its own are. */
+/** Whether an agent may be working on the VM in OpenCode's server, Codex's or Claude Code's terminals. T3 says itself whether its own are. */
 async function agentBusy(box: Box, openCodeSchedule?: Parameters<typeof openCodeBusy>[1]) {
-  const busy = await Promise.all([openCodeBusy(box, openCodeSchedule), codexBusy(box)]);
+  const busy = await Promise.all([openCodeBusy(box, openCodeSchedule), codexBusy(box), claudeBusy(box)]);
   return busy.includes(true);
 }
 
@@ -1322,8 +1323,9 @@ export class Fleet extends EventEmitter<FleetEvents> {
   }
 
   /**
-   * Whether an agent may be running in OpenCode or `vb codex` on an awake VM now. Asks the VM, so callers ask only when
-   * the answer matters. A VM that could not be asked counts as busy, as T3 counts when it cannot be asked.
+   * Whether an agent may be running on an awake VM now, in OpenCode, `vb codex` or Claude Code's terminal. Asks the VM,
+   * so callers ask only when the answer matters. A VM that could not be asked counts as busy, as T3 counts when it cannot
+   * be asked.
    */
   async openCodeBusy(vmId: string) {
     const backend = this.backend(vmId);
@@ -1887,8 +1889,9 @@ printf '%s' "$base"`,
 
   /**
    * Removes a worktree `worktree` made once nothing in it would be lost (see `removeWorktreeProgram`). It stays while an
-   * OpenCode or Codex agent runs on the VM, which may be working in it, and when the VM is asleep, which is not worth
-   * waking for. Answers whether it is gone, and the branch a kept one is on when the VM said.
+   * OpenCode, Codex or Claude Code agent runs on the VM, which may be working in it, while its own Claude Code is open,
+   * as after the user's terminal closed, and when the VM is asleep, which is not worth waking for. Answers whether it is
+   * gone, and the branch a kept one is on when the VM said.
    */
   async removeWorktree(vmId: string, projectId: string, name: string, agent: AgentKind = "opencode"): Promise<{ removed: boolean; branch?: string }> {
     const box = this.boxes.get(vmId);
@@ -1897,6 +1900,7 @@ printf '%s' "$base"`,
     const release = this.lease(vmId);
     try {
       if (await agentBusy(box)) return { removed: false };
+      if (agent === "claude" && !(await forgetClaude(box, worktreePath(checkout, name)))) return { removed: false };
       const answer = await runProgram(box, removeWorktreeProgram(checkout, name, agent), "Removing a worktree");
       if (answer === "removed") return { removed: true };
       return { removed: false, branch: answer.replace(/^kept ?/, "").trim() || undefined };

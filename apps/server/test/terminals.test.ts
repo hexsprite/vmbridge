@@ -661,4 +661,41 @@ describe("terminal RPC", () => {
     expect(leases.get("vm1")).toBe(0);
     hub.close();
   });
+
+  test("Claude Code open in vb's terminal does not hold its VM, and only what a person types counts as activity", async () => {
+    const vm1 = fakeVm();
+    const backends: Record<string, Backend | undefined> = { vm1: vm1.backend };
+    const { store, hub, rpc, leases, touched, wakes } = setup(backends);
+    const { rpcClient } = client();
+    const claude = { threadId: "vmbridge-claude-p1-ab12cd34", terminalId: "claude" };
+    await rpc.handle(rpcClient, request(1, "terminal.attach", { ...claude, cwd: "/vms/vm1/workspace/app" }));
+    await Bun.sleep(0);
+    vm1.chunk("terminal.attach", { type: "snapshot", snapshot: { ...claude, cwd: "/workspace/app", status: "running", pid: 10, history: "" } });
+    const running = { ...summary("t1", "/workspace/app", true), ...claude };
+    vm1.chunk("subscribeTerminalMetadata", { type: "snapshot", terminals: [running], managerId: "m1" });
+    expect(leases.get("vm1")).toBe(0);
+    // An ordinary terminal beside it still does.
+    vm1.chunk("subscribeTerminalMetadata", { type: "upsert", terminal: summary("t1", "/workspace/app", true) });
+    expect(leases.get("vm1")).toBe(1);
+    vm1.chunk("subscribeTerminalMetadata", { type: "upsert", terminal: summary("t1", "/workspace/app") });
+    expect(leases.get("vm1")).toBe(0);
+    touched.length = 0;
+
+    const write = (id: number, data: string) => rpc.handle(rpcClient, request(id, "terminal.write", { ...claude, data }));
+    // The pointer moved, a drag, and the window lost focus.
+    for (const [index, data] of ["\x1b[<35;10;4M", "\x1b[<32;1;1M\x1b[<32;2;1M", "\x1b[O"].entries()) await write(2 + index, data);
+    expect(vm1.sent("terminal.write")).toHaveLength(3);
+    expect(touched).toEqual([]);
+    await write(5, "a");
+    expect(touched).toEqual(["vm1"]);
+
+    store.updateVm("vm1", { state: "sleeping" });
+    backends.vm1 = undefined;
+    await write(6, "\x1b[I");
+    expect(wakes).toEqual([]);
+    // A click is something a person did.
+    await write(7, "\x1b[<0;10;4M");
+    expect(wakes).toEqual(["vm1"]);
+    hub.close();
+  });
 });

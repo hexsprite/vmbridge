@@ -1,5 +1,6 @@
 import { message } from "../fleet.ts";
 import type { Backend, Frame } from "../vm/backend.ts";
+import { isClaudeReport, isClaudeTerminal } from "./claude-launch.ts";
 import type { Hub } from "./hub.ts";
 import type { RpcClient } from "./rpc.ts";
 import { str, type Wire } from "./types.ts";
@@ -263,10 +264,10 @@ export class Terminals {
     let backend = main;
     if (terminal && call.tag !== "terminal.clear") backend = connection?.main === main ? connection?.socket : undefined;
     if (!backend?.open) {
-      if (!main && call.tag === "terminal.write") this.hub.prewake(vmId, "terminal input");
+      if (!main && call.tag === "terminal.write" && !isClaudeReport(payload)) this.hub.prewake(vmId, "terminal input");
       throw new Error("This terminal's VM is not connected, so nothing was sent. Try again once the terminal is back.");
     }
-    if (call.tag === "terminal.write") this.touch(vmId);
+    if (call.tag === "terminal.write" && !isClaudeReport(payload)) this.touch(vmId);
     if (call.tag !== "terminal.clear") call.forwarded = true;
     const id = String(call.id);
     let done = false;
@@ -585,10 +586,13 @@ export class Terminals {
   /**
    * Holds the VM awake while a command runs in one of its terminals, such as a build or a dev server, as an agent's
    * work does: the idle sweep skips a leased VM, so this pushes back the provider's own auto-stop timer instead. Once
-   * none runs, the VM is idle from then.
+   * none runs, the VM is idle from then. Claude Code's own terminals do not count, as it stays open between turns: the
+   * idle sweep asks the VM whether it is working (see `claudeBusy`).
    */
   private hold(vmId: string, vm: VmTerminals) {
-    const busy = [...vm.terminals.values()].some((terminal) => terminal.status === "running" && terminal.hasRunningSubprocess === true);
+    const busy = [...vm.terminals.values()].some(
+      (terminal) => terminal.status === "running" && terminal.hasRunningSubprocess === true && !isClaudeTerminal(terminal),
+    );
     if (busy === Boolean(vm.release)) return;
     if (busy) {
       const release = this.hub.fleet.lease(vmId);
