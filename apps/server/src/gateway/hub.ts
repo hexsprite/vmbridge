@@ -1965,9 +1965,17 @@ export class Hub extends EventEmitter<HubEvents> {
         }
         void this.fleet.ensure(vm.id).catch(() => {});
       }
-      // Failed while it may still run, with no connection to tell whether anything does: it sleeps once idle as long. One
-      // waiting for its provider to have a machine for it is not running, and the fleet keeps trying to bring it back.
+      // Failed while it may still run, with no connection to T3: it sleeps once idle as long, unless an agent it was kept
+      // up for still works. One waiting for its provider to have a machine for it is not running, and the fleet keeps
+      // trying to bring it back.
       if (vm.state === "error" && mayBeAwake(vm) && !this.fleet.leased(vm.id) && !this.fleet.waitingForMachine(vm.id) && now - (vm.lastActivityAt ?? vm.createdAt) >= idleMs) {
+        if (await this.fleet.openCodeBusy(vm.id)) {
+          this.fleet.touch(vm.id, now);
+          await this.fleet.keepAlive(vm.id).catch(() => {});
+          continue;
+        }
+        // Someone may have used it while the agents were asked.
+        if (this.fleet.leased(vm.id) || this.store.vm(vm.id)?.lastActivityAt !== vm.lastActivityAt) continue;
         this.traffic.record({ kind: "system", operation: `Failed and idle ${this.settings.get("idleMinutes")} min, sleeping VM`, vmId: vm.id });
         await this.fleet.sleep(vm.id).catch(() => {});
       }

@@ -1808,8 +1808,8 @@ describe("Codex on a VM", () => {
     expect(fleet.machineReady(vm.id)).toBe(true);
   });
 
-  test("a VM kept awake for it without T3 ever answering still sleeps once idle", async () => {
-    const { fleet, store, settings, hub, box, events } = idleFleet();
+  test.each(["busy", "used", "unreachable"])("a VM kept awake for it without T3 ever answering still sleeps once idle: %s", async (state) => {
+    const { fleet, store, settings, hub, box, events, codex: server } = idleFleet();
     const vm = await fleet.create();
     await fleet.ensure(vm.id);
     await fleet.sleep(vm.id);
@@ -1824,7 +1824,33 @@ describe("Codex on a VM", () => {
     expect(events).toEqual(["wake"]);
     await hub.sweep(Date.now() + settings.get("idleMinutes") * 60_000 - 1_000);
     expect(events).toEqual(["wake"]);
-    await hub.sweep(Date.now() + settings.get("idleMinutes") * 60_000 + 1_000);
+    const idleMs = settings.get("idleMinutes") * 60_000;
+    let now = Date.now() + idleMs + 1_000;
+    if (state === "busy") {
+      // A turn goes on after the app that started it is gone.
+      server.answer = "busy";
+      await hub.sweep(now);
+      expect(events).toEqual(["wake"]);
+      server.answer = "idle";
+      await hub.sweep(now + idleMs - 1_000);
+      expect(events).toEqual(["wake"]);
+      now += idleMs;
+    } else if (state === "used") {
+      const { openCodeBusy } = fleet;
+      fleet.openCodeBusy = async (id) => {
+        const busy = await openCodeBusy.call(fleet, id);
+        fleet.touch(id, now);
+        return busy;
+      };
+      await hub.sweep(now);
+      expect(events).toEqual(["wake"]);
+      fleet.openCodeBusy = openCodeBusy;
+      now += idleMs;
+    } else {
+      // Nobody can use it either, so it must not run on.
+      box.run = (() => Promise.reject(new Error("The machine does not answer."))) as unknown as typeof box.run;
+    }
+    await hub.sweep(now);
     expect(events).toEqual(["wake", "sleep"]);
     hub.close();
   });
@@ -2043,6 +2069,7 @@ describe("idle sleep", () => {
     store.saveSnapshot(vm.id, "opencode_due", due);
     store.updateVm(vm.id, { state: "error", lastActivityAt: due - 1000 });
     opencode.failStart = true;
+    opencode.answer = "down";
     for (let i = 0; i < 3; i++) {
       await hub.sweep(due + i * 15_000);
       await until(() => opencode.starts === i + 1 && !fleet.leased(vm.id));
