@@ -215,6 +215,21 @@ test("an Enter that waited with other keys goes out as a key of its own, which C
   expect(client.typed().at(-1)).toBe("\r");
 });
 
+test("a line's end at the end of one piece of a paste stays as it is, also when the paste began before the drop", async () => {
+  const client = await started();
+  client.type("\x1b[200~one\r");
+  await until("its start", () => client.typed().length === 2);
+  client.cut();
+  await client.sees("Reconnecting to vm1");
+  for (const piece of ["two\r", "three\r\x1b[20", "1~\r"]) {
+    client.type(piece);
+    await Bun.sleep(30);
+  }
+  await client.attach({ pid: 7, history: "", incremental: true, sequence: 2 });
+  await until("the rest", () => client.typed().length === 5);
+  expect(client.typed().slice(1)).toEqual(["\x1b[200~one\r", "two\r", "three\r\x1b[20", "1~\x1b[13u"]);
+});
+
 test("the Ctrl+C that ends Claude Code ends this at once, without waiting for the VM", async () => {
   const client = await started();
   client.type("\x03");
