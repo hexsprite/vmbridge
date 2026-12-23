@@ -1,0 +1,300 @@
+import { afterEach, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { AgentTerminal } from "@vmbridge/contracts";
+import { claudeCode } from "../src/claude.ts";
+import { isCtrl, writes } from "../src/vm-terminal.ts";
+
+interface Request {
+  id: string;
+  tag: string;
+  payload: Record<string, unknown>;
+}
+
+const marker = "\x1b]7717;test\x07";
+const command = "exec bash '/root/start.sh'";
+const running: AgentTerminal = { threadId: "claude-1", terminalId: "claude", cwd: "/vms/vm1/tree", command, marker, pid: null };
+const cleanups: (() => unknown)[] = [];
+
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0)) await cleanup();
+});
+
+async function until<T>(what: string, answer: () => T | undefined | false | null) {
+  for (const end = Date.now() + 5_000; Date.now() < end; await Bun.sleep(5)) {
+    const value = answer();
+    if (value) return value;
+  }
+  throw new Error(`Waited too long for ${what}.`);
+}
+
+/** Runs the terminal client in a pty, with this test in the place of VM Bridge and the VM's T3. */
+function open(terminal: Partial<AgentTerminal> = {}) {
+  const requests: Request[] = [];
+  const attaches = () => requests.filter((request) => request.tag === "terminal.attach");
+  let socket: Bun.ServerWebSocket<undefined> | null = null;
+  /** Why a request fails. An empty text lets it through, and null leaves it without an answer. */
+  const vm = { answer: (_request: Request): string | null => "", refuse: false };
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(request, server) {
+      if (!vm.refuse && request.headers.get("authorization") === "Bearer secret" && server.upgrade(request)) return;
+      return new Response(null, { status: 503 });
+    },
+    websocket: {
+      open: (ws) => void (socket = ws),
+      message(ws, message) {
+        const frame = JSON.parse(String(message)) as Request & { _tag: string };
+        if (frame._tag === "Ping") ws.send('{"_tag":"Pong"}');
+        if (frame._tag !== "Request") return;
+        requests.push(frame);
+        if (frame.tag === "terminal.attach") return;
+        const failure = vm.answer(frame);
+        if (failure === null) return;
+        // Closing a terminal ends what shows it, before the answer comes.
+        if (frame.tag === "terminal.close") ws.send(JSON.stringify({ _tag: "Exit", requestId: attaches().at(-1)!.id, exit: { _tag: "Success", value: null } }));
+        const exit = failure ? { _tag: "Failure", cause: [{ _tag: "Fail", error: { message: failure } }] } : { _tag: "Success", value: null };
+        ws.send(JSON.stringify({ _tag: "Exit", requestId: frame.id, exit }));
+      },
+    },
+  });
+
+  const options = { token: "secret", vm: "vm1", terminal: { ...running, ...terminal } };
+  const program = `import { showVmTerminal } from ${JSON.stringify(join(import.meta.dir, "../src/vm-terminal.ts"))};
+try {
+  process.exitCode = await showVmTerminal({ url: new URL("http://127.0.0.1:${server.port}/ws"), ...${JSON.stringify(options)} });
+} catch (error) {
+  console.error(error.message);
+  process.exitCode = 1;
+}`;
+  let shown = "";
+  const decoder = new TextDecoder();
+  const child = Bun.spawn([process.execPath, "-e", program], {
+    env: { PATH: process.env.PATH ?? "", TERM: "xterm-256color" },
+    terminal: { cols: 80, rows: 24, data: (_, bytes) => void (shown += decoder.decode(bytes, { stream: true })) },
+  });
+  const pty = child.terminal!;
+  const flags = pty.localFlags;
+  cleanups.push(() => child.kill("SIGKILL"), () => server.stop(true));
+
+  let attached = 0;
+  return {
+    vm,
+    child,
+    requests,
+    // A pty adds its own return before a new line, or does not.
+    shown: () => shown.replaceAll("\r\r\n", "\r\n"),
+    type: (keys: string) => pty.write(keys),
+    /** What was typed on the VM's terminal, in order. */
+    typed: () => requests.filter(({ tag, payload }) => tag === "terminal.write" && payload.data).map(({ payload }) => payload.data),
+    /** Waits for the next attach and answers it. */
+    async attach(snapshot: Record<string, unknown>) {
+      const request = await until("an attach", () => attaches()[attached]);
+      attached++;
+      const values = [{ type: "snapshot", snapshot: { status: "running", exitCode: null, exitSignal: null, sessionGeneration: "g1", rows: 24, ...snapshot } }];
+      socket!.send(JSON.stringify({ _tag: "Chunk", requestId: request.id, values }));
+      return request.payload;
+    },
+    event(event: Record<string, unknown>) {
+      socket!.send(JSON.stringify({ _tag: "Chunk", requestId: attaches().at(-1)!.id, values: [event] }));
+    },
+    cut: () => socket!.terminate(),
+    sees: (text: string) => until(`"${text}" on the screen`, () => shown.includes(text)),
+    /** Whether keys come here one by one and unseen, as a program with a screen needs. */
+    raw: () => pty.localFlags !== flags,
+    /** The exit code, once the terminal is as it was before. */
+    async exited() {
+      const code = await child.exited;
+      await Bun.sleep(20);
+      expect(pty.localFlags).toBe(flags);
+      return code;
+    },
+  };
+}
+
+/** A client that shows a program which just started. */
+async function started() {
+  const client = open();
+  await client.attach({ pid: 7, history: "root@vm:~# ", sequence: 1 });
+  await until("the command", () => client.typed().length === 1);
+  client.event({ type: "output", data: `${marker}\x1b[?25l\x1b[?2004h\x1b[?1000hWelcome`, sequence: 2 });
+  await client.sees("Welcome");
+  expect(client.raw()).toBe(true);
+  return client;
+}
+
+/** What switches off all that the program in `started` switched on. */
+const switchedOff = "\x1b[?1000l\x1b[?2004l\x1b[?25h\x1b[0m\x1b]0;\x07";
+
+test("shows the program and nothing of the shell it starts from, and ends with its exit code", async () => {
+  const client = open();
+  await client.attach({ pid: 7, history: "root@vm:~# ", sequence: 1 });
+  await until("the command", () => client.typed().length === 1);
+  expect(client.requests.at(-1)!.payload).toMatchObject({ data: ` ${command}\r`, expectedPid: 7 });
+  // Typed before the program can take it: it waits, as the shell must not get it.
+  client.type("hi");
+  client.event({ type: "output", data: ` ${command}\r\n${marker.slice(0, 4)}`, sequence: 2 });
+  await Bun.sleep(50);
+  expect(client.typed()).toHaveLength(1);
+  client.event({ type: "output", data: `${marker.slice(4)}\x1b[?25l\x1b[?2004h\x1b[?1000hWelcome`, sequence: 3 });
+  await client.sees("Welcome");
+  await until("the keys", () => client.typed().length === 2);
+  expect(client.typed()[1]).toBe("hi");
+  expect(client.shown()).toBe("\x1b[?25l\x1b[?2004h\x1b[?1000hWelcome");
+
+  // Ctrl+C and Esc are the program's.
+  client.type("\x03");
+  await until("Ctrl+C", () => client.typed().includes("\x03"));
+  client.type("\x1b");
+  await until("Esc", () => client.typed().includes("\x1b"));
+
+  const ended = performance.now();
+  client.event({ type: "exited", exitCode: 3, exitSignal: null, sequence: 4 });
+  expect(await client.exited()).toBe(3);
+  // As quickly as it does here, not after a time limit.
+  expect(performance.now() - ended).toBeLessThan(1_500);
+  expect(client.requests.at(-1)).toMatchObject({ tag: "terminal.close", payload: { deleteHistory: true } });
+  expect(client.shown()).toEndWith(`Welcome${switchedOff}\r\n`);
+});
+
+test("says what the VM's shell said when the program does not start", async () => {
+  const client = open();
+  await client.attach({ pid: 7, history: "root@vm:~# ", sequence: 1 });
+  await until("the command", () => client.typed().length === 1);
+  client.event({ type: "output", data: "bash: claude: command not found\r\n", sequence: 2 });
+  client.event({ type: "exited", exitCode: 127, exitSignal: null, sequence: 3 });
+  expect(await client.exited()).toBe(1);
+  expect(client.shown()).toContain("Claude Code did not start on vm1. The VM said: bash: claude: command not found");
+});
+
+test("after a drop it goes on where the output ended, and sends no key twice", async () => {
+  const client = await started();
+  client.type("a");
+  await until("a key", () => client.typed().length === 2);
+  // This one reaches the VM, but the connection goes before the answer comes.
+  client.vm.answer = () => null;
+  client.type("b");
+  await until("a key", () => client.typed().length === 3);
+  client.cut();
+  await client.sees("Reconnecting to vm1");
+  client.type("c");
+  await Bun.sleep(50);
+  client.type("\x1b[<35;10;10M");
+  await Bun.sleep(50);
+
+  client.vm.answer = () => "";
+  expect(await client.attach({ pid: 7, history: " back", incremental: true, sequence: 9 })).toMatchObject({ sessionGeneration: "g1", afterSequence: 2, resume: true });
+  await client.sees(" back");
+  await until("the key typed meanwhile", () => client.typed().includes("c"));
+  client.type("d");
+  await until("a key", () => client.typed().includes("d"));
+  // The pointer's moves meanwhile are of no use any more.
+  expect(client.typed().slice(1)).toEqual(["a", "b", "c", "d"]);
+});
+
+test("only a key VM Bridge says it did not send goes out again once the VM is back, before those typed after it", async () => {
+  const client = await started();
+  client.vm.answer = ({ payload }) => (payload.data === "a" ? "The VM is not reachable, so nothing was sent." : "The VM did not answer.");
+  client.type("x");
+  await until("a key", () => client.typed().includes("x"));
+  client.type("a");
+  await client.sees("Reconnecting to vm1");
+  client.type("b");
+  await Bun.sleep(50);
+  client.vm.answer = () => "";
+  client.cut();
+  await client.attach({ pid: 7, history: "", incremental: true, sequence: 2 });
+  await until("both keys", () => client.typed().includes("b"));
+  expect(client.typed().slice(1)).toEqual(["x", "a", "a", "b"]);
+});
+
+test("a new shell in the program's place starts it again and gets none of its keys", async () => {
+  const client = await started();
+  client.cut();
+  await client.sees("Reconnecting to vm1");
+  client.type("rm -rf x\r");
+  await Bun.sleep(50);
+  await client.attach({ pid: 8, history: "root@vm:~# ", sessionGeneration: "g2", sequence: 1 });
+  await until("the command", () => client.typed().length === 2);
+  await Bun.sleep(50);
+  expect(client.typed()).toHaveLength(2);
+  expect(client.requests.at(-1)!.payload).toMatchObject({ data: ` ${command}\r`, expectedPid: 8 });
+  client.event({ type: "output", data: `${marker}Again`, sequence: 2 });
+  await until("the keys", () => client.typed().length === 3);
+  expect(client.requests.at(-1)!.payload).toMatchObject({ data: "rm -rf x\r", expectedPid: 8 });
+
+  // T3 can also put a new shell there while this is connected.
+  client.event({ type: "restarted", snapshot: { status: "running", pid: 9, history: "root@vm:~# ", exitCode: null, exitSignal: null, sequence: 3 } });
+  await until("the command", () => client.typed().length === 4);
+  client.type("y");
+  await Bun.sleep(50);
+  expect(client.typed()).toHaveLength(4);
+  expect(client.shown()).not.toContain("root@vm");
+});
+
+test("Ctrl+C leaves while the VM cannot be reached, and gives the terminal back", async () => {
+  const client = await started();
+  client.vm.refuse = true;
+  client.cut();
+  await client.sees("Reconnecting to vm1");
+  client.type("\x03");
+  expect(await client.exited()).toBe(130);
+  expect(client.typed()).toHaveLength(1);
+  expect(client.shown()).toEndWith(`${switchedOff}\r\n`);
+});
+
+test("a signal gives the terminal back and leaves the program running", async () => {
+  const client = await started();
+  client.child.kill("SIGTERM");
+  expect(await client.exited()).toBe(143);
+  expect(client.typed()).toHaveLength(1);
+  expect(client.requests.some((request) => request.tag === "terminal.close")).toBe(false);
+  expect(client.shown()).toEndWith(`${switchedOff}\r\n`);
+});
+
+test("joining a running program types nothing and has it draw its screen at this size", async () => {
+  const client = open({ pid: 7 });
+  // Another terminal of 20 rows shows it too, so it has the smaller size.
+  await client.attach({ pid: 7, history: "\x1b[?1049h\x1b[?1000h", rows: 20, sequence: 5 });
+  await until("two sizes", () => client.requests.filter((request) => request.tag === "terminal.resize").length === 2);
+  // Told the same size, it would draw nothing.
+  expect(client.requests.slice(1).map(({ payload }) => [payload.cols, payload.rows])).toEqual([[80, 19], [80, 24]]);
+  expect(client.typed()).toEqual([]);
+  await client.sees("\x1b[?1000h");
+  client.child.kill("SIGTERM");
+  expect(await client.exited()).toBe(143);
+  expect(client.shown()).toContain("\x1b[?1000l");
+  expect(client.shown()).toContain("\x1b[?1049l");
+});
+
+test("knows Ctrl+C in every way a terminal sends it, and cuts a long paste between characters", () => {
+  for (const data of ["\x03", "\x1b[99;5u", "\x1b[99:67;5u", "\x1b[27;5;99~", "\x1b[99;69u"]) expect(isCtrl(data, "c")).toBe(true);
+  for (const data of ["c", "\x1b[99;6u", "\x1b[99;1u", "\x1b[122;5u", "\x03\x03"]) expect(isCtrl(data, "c")).toBe(false);
+
+  const text = `${"a".repeat(65_535)}😀${"b".repeat(70_000)}`;
+  const parts = [...writes(text)];
+  expect(parts.join("")).toBe(text);
+  expect(parts.map((part) => part.length)).toEqual([65_535, 65_536, 4_466]);
+});
+
+test("takes the user's portable settings along, except those the repository sets itself", () => {
+  const dir = mkdtempSync(join(tmpdir(), "vmbridge-claude-"));
+  const before = process.env.CLAUDE_CONFIG_DIR;
+  cleanups.push(() => {
+    if (before === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = before;
+    rmSync(dir, { recursive: true, force: true });
+  });
+  process.env.CLAUDE_CONFIG_DIR = join(dir, "config");
+  // A machine without settings has nothing to take along.
+  expect(claudeCode.settings!(dir)).toEqual({});
+
+  mkdirSync(join(dir, "config"));
+  mkdirSync(join(dir, ".claude"));
+  const user = { model: "opus", theme: "dark", env: { ANTHROPIC_API_KEY: "x" }, apiKeyHelper: "/bin/key", permissions: { defaultMode: "plan", allow: ["Bash"] } };
+  writeFileSync(join(dir, "config/settings.json"), JSON.stringify(user));
+  writeFileSync(join(dir, ".claude/settings.json"), JSON.stringify({ model: "sonnet", hooks: {} }));
+  expect(claudeCode.settings!(dir)).toEqual({ theme: "dark", permissions: { defaultMode: "plan" } });
+});

@@ -97,13 +97,12 @@ async function open(agent: TerminalAgent, root: string, body: { remote: string; 
   const starting = `Starting ${agent.label}`;
   const ready = await follow(response, launchView(process.stdout, body.resume ? [starting] : ["Making a worktree", starting]));
 
-  // Ctrl+C belongs to the agent's app. This process stays to tidy up after it.
+  // Ctrl+C belongs to the agent's app. This process stays to tidy up after it, even when pressed once more than needed.
   const ignore = () => {};
   process.on("SIGINT", ignore);
   try {
     process.exitCode = await agent.run({ ready, session, root, resumed: body.resume !== null });
   } finally {
-    process.off("SIGINT", ignore);
     // VM Bridge answers at once and removes the worktree in the background, unless it holds work.
     await fetch(new URL(path, session.url), {
       method: "DELETE",
@@ -111,6 +110,7 @@ async function open(agent: TerminalAgent, root: string, body: { remote: string; 
       body: JSON.stringify({ projectId: ready.projectId, vmId: ready.vmId, name: ready.name }),
       signal: AbortSignal.timeout(5_000),
     }).catch(() => {});
+    process.off("SIGINT", ignore);
     console.log(`Cleaning up ${ready.branch} in the background. If it has work, \`vb ${agent.kind} resume ${ready.name}\` opens it again.`);
   }
 }
