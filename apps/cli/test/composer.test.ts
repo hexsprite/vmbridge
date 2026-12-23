@@ -28,6 +28,8 @@ test("line editing follows the keys, in the forms of old and new terminals, and 
   expect(after("\x0b")).toBe("one two|");
   expect(after("\x7f", { before: "👩‍👩‍👧", after: "" })).toBe("|");
   expect(after("\x1b[A")).toBeNull();
+  // No key has this number.
+  expect(after("\x1b[999999999u")).toBeNull();
   // Editors do not agree on this word.
   expect(after("\x17", { before: "a/b", after: "" })).toBeNull();
 });

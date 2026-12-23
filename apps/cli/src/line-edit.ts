@@ -12,8 +12,8 @@ const keys = /\x1b\[[0-?]*[ -/]*[@-~]|\x1bO[ -~]|\x1b[^[\]O]|[^\x00-\x1f\x7f-\x9
 
 export const keysOf = (data: string) => data.match(keys) ?? [];
 
-/** Ctrl and a letter, or Alt and one, as the keyboard modes that name each key send them (`CSI code ; modifiers u`). */
-const named = /^\x1b\[(\d+)(?::\d*)*(?:;(\d+)(?::1)?)?u$/;
+/** Ctrl and a letter, or Alt and one, as the keyboard modes that name each key send them (`CSI code ; modifiers u`). Those keys have small codes. */
+const named = /^\x1b\[(\d{1,3})(?::\d*)*(?:;(\d+)(?::1)?)?u$/;
 
 /** The key as a terminal without those modes sends it, or the same text when it has no such form. */
 export function plain(key: string) {
