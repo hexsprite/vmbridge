@@ -586,18 +586,13 @@ export interface T3Server {
  * again. Only safe while nothing runs on the VM. `found` is what `prepareVm` found, which saves probing again.
  */
 export async function startT3(box: Box, token: string | null, restart = false, found?: T3Status): Promise<T3Server> {
-  let descriptor = found ? found.descriptor : await probeT3(box);
-  // What the VM recorded holds until the server starts again here. Undefined: read them below.
-  let credentials = found?.credentials;
-  let version = found?.version;
-  if (descriptor && restart) {
+  let status = found ?? (await readT3(box));
+  if (status.descriptor && restart) {
     // A failed restart leaves the old server answering, or none, which the start below handles.
     await box.process("t3").restart().catch(() => {});
-    descriptor = await probeT3(box);
-    credentials = undefined;
-    version = undefined;
+    status = await readT3(box);
   }
-  if (!descriptor) {
+  if (!status.descriptor) {
     const options = {
       name: "t3",
       ready: { http: { port: t3Port, path: "/.well-known/t3/environment" } },
@@ -610,11 +605,10 @@ export async function startT3(box: Box, token: string | null, restart = false, f
       if (!(error instanceof Error && error.message.includes("already running"))) throw error;
       await box.process("t3").restart();
     }
-    descriptor = await probeT3(box);
-    if (!descriptor) throw new Error("The T3 server started but does not answer. See its log in the VM.");
-    credentials = undefined;
-    version = undefined;
+    status = await readT3(box);
   }
+  const { descriptor, credentials, version } = status;
+  if (!descriptor) throw new Error("The T3 server started but does not answer. See its log in the VM.");
   token ??= (
     await check(
       box,
@@ -622,14 +616,17 @@ export async function startT3(box: Box, token: string | null, restart = false, f
       "Issuing a T3 session",
     )
   ).trim();
-  if (credentials === undefined) credentials = await box.files.read(startedCredentialsPath).catch(() => null);
-  if (version === undefined) version = (await box.files.read(startedVersionPath).catch(() => "")).trim() || null;
   return { descriptor: JSON.parse(descriptor) as T3Server["descriptor"], token, credentials, version };
 }
 
-async function probeT3(box: Box) {
-  const answer = await box.run(probe, { timeoutMs: 15_000 });
-  return answer.ok ? answer.stdout : null;
+/** Asks the VM all of it at once: each is a round trip, and the server records the other two before it answers. */
+async function readT3(box: Box): Promise<T3Status> {
+  const [answer, credentials, version] = await Promise.all([
+    box.run(probe, { timeoutMs: 15_000 }),
+    box.files.read(startedCredentialsPath).catch(() => null),
+    box.files.read(startedVersionPath).catch(() => ""),
+  ]);
+  return { descriptor: answer.ok ? answer.stdout : null, credentials, version: version.trim() || null };
 }
 
 /**
