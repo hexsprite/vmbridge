@@ -1,0 +1,202 @@
+import { expect, test } from "bun:test";
+import { Terminal } from "@xterm/headless";
+import { TerminalModes } from "../src/terminal-modes.ts";
+import { Typing } from "../src/typing.ts";
+
+const size = { cols: 40, rows: 8 };
+const rule = "─".repeat(size.cols);
+
+/** Every cell with its colors, and the cursor. */
+function look(terminal: Terminal) {
+  const buffer = terminal.buffer.active;
+  const cells = Array.from({ length: size.rows * size.cols }, (_, index) => {
+    const cell = buffer.getLine(buffer.baseY + Math.floor(index / size.cols))!.getCell(index % size.cols)!;
+    return [cell.getChars() || " ", cell.getFgColorMode(), cell.getFgColor(), cell.getBgColorMode(), cell.getBgColor(), cell.isInverse(), cell.isDim()].join();
+  });
+  return { cells, x: buffer.cursorX, y: buffer.cursorY };
+}
+
+/**
+ * The user's terminal with predictions, next to one that shows only what the VM sent. `type` sends keys as the user
+ * does. `answer` is the VM taking all keys sent so far after a round trip, then drawing `output`.
+ */
+function setup({ prompt = "❯\u00a0", roundTrip = 60 } = {}) {
+  const user = new Terminal({ ...size, allowProposedApi: true, scrollback: 0 });
+  const vm = new Terminal({ ...size, allowProposedApi: true, scrollback: 0 });
+  const typing = new Typing(size, (text) => user.write(text));
+  let sent = 0;
+  let taken = 0;
+  const flush = (terminal: Terminal) => new Promise<void>((resolve) => terminal.write("", resolve));
+  const draw = async (output: string) => {
+    vm.write(output);
+    await typing.output(output);
+  };
+  return {
+    typing,
+    draw,
+    async open() {
+      await draw(`\x1b[H\x1b[2J  Claude Code\r\n\x1b[2m${rule}\x1b[0m\r\n${prompt}\r\n\x1b[2m${rule}\x1b[0m\r\n  ? for shortcuts\x1b[2A\x1b[3G`);
+    },
+    async type(...keys: (string | null)[]) {
+      for (const key of keys) await typing.sent(++sent, key);
+    },
+    async answer(output: string) {
+      await Bun.sleep(roundTrip);
+      while (taken < sent) await typing.taken(++taken);
+      await draw(output);
+    },
+    /** The input line as the user sees it, with `|` for the cursor. */
+    async input() {
+      await flush(user);
+      const { cursorX, cursorY, baseY } = user.buffer.active;
+      const line = user.buffer.active.getLine(baseY + cursorY)!.translateToString(false);
+      return `${line.slice(0, cursorX)}|${line.slice(cursorX)}`.trimEnd().replace("\u00a0", " ");
+    },
+    /** Fails unless the user sees exactly what the VM drew. */
+    async same() {
+      await Promise.all([flush(user), flush(vm)]);
+      expect(look(user)).toEqual(look(vm));
+    },
+  };
+}
+
+/** Types a first letter and has it drawn, after which letters are predicted. */
+async function ready(options?: Parameters<typeof setup>[0]) {
+  const terminal = setup(options);
+  await terminal.open();
+  await terminal.type("h");
+  await terminal.answer("h");
+  return terminal;
+}
+
+test("letters show at once after a first one was drawn where it was expected, and stay as the VM draws them", async () => {
+  const terminal = setup();
+  await terminal.open();
+  await terminal.type("h");
+  expect(await terminal.input()).toBe("❯ |");
+  await terminal.answer("h");
+  await terminal.same();
+
+  await terminal.type("e", "y", " ", "y");
+  expect(await terminal.input()).toBe("❯ hey y|");
+  // The VM draws them in its own time, and the rest stays.
+  await terminal.answer("ey");
+  expect(await terminal.input()).toBe("❯ hey y|");
+  await terminal.draw(" y");
+  await terminal.same();
+});
+
+test("a backspace shows at once, but not one that takes a whole pasted text away", async () => {
+  const terminal = await ready();
+  await terminal.type("i", "\x7f", "\x7f", "o");
+  expect(await terminal.input()).toBe("❯ o|");
+  await terminal.answer("\bo");
+  await terminal.same();
+
+  await terminal.type(null);
+  await terminal.answer(" [Pasted text #1 +9 lines]");
+  await Bun.sleep(80);
+  await terminal.type("a");
+  await terminal.answer("a");
+  await terminal.type("\x7f", "\x7f", "b");
+  expect(await terminal.input()).toBe("❯ o [Pasted text #1 +9 lines]|");
+});
+
+test("wrong letters go as soon as the VM draws something else", async () => {
+  const terminal = await ready();
+  await terminal.type("e", "y");
+  expect(await terminal.input()).toBe("❯ hey|");
+  // A permission question takes the input's place.
+  await terminal.answer("\x1b[1A\x1b[1G\x1b[J Do you want to proceed?\r\n ❯ 1. Yes\r\n   2. No\x1b[1A\x1b[2G");
+  await terminal.same();
+  await terminal.type("e", "y");
+  await terminal.same();
+});
+
+test("a letter the VM took but never drew is withdrawn, and nothing is predicted until one is drawn again", async () => {
+  const terminal = await ready();
+  await terminal.type("e");
+  expect(await terminal.input()).toBe("❯ he|");
+  await terminal.answer("\x1b[s\x1b[H* Claude Code\x1b[u");
+  await Bun.sleep(450);
+  await terminal.same();
+  await terminal.type("y");
+  await terminal.same();
+  await terminal.answer("y");
+  await terminal.type("o");
+  expect(await terminal.input()).toBe("❯ hyo|");
+});
+
+test("after a key whose effect is not known, letters wait until the VM drew one", async () => {
+  const terminal = await ready();
+  // Enter, an arrow key or anything else that may move or empty the input.
+  await terminal.type("e", null, "y");
+  expect(await terminal.input()).toBe("❯ he|");
+  await terminal.answer("e\x1b[2D");
+  await Bun.sleep(80);
+  await terminal.same();
+});
+
+test("the VM's own drawing lands where it would without predicted letters, even when it comes in pieces", async () => {
+  const terminal = await ready();
+  await terminal.type("e", "y");
+  // Relative moves, colors and a sequence cut in two, while two letters are drawn over the line.
+  await terminal.draw("\x1b[2B\x1b[1G\x1b[38;5;211m  Thinking\x1b[0m\x1b[2A\x1b[4G\x1b[3");
+  expect(await terminal.input()).toBe("❯ hey|");
+  await terminal.draw("9m");
+  expect(await terminal.input()).toBe("❯ hey|");
+  await terminal.answer("ey");
+  await terminal.same();
+});
+
+test.each([
+  ["shell mode", "!\u00a0", ""],
+  ["a command, which opens a menu", "❯\u00a0/", "\x1b[1C"],
+  ["a file name, which opens a menu", "❯\u00a0@", "\x1b[1C"],
+  ["a list with a field, which has no line above it", "❯\u00a0", "\x1b[1A\x1b[2K\x1b[1B"],
+])("predicts nothing in %s", async (_, prompt, drawn) => {
+  const terminal = setup({ prompt });
+  await terminal.open();
+  await terminal.draw(drawn);
+  await terminal.type("a");
+  await terminal.answer("a");
+  await terminal.type("b");
+  await terminal.same();
+});
+
+test("predicts nothing where the VM answers quickly, nor in the middle or at the end of a line", async () => {
+  const quick = await ready({ roundTrip: 5 });
+  await quick.type("e");
+  await quick.same();
+
+  const middle = await ready();
+  await middle.draw("ey\x1b[2D");
+  await middle.type("a");
+  await middle.same();
+
+  const full = await ready();
+  await full.type(..."a".repeat(size.cols));
+  // Claude Code wraps before the edge, at a place only it knows.
+  expect(await full.input()).toBe(`❯ h${"a".repeat(size.cols - 7)}|`);
+});
+
+test("a lost connection takes predicted letters off, and nothing is predicted until one is drawn again", async () => {
+  const terminal = await ready();
+  await terminal.type("e");
+  await terminal.typing.forget();
+  await terminal.same();
+  await terminal.type("y");
+  await terminal.same();
+});
+
+test("the terminal gets back every mode a program switched on, the last first, and the program gets them again", () => {
+  const modes = new TerminalModes();
+  expect(modes.off()).toBe("");
+  modes.see("\x1b[?1049h\x1b[?25l\x1b[?2004h\x1b[?1000;1006h\x1b[>5u\x1b[>4;2m\x1b]0;Claude\x07");
+  expect(modes.off()).toBe("\x1b[>4m\x1b[<u\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[?25h\x1b[?1049l\x1b[0m\x1b]0;\x07");
+  expect(modes.ownScreen).toBe(true);
+  expect(modes.on()).toBe("\x1b[?1049h\x1b[?25l\x1b[?2004h\x1b[?1000h\x1b[?1006h\x1b[>5u\x1b[>4;2m");
+  // What the program switched off itself is not touched again.
+  modes.see("\x1b[?1000;1006l\x1b[<u\x1b[>4m\x1b[?25h\x1b[?1049l\x1b]0;\x07");
+  expect(modes.off()).toBe("\x1b[?2004l\x1b[0m\x1b]0;\x07");
+});
