@@ -156,7 +156,7 @@ export class T3Gateway {
     private readonly rpc: Rpc,
     private readonly clients: Clients,
     /** `vmbridge opencode`, which opens OpenCode in a new worktree and removes it after (see opencode-launch.ts). */
-    private readonly openCodeWorktrees?: (request: Request) => Promise<Response>,
+    private readonly openCodeWorktrees?: (request: Request, clientId: string) => Promise<Response>,
     private readonly codex?: CodexGateway,
   ) {
     this.peers = new InboundPeers(hub);
@@ -344,7 +344,7 @@ export class T3Gateway {
       return json({ ticket, expiresAt: new Date(expiresAt).toISOString() });
     }
     if (path === "/api/vmbridge/links/prepare" && (request.method === "POST" || request.method === "GET")) return prepareRunRequest(this.hub, client.id, request);
-    if (launchedAgent(path) && this.openCodeWorktrees) return this.openCodeWorktrees(request);
+    if (launchedAgent(path) && this.openCodeWorktrees) return this.openCodeWorktrees(request, client.id);
     if (path === "/api/orchestration/shell" && request.method === "GET") return json(this.hub.shell());
     if (path === "/api/projects" && request.method === "GET") {
       const projects = (this.hub.shell().projects ?? []).map((project) => ({ ...project, deletedAt: null }));

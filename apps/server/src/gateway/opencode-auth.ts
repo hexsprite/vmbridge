@@ -16,9 +16,10 @@ function sign(password: string, payload: string) {
 
 // A stock client can lose the entire path when it builds an absolute API URL. Keep its target in the
 // credential, including across bridge restarts. Rotating the project password invalidates all sessions.
-export function issueSession(password: string, projectId: string, worktree: Worktree | null) {
+// `clientId` is the device it was made for, when known. It only says whose traffic this is in the log.
+export function issueSession(password: string, projectId: string, worktree: Worktree | null, clientId?: string) {
   const expires = Date.now() + sessionSeconds * 1000;
-  const payload = Buffer.from(JSON.stringify({ projectId, worktree, expires })).toString("base64url");
+  const payload = Buffer.from(JSON.stringify({ projectId, worktree, expires, clientId })).toString("base64url");
   return `vmb1.${payload}.${sign(password, payload)}`;
 }
 
@@ -26,13 +27,13 @@ export function authenticate(store: Store, projectId: string | null, credential:
   if (!credential.startsWith("vmb1.")) {
     if (projectId === null) return null;
     const password = store.openCodePassword(projectId);
-    return password && same(credential, password) ? { projectId, worktree: null, expires: Infinity } : null;
+    return password && same(credential, password) ? { projectId, worktree: null, expires: Infinity, clientId: undefined } : null;
   }
 
   const [, payload, mac, extra] = credential.split(".");
   if (!payload || !mac || extra !== undefined || payload.length > 1024) return null;
   try {
-    const data = JSON.parse(Buffer.from(payload, "base64url").toString()) as { projectId: string; worktree: Worktree | null; expires: number };
+    const data = JSON.parse(Buffer.from(payload, "base64url").toString()) as { projectId: string; worktree: Worktree | null; expires: number; clientId?: string };
     if (typeof data.projectId !== "string" || (projectId !== null && data.projectId !== projectId)) return null;
     const password = store.openCodePassword(data.projectId);
     if (!password || !same(sign(password, payload), mac) || data.expires <= Date.now()) return null;

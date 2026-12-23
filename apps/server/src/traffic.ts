@@ -11,6 +11,8 @@ export const problemMs = 24 * 60 * 60_000;
 export const refusedWindowMs = 10_000;
 /** Distinct paths and reasons per window. Anyone can send these, so the rest share one entry instead of flooding the log. */
 export const refusedGroups = 20;
+/** How often a session in use shows up in the log. Shorter than the dashboard's map shows a request for, so it stays lit. */
+export const sessionEveryMs = 5_000;
 const keptRequests = 500;
 const keptEvents = 300;
 const operationLength = 200;
@@ -74,6 +76,20 @@ export class Traffic {
     if (list.length > (request ? keptRequests : keptEvents)) list.shift();
     if (entry.kind === "provider" || entry.kind === "system") this.keep(entry);
     for (const listener of this.listeners) listener(entry);
+  }
+
+  /**
+   * For a session that is one long stream rather than requests. Call what this returns for each piece that passes: it
+   * records one entry at most each `sessionEveryMs`, so a busy session does not flood the log and an idle one is quiet.
+   */
+  session(event: Pick<TrafficEvent, "operation" | "clientId" | "vmId">): () => void {
+    let recorded = 0;
+    return () => {
+      const now = Date.now();
+      if (now - recorded < sessionEveryMs) return;
+      recorded = now;
+      this.record({ kind: "rpc", ...event, status: "ok" });
+    };
   }
 
   /**

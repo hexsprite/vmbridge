@@ -355,6 +355,8 @@ export class Terminals {
       release?.();
       release = undefined;
     };
+    // Claude Code draws all it does here, what the person types too, which `input` leaves out of the log.
+    const passed = attaching && isClaudeTerminal(payload) ? this.hub.traffic.session({ operation: "Claude Code session", clientId: client.clientId, vmId }) : undefined;
     let closed = false;
     let upstream: { main: Backend; stop?: () => void } | undefined;
     // Where the client's copy is, from what this stream passed on. T3 sends what came after while its session lives.
@@ -415,6 +417,7 @@ export class Terminals {
           if (closed || upstream !== stream) return;
           if (frame._tag === "Chunk") {
             initialized();
+            passed?.();
             const events = (frame.values ?? []) as Wire[];
             for (const event of events) track(event);
             replied = true;

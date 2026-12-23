@@ -5,7 +5,7 @@ import { openDatabase } from "../src/bun/sqlite.ts";
 import { T3Gateway } from "../src/gateway/http.ts";
 import type { Hub } from "../src/gateway/hub.ts";
 import type { Rpc } from "../src/gateway/rpc.ts";
-import { keptErrors, problemMs, refusedWindowMs, Traffic } from "../src/traffic.ts";
+import { keptErrors, problemMs, refusedWindowMs, sessionEveryMs, Traffic } from "../src/traffic.ts";
 
 let quiet: ReturnType<typeof spyOn>;
 beforeEach(() => (quiet = spyOn(console, "error").mockImplementation(() => {})));
@@ -84,6 +84,22 @@ describe("request noise", () => {
     const operations = traffic.recent.map((event) => event.operation);
     expect(operations.slice(0, 3)).toEqual(["VM Bridge started", "Device paired", "call 1500"]);
     expect(operations).toHaveLength(502);
+  });
+
+  test("a session in use is one entry each window, however much passes", () => {
+    const now = spyOn(Date, "now").mockReturnValue(1_000_000);
+    try {
+      const traffic = new Traffic();
+      const passed = traffic.session({ operation: "Codex session", vmId: "vm1" });
+      expect(traffic.recent).toEqual([]);
+      for (let i = 0; i < 100; i++) passed();
+      expect(traffic.recent).toHaveLength(1);
+      now.mockReturnValue(1_000_000 + sessionEveryMs);
+      for (let i = 0; i < 100; i++) passed();
+      expect(traffic.recent).toHaveLength(2);
+    } finally {
+      now.mockRestore();
+    }
   });
 
   test("long operation text is cut short", () => {

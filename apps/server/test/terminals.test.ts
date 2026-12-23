@@ -8,11 +8,11 @@ import { Terminals } from "../src/gateway/terminals.ts";
 import type { Wire } from "../src/gateway/types.ts";
 import { Settings } from "../src/settings.ts";
 import { Store } from "../src/store.ts";
-import type { Traffic } from "../src/traffic.ts";
+import { Traffic } from "../src/traffic.ts";
 import type { Backend } from "../src/vm/backend.ts";
 import { testEncryption } from "./key.ts";
 
-const traffic = { record: () => {}, refused: () => {} } as unknown as Traffic;
+const traffic = new Traffic();
 const unmeasured = { get: () => null, lastDisk: () => null };
 
 /**
@@ -704,6 +704,24 @@ describe("terminal RPC", () => {
     // A click is something a person did.
     await write(7, "\x1b[<0;10;4M");
     expect(wakes).toEqual(["vm1"]);
+    hub.close();
+  });
+
+  test("what Claude Code draws shows on the map as traffic of its device and VM, and an ordinary terminal's output does not", async () => {
+    const vm1 = fakeVm();
+    const { hub, rpc } = setup({ vm1: vm1.backend });
+    const { rpcClient } = client();
+    const from = traffic.recent.at(-1)?.id ?? 0;
+    const sessions = () => traffic.recent.filter((event) => event.id > from && event.operation !== "terminal.attach");
+    await rpc.handle(rpcClient, request(1, "terminal.attach", { threadId: "t1", terminalId: "term-1", cwd: "/vms/vm1/workspace/app" }));
+    await Bun.sleep(0);
+    vm1.chunk("terminal.attach", { type: "output", data: "x", sequence: 1 });
+    expect(sessions()).toEqual([]);
+    await rpc.handle(rpcClient, request(2, "terminal.attach", { threadId: "vmbridge-claude-p1-ab12cd34", terminalId: "claude", cwd: "/vms/vm1/workspace/app" }));
+    await Bun.sleep(0);
+    vm1.chunk("terminal.attach", { type: "output", data: "secret", sequence: 1 });
+    vm1.chunk("terminal.attach", { type: "output", data: "secret", sequence: 2 });
+    expect(sessions()).toEqual([{ id: expect.any(Number), at: expect.any(Number), kind: "rpc", operation: "Claude Code session", clientId: rpcClient.clientId, vmId: "vm1", status: "ok" }]);
     hub.close();
   });
 

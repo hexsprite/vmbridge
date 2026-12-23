@@ -10,6 +10,7 @@ import { CodexGateway, codexSocketPath } from "../src/gateway/codex.ts";
 import { issueSession, sessionSeconds } from "../src/gateway/opencode-auth.ts";
 import type { Box } from "../src/providers/index.ts";
 import { Store } from "../src/store.ts";
+import { Traffic } from "../src/traffic.ts";
 import { codexBusy, codexPort, startCodex, stopCodex } from "../src/vm/codex.ts";
 import type { Viewer } from "../src/watch/watch.ts";
 import { testEncryption } from "./key.ts";
@@ -49,7 +50,8 @@ function setup({ awake = true } = {}) {
     codexSocket: async () => (calls.opened++, openSocket(new URL(`ws://127.0.0.1:${vm.port}/`), {}, 5_000)),
     touch: () => void calls.touched++,
   }) as unknown as Fleet;
-  return { gateway: new CodexGateway(store, fleet), store, fleet, calls, askers };
+  const traffic = new Traffic();
+  return { gateway: new CodexGateway(store, fleet, traffic), store, fleet, traffic, calls, askers };
 }
 
 const session = (project = "p1", worktree: { vmId: string; name: string } | null = { vmId: "vm1", name: "ab12cd34" }, password = projectPassword) =>
@@ -115,6 +117,17 @@ describe("Codex gateway", () => {
     for (const frame of frames.slice(1)) send(frame);
     expect((await until(3)).map((frame, i) => frame === frames[i])).toEqual([true, true, true]);
     expect(calls).toMatchObject({ opened: 1, wakes: 0, starts: 0 });
+  });
+
+  test("shows on the map as traffic of the device that launched it and of its VM, with nothing of what was said", async () => {
+    const { gateway, traffic } = setup();
+    const { password } = gateway.address({ projectId: "p1", vmId: "vm1", name: "ab12cd34", directory: "/workspace/p1", settings: {}, clientId: "mac" });
+    const { send, until } = open(gateway, password);
+    expect(traffic.recent).toEqual([]);
+    send('{"id":1,"method":"turn/start"}');
+    send('{"id":2}');
+    await until(2);
+    expect(traffic.recent).toEqual([{ id: 1, at: expect.any(Number), kind: "rpc", operation: "Codex session", clientId: "mac", vmId: "vm1", status: "ok" }]);
   });
 
   test("wakes a sleeping VM and starts Codex, while what the app sent waits", async () => {

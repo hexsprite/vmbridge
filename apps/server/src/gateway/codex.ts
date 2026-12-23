@@ -2,6 +2,7 @@
 // relayed as it is, so this knows nothing of what they say to each other but the prompts.
 import type { Fleet } from "../fleet.ts";
 import type { Store } from "../store.ts";
+import type { Traffic } from "../traffic.ts";
 import type { Viewer, WatchUpgrade } from "../watch/watch.ts";
 import { authenticate, issueSession } from "./opencode-auth.ts";
 import { closeAtExpiry } from "./opencode.ts";
@@ -36,6 +37,7 @@ export class CodexGateway implements LaunchAgent {
   constructor(
     private readonly store: Store,
     private readonly fleet: Fleet,
+    private readonly traffic: Traffic,
   ) {
     const end = (which: { projectId?: string; vmId?: string }, reason: string) => {
       for (const relay of this.relays) if (relay.vmId === which.vmId || relay.projectId === which.projectId) relay.end(1001, reason);
@@ -48,8 +50,8 @@ export class CodexGateway implements LaunchAgent {
     return this.fleet.codex(vmId, detail);
   }
 
-  address({ projectId, vmId, name }: LaunchTarget) {
-    return { path: codexSocketPath, password: issueSession(projectPassword(this.store, projectId), projectId, { vmId, name }) };
+  address({ projectId, vmId, name, clientId }: LaunchTarget) {
+    return { path: codexSocketPath, password: issueSession(projectPassword(this.store, projectId), projectId, { vmId, name }, clientId) };
   }
 
   /** The app's socket. It opens at once and what the app sends waits, as a sleeping VM can take a minute to answer. */
@@ -61,6 +63,7 @@ export class CodexGateway implements LaunchAgent {
       return Response.json({ error: "unauthorized" }, { status: 401 });
     }
     const { projectId, vmId, name } = worktree;
+    const passed = this.traffic.session({ operation: "Codex session", clientId: session.clientId, vmId });
     const leaving = new AbortController();
     const stream = {
       projectId,
@@ -83,11 +86,13 @@ export class CodexGateway implements LaunchAgent {
           // Bun answers 0 for a frame it dropped, once 16 MiB wait for a slow connection. The app catches up when it
           // connects again, but never learns of a frame missing in the middle.
           send: (data) => {
+            passed();
             if (socket.send(data) === 0) stream.end(1013, "Too slow");
           },
           close: (code, reason) => socket.close(code, reason),
         }),
       received: (data) => {
+        passed();
         stream.viewer.received(data);
         // A prompt counts as use of the VM. The rest does not, as the app asks for its usage limits every minute.
         const use = prompt(data);

@@ -26,6 +26,8 @@ export interface LaunchTarget {
   directory: string;
   /** The agent's settings on the machine that asked, as its terminal sent them. Empty when it sent none. */
   settings: Record<string, unknown>;
+  /** The device that asked. */
+  clientId?: string;
 }
 
 interface LaunchAddress {
@@ -86,12 +88,12 @@ export function launchedAgent(path: string): AgentKind | null {
  */
 export function openCodeLauncher(deps: Deps) {
   const agents: Partial<Record<AgentKind, LaunchAgent>> = { ...deps.agents, opencode: openCodeAgent(deps) };
-  return async (request: Request): Promise<Response> => {
+  return async (request: Request, clientId?: string): Promise<Response> => {
     const kind = launchedAgent(new URL(request.url).pathname);
     const agent = kind && agents[kind];
     if (!agent) return new Response("Not Found", { status: 404 });
     if (request.method === "GET") return await list(deps, kind, request);
-    if (request.method === "POST") return launch(deps, kind, agent, request);
+    if (request.method === "POST") return launch(deps, kind, agent, request, clientId);
     if (request.method === "DELETE") return finish(deps, kind, agent, request);
     return new Response("Method Not Allowed", { status: 405 });
   };
@@ -103,7 +105,7 @@ export function openCodeLauncher(deps: Deps) {
  * the terminal shows each as it happens. The last line has the agent's address under this server and its password, or
  * the error.
  */
-async function launch({ store, hub, clones, traffic }: Deps, kind: AgentKind, agent: LaunchAgent, request: Request) {
+async function launch({ store, hub, clones, traffic }: Deps, kind: AgentKind, agent: LaunchAgent, request: Request, clientId?: string) {
   const body = (await request.json().catch(() => null)) as { remote?: unknown; branch?: unknown; resume?: unknown; settings?: unknown } | null;
   const remote = typeof body?.remote === "string" ? body.remote : "";
   const branch = typeof body?.branch === "string" && branchName(body.branch) ? body.branch : null;
@@ -181,7 +183,7 @@ async function launch({ store, hub, clones, traffic }: Deps, kind: AgentKind, ag
         showOpening = true;
         if (openingDetail) detail(openingDetail);
         await (opening ?? start(vmId));
-        const address = await agent.address({ projectId: project.id, vmId, name: worktree.name, directory: worktree.path, settings });
+        const address = await agent.address({ projectId: project.id, vmId, name: worktree.name, directory: worktree.path, settings, clientId });
         traffic.record({ kind: "system", operation: `${agent.label} worktree for ${project.title}`, vmId, status: "ok", durationMs: Math.round(performance.now() - started) });
         const vm = store.vm(vmId);
         const github = githubName(project.url);

@@ -355,13 +355,13 @@ describe("launching other agents", () => {
       label: "Codex",
       start: async (vmId) => void calls.push(["start", vmId]),
       address: (target) => {
-        calls.push(["address", target.directory, target.settings]);
+        calls.push(["address", target.directory, target.settings, target.clientId]);
         return { path: `/codex/${target.name}`, password: "secret" };
       },
     };
     const handle = openCodeLauncher({ store, hub, clones, traffic: new Traffic(db), githubToken: () => undefined, agents: { codex } });
     const post = async (agent: string, body: object) => {
-      const response = await handle(new Request(`http://bridge.test/api/vmbridge/${agent}`, { method: "POST", body: JSON.stringify(body) }));
+      const response = await handle(new Request(`http://bridge.test/api/vmbridge/${agent}`, { method: "POST", body: JSON.stringify(body) }), "mac");
       return (await response.text()).trim().split("\n").map((line) => JSON.parse(line) as OpenCodeLaunchEvent);
     };
     return { store, hub, handle, calls, post };
@@ -386,7 +386,7 @@ describe("launching other agents", () => {
     const events = await post("codex", { remote: "x", branch: "main", settings: { model: "m" } });
     expect(events).toContainEqual({ step: "Starting Codex" });
     expect(events.at(-1)).toMatchObject({ ready: { path: "/codex/ab12cd34", password: "secret", branch: "codex/ab12cd34", sessionId: null } });
-    expect(calls).toEqual([["start", "vm1"], ["worktree", "vm1", "p1", "main", "codex"], ["address", "/workspace/.worktrees/app/ab12cd34", { model: "m" }]]);
+    expect(calls).toEqual([["start", "vm1"], ["worktree", "vm1", "p1", "main", "codex"], ["address", "/workspace/.worktrees/app/ab12cd34", { model: "m" }, "mac"]]);
     expect(store.openCodeWorktrees("p1").map(({ name, agent }) => ({ name, agent }))).toEqual([{ name: "ab12cd34", agent: "codex" }]);
     // Each agent lists only its own.
     const names = async (agent: string) =>
