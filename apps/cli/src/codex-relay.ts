@@ -5,7 +5,8 @@
 // them only to know whether anything runs, which decides what a lost connection means. While something does, the app
 // hears of it: it connects again by itself and catches up. While nothing does, as when the VM went to sleep or this
 // computer did, the app is not told, as connecting again would wake the VM for nobody. The relay makes the connection
-// again when the user next does something.
+// again when the user next does something, and already when they start to type.
+import { fstatSync } from "node:fs";
 import type { ServerWebSocket } from "bun";
 
 type Id = string | number;
@@ -17,8 +18,10 @@ interface Message {
     status?: { type: string };
     ephemeral?: boolean | null;
     config?: Record<string, unknown> | null;
+    cwd?: string | null;
     edits?: { keyPath: string }[];
   } | null;
+  error?: unknown;
   result?: { thread?: { id: string; ephemeral?: boolean; status?: { type: string } } } | null;
 }
 
@@ -32,6 +35,13 @@ const pingMs = 10_000;
 /** How long to go on trying to wake the VM for a prompt. A spot instance can be refused for a minute after it stopped. */
 const wakeLimitMs = 3 * 60_000;
 const wakeRetryMs = 2_000;
+/**
+ * While the VM sleeps, the relay looks this often whether the app read the keyboard. Keys read in this many looks, all
+ * within `typingMs`, are typing. A change of focus is one.
+ */
+const lookMs = 150;
+const typingLooks = 3;
+const typingMs = 3_000;
 /** What Codex's server takes in one frame. */
 const maxFrame = 16 * 1024 * 1024;
 
@@ -40,6 +50,13 @@ export interface RelayOptions {
   password: string;
   /** This computer's settings for the threads the app starts, by their names in config.toml, until the app saves its own. */
   settings: Record<string, string>;
+  /** The worktree on the VM. */
+  directory: string;
+  /**
+   * When the app last read the keyboard. A terminal's access time says so without the keys themselves. Linux moves it
+   * every eight seconds at most, so there the VM wakes at the prompt.
+   */
+  readAt?: () => number;
 }
 
 const parse = (frame: string) => JSON.parse(frame) as Message;
@@ -53,10 +70,17 @@ class Connection {
   /** Since when the VM is being woken for what is held. */
   private wakingSince = 0;
   private retry?: Timer;
+  /** Looks for typing while the VM sleeps. */
+  private look?: Timer;
+  /** Whether the VM is only being woken because the user types, so nobody waits for it yet. */
+  private early = false;
+  private trusted = false;
   /** The app's first frame, which starts any connection to Codex. */
   private hello?: string;
   /** Requests of the app that Codex has not answered, by what they ask. */
   private readonly asked = new Map<Id, string>();
+  /** The settings that requests of the app save, until Codex has. */
+  private readonly saving = new Map<Id, string[]>();
   /** The threads a turn runs in. */
   private readonly active = new Set<string>();
   /** The threads the app opened, but for those Codex does not keep. */
@@ -79,10 +103,11 @@ class Connection {
     if (!this.vm) {
       if (method && reads.test(method)) return this.refuse(id);
       // While it waits to try again, what is held only grows.
-      if (!this.held) {
-        this.wakingSince = Date.now();
-        void this.connect();
-      }
+      if (!this.held) this.wake();
+    }
+    if (this.early && method && !reads.test(method)) {
+      this.early = false;
+      this.wakingSince = Date.now();
     }
     this.hello ??= frame;
     if (method && id !== undefined) this.asked.set(id, method);
@@ -91,8 +116,8 @@ class Connection {
     if (method === "thread/start" && !params?.ephemeral) {
       frame = JSON.stringify({ ...message, params: { ...params, config: { ...this.options.settings, ...params?.config } } });
     }
-    // A default picked in the app, such as with /model, holds for its next threads too, as it does without a VM.
-    if (method === "config/batchWrite") for (const { keyPath } of params?.edits ?? []) delete this.options.settings[keyPath];
+    if (method === "config/batchWrite" && id !== undefined) this.saving.set(id, (params?.edits ?? []).map(({ keyPath }) => keyPath));
+    if (method === "config/read" && params?.cwd === this.options.directory && !this.trusted && !this.held) return this.trust(frame);
     if (this.held) this.held.push(frame);
     else this.vm?.send(frame);
   }
@@ -100,9 +125,44 @@ class Connection {
   end() {
     clearInterval(this.timer);
     clearTimeout(this.retry);
+    clearInterval(this.look);
     const { vm } = this;
     this.vm = undefined;
     vm?.close();
+  }
+
+  /**
+   * The app asks whether its folder is trusted, and would have the user say so for each worktree. The user chose this
+   * repository by running `vb codex` in it, so the worktree made for them is trusted before Codex answers.
+   */
+  private async trust(read: string) {
+    this.trusted = true;
+    const edits = [{ keyPath: `projects."${this.options.directory}".trust_level`, value: "trusted", mergeStrategy: "replace" }];
+    await this.ask({ id: "vb:trust", method: "config/batchWrite", params: { edits, filePath: null, expectedVersion: null, reloadUserConfig: true } });
+    this.vm?.send(read);
+  }
+
+  private wake() {
+    clearInterval(this.look);
+    this.wakingSince = Date.now();
+    void this.connect();
+  }
+
+  /** Wakes the VM once the user starts to type, so it is on its way by the time they send their prompt. */
+  private wakeOnTyping() {
+    const readAt = this.options.readAt ?? (() => fstatSync(0).atimeMs);
+    let last = readAt();
+    let reads: number[] = [];
+    clearInterval(this.look);
+    this.look = setInterval(() => {
+      const at = readAt();
+      if (at === last) return;
+      last = at;
+      reads = [...reads.filter((read) => Date.now() - read < typingMs), Date.now()];
+      if (reads.length < typingLooks) return;
+      this.early = true;
+      this.wake();
+    }, lookMs);
   }
 
   /** Opens the VM's side. When the app already had one, says hello again and opens its threads before going on. */
@@ -127,6 +187,7 @@ class Connection {
     if (this.vm !== vm) return;
     for (const frame of this.held ?? []) vm.send(frame);
     this.held = null;
+    this.early = false;
   }
 
   private ask(message: { id?: Id; method?: string; params?: unknown }) {
@@ -142,7 +203,7 @@ class Connection {
     // Passed on before it is read here, as a frame can be megabytes.
     const passed = this.own.size === 0;
     if (passed) this.pass(frame);
-    const { id, method, params, result } = parse(frame);
+    const { id, method, params, result, error } = parse(frame);
     const own = id !== undefined && !method && this.own.get(id);
     if (own) {
       this.own.delete(id);
@@ -153,6 +214,9 @@ class Connection {
     if (id === undefined || method) return;
     const request = this.asked.get(id) ?? "";
     this.asked.delete(id);
+    // A default picked in the app, such as with /model, holds for its next threads too, as it does without a VM.
+    if (!error) for (const setting of this.saving.get(id) ?? []) delete this.options.settings[setting];
+    this.saving.delete(id);
     const thread = result?.thread;
     if (!opens.test(request) || !thread) return;
     // A thread opened again can be in the middle of a turn, which Codex does not announce a second time.
@@ -178,15 +242,19 @@ class Connection {
     if (this.vm !== vm) return;
     this.vm = undefined;
     this.own.clear();
+    this.saving.clear();
     // Nothing held has left this machine, so it can wait for the next try. The app would not know that, and would leave
     // it to the user to send the prompt again.
     if (this.held && Date.now() - this.wakingSince < wakeLimitMs) {
       this.retry = setTimeout(() => void this.connect(), wakeRetryMs);
       return;
     }
-    if (this.held || this.active.size > 0 || [...this.asked.values()].some((method) => !reads.test(method))) return this.app.terminate();
+    if ((this.held && !this.early) || this.active.size > 0 || [...this.asked.values()].some((method) => !reads.test(method))) return this.app.terminate();
     for (const id of this.asked.keys()) this.refuse(id);
     this.asked.clear();
+    this.held = null;
+    this.early = false;
+    this.wakeOnTyping();
   }
 
   /** Answers a read the VM cannot, so the app does not wait for it. */

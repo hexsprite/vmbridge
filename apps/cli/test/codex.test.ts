@@ -26,8 +26,9 @@ async function until(check: () => boolean) {
 /** VM Bridge with Codex behind it. It keeps what each connection sent, and answers as Codex does. */
 function bridge() {
   const connections: { socket: ServerWebSocket<unknown>; frames: string[]; authorization: string | null }[] = [];
-  /** Requests left without an answer. */
+  /** Requests left without an answer, and those that fail. */
   const silent = new Set<string>();
+  const failing = new Set<string>();
   const thread = { status: "idle" };
   /** How many more connections end at once, as when the provider refuses to start the VM. */
   const wake = { refused: 0 };
@@ -49,6 +50,7 @@ function bridge() {
         connections.find((connection) => connection.socket === socket)!.frames.push(frame);
         const { id, method, params } = parse(frame);
         if (id === undefined || silent.has(method!)) return;
+        if (failing.has(method!)) return socket.send(JSON.stringify({ id, error: { message: "no" } }));
         const opened = method === "thread/start" ? "t1" : method === "thread/resume" ? params?.threadId : undefined;
         socket.send(JSON.stringify({ id, result: opened ? { thread: { id: opened, ephemeral: params?.ephemeral ?? false, status: { type: thread.status } } } : { of: method } }));
       },
@@ -60,6 +62,7 @@ function bridge() {
     url: new URL(`http://127.0.0.1:${server.port}/api/vmbridge/codex/socket`),
     connections,
     silent,
+    failing,
     thread,
     wake,
     last,
@@ -89,9 +92,13 @@ async function app(relay: { url: string; token: string }) {
   return { socket, received, state, send, answer, ask: (method: string, params?: object) => answer(send(method, params)) };
 }
 
+const directory = "/workspace/.worktrees/forge/ab12cd34";
+/** When the app last read the keyboard. */
+const keyboard = { readAt: 0 };
+
 async function start(settings: Record<string, string> = {}) {
   const vm = bridge();
-  const relay = codexRelay(vm.url, { password: "session", settings });
+  const relay = codexRelay(vm.url, { password: "session", settings, directory, readAt: () => keyboard.readAt });
   closers.push(relay.stop);
   return { vm, relay };
 }
@@ -144,6 +151,47 @@ describe("Codex relay", () => {
     await codex.ask("config/batchWrite", { edits: [{ keyPath: "model", value: "gpt-picked", mergeStrategy: "replace" }] });
     await codex.ask("thread/start", {});
     expect(parse(vm.last().frames.findLast((frame) => parse(frame).method === "thread/start")!).params).toEqual({ config: { personality: "friendly" } });
+  });
+
+  test("a model Codex could not save is not taken for picked", async () => {
+    const { vm, codex } = await opened({ model: "gpt-laptop" });
+    vm.failing.add("config/batchWrite");
+    await codex.ask("config/batchWrite", { edits: [{ keyPath: "model", value: "gpt-picked", mergeStrategy: "replace" }] });
+    await codex.ask("thread/start", {});
+    expect(parse(vm.last().frames.findLast((frame) => parse(frame).method === "thread/start")!).params).toEqual({ config: { model: "gpt-laptop" } });
+  });
+
+  test("the worktree is trusted before the app hears whether it is, once", async () => {
+    const { vm, codex } = await opened();
+    const before = codex.received.length;
+    for (let i = 0; i < 2; i++) expect(await codex.ask("config/read", { cwd: directory })).toMatchObject({ result: { of: "config/read" } });
+    const [trust, ...rest] = vm.last().frames.map(parse).slice(-3);
+    expect(trust).toMatchObject({ method: "config/batchWrite", params: { edits: [{ keyPath: `projects."${directory}".trust_level`, value: "trusted" }] } });
+    expect(rest.map(({ method }) => method)).toEqual(["config/read", "config/read"]);
+    expect(codex.received).toHaveLength(before + 2);
+  });
+
+  test("a sleeping VM wakes when the user starts to type, not when the window only gets the focus", async () => {
+    const { vm, codex } = await opened();
+    vm.last().socket.close(1001, "The VM went to sleep");
+    await until(() => vm.last().socket.readyState === WebSocket.CLOSED);
+    keyboard.readAt++;
+    await Bun.sleep(500);
+    expect(vm.connections).toHaveLength(1);
+
+    // The provider refuses the first start, which must not end the app: nobody sent anything.
+    vm.wake.refused = 1;
+    for (let i = 0; i < 4 && vm.connections.length < 2; i++) {
+      keyboard.readAt++;
+      await Bun.sleep(200);
+    }
+    await until(() => vm.connections.length === 2);
+    await Bun.sleep(2_100);
+    expect(vm.connections).toHaveLength(3);
+    expect(vm.methods()).toEqual(["initialize", "initialized", "thread/resume"]);
+    expect(codex.state.closed).toBe(false);
+    expect(await codex.ask("turn/start", { threadId: "t1" })).toMatchObject({ result: { of: "turn/start" } });
+    expect(vm.connections).toHaveLength(3);
   });
 
   test("an idle app does not notice the VM going to sleep and wakes it only for the user, with its threads open", async () => {

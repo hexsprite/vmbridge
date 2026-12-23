@@ -66,7 +66,7 @@ export const codex: TerminalAgent = {
   check: () => void checkCodex(),
   async run({ ready, session, root, view }) {
     view.close();
-    const relay = codexRelay(new URL(ready.path, session.url), { password: ready.password, settings: localSettings() });
+    const relay = codexRelay(new URL(ready.path, session.url), { password: ready.password, settings: localSettings(), directory: ready.directory });
     try {
       const child = Bun.spawn(
         [
