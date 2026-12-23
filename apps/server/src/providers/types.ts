@@ -95,6 +95,13 @@ export interface Driver {
   wake(vm: WakeVm): Promise<Box>;
   /** Extends provider-side auto-stop timers while agents work. */
   keepAlive(box: Box): Promise<void>;
+  /**
+   * Whether the provider soon deletes this awake VM for having run as long as it may, and nothing can extend that. Putting
+   * it to sleep and waking it gives it a new machine with a new limit. Absent: VMs run as long as they like.
+   */
+  ending?(box: Box): Promise<boolean>;
+  /** Whether programs may still run after a wake, where a setting decides (ComputeSDK). Absent: the definition's `features.keepsMemory`. */
+  readonly keepsMemory?: boolean;
   destroy(sandboxId: string): Promise<void>;
   /** Deletes a checkpoint `sleep` made, or a base snapshot `snapshot` made, once nothing needs it. One already gone is fine. */
   deleteCheckpoint(checkpoint: string): Promise<void>;

@@ -87,6 +87,19 @@ const published: Record<ProviderId, Published> = {
     plans: "Pay as you go, €30 credit when a card is added. Up to 100 VMs.",
     caveat: "boxd bills only busy vCPUs and memory in use, so the estimate is the most it could cost.",
   },
+  computesdk: {
+    currency: "USD",
+    source: "https://www.computesdk.com/pricing",
+    asOf: "2026-12-24",
+    // Each provider behind it has its own price, which each VM reports.
+    running: null,
+    asleep: null,
+    storageGibMonth: 0.05,
+    sleeping: "A VM saved as files costs only its storage. A paused VM costs its provider's pause price, and ComputeSDK deletes it after 7 days.",
+    snapshots: "$0.05 per GiB a month.",
+    plans: "Prepaid credit, with a 5% fee when you buy it.",
+    caveat: "ComputeSDK sets aside the price of the longest run you allow for each VM, and gives back what is not used.",
+  },
   cubicle: {
     currency: "USD",
     source: "https://cubicle.sh/pricing",

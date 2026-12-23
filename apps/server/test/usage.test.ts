@@ -201,9 +201,9 @@ describe("snapshots", () => {
 
 describe("costs", () => {
   test("every size of every provider is priced", () => {
-    // AWS has no price per size: each VM is priced on its own.
+    // AWS and ComputeSDK have no price per size: each VM is priced on its own.
     const unpriced = providerIds
-      .filter((id) => id !== "aws")
+      .filter((id) => id !== "aws" && id !== "computesdk")
       .flatMap((provider) => pricing(provider).sizes.filter((price) => !price.runningHourly).map((price) => `${provider} ${price.size}`));
     expect(unpriced).toEqual([]);
   });

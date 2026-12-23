@@ -52,7 +52,7 @@ export const copy = {
       },
       {
         title: "Choose a provider",
-        body: "Add a key for Instabox (recommended), Agent37 (cheapest) or twelve more. Then connect GitHub, sign in your agents, and set VM size and idle timeout.",
+        body: "Add a key for Instabox (recommended), Agent37 (cheapest) or thirteen more. Then connect GitHub, sign in your agents, and set VM size and idle timeout.",
       },
       {
         title: "Pair T3 Code or OpenCode",
@@ -140,10 +140,10 @@ export const copy = {
     },
   },
 
-  /** The fourteen providers on a ring around the bridge mark. */
+  /** The fifteen providers on a ring around the bridge mark. */
   providers: {
     /** 40 */
-    title: "Fourteen supported sandbox providers",
+    title: "Fifteen supported sandbox providers",
     /** 150 */
     body: "Use your own accounts and API keys, and add several providers at once.",
   },

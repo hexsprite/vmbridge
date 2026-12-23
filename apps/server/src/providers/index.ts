@@ -13,6 +13,7 @@ import { awsProvider } from "./aws.ts";
 import { beadProvider } from "./bead.ts";
 import { boatProvider } from "./boat.ts";
 import { boxdWeb, useBoxdWeb } from "./boxd-web.ts";
+import { computeSdkProvider } from "./computesdk.ts";
 import { cubicleProvider } from "./cubicle.ts";
 import { daytonaProvider } from "./daytona.ts";
 import { e2bProvider } from "./e2b.ts";
@@ -325,6 +326,7 @@ export const providers: Record<ProviderId, ProviderDefinition> = {
   aws: awsProvider,
   boat: boatProvider,
   boxd: boxdProvider,
+  computesdk: computeSdkProvider,
   cubicle: cubicleProvider,
   daytona: daytonaProvider,
   e2b: e2bProvider,

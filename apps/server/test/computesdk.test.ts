@@ -1,0 +1,278 @@
+import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
+import { SandboxError } from "@opencoredev/sandbox-sdk";
+import { computeSdkDriver, computeSdkProvider } from "../src/providers/computesdk.ts";
+import { shape } from "../src/providers/types.ts";
+
+interface Call {
+  method: string;
+  /** With its query. */
+  path: string;
+  headers: Headers;
+  body: Record<string, unknown>;
+}
+type Answer = { status?: number; json?: unknown; events?: [name: string, data: unknown][] };
+type Route = (call: Call) => Answer | undefined;
+
+const hour = 60 * 60_000;
+const input = { key: "vm-1", size: shape(4, 8), labels: { vmbridge: "b1" }, ports: [3773] };
+
+const sandbox = (more: Record<string, unknown> = {}) => ({
+  id: "box-1",
+  label: "vmbridge=b1&sandbox-sdk=1&sandbox-sdk-key=vm-1",
+  provider: "sail",
+  status: "running",
+  placement: { rateUsd: { perHour: 0.2 } },
+  timeoutMs: 12 * hour,
+  createdAt: new Date().toISOString(),
+  pausedMs: 0,
+  capabilities: { pause: true, extend: true },
+  ...more,
+});
+const snapshot = (more: Record<string, unknown> = {}) => ({ id: "snap-1", provider: "sail", status: "ready", paths: ["/workspace", "/root"], ...more });
+const refused = (status: number, code: string, details?: unknown) => ({ status, json: { error: "ComputeSDK's own words.", code, message: "ComputeSDK's own words.", details } });
+const ended = (stdout = "", exitCode = 0): Answer => ({ events: [["stdout", { chunk: stdout }], ["exit", { exitCode }]] });
+
+/** A fake ComputeSDK with one VM and one snapshot, whose user is root. `route` answers first, and every call is recorded. */
+function fake(values: Record<string, string> = {}, route: Route = () => undefined) {
+  const calls: Call[] = [];
+  const usual: Route = ({ method, path, body }) => {
+    if (path.endsWith("/commands")) return ended(String(body.command).includes("$HOME") ? "0:0 /root\n" : "");
+    if (path.includes("/snapshots")) return { json: { snapshot: snapshot() } };
+    if (method === "GET" && path.startsWith("/sandboxes?")) return { json: { sandboxes: [], nextCursor: null } };
+    return { json: { sandbox: sandbox() } };
+  };
+  const fetch = async (url: string | URL | Request, init?: RequestInit) => {
+    const { pathname, search } = new URL(String(url));
+    const call = {
+      method: init?.method ?? "GET",
+      path: pathname.replace(/^\/api\/v1/, "") + search,
+      headers: new Headers(init?.headers),
+      body: init?.body ? JSON.parse(init.body instanceof Uint8Array ? new TextDecoder().decode(init.body) : String(init.body)) : {},
+    };
+    calls.push(call);
+    const { status, json, events } = route(call) ?? usual(call)!;
+    if (events) return new Response(events.map(([name, data]) => `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
+    return Response.json(json ?? {}, { status: status ?? 200 });
+  };
+  const driver = computeSdkDriver({ values: { apiKey: "csdk_secret", ...values } }, fetch);
+  const sent = (method: string, path: string) => calls.filter((call) => call.method === method && call.path === path);
+  const commands = () => calls.filter((call) => call.path.endsWith("/commands")).map((call) => String(call.body.command));
+  return { driver, calls, sent, commands };
+}
+
+const failure = (promise: Promise<unknown>) => promise.then(() => undefined, (error: unknown) => error as SandboxError);
+
+afterEach(() => void setSystemTime());
+
+describe("ComputeSDK creates", () => {
+  test("with nothing picked ComputeSDK chooses, among its managed providers that work", async () => {
+    const { driver, sent } = fake();
+    expect((await driver.create(input)).id).toBe("box-1");
+
+    const [create] = sent("POST", "/sandboxes");
+    expect(create!.headers.get("authorization")).toBe("Bearer csdk_secret");
+    expect(create!.body).toMatchObject({ byok: "off", size: "large", strategy: "auto", ports: [3773], timeoutMs: 12 * hour });
+    expect(create!.body.ignore).toContain("railway");
+    // ComputeSDK refuses empty lists, and settings that were not chosen are left to it.
+    for (const name of ["only", "region", "regionMode", "minDiskGib", "requirePause", "snapshotId"]) expect(create!.body).not.toHaveProperty(name);
+    expect(Object.fromEntries(new URLSearchParams(String(create!.body.label)))).toMatchObject({ vmbridge: "b1", "sandbox-sdk-key": "vm-1" });
+  });
+
+  test("every setting reaches the create, and a picked provider is used whatever is known of it", async () => {
+    const { driver, sent } = fake({ providers: "railway,e2b", strategy: "cheapest", region: "us-east", regionMode: "prefer", minDisk: "20", sleep: "memory", longestRun: "4" });
+    await driver.create(input);
+
+    const { body } = sent("POST", "/sandboxes")[0]!;
+    expect(body).toMatchObject({ only: ["railway", "e2b"], strategy: "cheapest", region: ["us-east"], regionMode: "prefer", minDiskGib: 20, requirePause: "memory", timeoutMs: 4 * hour });
+    expect(body).not.toHaveProperty("ignore");
+  });
+
+  test("when a provider's VM does not start, it is deleted and another provider is tried", async () => {
+    let creates = 0;
+    const { driver, sent } = fake({}, ({ method, path }) => {
+      if (method === "POST" && path === "/sandboxes" && ++creates === 1) return refused(503, "sandbox_create_unresolved", { sandboxId: "box-0" });
+      if (method === "GET" && path === "/sandboxes/box-0") return { json: { sandbox: sandbox({ id: "box-0", provider: "uno" }) } };
+    });
+    expect((await driver.create(input)).id).toBe("box-1");
+
+    expect(sent("POST", "/sandboxes")[1]!.body.ignore).toContain("uno");
+    expect(sent("DELETE", "/sandboxes/box-0")).toHaveLength(1);
+  });
+
+  test("when the only provider picked fails, no other is used", async () => {
+    const { driver, sent } = fake({ providers: "uno" }, ({ method, path }) => {
+      if (method === "POST" && path === "/sandboxes") return refused(503, "sandbox_create_unresolved", { sandboxId: "box-0" });
+      if (method === "GET" && path === "/sandboxes/box-0") return { json: { sandbox: sandbox({ id: "box-0", provider: "uno" }) } };
+    });
+    expect(await failure(driver.create(input))).toBeInstanceOf(SandboxError);
+    expect(sent("POST", "/sandboxes")).toHaveLength(1);
+  });
+
+  test("new VMs have no base snapshot", () => {
+    expect(fake().driver.snapshot).toBeUndefined();
+  });
+});
+
+describe("ComputeSDK sleep", () => {
+  test("saves the files without the tools, and deletes the VM only once they are safe", async () => {
+    let reads = 0;
+    const { driver, calls, sent, commands } = fake({}, ({ method, path }) => {
+      if (method === "POST" && path.endsWith("/snapshots")) return { json: { snapshot: snapshot({ status: "creating" }) } };
+      if (path === "/snapshots/snap-1") return { json: { snapshot: snapshot({ status: ++reads === 1 ? "creating" : "ready" }) } };
+    });
+    expect(await driver.sleep(await driver.connect("box-1"))).toEqual({ checkpoint: "snap-1" });
+
+    expect(sent("POST", "/sandboxes/box-1/snapshots")[0]!.body.paths).toEqual(["/workspace", "/root"]);
+    expect(commands().at(-1)).toMatch(/rm -rf \/workspace\/\.vmbridge\/npm .*setup-stamp/);
+    const order = calls.map((call) => `${call.method} ${call.path}`);
+    expect(order.lastIndexOf("GET /snapshots/snap-1")).toBeLessThan(order.indexOf("DELETE /sandboxes/box-1"));
+  });
+
+  test("a user who is not root has /workspace saved from the home folder, which the wake moves back", async () => {
+    const { driver, sent, commands } = fake({}, ({ method, path, body }) => {
+      if (path.endsWith("/commands") && String(body.command).includes("$HOME")) return ended("1000:1000 /home/user\n");
+      if (method === "GET" && path === "/snapshots/snap-1") return { json: { snapshot: snapshot({ paths: ["/home/user"] }) } };
+    });
+    const { checkpoint } = await driver.sleep(await driver.connect("box-1"));
+    expect(sent("POST", "/sandboxes/box-1/snapshots")[0]!.body.paths).toEqual(["/home/user"]);
+    expect(commands().at(-1)).toContain("cp -al /workspace");
+
+    await driver.wake({ ...input, sandboxId: "box-1", checkpoint: checkpoint! });
+    expect(commands().join("\n")).toContain("root cp -alf");
+  });
+
+  test("a delete that fails afterwards does not lose what was saved", async () => {
+    const { driver } = fake({}, ({ method, path }) => (method === "DELETE" && path === "/sandboxes/box-1" ? refused(500, "upstream_error") : undefined));
+    expect(await driver.sleep(await driver.connect("box-1"))).toEqual({ checkpoint: "snap-1" });
+  });
+
+  test("a VM that cannot be saved is paused, never deleted", async () => {
+    const { driver, sent } = fake({}, ({ path }) => (path.includes("/snapshots") ? { json: { snapshot: snapshot({ status: "failed" }) } } : undefined));
+    expect(await driver.sleep(await driver.connect("box-1"))).toEqual({});
+    expect(sent("POST", "/sandboxes/box-1/pause")).toHaveLength(1);
+    expect(sent("DELETE", "/sandboxes/box-1")).toHaveLength(0);
+  });
+
+  test("a VM that can be neither saved nor paused stays awake", async () => {
+    const { driver, sent } = fake({}, ({ method, path }) => {
+      if (path.includes("/snapshots")) return { json: { snapshot: snapshot({ status: "failed" }) } };
+      if (method === "GET" && path === "/sandboxes/box-1") return { json: { sandbox: sandbox({ capabilities: { pause: false, extend: false } }) } };
+    });
+    const error = await failure(driver.sleep(await driver.connect("box-1")));
+    expect(error?.message).toContain("could not save the VM's files");
+    expect(sent("DELETE", "/sandboxes/box-1")).toHaveLength(0);
+  });
+
+  test("with pausing chosen a VM is paused, unless ComputeSDK deletes it within the hour", async () => {
+    const paused = fake({ sleep: "files" });
+    expect(await paused.driver.sleep(await paused.driver.connect("box-1"))).toEqual({});
+    expect(paused.driver.keepsMemory).toBe(true);
+
+    const ending = fake({ sleep: "files" }, ({ method, path }) => (method === "GET" && path === "/sandboxes/box-1" ? { json: { sandbox: sandbox({ timeoutMs: hour / 2 }) } } : undefined));
+    expect(await ending.driver.sleep(await ending.driver.connect("box-1"))).toEqual({ checkpoint: "snap-1" });
+  });
+});
+
+describe("ComputeSDK wake", () => {
+  const wake = { ...input, sandboxId: "box-0", checkpoint: "snap-1" };
+
+  test("a saved VM goes back to its own provider, whatever is picked now", async () => {
+    const { driver, sent } = fake({ providers: "e2b", region: "us-west", minDisk: "40" });
+    await driver.wake(wake);
+    const { body } = sent("POST", "/sandboxes")[0]!;
+    expect(body).toMatchObject({ only: ["sail"], snapshotId: "snap-1", size: "large" });
+    expect(body).not.toHaveProperty("region");
+    expect(body).not.toHaveProperty("minDiskGib");
+  });
+
+  test("it still wakes when a longer run is chosen now than its provider allows", async () => {
+    const { driver, sent } = fake({ longestRun: "168" }, ({ method, path, body }) =>
+      method === "POST" && path === "/sandboxes" && Number(body.timeoutMs) > 24 * hour ? refused(400, "no_provider_fits", { providers: [{ provider: "sail", maxTimeoutMs: 24 * hour }] }) : undefined,
+    );
+    expect((await driver.wake(wake)).id).toBe("box-1");
+    expect(sent("POST", "/sandboxes").map((call) => call.body.timeoutMs)).toEqual([168 * hour, 24 * hour]);
+  });
+
+  test("a snapshot deleted at ComputeSDK is reported as gone", async () => {
+    const { driver } = fake({}, ({ path }) => (path === "/snapshots/snap-1" ? { json: { snapshot: snapshot({ status: "deleted" }) } } : undefined));
+    expect(await failure(driver.wake(wake))).toMatchObject({ code: "not_found" });
+  });
+});
+
+describe("ComputeSDK's longest run", () => {
+  test("is extended while agents work", async () => {
+    const createdAt = new Date().toISOString();
+    const { driver, sent } = fake({}, ({ path }) => (path === "/sandboxes/box-1" ? { json: { sandbox: sandbox({ createdAt }) } } : undefined));
+    const box = await driver.connect("box-1");
+    await driver.keepAlive(box);
+    expect(sent("POST", "/sandboxes/box-1/extend")).toHaveLength(0);
+
+    setSystemTime(Date.now() + 7 * hour);
+    await driver.keepAlive(box);
+    expect(Number(sent("POST", "/sandboxes/box-1/extend")[0]!.body.timeoutMs) / hour).toBeCloseTo(19, 1);
+  });
+
+  test("where it cannot be extended, the VM is due for a new machine shortly before the end", async () => {
+    const createdAt = new Date().toISOString();
+    const { driver } = fake({}, ({ path }) => {
+      if (path.endsWith("/extend")) return refused(400, "invalid_request");
+      if (path === "/sandboxes/box-1") return { json: { sandbox: sandbox({ createdAt }) } };
+    });
+    const box = await driver.connect("box-1");
+    setSystemTime(Date.now() + 11 * hour);
+    await driver.keepAlive(box);
+    expect(await driver.ending!(box)).toBe(false);
+    setSystemTime(Date.now() + 0.9 * hour);
+    expect(await driver.ending!(box)).toBe(true);
+  });
+});
+
+describe("ComputeSDK commands", () => {
+  test("output and the exit code come from the event stream, and stdin never reaches the command line", async () => {
+    const { driver, sent, commands } = fake({}, ({ path, body }) =>
+      path.endsWith("/commands") && String(body.command).includes("cat; exit 3") ? { events: [["stdout", { chunk: "a" }], ["stderr", { chunk: "b" }], ["stdout", { chunk: "c" }], ["exit", { exitCode: 3 }]] } : undefined,
+    );
+    const result = await (await driver.connect("box-1")).run("cat; exit 3", { stdin: "a sign-in" });
+    expect(result).toMatchObject({ stdout: "ac", stderr: "b", exitCode: 3 });
+    expect(commands().join()).not.toContain("a sign-in");
+    expect(sent("POST", "/sandboxes/box-1/files")[0]!.body.content).toBe("a sign-in");
+  });
+
+  test("a command ComputeSDK lost is an error, not a success", async () => {
+    const { driver } = fake({}, ({ path }) => (path.endsWith("/commands") ? { events: [["error", { error: "runner request failed" }]] } : undefined));
+    expect((await failure((await driver.connect("box-1")).run("true")))?.message).toContain("runner request failed");
+  });
+});
+
+describe("ComputeSDK account", () => {
+  test("a refused key and too little credit say what to do, without the key", async () => {
+    const key = await failure(fake({}, () => refused(401, "unauthorized")).driver.verify());
+    expect(key?.message).toContain("refused the API key");
+    expect(key?.message).not.toContain("csdk_secret");
+
+    const credit = await failure(fake({}, () => ({ json: { plan: { ok: false, reason: "insufficient_credits", requiredHoldUsd: 3.974 } } })).driver.verify());
+    expect(credit).toMatchObject({ code: "quota" });
+    expect(credit?.message).toContain("$3.97");
+  });
+
+  test("checking the settings creates nothing", async () => {
+    const { driver, calls } = fake({ providers: "e2b" }, () => ({ json: { plan: { ok: true } } }));
+    await driver.verify();
+    expect(calls.map((call) => call.body)).toEqual([expect.objectContaining({ dryRun: true, byok: "off", only: ["e2b"] })]);
+  });
+
+  test("the provider list has the managed ones, with prices and known problems", async () => {
+    const option = (account: string, provider: string, usd?: number) => ({ account, provider, sizes: usd ? [{ name: "large", rate: { usd, per: "hour" } }] : [] });
+    const { driver } = fake({}, () => ({ json: { options: [option("managed", "e2b", 0.331), option("byok", "aws", 0.1), option("managed", "railway", 0.05), option("managed", "agent37")] } }));
+    expect(await driver.options("providers")).toEqual([
+      { value: "e2b", label: "E2B", detail: "$0.33/h" },
+      { value: "railway", label: "Railway", detail: "cannot sleep" },
+      { value: "agent37", label: "Agent37", detail: "No 4 vCPU, 8 GB" },
+    ]);
+  });
+
+  test("only the key is asked for up front", () => {
+    expect(computeSdkProvider.fields.filter((field) => !field.advanced).map((field) => field.key)).toEqual(["apiKey"]);
+    expect(computeSdkProvider.fields.filter((field) => field.advanced && field.required)).toEqual([]);
+  });
+});

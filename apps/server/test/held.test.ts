@@ -636,6 +636,7 @@ describe("agent updates", () => {
       Object.assign(fleet, {
         connected: () => [...backends.keys()],
         leased: () => state.leases > 0,
+        ending: async () => false,
         lease: () => (state.leases++, () => state.leases--),
         ensure: async () => backend,
         stale: () => false,

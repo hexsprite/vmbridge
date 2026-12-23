@@ -695,7 +695,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       signal?.throwIfAborted();
       this.boxes.set(vmId, box);
       this.saveMachine(vmId, driver, box.id);
-      if (wasAsleep && !providers[vm.provider].features.keepsMemory) this.restarted.add(box);
+      if (wasAsleep && !(driver.keepsMemory ?? providers[vm.provider].features.keepsMemory)) this.restarted.add(box);
       const woken = box;
       // A T3 server still running from before VM Bridge restarted may be in the middle of a turn: then the idle sweep restarts it later.
       const backend = await this.connect(vm, box, await version, async (preview, descriptor) => {
@@ -1334,6 +1334,13 @@ export class Fleet extends EventEmitter<FleetEvents> {
     const vm = this.store.vm(vmId);
     const box = this.boxes.get(vmId);
     if (vm && box) await this.driver(vm.provider).keepAlive(box);
+  }
+
+  /** Whether the provider is about to delete an awake VM for having run as long as it may (see `Driver.ending`). */
+  async ending(vmId: string) {
+    const vm = this.store.vm(vmId);
+    const box = this.boxes.get(vmId);
+    return Boolean(vm && box && (await this.driver(vm.provider).ending?.(box).catch(() => false)));
   }
 
   /** Deletes the VM at the provider. Its projects keep their other VMs, or get a new one next time. */

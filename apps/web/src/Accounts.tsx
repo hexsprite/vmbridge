@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { parseAsStringLiteral, useQueryState } from "nuqs";
 import { toast } from "sonner";
 import { HugeiconsIcon } from "@hugeicons/react";
-import { GithubIcon, LinkSquare02Icon, Plug01Icon, Robot01Icon } from "@hugeicons/core-free-icons";
+import { GithubIcon, LinkSquare02Icon, Plug01Icon, Robot01Icon, Settings01Icon } from "@hugeicons/core-free-icons";
 import { agentKinds, boatOutcomes, type AgentAuthMethod, type AgentKind, type AgentProfile, type ClaudeLogin, type CodexLogin, type GitHubAccount, type Overview, type ProviderField, type ProviderId, type ProviderInfo, type SelectOption } from "@vmbridge/contracts";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -296,9 +296,21 @@ function ChoiceCard({ choice, checked, onChange }: { choice: SelectOption; check
   );
 }
 
+/** One choice of a multiple select with nothing more to show than its name and price. */
+function ChoiceRow({ choice, checked, onChange }: { choice: Pick<SelectOption, "label" | "detail">; checked: boolean; onChange: (checked: boolean) => void }) {
+  return (
+    <label className={cn("flex cursor-pointer items-center gap-3 rounded-lg border px-3 py-2.5 text-sm transition-colors", checked ? "border-primary bg-primary/5" : "hover:bg-muted/40")}>
+      <input type="checkbox" className="size-4 shrink-0 accent-primary" checked={checked} onChange={(event) => onChange(event.target.checked)} />
+      <span className="min-w-0 flex-1 truncate font-medium">{choice.label}</span>
+      {choice.detail && <span className="shrink-0 text-xs tabular-nums text-muted-foreground">{choice.detail}</span>}
+    </label>
+  );
+}
+
 function ProviderForm({ provider, onSaved }: { provider: ProviderInfo; onSaved: (provider: ProviderInfo) => void }) {
   const [values, setValues] = useState<Record<string, string>>(provider.values);
   const [options, setOptions] = useState<Record<string, SelectOption[]>>({});
+  const [showAdvanced, setShowAdvanced] = useState(false);
   const save = useAction();
 
   const changes = () => Object.fromEntries(provider.fields.flatMap((field) => (values[field.key] === undefined ? [] : [[field.key, values[field.key]!]])));
@@ -352,6 +364,16 @@ function ProviderForm({ provider, onSaved }: { provider: ProviderInfo; onSaved: 
   // Signed in, the key's fields are not needed. Saved values stay, and are used again after a disconnect.
   const connected = provider.signIn?.connected === true;
   const fields = provider.fields.filter((field) => !(connected && field.keyOnly));
+  const advanced = fields.filter((field) => field.advanced);
+
+  const toggleAdvanced = () => {
+    setShowAdvanced(!showAdvanced);
+    if (showAdvanced || save.busy) return;
+    // Without its key the provider lists nothing, so the Load button stays.
+    if (fields.some((field) => field.required && !values[field.key] && !provider.secretsSet.includes(field.key))) return;
+    const empty = advanced.find((field) => field.kind === "select" && !field.options && !options[field.key]);
+    if (empty) void loadOptions(empty.key);
+  };
 
   const retry = () =>
     save.run(async () => {
@@ -366,6 +388,97 @@ function ProviderForm({ provider, onSaved }: { provider: ProviderInfo; onSaved: 
 
   const featured = featuredProvider(provider.id);
 
+  const control = (field: ProviderField) => {
+    const id = `field-${provider.id}-${field.key}`;
+    if (field.kind === "select" && field.multiple) {
+      // Saved comma separated. Picked values not loaded yet still show, so they can be unpicked.
+      const picked = (values[field.key] ?? "").split(",").filter(Boolean);
+      const loaded = options[field.key] ?? [];
+      const choices = [...loaded, ...picked.filter((value) => !loaded.some((choice) => choice.value === value)).map((value): SelectOption => ({ value, label: value }))];
+      const toggle = (value: string, on: boolean) =>
+        setValues({ ...values, [field.key]: (on ? [...picked, value] : picked.filter((entry) => entry !== value)).join(",") });
+      return (
+        <Field key={field.key}>
+          <div className="flex items-center justify-between gap-2">
+            <FieldLabel>{field.label}</FieldLabel>
+            {!(field.advanced && loaded.length > 0) && (
+              <Button type="button" variant="outline" size="lg" className="h-9 px-4" disabled={save.busy} onClick={() => void loadOptions(field.key)}>
+                Load
+              </Button>
+            )}
+          </div>
+          {field.noneLabel && <ChoiceRow choice={{ label: field.noneLabel }} checked={picked.length === 0} onChange={() => setValues({ ...values, [field.key]: "" })} />}
+          {choices.length > 0 && (
+            <div className={cn("grid", choices.some((choice) => choice.instance) ? "gap-3 lg:grid-cols-2" : "gap-2 sm:grid-cols-2")}>
+              {choices.map((choice) => {
+                const Choice = choice.instance ? ChoiceCard : ChoiceRow;
+                return <Choice key={choice.value} choice={choice} checked={picked.includes(choice.value)} onChange={(on) => toggle(choice.value, on)} />;
+              })}
+            </div>
+          )}
+          {field.help && <FieldDescription>{field.help}</FieldDescription>}
+        </Field>
+      );
+    }
+    if (field.kind === "select") {
+      // Fixed choices need no Load, and the first stands for an unset value.
+      const fixed = field.options;
+      const choices = fixed ?? options[field.key] ?? [];
+      const current = values[field.key] || (fixed?.[0]?.value ?? defaultOption);
+      return (
+        <Field key={field.key}>
+          <FieldLabel htmlFor={id}>{field.label}</FieldLabel>
+          <div className="flex gap-2">
+            <Select value={current} onValueChange={(value) => setValues({ ...values, [field.key]: value === defaultOption ? "" : value })}>
+              <SelectTrigger id={id} className="flex-1 data-[size=default]:h-9">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {!fixed && <SelectItem value={defaultOption}>{field.required ? "Choose one" : "Default"}</SelectItem>}
+                {current !== defaultOption && !choices.some((choice) => choice.value === current) && <SelectItem value={current}>{current}</SelectItem>}
+                {choices.map((choice) => (
+                  <SelectItem key={choice.value} value={choice.value}>
+                    {choice.label}
+                    {choice.detail && <span className="text-muted-foreground">({choice.detail})</span>}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            {!fixed && (
+              <Button type="button" variant="outline" size="lg" className="px-4" disabled={save.busy} onClick={() => void loadOptions(field.key)}>
+                Load
+              </Button>
+            )}
+          </div>
+          {field.help && <FieldDescription>{field.help}</FieldDescription>}
+        </Field>
+      );
+    }
+    const isSet = provider.secretsSet.includes(field.key);
+    return (
+      <Field key={field.key}>
+        <FieldLabel htmlFor={id}>{field.label}</FieldLabel>
+        <div className="flex gap-2">
+          <Input
+            id={id}
+            className="h-9 flex-1"
+            type={field.kind === "secret" ? "password" : "text"}
+            autoComplete="off"
+            placeholder={field.kind === "secret" && isSet ? "Saved. Type to replace it." : field.placeholder}
+            value={values[field.key] ?? ""}
+            onChange={(event) => setValues({ ...values, [field.key]: event.target.value })}
+          />
+          {field.kind === "secret" && isSet && !field.required && (
+            <Button type="button" variant="outline" size="lg" className="px-4" disabled={save.busy} onClick={() => void clear(field)}>
+              Remove
+            </Button>
+          )}
+        </div>
+        {field.help && <FieldDescription>{field.help}</FieldDescription>}
+      </Field>
+    );
+  };
+
   return (
     <Section title={`${provider.label} settings`}>
       <form
@@ -376,7 +489,7 @@ function ProviderForm({ provider, onSaved }: { provider: ProviderInfo; onSaved: 
         }}
       >
         <div className="flex flex-wrap gap-1.5">
-          <Badge variant="secondary">{sleepModes[provider.features.sleep]}</Badge>
+          <Badge variant="secondary">{provider.features.keepsDisk ? sleepModes[provider.features.sleep] : "Saves files, new sandbox on wake"}</Badge>
         </div>
         {featured && !provider.added && (
           <Button asChild variant="outline" size="lg" className="h-10 self-start px-4">
@@ -406,92 +519,19 @@ function ProviderForm({ provider, onSaved }: { provider: ProviderInfo; onSaved: 
               )}
             </Field>
           )}
-          {fields.map((field) => {
-            const id = `field-${provider.id}-${field.key}`;
-            if (field.kind === "select" && field.multiple) {
-              // Saved comma separated. Picked values not loaded yet still show, so they can be unpicked.
-              const picked = (values[field.key] ?? "").split(",").filter(Boolean);
-              const loaded = options[field.key] ?? [];
-              const choices = [...loaded, ...picked.filter((value) => !loaded.some((choice) => choice.value === value)).map((value): SelectOption => ({ value, label: value }))];
-              const toggle = (value: string, on: boolean) =>
-                setValues({ ...values, [field.key]: (on ? [...picked, value] : picked.filter((entry) => entry !== value)).join(",") });
-              return (
-                <Field key={field.key}>
-                  <div className="flex items-center justify-between gap-2">
-                    <FieldLabel>{field.label}</FieldLabel>
-                    <Button type="button" variant="outline" size="lg" className="h-9 px-4" disabled={save.busy} onClick={() => void loadOptions(field.key)}>
-                      Load
-                    </Button>
-                  </div>
-                  {choices.length > 0 && (
-                    <div className="grid gap-3 lg:grid-cols-2">
-                      {choices.map((choice) => (
-                        <ChoiceCard key={choice.value} choice={choice} checked={picked.includes(choice.value)} onChange={(on) => toggle(choice.value, on)} />
-                      ))}
-                    </div>
-                  )}
-                  {field.help && <FieldDescription>{field.help}</FieldDescription>}
-                </Field>
-              );
-            }
-            if (field.kind === "select") {
-              // Fixed choices need no Load, and the first stands for an unset value.
-              const fixed = field.options;
-              const choices = fixed ?? options[field.key] ?? [];
-              const current = values[field.key] || (fixed?.[0]?.value ?? defaultOption);
-              return (
-                <Field key={field.key}>
-                  <FieldLabel htmlFor={id}>{field.label}</FieldLabel>
-                  <div className="flex gap-2">
-                    <Select value={current} onValueChange={(value) => setValues({ ...values, [field.key]: value === defaultOption ? "" : value })}>
-                      <SelectTrigger id={id} className="flex-1 data-[size=default]:h-9">
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        {!fixed && <SelectItem value={defaultOption}>{field.required ? "Choose one" : "Default"}</SelectItem>}
-                        {current !== defaultOption && !choices.some((choice) => choice.value === current) && <SelectItem value={current}>{current}</SelectItem>}
-                        {choices.map((choice) => (
-                          <SelectItem key={choice.value} value={choice.value}>
-                            {choice.label}
-                            {choice.detail && <span className="text-muted-foreground">({choice.detail})</span>}
-                          </SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
-                    {!fixed && (
-                      <Button type="button" variant="outline" size="lg" className="px-4" disabled={save.busy} onClick={() => void loadOptions(field.key)}>
-                        Load
-                      </Button>
-                    )}
-                  </div>
-                  {field.help && <FieldDescription>{field.help}</FieldDescription>}
-                </Field>
-              );
-            }
-            const isSet = provider.secretsSet.includes(field.key);
-            return (
-              <Field key={field.key}>
-                <FieldLabel htmlFor={id}>{field.label}</FieldLabel>
-                <div className="flex gap-2">
-                  <Input
-                    id={id}
-                    className="h-9 flex-1"
-                    type={field.kind === "secret" ? "password" : "text"}
-                    autoComplete="off"
-                    placeholder={field.kind === "secret" && isSet ? "Saved. Type to replace it." : field.placeholder}
-                    value={values[field.key] ?? ""}
-                    onChange={(event) => setValues({ ...values, [field.key]: event.target.value })}
-                  />
-                  {field.kind === "secret" && isSet && !field.required && (
-                    <Button type="button" variant="outline" size="lg" className="px-4" disabled={save.busy} onClick={() => void clear(field)}>
-                      Remove
-                    </Button>
-                  )}
-                </div>
-                {field.help && <FieldDescription>{field.help}</FieldDescription>}
-              </Field>
-            );
-          })}
+          {fields.filter((field) => !field.advanced).map(control)}
+          {advanced.length > 0 && (
+            <Button type="button" variant="outline" size="lg" className="h-9 self-start px-4" aria-expanded={showAdvanced} onClick={toggleAdvanced}>
+              <HugeiconsIcon icon={Settings01Icon} data-icon="inline-start" strokeWidth={1.75} />
+              {provider.label} options
+            </Button>
+          )}
+          {showAdvanced && (
+            <>
+              {advanced.filter((field) => field.multiple).map(control)}
+              <div className="grid gap-5 sm:grid-cols-2">{advanced.filter((field) => !field.multiple).map(control)}</div>
+            </>
+          )}
         </FieldGroup>
         {save.error && <FieldError>{save.error}</FieldError>}
         <div className="flex flex-wrap items-center gap-2">

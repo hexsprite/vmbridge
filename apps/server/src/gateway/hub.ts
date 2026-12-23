@@ -1973,6 +1973,10 @@ export class Hub extends EventEmitter<HubEvents> {
       if (!backend || !vm || this.fleet.leased(vmId)) continue;
       const shell = await backend.json<Shell>("/api/orchestration/shell").catch(() => null);
       if (!shell) continue;
+      if (await this.fleet.ending(vmId)) {
+        await this.moveVm(vmId, shell);
+        continue;
+      }
       // Only asked when the VM would otherwise restart or sleep, as asking runs a command on it. A busy OpenCode counts as
       // activity, so the next sweeps leave it for another idle period.
       const due = this.fleet.stale(vmId) || now - (vm.lastActivityAt ?? vm.createdAt) >= idleMs;
@@ -2060,6 +2064,23 @@ export class Hub extends EventEmitter<HubEvents> {
       () => "error" as const,
     );
     this.traffic.record({ kind: "system", operation: "Save threads before the VM is taken back", vmId, status, durationMs: Math.round(performance.now() - started) });
+  }
+
+  /**
+   * Puts a VM its provider soon deletes to sleep, busy or not, and wakes it on a new machine, where T3 goes on with the
+   * interrupted turns.
+   */
+  private async moveVm(vmId: string, shell: Shell) {
+    this.traffic.record({ kind: "system", operation: "Longest run reached, moving the VM to a new machine", vmId });
+    try {
+      await this.fleet.sleep(vmId, async (live) => {
+        await this.keepForAway(vmId, live, shell);
+        return true;
+      });
+      await this.fleet.ensure(vmId);
+    } catch (error) {
+      this.traffic.record({ kind: "system", operation: `Could not move the VM: ${error instanceof Error ? error.message : String(error)}`, vmId, status: "error" });
+    }
   }
 
   /** Puts an idle VM to sleep, saving its changed threads first so they stay readable. */

@@ -1,6 +1,6 @@
 // Types shared by the VM Bridge server and its web dashboard. The admin API returns these shapes.
 
-export const providerIds = ["agent37", "aws", "boat", "boxd", "cubicle", "daytona", "e2b", "freestyle", "instabox", "kubi", "microsandbox", "railway", "superserve", "vast", "bead"] as const;
+export const providerIds = ["agent37", "aws", "boat", "boxd", "computesdk", "cubicle", "daytona", "e2b", "freestyle", "instabox", "kubi", "microsandbox", "railway", "superserve", "vast", "bead"] as const;
 export type ProviderId = (typeof providerIds)[number];
 
 /** One of a provider's sizes (see `VmShape`), such as "4x16". Each provider lists its own. */
@@ -37,6 +37,10 @@ export interface ProviderField {
   multiple?: boolean;
   /** Used only without a sign-in: hidden and ignored while the provider's account is connected. */
   keyOnly?: boolean;
+  /** Fine without a look, so the dashboard keeps it behind a button. */
+  advanced?: boolean;
+  /** With `multiple`: the choice shown for picking none. */
+  noneLabel?: string;
 }
 
 /** How a provider keeps a VM between bursts of work. */
@@ -44,7 +48,7 @@ export type SleepMode = "pause" | "stop" | "checkpoint";
 
 export interface ProviderFeatures {
   sleep: SleepMode;
-  /** VM disk and agent sessions survive sleep. */
+  /** The whole VM disk survives sleep, not only repositories, the home folder and agent sessions. */
   keepsDisk: boolean;
   /** Memory and running processes survive sleep. */
   keepsMemory: boolean;
