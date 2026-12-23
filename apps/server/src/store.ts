@@ -1,6 +1,6 @@
 import { EventEmitter } from "node:events";
 import type { Sql } from "./sql.ts";
-import type { AgentKind, ProviderId, SpotCapacity, VmSize, VmState } from "@vmbridge/contracts";
+import type { LaunchKind, ProviderId, SpotCapacity, VmSize, VmState } from "@vmbridge/contracts";
 import { Encryption, EncryptionKeyError } from "./encryption.ts";
 import type { Plaintext } from "./settings.ts";
 
@@ -57,8 +57,8 @@ export interface ProjectRow {
 export interface OpenCodeWorktreeRow {
   projectId: string;
   vmId: string;
-  /** The agent it was made for: `vb opencode`, `vb codex` or `vb claude`. */
-  agent: AgentKind;
+  /** The agent it was made for, as in `vb opencode`. */
+  agent: LaunchKind;
   name: string;
   branch: string;
   base: string | null;
@@ -444,7 +444,7 @@ export class Store extends EventEmitter<{ openCodeRevoked: [projectId: string] }
   }
 
   /** Notes a worktree, unless it is noted already. `at` is when it was made and last used, now unless given. */
-  addOpenCodeWorktree(row: Pick<OpenCodeWorktreeRow, "projectId" | "vmId" | "name" | "branch" | "base"> & { agent?: AgentKind }, at = Date.now()) {
+  addOpenCodeWorktree(row: Pick<OpenCodeWorktreeRow, "projectId" | "vmId" | "name" | "branch" | "base"> & { agent?: LaunchKind }, at = Date.now()) {
     this.db.run(
       "INSERT OR IGNORE INTO opencode_worktrees (project_id, vm_id, agent, name, branch, base, created_at, last_used_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
       row.projectId, row.vmId, row.agent ?? "opencode", row.name, row.branch, row.base, at, at,

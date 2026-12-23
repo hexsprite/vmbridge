@@ -1,61 +1,23 @@
-import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { describe, expect, test } from "bun:test";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { portableClaudeSettings } from "@vmbridge/contracts";
-import { claudeAgent } from "../src/gateway/claude-launch.ts";
 import type { Hub } from "../src/gateway/hub.ts";
-import type { Box } from "../src/providers/index.ts";
-import { claudeBusy, claudeMarker, firstRunScript, forgetClaude, prepareClaude } from "../src/vm/claude.ts";
+import { terminalAgents } from "../src/gateway/terminal-launch.ts";
+import { claude, firstRunScript } from "../src/vm/claude.ts";
+import { forgetProgram, markerOf, prepareProgram, programsBusy } from "../src/vm/terminal-programs.ts";
+import { vm, worktree } from "./terminal-vm.ts";
 
-let dirs: string[] = [];
-afterEach(() => {
-  for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
-  dirs = [];
-});
+const config = "/workspace/.vmbridge/claude";
 
-const worktree = "/workspace/.worktrees/app/ab12cd34";
-
-/** A folder as a VM's disk, with a /proc of its own. VM Bridge's programs run on it with this machine's bash and node. */
-function vm() {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), "vmb-claude-")));
-  dirs.push(dir);
-  const at = (path: string) => path.replace(/^\/(?=workspace|proc)/, `${dir}/`);
-  const here = (text: string) =>
-    text.replaceAll("projects/-workspace", `projects/${conversations("/workspace")}`).replaceAll("/workspace", at("/workspace")).replaceAll(" /proc ", ` ${at("/proc")} `);
-  /** Where Claude Code keeps a folder's conversations. */
-  const conversations = (path: string) => at(path).replace(/[^a-zA-Z0-9]/g, "-");
-  const files = (program: string) =>
-    program.replace(/^(put '[^']+' <<'VMBRIDGE_FILE'\n)([^]*?)VMBRIDGE_FILE$/gm, (_, head: string, data: string) => `${head}${Buffer.from(here(Buffer.from(data, "base64").toString())).toString("base64")}\nVMBRIDGE_FILE`);
-  const box = {
-    run: async (_command: string, { stdin }: { stdin: string }) => {
-      const child = Bun.spawn(["bash", "-s"], { stdin: new Blob([here(files(stdin))]), stdout: "pipe", stderr: "pipe" });
-      const [stdout, stderr] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()]);
-      await child.exited;
-      return { ok: child.exitCode === 0, exitCode: child.exitCode, stdout, stderr };
-    },
-  } as unknown as Box;
-  const write = (path: string, text: string) => {
-    mkdirSync(join(at(path), ".."), { recursive: true });
-    writeFileSync(at(path), text);
-  };
-  const config = "/workspace/.vmbridge/claude";
-  write("/workspace/.vmbridge/env", `export CLAUDE_CONFIG_DIR=${at(config)}\n`);
-  mkdirSync(at(worktree), { recursive: true });
-  const folder = "/workspace/.vmbridge/claude-terminals/app/ab12cd34";
+/** The VM, with Claude Code running in the worktree's terminal once it opens, as its own session file shows it. */
+function claudeVm() {
+  const made = vm(claude);
   return {
-    at,
-    conversations,
-    box,
-    write,
-    folder,
-    config,
-    read: (path: string) => readFileSync(at(path), "utf8"),
-    /** Claude Code running in the worktree's terminal, as the VM's /proc and Claude Code's own session file show it. */
+    ...made,
     open(pid: number, session: object | null) {
-      write(`${folder}/pid`, `${pid}\n`);
-      write(`/proc/${pid}/environ`, `HOME=/root\0VMBRIDGE_CLAUDE=${at(folder)}\0`);
-      if (session) write(`${config}/sessions/${pid}.json`, JSON.stringify({ pid, ...session }));
+      made.open(pid);
+      if (session) made.write(`${config}/sessions/${pid}.json`, JSON.stringify({ pid, ...session }));
     },
   };
 }
@@ -107,14 +69,14 @@ describe("the settings Claude Code takes along", () => {
 
 describe("starting Claude Code on a VM", () => {
   test("checks the settings again, answers the first-run questions and names the terminal", async () => {
-    const { at, box, config, folder, read, write } = vm();
+    const { at, box, folder, read, write } = claudeVm();
     write(`${config}/.claude.json`, JSON.stringify({ userID: "u", projects: { "/other": { cost: 1 }, [at(worktree)]: { cost: 2 } } }));
     const hub = { fleet: { machine: async () => box }, out: (value: unknown) => value } as unknown as Hub;
-    const address = await claudeAgent(hub).address({ projectId: "p1", vmId: "vm1", name: "ab12cd34", directory: worktree, settings: { model: "opus", env: { A: "b" }, hooks: {} } });
+    const address = await terminalAgents(hub).claude!.address({ projectId: "p1", vmId: "vm1", name: "ab12cd34", directory: worktree, settings: { model: "opus", env: { A: "b" }, hooks: {} } });
     expect(address).toEqual({
       path: "/ws",
       password: "",
-      terminal: { threadId: "vmbridge-claude-p1-ab12cd34", terminalId: "claude", cwd: worktree, command: `exec bash '${folder}/start.sh'`, marker: claudeMarker, pid: null },
+      terminal: { threadId: "vmbridge-claude-p1-ab12cd34", terminalId: "claude", cwd: worktree, command: `exec bash '${folder}/start.sh'`, marker: markerOf(claude), pid: null },
     });
     expect(JSON.parse(read(`${folder}/settings.json`))).toEqual({ model: "opus" });
     expect(JSON.parse(read(`${config}/.claude.json`))).toEqual({
@@ -127,13 +89,12 @@ describe("starting Claude Code on a VM", () => {
   });
 
   test("starts it in the worktree with those settings, and goes on with the last conversation when there is one", async () => {
-    const { at, box, config, conversations, folder, write } = vm();
-    await prepareClaude(box, worktree, { model: "opus" });
-    write("/workspace/bin/claude", '#!/bin/bash\nprintf "%s|" "$PWD" "$VMBRIDGE_CLAUDE" "$$" "color:$NO_COLOR$CI" "$@"\n');
-    Bun.spawnSync(["chmod", "+x", at("/workspace/bin/claude")]);
+    const { at, box, conversations, folder, write } = claudeVm();
+    await prepareProgram(box, claude, worktree, { model: "opus" });
+    write("/workspace/bin/claude", '#!/bin/bash\nprintf "%s|" "$PWD" "$VMBRIDGE_CLAUDE" "$$" "color:$NO_COLOR$CI" "$@"\n', 0o700);
     const start = () => {
       const child = Bun.spawnSync(["bash", at(`${folder}/start.sh`)], { env: { PATH: `${at("/workspace/bin")}:${process.env.PATH}`, NO_COLOR: "1", CI: "1" } });
-      const [before, after] = child.stdout.toString().split(claudeMarker);
+      const [before, after] = child.stdout.toString().split(markerOf(claude));
       expect(before).toBe("");
       const [cwd, inherited, pid, color, ...args] = after!.split("|").slice(0, -1);
       expect([cwd, inherited]).toEqual([at(worktree), at(folder)]);
@@ -149,24 +110,24 @@ describe("starting Claude Code on a VM", () => {
   });
 
   test("finds the one still running and has it draw its screen again", async () => {
-    const { at, box, open } = vm();
+    const { at, box, open } = claudeVm();
     // Says when it is asked to go on.
     const child = Bun.spawn(["bash", "-c", "trap 'echo asked; exit' CONT; echo ready; while :; do sleep 0.02; done"], { stdout: "pipe" });
     const output = child.stdout.getReader();
     await output.read();
     open(child.pid, { status: "idle" });
-    expect(await prepareClaude(box, worktree, {})).toBe(child.pid);
+    expect(await prepareProgram(box, claude, worktree, {})).toBe(child.pid);
     expect(new TextDecoder().decode((await output.read()).value)).toBe("asked\n");
     // The same process ID, but some other program's by now.
     writeFileSync(at(`/proc/${child.pid}/environ`), "HOME=/root\0");
-    expect(await prepareClaude(box, worktree, {})).toBeNull();
+    expect(await prepareProgram(box, claude, worktree, {})).toBeNull();
   });
 });
 
 describe("Claude Code's state file", () => {
   const answer = (path: string, name: string) => Bun.spawn(["node", "-e", firstRunScript, path, name], { stderr: "pipe" });
   const file = (text?: string) => {
-    const path = join(vm().at("/workspace"), ".claude.json");
+    const path = join(claudeVm().at("/workspace"), ".claude.json");
     if (text !== undefined) writeFileSync(path, text);
     return path;
   };
@@ -217,38 +178,38 @@ describe("whether Claude Code is working", () => {
   ];
   for (const [name, session, busy] of cases) {
     test(`${busy ? "counts" : "does not count"} ${name}`, async () => {
-      const { box, open } = vm();
+      const { box, open } = claudeVm();
       open(4242, session);
-      expect(await claudeBusy(box)).toBe(busy);
+      expect(await programsBusy(box)).toBe(busy);
     });
   }
 
   test("counts a menu over a command that still runs, but not over one that ended", async () => {
-    const { box, open, write } = vm();
+    const { box, child, open } = claudeVm();
     open(4242, { status: "waiting", waitingFor: "dialog open" });
-    write("/proc/4300/stat", "4300 (npm (dev)) S 4242 4300");
-    expect(await claudeBusy(box)).toBe(true);
-    write("/proc/4300/stat", "4300 (npm (dev)) Z 4242 4300");
-    expect(await claudeBusy(box)).toBe(false);
+    child(4300, 4242, 4300);
+    expect(await programsBusy(box)).toBe(true);
+    child(4300, 4242, 4300, "Z");
+    expect(await programsBusy(box)).toBe(false);
   });
 
   test("looks only at Claude Code in vb's terminals that still runs", async () => {
-    const { at, box, open, write } = vm();
-    expect(await claudeBusy(box)).toBe(false);
+    const { at, box, open, write } = claudeVm();
+    expect(await programsBusy(box)).toBe(false);
     // One of T3's own threads, which T3 reports itself.
     write("/workspace/.vmbridge/claude/sessions/77.json", JSON.stringify({ status: "busy" }));
     open(4242, { status: "busy" });
     rmSync(at("/proc/4242"), { recursive: true });
-    expect(await claudeBusy(box)).toBe(false);
+    expect(await programsBusy(box)).toBe(false);
   });
 
   test("keeps what an open one started from, and forgets it once it ended", async () => {
-    const { at, box, folder, open } = vm();
+    const { at, box, folder, open } = claudeVm();
     open(4242, { status: "idle" });
-    expect(await forgetClaude(box, worktree, 100)).toBe(false);
+    expect(await forgetProgram(box, claude, worktree, 100)).toBe(false);
     expect(existsSync(at(folder))).toBe(true);
     rmSync(at("/proc/4242"), { recursive: true });
-    expect(await forgetClaude(box, worktree)).toBe(true);
+    expect(await forgetProgram(box, claude, worktree)).toBe(true);
     expect(existsSync(at(folder))).toBe(false);
   });
 });

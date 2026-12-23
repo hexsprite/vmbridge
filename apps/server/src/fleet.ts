@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { SandboxError, type Preview } from "@opencoredev/sandbox-sdk";
-import type { AgentKind, ProviderId, ProviderSetup, VmSize, VmState } from "@vmbridge/contracts";
+import type { LaunchKind, ProviderId, ProviderSetup, VmSize, VmState } from "@vmbridge/contracts";
 import { hasScreen, hasSize, providers, sizeOf, type Box, type Driver } from "./providers/index.ts";
 import { isNoCapacity, isTakenBack, type CreateVm, type SignIn } from "./providers/types.ts";
 import { BudgetReached } from "./budget.ts";
@@ -11,7 +11,6 @@ import { primaryVm, type ProjectRow, type Store, type VmRow } from "./store.ts";
 import { sleep, type OpenSocket } from "./runtime.ts";
 import type { Traffic } from "./traffic.ts";
 import { Backend, previewTarget, TokenRejected } from "./vm/backend.ts";
-import { claudeBusy, forgetClaude } from "./vm/claude.ts";
 import type { AgentAuth } from "./agent-auth/profiles.ts";
 import { githubName } from "./gateway/repos.ts";
 import { hasLiveWork, type Shell } from "./gateway/types.ts";
@@ -40,6 +39,7 @@ import {
 } from "./vm/opencode.ts";
 import { codexBusy, codexPort, startCodex, stopCodex } from "./vm/codex.ts";
 import { syncSkills } from "./vm/skills.ts";
+import { forgetProgram, programsBusy, terminalPrograms } from "./vm/terminal-programs.ts";
 import { checkoutRoot, cloneProgram, credentialsFingerprint, prepareVm, quote, readCodexAuth, root, runProgram, resolveT3Version, startT3, t3Port, writeCodexAuth, writeCredentials, type VmCredentials } from "./vm/runtime.ts";
 
 type FleetEvents = {
@@ -137,9 +137,9 @@ export function providerValues(settings: Settings, secrets: Secrets, id: Provide
   return values;
 }
 
-/** Whether OpenCode, `vb codex` or `vb claude` may be working on the VM. T3 says itself whether its own agents are. */
+/** Whether OpenCode, `vb codex` or an agent in a terminal, such as `vb claude`, may be working on the VM. T3 says itself whether its own agents are. */
 async function agentBusy(box: Box, openCodeSchedule?: Parameters<typeof openCodeBusy>[1]) {
-  const busy = await Promise.all([openCodeBusy(box, openCodeSchedule), codexBusy(box), claudeBusy(box)]);
+  const busy = await Promise.all([openCodeBusy(box, openCodeSchedule), codexBusy(box), programsBusy(box)]);
   return busy.includes(true);
 }
 
@@ -1813,7 +1813,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
    * Makes a worktree on a new `<agent>/<name>` branch in the project's checkout on this awake VM, from origin's `base`
    * when it has that branch, else origin's default branch. Returns the branch it started from.
    */
-  async worktree(vmId: string, projectId: string, base: string | null, agent: AgentKind = "opencode"): Promise<{ name: string; path: string; branch: string; base: string }> {
+  async worktree(vmId: string, projectId: string, base: string | null, agent: LaunchKind = "opencode"): Promise<{ name: string; path: string; branch: string; base: string }> {
     const box = this.boxes.get(vmId);
     const checkout = this.project(projectId).vms.find((entry) => entry.vmId === vmId)?.checkoutPath;
     if (!box || !checkout) throw new Error(`VM ${vmId} is not ready.`);
@@ -1968,18 +1968,19 @@ ${makeWorktreeProgram(checkout, name, branch, base)}`,
 
   /**
    * Removes a worktree `worktree` made once nothing in it would be lost (see `removeWorktreeProgram`). It stays while an
-   * OpenCode, Codex or Claude Code agent runs on the VM, which may be working in it, while its own Claude Code is open,
-   * as after the user's terminal closed, and when the VM is asleep, which is not worth waking for. Answers whether it is
+   * agent works on the VM, which may be in it, while its own agent is open in a terminal, as after the user's terminal
+   * closed, and when the VM is asleep, which is not worth waking for. Answers whether it is
    * gone, and the branch a kept one is on when the VM said.
    */
-  async removeWorktree(vmId: string, projectId: string, name: string, agent: AgentKind = "opencode"): Promise<{ removed: boolean; branch?: string }> {
+  async removeWorktree(vmId: string, projectId: string, name: string, agent: LaunchKind = "opencode"): Promise<{ removed: boolean; branch?: string }> {
     const box = this.boxes.get(vmId);
     const checkout = this.project(projectId).vms.find((entry) => entry.vmId === vmId)?.checkoutPath;
     if (!box || !checkout || !worktreeName.test(name)) return { removed: false };
     const release = this.lease(vmId);
     try {
       if (await agentBusy(box)) return { removed: false };
-      if (agent === "claude" && !(await forgetClaude(box, worktreePath(checkout, name)))) return { removed: false };
+      const program = terminalPrograms.find(({ kind }) => kind === agent);
+      if (program && !(await forgetProgram(box, program, worktreePath(checkout, name)))) return { removed: false };
       const answer = await runProgram(box, removeWorktreeProgram(checkout, name, agent), "Removing a worktree");
       if (answer === "removed") return { removed: true };
       return { removed: false, branch: answer.replace(/^kept ?/, "").trim() || undefined };

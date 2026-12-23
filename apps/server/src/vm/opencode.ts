@@ -1,6 +1,6 @@
 // `opencode serve` on a VM, beside T3, for stock OpenCode clients that connect through VM Bridge (see gateway/opencode.ts).
 import type { Preview } from "@opencoredev/sandbox-sdk";
-import type { AgentKind } from "@vmbridge/contracts";
+import type { LaunchKind } from "@vmbridge/contracts";
 import type { Box } from "../providers/index.ts";
 import type { OpenSocket } from "../runtime.ts";
 import { previewTarget } from "./backend.ts";
@@ -214,7 +214,7 @@ export function readWorktreeState(output: string): WorktreeState | null {
  * and no commit that is not on the remote. Prints `removed`, or `kept` and the branch it is on, which an agent may have
  * changed.
  */
-export function removeWorktreeProgram(checkout: string, name: string, agent: AgentKind = "opencode") {
+export function removeWorktreeProgram(checkout: string, name: string, agent: LaunchKind = "opencode") {
   const path = quote(worktreePath(checkout, name));
   const branch = quote(`refs/heads/${agent}/${name}`);
   const keep = `{ printf 'kept %s' "$(git -C ${path} branch --show-current)"; exit 0; }`;

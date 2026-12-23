@@ -1,15 +1,6 @@
 // The Claude Code settings that `vb claude` takes along to a VM.
 
-type Check = (value: unknown) => boolean;
-const oneOf =
-  (...values: string[]): Check =>
-  (value) =>
-    typeof value === "string" && values.includes(value);
-const text =
-  (pattern: RegExp): Check =>
-  (value) =>
-    typeof value === "string" && pattern.test(value);
-const onOrOff: Check = (value) => typeof value === "boolean";
+import { entries, oneOf, onOrOff, pick, text, type Check } from "./settings-checks.ts";
 
 const modelName = /^[a-z][\w.:[\]-]{0,99}$/i;
 const effort = oneOf("low", "medium", "high", "xhigh");
@@ -48,10 +39,6 @@ const modelChecks: Record<string, Check> = {
 const permissionChecks: Record<string, Check> = {
   defaultMode: oneOf("default", "manual", "acceptEdits", "plan", "auto", "bypassPermissions"),
 };
-
-const entries = (value: unknown) => (value && typeof value === "object" && !Array.isArray(value) ? Object.entries(value) : []);
-const pick = (value: unknown, allowed: Record<string, Check>) =>
-  Object.fromEntries(entries(value).filter(([name, setting]) => Object.hasOwn(allowed, name) && allowed[name]!(setting)));
 
 /**
  * The part of a Claude Code settings file that also holds on another machine. The rest stays out, as it can carry

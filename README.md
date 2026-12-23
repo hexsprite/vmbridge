@@ -55,8 +55,8 @@ See [docs/railway.md](docs/railway.md).
 1. Run `vmbridge` and open the setup link it prints.
 2. Set a dashboard password, add a provider and sign in your agents.
 3. Under **Settings**, **Devices**, create a pairing link and paste it into T3 Code as a remote
-   environment. For OpenCode, Codex or Claude Code in your terminal, run `vb opencode`, `vb codex` or
-   `vb claude` in a repository instead.
+   environment. For OpenCode, Codex, Claude Code or Pi in your terminal, run `vb opencode`, `vb codex`,
+   `vb claude` or `vb pi` in a repository instead.
 
 ## Commands
 
@@ -73,14 +73,20 @@ vmbridge codex [--branch <name>]                  Open Codex on a VM, in a new w
 vmbridge codex resume [<id>]                      Open a worktree again, picked from a list
 vmbridge claude [--branch <name>]                 Open Claude Code on a VM, in a new worktree
 vmbridge claude resume [<id>]                     Open a worktree again, picked from a list
+vmbridge pi [--branch <name>]                     Open Pi on a VM, in a new worktree
+vmbridge pi resume [<id>]                         Open a worktree again, picked from a list
 vmbridge login <pairing link>                     Sign this terminal in to another VM Bridge
 ```
 
-`vb codex` and `vb claude` take your settings along, such as the model, effort and permission mode.
+`vb codex`, `vb claude` and `vb pi` take your settings along, such as the model, effort and permission mode, and
+`vb pi` your theme.
 Your own environment variables, hooks, MCP servers, plugins and permission rules stay on your computer.
 Those the repository sets, as in its `.claude/settings.json`, are part of its files and apply on the VM, so
 open only repositories you trust.
-Both go on working on the VM when your laptop closes, and `resume` opens them again.
+All three go on working on the VM when your laptop closes, and `resume` opens them again.
+
+Pi uses the OpenCode key from **Accounts**. For another provider, add its key under **Environment variables**, such as
+`OPENROUTER_API_KEY`, or run `/login` in Pi, once on each VM. Pi is installed on a VM the first time you run `vb pi` there.
 
 Data lives in `~/.vmbridge` (set `VMBRIDGE_HOME` to move it).
 

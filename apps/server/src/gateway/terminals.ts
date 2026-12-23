@@ -1,8 +1,8 @@
 import { message } from "../fleet.ts";
 import type { Backend, Frame } from "../vm/backend.ts";
-import { isClaudeReport, isClaudeTerminal, quitsClaude } from "./claude-launch.ts";
 import type { Hub } from "./hub.ts";
 import type { RpcClient } from "./rpc.ts";
+import { agentIn, isAgentReport, quitsAgent } from "./terminal-launch.ts";
 import { str, type Wire } from "./types.ts";
 
 /** One terminal request from one client, as `Rpc` hands it over. */
@@ -75,7 +75,7 @@ const key = (terminal: Wire | DraftOwner) => JSON.stringify([terminal.threadId, 
  *
  * Input is never held or sent again: a write to a VM that is not connected fails. Opening or closing a terminal wakes
  * its VM, as does attaching one the client did not have attached before. Re-attaching (`resume`) and observing do not,
- * and neither does quitting Claude Code.
+ * and neither does quitting an agent that `vb` started in one.
  *
  * VM Bridge keeps one metadata stream open to every awake VM, merged into one for clients. While a command runs in a
  * terminal, its VM holds a lease, so it does not sleep or restart under it.
@@ -203,8 +203,8 @@ export class Terminals {
     const { client, payload } = call;
     const id = String(call.id);
     const launch = call.tag === "terminal.open" ? this.placement(payload) : undefined;
-    // `vb` closes Claude Code's terminal as it quits. On a sleeping VM it stays, and opening its worktree shows it again.
-    const quitting = !launch && isClaudeTerminal(payload);
+    // `vb` closes an agent's terminal as it quits. On a sleeping VM it stays, and opening its worktree shows it again.
+    const quitting = !launch && agentIn(payload) !== undefined;
     const hosts = launch ? [launch.vmId] : [...this.closeHosts(payload)].filter((vmId) => !quitting || this.hub.fleet.backend(vmId));
     if (!hosts.length) {
       client.send({ _tag: "Exit", requestId: call.id, exit: { _tag: "Success", value: null } });
@@ -269,12 +269,12 @@ export class Terminals {
     let backend = main;
     if (terminal && call.tag !== "terminal.clear") backend = connection?.main === main ? connection?.socket : undefined;
     if (!backend?.open) {
-      if (!main && call.tag === "terminal.write" && !isClaudeReport(payload) && !quitsClaude(payload)) {
-        this.hub.prewake(vmId, "terminal input", isClaudeTerminal(payload) ? viewer?.leaving.signal : undefined);
+      if (!main && call.tag === "terminal.write" && !isAgentReport(payload) && !quitsAgent(payload)) {
+        this.hub.prewake(vmId, "terminal input", agentIn(payload) ? viewer?.leaving.signal : undefined);
       }
       throw new Error("This terminal's VM is not connected, so nothing was sent. Try again once the terminal is back.");
     }
-    if (call.tag === "terminal.write" && !isClaudeReport(payload)) this.touch(vmId);
+    if (call.tag === "terminal.write" && !isAgentReport(payload)) this.touch(vmId);
     if (call.tag !== "terminal.clear") call.forwarded = true;
     const id = String(call.id);
     let done = false;
@@ -355,8 +355,9 @@ export class Terminals {
       release?.();
       release = undefined;
     };
-    // Claude Code draws all it does here, what the person types too, which `input` leaves out of the log.
-    const passed = attaching && isClaudeTerminal(payload) ? this.hub.traffic.session({ operation: "Claude Code session", clientId: client.clientId, vmId }) : undefined;
+    // An agent draws all it does here, what the person types too, which `input` leaves out of the log.
+    const agent = attaching ? agentIn(payload) : undefined;
+    const passed = agent && this.hub.traffic.session({ operation: `${agent.label} session`, clientId: client.clientId, vmId });
     let closed = false;
     let upstream: { main: Backend; stop?: () => void } | undefined;
     // Where the client's copy is, from what this stream passed on. T3 sends what came after while its session lives.
@@ -597,12 +598,12 @@ export class Terminals {
   /**
    * Holds the VM awake while a command runs in one of its terminals, such as a build or a dev server, as an agent's
    * work does: the idle sweep skips a leased VM, so this pushes back the provider's own auto-stop timer instead. Once
-   * none runs, the VM is idle from then. Claude Code's own terminals do not count, as it stays open between turns: the
-   * idle sweep asks the VM whether it is working (see `claudeBusy`).
+   * none runs, the VM is idle from then. The terminals of agents that `vb` started do not count, as an agent stays open
+   * between turns: the idle sweep asks the VM whether they work (see `programsBusy`).
    */
   private hold(vmId: string, vm: VmTerminals) {
     const busy = [...vm.terminals.values()].some(
-      (terminal) => terminal.status === "running" && terminal.hasRunningSubprocess === true && !isClaudeTerminal(terminal),
+      (terminal) => terminal.status === "running" && terminal.hasRunningSubprocess === true && !agentIn(terminal),
     );
     if (busy === Boolean(vm.release)) return;
     if (busy) {

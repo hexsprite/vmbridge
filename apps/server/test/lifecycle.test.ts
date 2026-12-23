@@ -184,7 +184,7 @@ function setup(skillRoots?: string[]) {
       opencode.stops++;
       return ok();
     }
-    if (program.includes("claude-terminals")) return ok(program.includes("printf open") ? (claude.open ? "open" : "") : claude.busy ? "busy" : "idle");
+    if (program.includes("-terminals")) return ok(program.includes("printf open") ? (claude.open ? "open" : "") : claude.busy ? "busy" : "idle");
     if (program.includes("git worktree remove")) return ok("removed");
     Object.assign(files, programFiles(program));
     for (const [, paths] of program.matchAll(/^rm -f (.+)$/gm)) for (const path of paths!.split(" ")) delete files[path];

@@ -1,5 +1,6 @@
 // Types shared by the VM Bridge server and its web dashboard. The admin API returns these shapes.
 export { portableClaudeSettings } from "./claude-settings.ts";
+export { portablePiSettings, themesNamed } from "./pi-settings.ts";
 export { isCtrl, notTyped } from "./terminal-keys.ts";
 
 export const providerIds = ["agent37", "aws", "boat", "boxd", "cubicle", "daytona", "e2b", "freestyle", "instabox", "kubi", "microsandbox", "railway", "superserve", "vast", "bead"] as const;
@@ -533,6 +534,10 @@ export interface Setup {
 
 export const agentKinds = ["codex", "claude", "opencode"] as const;
 export type AgentKind = (typeof agentKinds)[number];
+
+/** The agents `vb` opens in a worktree on a VM, such as `vb codex`. The dashboard manages no sign-ins for Pi. */
+export const launchKinds = [...agentKinds, "pi"] as const;
+export type LaunchKind = (typeof launchKinds)[number];
 
 /**
  * How a profile signs its agent in. `chatgpt`: Codex device sign-in. `setup-token`: `claude setup-token`.

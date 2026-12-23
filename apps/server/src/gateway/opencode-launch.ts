@@ -1,6 +1,6 @@
 // `vmbridge opencode` and its like for other agents: from a local repository to the agent running in a fresh worktree on
 // one of its project's VMs.
-import { agentKinds, type AgentKind, type AgentTerminal, type OpenCodeLaunchEvent, type OpenCodeWorktrees, type PullRequest } from "@vmbridge/contracts";
+import { launchKinds, type AgentTerminal, type LaunchKind, type OpenCodeLaunchEvent, type OpenCodeWorktrees, type PullRequest } from "@vmbridge/contracts";
 import { newToken } from "../auth/tokens.ts";
 import { message, WorktreeGone } from "../fleet.ts";
 import { fetchPullRequest } from "../github.ts";
@@ -55,7 +55,7 @@ type Deps = {
   traffic: Traffic;
   githubToken: () => string | undefined;
   /** The agents besides OpenCode that can be launched. */
-  agents?: Partial<Record<AgentKind, LaunchAgent>>;
+  agents?: Partial<Record<LaunchKind, LaunchAgent>>;
 };
 
 /** The password a project's sessions are signed with, made on first use. */
@@ -79,8 +79,8 @@ function openCodeAgent({ store, hub }: Deps): LaunchAgent {
 }
 
 /** The agent an address under `/api/vmbridge/` launches, or null when it names none. */
-export function launchedAgent(path: string): AgentKind | null {
-  return agentKinds.find((agent) => path === `/api/vmbridge/${agent}`) ?? null;
+export function launchedAgent(path: string): LaunchKind | null {
+  return launchKinds.find((agent) => path === `/api/vmbridge/${agent}`) ?? null;
 }
 
 /**
@@ -89,7 +89,7 @@ export function launchedAgent(path: string): AgentKind | null {
  * worktrees of a repository made for that agent.
  */
 export function openCodeLauncher(deps: Deps) {
-  const agents: Partial<Record<AgentKind, LaunchAgent>> = { ...deps.agents, opencode: openCodeAgent(deps) };
+  const agents: Partial<Record<LaunchKind, LaunchAgent>> = { ...deps.agents, opencode: openCodeAgent(deps) };
   return async (request: Request, clientId?: string): Promise<Response> => {
     const kind = launchedAgent(new URL(request.url).pathname);
     const agent = kind && agents[kind];
@@ -107,7 +107,7 @@ export function openCodeLauncher(deps: Deps) {
  * the terminal shows each as it happens. The last line has the agent's address under this server and its password, or
  * the error.
  */
-async function launch({ store, hub, clones, traffic }: Deps, kind: AgentKind, agent: LaunchAgent, request: Request, clientId?: string) {
+async function launch({ store, hub, clones, traffic }: Deps, kind: LaunchKind, agent: LaunchAgent, request: Request, clientId?: string) {
   const body = (await request.json().catch(() => null)) as { remote?: unknown; branch?: unknown; resume?: unknown; settings?: unknown } | null;
   const remote = typeof body?.remote === "string" ? body.remote : "";
   const branch = typeof body?.branch === "string" && branchName(body.branch) ? body.branch : null;
@@ -152,7 +152,7 @@ async function launch({ store, hub, clones, traffic }: Deps, kind: AgentKind, ag
         if (resume) {
           // Where VM Bridge noted it, so only that VM wakes. Worktrees from before it noted them are looked for.
           const noted = store.openCodeWorktrees(project.id).find((row) => row.name === resume);
-          const refuseOther = (made?: AgentKind) => {
+          const refuseOther = (made?: LaunchKind) => {
             if (made && made !== kind) throw new Error(`${resume} was made for another agent. Open it with \`vb ${made} resume ${resume}\`.`);
           };
           refuseOther(noted?.agent);
@@ -229,7 +229,7 @@ async function launch({ store, hub, clones, traffic }: Deps, kind: AgentKind, ag
  * answers at once and removes in the background, so the terminal does not wait on the VM. On Cloudflare the Durable
  * Object keeps running after it answers, as it does for VM Bridge's other background work.
  */
-async function finish({ store, hub, traffic }: Deps, kind: AgentKind, agent: LaunchAgent, request: Request) {
+async function finish({ store, hub, traffic }: Deps, kind: LaunchKind, agent: LaunchAgent, request: Request) {
   const body = (await request.json().catch(() => null)) as { projectId?: unknown; vmId?: unknown; name?: unknown } | null;
   const { projectId, vmId, name } = body ?? {};
   if (typeof projectId !== "string" || typeof vmId !== "string" || typeof name !== "string" || !store.project(projectId)) {
@@ -250,7 +250,7 @@ async function finish({ store, hub, traffic }: Deps, kind: AgentKind, agent: Lau
 }
 
 /** The agent an unnoted worktree was made for, from the branch it started on. Undefined once an agent switched it away. */
-const madeFor = (name: string, branch: string) => agentKinds.find((agent) => branch === `${agent}/${name}`);
+const madeFor = (name: string, branch: string) => launchKinds.find((agent) => branch === `${agent}/${name}`);
 
 /**
  * Brings what VM Bridge noted of a project's worktrees in line with its awake VMs: every worktree on one is listed, even
@@ -291,7 +291,7 @@ export const syncWaitMs = 500;
  * checked against the VMs that are awake, waking none. Each comes with its branch's pull request when the repository is on GitHub.
  * With `&noted=1` it is only what VM Bridge noted, which answers at once.
  */
-async function list({ store, hub, clones, githubToken }: Deps, kind: AgentKind, request: Request) {
+async function list({ store, hub, clones, githubToken }: Deps, kind: LaunchKind, request: Request) {
   const query = new URL(request.url).searchParams;
   const remote = query.get("remote") ?? "";
   const notedOnly = query.has("noted");
