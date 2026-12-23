@@ -71,13 +71,15 @@ export const codex: TerminalAgent = {
   prompt: "finished",
   check: checkCodex,
   async run({ ready, session, root, view }) {
+    // Before the view closes, so the prompt is printed when this is refused.
+    const resume = resumeArguments(ready.sessionId);
     const relay = codexRelay(new URL(ready.path, session.url), { password: ready.password, settings: localSettings(), directory: ready.directory });
     const { text } = view.close();
     try {
       const child = Bun.spawn(
         [
           "codex",
-          ...resumeArguments(ready.sessionId),
+          ...resume,
           ...["--remote", relay.url, "--remote-auth-token-env", tokenVariable, "--cd", ready.directory],
           ...(text.trim() ? ["--", text] : []),
         ],
