@@ -374,6 +374,25 @@ describe("Boat's temporary disk", () => {
   });
 });
 
+describe("Boat sleep", () => {
+  test("a sleep asks Boat for an exact stop, so a live database is saved whole", async () => {
+    const realFetch = globalThis.fetch;
+    const calls: { route: string; body: unknown }[] = [];
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      calls.push({ route: `${init?.method} ${new URL(String(input)).pathname}`, body: init?.body ? JSON.parse(String(init.body)) : undefined });
+      return json({ operation: { id: "stop_1", status: "pending" } }, 202);
+    }) as typeof fetch;
+    try {
+      const signIn = { connected: () => true, token: async () => "boat_access_1", refresh: async () => {}, secretValues: () => ["boat_access_1"] };
+      const driver = boatProvider.open({ values: {}, signIn });
+      await driver.sleep({ id: "bx_1" } as Parameters<typeof driver.sleep>[0]);
+      expect(calls).toEqual([{ route: "POST /api/v1/sandboxes/bx_1/stop", body: { exact: true } }]);
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  });
+});
+
 describe("Boat callback page", () => {
   const callback = (state: string) => relay(new Request(`https://vmbridge.ordinity.com/boat/callback?code=c&state=${encodeURIComponent(state)}`));
   const stateFor = (origin: string) => `${Buffer.from(origin).toString("base64url")}.random`;

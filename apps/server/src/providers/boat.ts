@@ -763,7 +763,9 @@ export const boatProvider: ProviderDefinition = {
       deleteCheckpoint: deleteSaved,
 
       async sleep(box) {
-        await client.request({ method: "POST", path: "/sandboxes/{sandboxId}/stop", params: { sandboxId: box.id }, sandboxId: box.id, body: {} });
+        // A plain stop saves only files whose size or time changed, so a live database can come back corrupt:
+        // https://docs.boat.dev/snapshots/stop#exact-stop
+        await client.request({ method: "POST", path: "/sandboxes/{sandboxId}/stop", params: { sandboxId: box.id }, sandboxId: box.id, body: { exact: true } });
         return {};
       },
 
