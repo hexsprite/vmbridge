@@ -479,3 +479,9 @@ test("takes the user's portable settings along, except those the repository sets
   writeFileSync(join(dir, ".claude/settings.json"), JSON.stringify({ model: "sonnet", hooks: {} }));
   expect(claudeCode.settings!(dir)).toEqual({ theme: "dark", permissions: { defaultMode: "plan" } });
 });
+
+  // Each setting of each model counts on its own.
+  const models = (modelSettings: object) => JSON.stringify({ modelSettings });
+  writeFileSync(join(dir, "config/settings.json"), models({ opus: { effortLevel: "high" }, sonnet: { effortLevel: "low", autoCompactWindow: "auto" }, haiku: { effortLevel: "low" } }));
+  writeFileSync(join(dir, ".claude/settings.json"), models({ sonnet: { effortLevel: "high" }, haiku: { effortLevel: "medium" } }));
+  expect(claudeCode.settings!(dir)).toEqual({ modelSettings: { opus: { effortLevel: "high" }, sonnet: { autoCompactWindow: "auto" } } });

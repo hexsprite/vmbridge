@@ -21,6 +21,20 @@ export function draftKeys({ text, send }: Draft) {
   return send ? [...keys, "\r"] : keys;
 }
 
+/** `settings` without what `others` sets too, down to one setting of one model. */
+function without(settings: object, others: object): Record<string, unknown> {
+  const theirs = new Map<string, unknown>(Object.entries(others));
+  return Object.fromEntries(
+    Object.entries(settings).flatMap(([name, value]: [string, unknown]) => {
+      if (!theirs.has(name)) return [[name, value]];
+      const other = theirs.get(name);
+      if (!value || typeof value !== "object" || !other || typeof other !== "object") return [];
+      const left = without(value, other);
+      return Object.keys(left).length ? [[name, left]] : [];
+    }),
+  );
+}
+
 const terminalClient = () => import("./vm-terminal.ts");
 
 export const claudeCode: TerminalAgent = {
@@ -36,7 +50,7 @@ export const claudeCode: TerminalAgent = {
     const user = portableClaudeSettings(read(join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude"), "settings.json")));
     // The VM has the repository's own settings. They win over the user's, but would not over what is sent from here.
     const repository = portableClaudeSettings(read(join(root, ".claude", "settings.json")));
-    return Object.fromEntries(Object.entries(user).filter(([name]) => !Object.hasOwn(repository, name)));
+    return without(user, repository);
   },
   async run({ ready, session, view }) {
     const { showVmTerminal } = await terminalClient();
