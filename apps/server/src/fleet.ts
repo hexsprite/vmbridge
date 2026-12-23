@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { SandboxError, type Preview } from "@opencoredev/sandbox-sdk";
-import type { ProviderId, ProviderSetup, VmSize, VmState } from "@vmbridge/contracts";
+import type { ProviderId, ProviderSetup, RepoSetup, VmSize, VmState } from "@vmbridge/contracts";
 import { hasScreen, hasSize, providers, sizeOf, type Box, type Driver } from "./providers/index.ts";
 import { isNoCapacity, isTakenBack, type CreateVm, type SignIn } from "./providers/types.ts";
 import { BudgetReached } from "./budget.ts";
@@ -16,6 +16,7 @@ import { githubName } from "./gateway/repos.ts";
 import { hasLiveWork, type Shell } from "./gateway/types.ts";
 import type { Skills } from "./skills.ts";
 import { Bases } from "./vm/bases.ts";
+import { initFileName, runInitScript, type InitScript } from "./vm/init-script.ts";
 import { newToken } from "./auth/tokens.ts";
 import {
   findWorktreeProgram,
@@ -121,8 +122,10 @@ const vmPorts = [t3Port, opencodePort, devRelayPort];
 const baseFetchMs = 10 * 60_000;
 /** Provider keys VM Bridge creates: a VM's ID, with a suffix when it starts from a snapshot or checkpoint. */
 const vmKey = /^([0-9a-f]{12})(?:-[0-9a-z]+)?$/;
-/** Provider keys of base snapshot build VMs (see vm/bases.ts). */
-const buildKey = /^base-[0-9a-f]{12}$/;
+/** Provider keys of base snapshot build VMs (see vm/bases.ts), with the same suffix. */
+const buildKey = /^base-[0-9a-f]{12}(?:-[0-9a-z]+)?$/;
+/** A repository's vb-init.sh read this recently is not read again. */
+const initFileFreshMs = 60_000;
 
 /** Provider config: the non-secret options plus every secret field, read from the secrets table. */
 export function providerValues(settings: Settings, secrets: Secrets, id: ProviderId) {
@@ -220,6 +223,11 @@ export class Fleet extends EventEmitter<FleetEvents> {
   private readonly waiting = new Map<string, { at: number; tries: number }>();
   /** VMs whose machine the provider took back, or is about to, recorded once each until the VM connects again. */
   private readonly reclaimed = new Set<string>();
+  /**
+   * VMs made for a project with a setup script, by VM ID, from the moment they exist: a project shows on a VM only once
+   * its script ran and it is cloned, and no other repository may take the VM before that.
+   */
+  private readonly madeFor = new Map<string, string>();
   private closed = false;
   readonly bases: Bases;
 
@@ -250,6 +258,9 @@ export class Fleet extends EventEmitter<FleetEvents> {
 
   /** Why new VMs and wakes are refused now, such as a spent budget (see `Budget.refusal`). Null: they are not. */
   refusal: () => string | null = () => null;
+
+  /** Reads a GitHub repository's vb-init.sh from its default branch, null when it has none. The bridge sets it. */
+  readInitFile?: (repo: string) => Promise<string | null>;
 
   private refuse() {
     const reason = this.refusal();
@@ -380,7 +391,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
   }
 
   /** Creates a VM, on the default provider and size unless told otherwise. It is not started or connected yet. */
-  async create(choice: { provider?: ProviderId; size?: VmSize; discardOnError?: boolean; signal?: AbortSignal } = {}): Promise<VmRow> {
+  async create(choice: { provider?: ProviderId; size?: VmSize; discardOnError?: boolean; signal?: AbortSignal; init?: InitScript } = {}): Promise<VmRow> {
     choice.signal?.throwIfAborted();
     this.refuse();
     const provider = choice.provider ?? this.available();
@@ -399,7 +410,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       let box: Box;
       let based: boolean;
       try {
-        ({ box, based } = await this.createBox(provider, driver, { key: id, size: sizeOf(provider, size), labels: this.labels(), ports: vmPorts, signal: choice.signal }));
+        ({ box, based } = await this.createBox(provider, driver, { key: id, size: sizeOf(provider, size), labels: this.labels(), ports: vmPorts, signal: choice.signal }, choice.init));
         watch.lap(based ? "provider create from base snapshot" : "provider create");
       } catch (error) {
         this.traffic.record({ kind: "provider", operation: "create VM", vmId: id, status: "error" });
@@ -442,9 +453,9 @@ export class Fleet extends EventEmitter<FleetEvents> {
 
   /**
    * Creates a VM at the provider from the current base snapshot, or the plain way when there is none yet. Then starts
-   * building a new snapshot when one is due.
+   * building a new snapshot when one is due. With `init`, the repository's own snapshot comes first.
    */
-  private async createBox(provider: ProviderId, driver: Driver, input: CreateVm): Promise<{ box: Box; based: boolean }> {
+  private async createBox(provider: ProviderId, driver: Driver, input: CreateVm, init?: InitScript): Promise<{ box: Box; based: boolean }> {
     const { signal } = input;
     // Leftover VMs can hold the last VM the provider allows.
     signal?.throwIfAborted();
@@ -456,29 +467,35 @@ export class Fleet extends EventEmitter<FleetEvents> {
     const version = await this.t3Version().catch(() => null);
     signal?.throwIfAborted();
     if (!version) return { box: await driver.create(input), based: false };
-    const choice = this.bases.choose(provider, input.size.id, version);
-    let rebuild = choice.rebuild;
     let created: { box: Box; based: boolean } | undefined;
-    if (choice.from) {
-      try {
-        created = { box: await driver.create(input, choice.from), based: true };
-      } catch (error) {
-        signal?.throwIfAborted();
-        this.traffic.record({ kind: "provider", operation: `create VM from base snapshot: ${message(error)}`, vmId: input.key, status: "error" });
-        // A full plan would refuse a plain create too. Only a snapshot the provider no longer has is replaced: other
-        // errors leave a working one alone and fall back to a plain create.
-        if (error instanceof SandboxError && error.code === "quota") throw error;
-        if (error instanceof SandboxError && error.code === "not_found") {
-          this.bases.failed(provider, input.size.id, choice.from);
-          rebuild = true;
+    /** Snapshots to build, the plain one first: a repository's starts from it. */
+    const due: (InitScript | undefined)[] = [];
+    for (const own of init ? [init, undefined] : [undefined]) {
+      if (created && !due.length) break;
+      const choice = this.bases.choose(provider, input.size.id, version, own);
+      let rebuild = choice.rebuild;
+      if (choice.from && !created) {
+        try {
+          created = { box: await driver.create(input, choice.from), based: true };
+        } catch (error) {
+          signal?.throwIfAborted();
+          this.traffic.record({ kind: "provider", operation: `create VM from base snapshot: ${message(error)}`, vmId: input.key, status: "error" });
+          // A full plan would refuse a plain create too. Only a snapshot the provider no longer has is replaced: other
+          // errors leave a working one alone and fall back to a plain create.
+          if (error instanceof SandboxError && error.code === "quota") throw error;
+          if (error instanceof SandboxError && error.code === "not_found") {
+            this.bases.failed(provider, input.size.id, choice.from, own?.repo);
+            rebuild = true;
+          }
         }
       }
+      if (rebuild) due.unshift(own);
     }
     if (!created) {
       signal?.throwIfAborted();
       created = { box: await driver.create(input), based: false };
     }
-    if (rebuild && !signal?.aborted) this.bases.rebuild(provider, input.size.id, version);
+    if (!signal?.aborted) for (const own of due) this.bases.rebuild(provider, input.size.id, version, false, own);
     return created;
   }
 
@@ -506,6 +523,86 @@ export class Fleet extends EventEmitter<FleetEvents> {
     for (const provider of this.settings.get("providers")) this.prepareBase(provider, retry);
   }
 
+  /**
+   * A repository's setup script: the one saved in the dashboard, else its vb-init.sh as last read. Null when it has
+   * neither, or is not on GitHub.
+   */
+  initScript(url: string): (InitScript & { source: RepoSetup["source"] }) | null {
+    const repo = githubName(url)?.toLowerCase();
+    if (!repo) return null;
+    const saved = this.ruleFor(url)?.setupScript;
+    if (saved) return { repo, script: saved, source: "dashboard" };
+    const file = this.store.initFile(repo)?.script;
+    return file ? { repo, script: file, source: "file" } : null;
+  }
+
+  /** Reads a repository's vb-init.sh again, unless a script saved in the dashboard replaces it. A failed read keeps the last one. */
+  private async refreshInitFile(url: string) {
+    const repo = githubName(url)?.toLowerCase();
+    if (!repo || !this.readInitFile || this.ruleFor(url)?.setupScript) return;
+    const known = this.store.initFile(repo);
+    if (known && Date.now() - known.checkedAt < initFileFreshMs) return;
+    try {
+      const text = await this.readInitFile(repo);
+      const script = text?.trim() ? text.replaceAll("\r\n", "\n") : null;
+      this.store.saveInitFile(repo, script, Date.now());
+      if (script !== (known?.script ?? null)) this.emit("changed");
+    } catch (error) {
+      this.traffic.record({ kind: "system", operation: `read ${initFileName} of ${repo}`, status: "error", reason: message(error) });
+    }
+  }
+
+  /**
+   * On start, hourly, and when repository settings change: reads each repository's vb-init.sh again and builds the
+   * snapshot of each whose script it does not hold. One only behind on T3 or a week old waits for the repository's next
+   * new VM, so repositories nobody uses cost nothing. Deletes the snapshots no new VM would start from anymore.
+   */
+  async prepareRepos() {
+    await Promise.all(this.store.projects().map((project) => this.refreshInitFile(project.url)));
+    const id = (provider: ProviderId, size: VmSize, repo: string) => `${provider}:${size}:${repo}`;
+    const wanted = new Set<string>();
+    for (const project of this.store.projects()) {
+      const init = this.initScript(project.url);
+      if (!init) continue;
+      const usual = this.usualPlacement(project.url);
+      if (usual) {
+        wanted.add(id(usual.provider, usual.size, init.repo));
+        if (this.bases.lacks(usual.provider, usual.size, init)) this.bases.rebuild(usual.provider, usual.size, this.t3Version(), false, init);
+      }
+      // Its extra VMs match its first one, whatever its rule says by now.
+      for (const { vmId } of project.vms) {
+        const vm = this.store.vm(vmId);
+        if (vm && vm.state !== "gone") wanted.add(id(vm.provider, vm.size, init.repo));
+      }
+    }
+    for (const { provider, size, repo } of this.store.repoBases()) {
+      if (!wanted.has(id(provider, size, repo))) void this.bases.dropRepo(provider, size, repo).catch(() => {});
+    }
+  }
+
+  /** Builds a repository's snapshot again after a failure. */
+  retryRepo(repo: string) {
+    const url = `https://github.com/${repo}`;
+    const init = this.initScript(url);
+    const usual = this.usualPlacement(url);
+    if (init && usual && this.bases.supported(usual.provider)) this.bases.rebuild(usual.provider, usual.size, this.t3Version(), true, init);
+  }
+
+  /** Every repository with a setup script: those opened, and those with one saved in the dashboard. */
+  repoSetups(): RepoSetup[] {
+    const urls = new Map<string, string>();
+    for (const url of [...this.store.projects().map((project) => project.url), ...this.settings.get("repoRules").map((rule) => `https://github.com/${rule.repo}`)]) {
+      const name = githubName(url);
+      if (name && !urls.has(name.toLowerCase())) urls.set(name.toLowerCase(), url);
+    }
+    return [...urls.values()].flatMap((url) => {
+      const init = this.initScript(url);
+      const usual = this.usualPlacement(url);
+      if (!init) return [];
+      return [{ repo: githubName(url)!, source: init.source, snapshot: usual ? this.bases.status(usual.provider, usual.size, init) : { state: "none" } }];
+    });
+  }
+
   /** The T3 version VMs should run, looked up again when `fresh`. Remembered for `t3Update`, which cannot wait. */
   private async t3Version(fresh = false) {
     const version = await resolveT3Version(this.settings.get("t3Version"), fresh);
@@ -524,6 +621,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
   async checkT3(retry = false) {
     await this.t3Version(true).catch(() => {});
     this.prepareBases(retry);
+    await this.prepareRepos();
   }
 
   /**
@@ -1347,6 +1445,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       this.prepared.delete(vmId);
       this.waiting.delete(vmId);
       this.reclaimed.delete(vmId);
+      this.madeFor.delete(vmId);
       if (vm.sandboxId && vm.state !== "gone") await this.driver(vm.provider).destroy(vm.sandboxId);
       // A VM asleep as a checkpoint has no sandbox left, only the checkpoint.
       if (vm.checkpoint) await this.driver(vm.provider).deleteCheckpoint(vm.checkpoint);
@@ -1360,10 +1459,21 @@ export class Fleet extends EventEmitter<FleetEvents> {
     });
   }
 
+  private ruleFor(url: string) {
+    const name = githubName(url)?.toLowerCase();
+    return name ? this.settings.get("repoRules").find((entry) => entry.repo.toLowerCase() === name) : undefined;
+  }
+
+  /** `placement` while every provider is ready. Null before one is added. */
+  private usualPlacement(url: string): { provider: ProviderId; size: VmSize } | null {
+    const rule = this.ruleFor(url);
+    const provider = rule?.provider && this.settings.get("providers").includes(rule.provider) ? rule.provider : this.settings.get("defaultProvider");
+    return provider && { provider, size: rule?.size && hasSize(provider, rule.size) ? rule.size : this.defaultSize(provider) };
+  }
+
   /** Provider and size for a new VM holding this repository: its rule, else the defaults. */
   placement(url: string): { provider: ProviderId; size: VmSize } {
-    const name = githubName(url)?.toLowerCase();
-    const rule = name ? this.settings.get("repoRules").find((entry) => entry.repo.toLowerCase() === name) : undefined;
+    const rule = this.ruleFor(url);
     // A rule naming a provider that was removed since falls back to the default.
     // So does one naming a provider still setting up.
     const ruled = rule?.provider && this.settings.get("providers").includes(rule.provider) && !this.settingUp(rule.provider) ? rule.provider : null;
@@ -1520,6 +1630,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
   /**
    * Gives a project another VM: one of the provider and size it asks for that has room (see `roomiest`), whichever
    * repositories it already holds, else a new one. Repositories share VMs so a VM's memory and CPUs are not left idle.
+   * One with a setup script keeps its VMs to itself (see `mayShare`), as two scripts may want different versions of a tool.
    * When no new VM can be made, such as when every AWS instance picked is in use, it shares one of them anyway.
    */
   private async addVm(
@@ -1528,6 +1639,9 @@ export class Fleet extends EventEmitter<FleetEvents> {
     target: { provider: ProviderId; size: VmSize; discardOnError?: boolean },
     signal?: AbortSignal,
   ): Promise<string> {
+    await this.refreshInitFile(project.url);
+    signal?.throwIfAborted();
+    const init = this.initScript(project.url) ?? undefined;
     const definition = providers[target.provider];
     const candidates = this.store
       .vms()
@@ -1542,7 +1656,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
           !project.vms.some((entry) => entry.vmId === vm.id),
       );
     const loads = candidates.map(this.load);
-    let vmId = roomiest(loads)?.vmId;
+    let vmId = roomiest(candidates.filter((vm) => this.mayShare(project, vm.id)).map(this.load))?.vmId;
     // Every machine picked is in use: share the least busy VM rather than ask for one that cannot start.
     const busy = choose(loads, false);
     if (!vmId && busy?.kind === "use" && this.full(target.provider)) vmId = busy.load.vmId;
@@ -1550,7 +1664,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
       progress(definition.existingMachines ? `Starting one of your ${definition.label} instances` : `Creating a VM on ${definition.label}`);
       try {
         // With a VM to fall back to, a failed create leaves no error card behind.
-        vmId = (await this.create({ ...target, signal, discardOnError: target.discardOnError || loads.length > 0 })).id;
+        vmId = (await this.create({ ...target, init, signal, discardOnError: target.discardOnError || loads.length > 0 })).id;
+        if (init) this.madeFor.set(vmId, project.id);
       } catch (error) {
         signal?.throwIfAborted();
         // The least loaded VM there is, busy or asleep, rather than none. A spent budget refuses every VM.
@@ -1567,6 +1682,13 @@ export class Fleet extends EventEmitter<FleetEvents> {
       this.emit("changed");
     }
     return vmId;
+  }
+
+  /** Whether a project may join a VM by choice: neither it nor a project there has a setup script, or the VM is empty. */
+  private mayShare(project: ProjectRow, vmId: string) {
+    const madeFor = this.madeFor.get(vmId);
+    const others = this.store.projects().filter((other) => other.id !== project.id && (other.id === madeFor || other.vms.some((entry) => entry.vmId === vmId)));
+    return !others.length || ![project, ...others].some((entry) => this.initScript(entry.url));
   }
 
   async prepareLinkedProject(vmId: string, projectId: string) {
@@ -1606,6 +1728,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
     const checkoutPath = this.reserveCheckout(vmId, project);
     signal?.addEventListener("abort", release, { once: true });
     try {
+      await this.installTools(vmId, project, progress, signal);
       progress("Cloning the repository");
       signal?.throwIfAborted();
       await this.clone(vmId, project, checkoutPath, signal);
@@ -1633,6 +1756,27 @@ export class Fleet extends EventEmitter<FleetEvents> {
       this.checkoutsInFlight.delete(`${vmId}:${checkoutPath}`);
       signal?.removeEventListener("abort", release);
       release();
+    }
+  }
+
+  /**
+   * Runs a repository's setup script on a VM it is about to be cloned on, unless the VM's snapshot already holds what it
+   * installs. Before the clone, as in the snapshot, so the script does the same in both. A failure is reported and the
+   * repository set up without the tools: its agents can still install what they need.
+   */
+  private async installTools(vmId: string, project: ProjectRow, progress: (detail: string) => void, signal?: AbortSignal) {
+    const box = this.boxes.get(vmId);
+    // Again here for a VM that was picked before, as when setting it up failed. Placement read it just now otherwise.
+    await this.refreshInitFile(project.url);
+    const init = this.initScript(project.url);
+    if (!box || !init) return;
+    try {
+      await runInitScript(box, init, () => progress("Running the setup script"), signal);
+    } catch (error) {
+      signal?.throwIfAborted();
+      const reason = message(error).split("\n")[0]!;
+      this.traffic.record({ kind: "system", operation: `run the setup script of ${init.repo}`, vmId, status: "error", reason });
+      this.emit("notice", { tag: `init:${project.id}`, title: `Setting up ${project.title} did not finish`, body: reason });
     }
   }
 
@@ -1971,6 +2115,7 @@ printf '%s' "$base"`,
     for (const provider of used) void this.credentials(provider).catch(() => {});
     // Builds first, so `reap` leaves their VMs alone.
     this.prepareBases();
+    void this.prepareRepos().catch(() => {});
     void this.bases.reap().catch(() => {});
     for (const provider of used) {
       void this.reconcile(provider);

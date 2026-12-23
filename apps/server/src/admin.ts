@@ -19,7 +19,7 @@ import { analyticsReport } from "./analytics.ts";
 import { InvalidSignIn, type AgentAuth, type TokenInput } from "./agent-auth/profiles.ts";
 import { InvalidPassword, TooManyAttempts, type DashboardAuth } from "./auth/dashboard.ts";
 import { testAddress } from "./connection-test.ts";
-import { fetchGitHubAccount, fetchGitHubRepos, GitHubRejected, type PullRequests } from "./github.ts";
+import { fetchGitHubAccount, fetchGitHubRepos, fetchRepoFile, GitHubRejected, type PullRequests } from "./github.ts";
 import type { Clients } from "./auth/clients.ts";
 import { message, providerValues, type Fleet, type Notice } from "./fleet.ts";
 import type { Hub } from "./gateway/hub.ts";
@@ -41,6 +41,7 @@ import type { Traffic } from "./traffic.ts";
 import type { Usage } from "./usage.ts";
 import { spotRisk, spotRiskWindowMs } from "./spot-risk.ts";
 import type { Budget } from "./budget.ts";
+import { initFileName, initMaxBytes } from "./vm/init-script.ts";
 import { envNameProblem, envValueProblem } from "./vm/runtime.ts";
 import type { SkillsState } from "./vm/skills.ts";
 import { describeOpenCodeSessions, type OpenCodeSessions } from "./vm/opencode-sessions.ts";
@@ -425,11 +426,27 @@ export class Admin {
         const size = rule.size;
         const known = typeof size === "string" && (rule.provider ? hasSize(rule.provider, size) : providerIds.some((id) => hasSize(id, size)));
         if (size !== null && !known) throw new BadRequest("Pick one of the provider's sizes.");
-        return { repo, provider: rule.provider, size: rule.size };
+        const script = rule.setupScript === undefined ? "" : text(rule.setupScript, "The setup script").replaceAll("\r\n", "\n");
+        if (Buffer.byteLength(script) > initMaxBytes) throw new BadRequest(`Keep the setup script under ${initMaxBytes / 1024} KB.`);
+        return { repo, provider: rule.provider, size: rule.size, ...(script.trim() ? { setupScript: script } : {}) };
       });
       settings.set("repoRules", parsed);
       fleet.emit("changed");
+      // A new or changed script gets its snapshot now, before the next new VM needs it.
+      void fleet.prepareRepos().catch(() => {});
       return json(parsed);
+    }
+    // What the repository itself holds, read now: the dashboard shows it, and it can be edited from there.
+    if (path === "/repo-setup" && method === "GET") {
+      const repo = githubName(new URL(request.url).searchParams.get("repo") ?? "");
+      if (!repo) throw new BadRequest("Name the repository as owner/name.");
+      return json({ file: await fetchRepoFile(repo, initFileName, initMaxBytes, secrets.get("github.token")) });
+    }
+    if (path === "/repo-setup/retry" && method === "POST") {
+      const repo = githubName(text((await body(request)).repo, "The repository"));
+      if (!repo) throw new BadRequest("Name the repository as owner/name.");
+      fleet.retryRepo(repo);
+      return json({ ok: true });
     }
 
     if (path === "/github" && method === "PUT") {
@@ -905,6 +922,7 @@ export class Admin {
       providers: settings.get("providers").map((id) => this.providerInfo(id, problems)),
       defaultProvider,
       repoRules: settings.get("repoRules"),
+      repoSetups: this.deps.fleet.repoSetups(),
       github: secrets.has("github.token") ? settings.get("github") : null,
       agents,
       env: Object.keys(envVars(secrets)),

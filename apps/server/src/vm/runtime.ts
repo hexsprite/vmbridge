@@ -11,6 +11,12 @@ export const t3DataDir = `${root}/t3`;
 /** VM Bridge clones each project's repository here. */
 export const checkoutRoot = "/workspace";
 
+/**
+ * PATH on every VM, for its env file. `~/.local/bin` is where installers put tools without root, and most add it only to
+ * shells' own files, which T3 and its agents never read. Last, so nothing there hides a tool the VM has.
+ */
+export const vmPath = `${root}/node/bin:${root}/npm/bin:${root}/gh/bin:$PATH:$HOME/.local/bin`;
+
 export const quote = (value: string) => `'${value.replaceAll("'", `'\\''`)}'`;
 
 /**
@@ -137,7 +143,7 @@ export function envValueProblem(value: string) {
 function envFile(credentials: VmCredentials, fingerprint: string) {
   const lines = [
     `unset ${providerVars.join(" ")}`,
-    `export PATH="${root}/node/bin:${root}/npm/bin:${root}/gh/bin:$PATH"`,
+    `export PATH="${vmPath}"`,
     // Every VM is a sandbox. Some providers (Vast.ai) only give root, and Claude Code refuses to skip its permission
     // prompts as root unless this says it is in one.
     "export IS_SANDBOX=1",
@@ -654,13 +660,14 @@ async function probeT3(box: Box) {
 /**
  * Sets up a VM to save as a base snapshot for new VMs: the tools only, with no sign-ins, variables or GitHub token.
  * Checks that T3 starts, then stops it and removes its data, so each VM made from the base gets its own T3 server.
- * The setup stamp stays, so those VMs skip setup when they first connect.
+ * The setup stamp stays, so those VMs skip setup when they first connect. `install` adds a repository's tools.
  */
-export async function prepareBase(box: Box, t3Version: string) {
+export async function prepareBase(box: Box, t3Version: string, install: () => Promise<void> = async () => {}) {
   // No sign-ins, so nothing to fingerprint; the env file goes before the snapshot anyway.
   await prepareVm(box, t3Version, {}, "");
   await startT3(box, null);
   await box.process("t3").stop();
+  await install();
   // Providers snapshot a running VM like a power cut (Instabox says so), so writes still in memory would be lost.
   await check(box, `rm -rf ${t3DataDir} ${root}/env ${gitConfigPath} && sync`, "Clearing the base VM");
 }

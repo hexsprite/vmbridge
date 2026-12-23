@@ -38,6 +38,7 @@ describe("background failures", () => {
     const traffic = new Traffic(openDatabase(":memory:"));
     traffic.record({ kind: "provider", operation: "look for untracked VMs", provider: "boat", status: "error", reason: "HTTP 401" });
     traffic.record({ kind: "provider", operation: "build medium base snapshot", provider: "boat", status: "error", reason: "HTTP 401" });
+    traffic.record({ kind: "provider", operation: "build 2x4 snapshot for acme/app", provider: "boat", status: "error", reason: "exit 1" });
     expect(traffic.problems().providers).toEqual(new Map([["boat", "Look for untracked VMs failed: HTTP 401"]]));
   });
 

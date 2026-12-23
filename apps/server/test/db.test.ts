@@ -66,9 +66,9 @@ test("the upgrade enables existing devices and pending links once, then preserve
   const clients = new Clients(db);
   const device = clients.exchange(clients.createLink("Laptop").token)!;
   const pending = clients.createLink("Phone");
-  // Roll back the OpenCode timer and device permissions before replaying both migrations.
+  // Roll back the OpenCode timer, repositories' setup files and device permissions before replaying their migrations.
   db.exec(
-    "ALTER TABLE vm_snapshots DROP COLUMN opencode_due; ALTER TABLE clients DROP COLUMN manage_links; ALTER TABLE pairing_links DROP COLUMN manage_links;",
+    "DROP TABLE repo_init_files; ALTER TABLE vm_snapshots DROP COLUMN opencode_due; ALTER TABLE clients DROP COLUMN manage_links; ALTER TABLE pairing_links DROP COLUMN manage_links;",
   );
   db.run(
     "DELETE FROM migrations WHERE version > ?",
@@ -90,6 +90,8 @@ test("the move to each provider's own sizes keeps every VM's machine, and one ba
   const db = openDatabase(":memory:");
   const store = new Store(db, testEncryption);
   db.run("DELETE FROM migrations WHERE version > ?", migrations.findIndex((sql) => sql.includes("CREATE TABLE size_moves")));
+  // As they were then: the column for repositories' own snapshots came after.
+  db.exec("DROP TABLE repo_init_files");
   store.insertVm({ id: "a", provider: "boxd", name: "a", size: "large", state: "ready", createdAt: 0 });
   store.insertVm({ id: "b", provider: "freestyle", name: "b", size: "small", state: "ready", createdAt: 0 });
   store.recordVmEvent(store.vm("a")!, "create");
@@ -107,7 +109,7 @@ test("the move to each provider's own sizes keeps every VM's machine, and one ba
   expect(db.all("SELECT size, snapshot FROM base_snapshots WHERE provider = 'freestyle'")).toEqual([{ size: "4x8", snapshot: "newest" }]);
   expect(store.retiredSnapshots("freestyle")).toEqual(["older"]);
   // The build VM of a merged size is still deleted on start.
-  expect(store.builders("freestyle")).toEqual([{ provider: "freestyle", size: "4x8", builder: "build-vm" }]);
+  expect(store.builders("freestyle")).toEqual([{ provider: "freestyle", size: "4x8", repo: "", builder: "build-vm" }]);
   db.close();
 });
 

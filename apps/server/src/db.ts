@@ -476,6 +476,25 @@ export const migrations = [
   `,
   `ALTER TABLE vm_snapshots ADD COLUMN opencode_due TEXT;`,
   moveLegacySizes(),
+  // Base snapshots can also be one repository's, with its tools installed (see vm/init-script.ts). '' is any VM's.
+  // `repo_init_files` keeps each repository's vb-init.sh as last read from GitHub, null when it has none.
+  `
+  CREATE TABLE new_base_snapshots (
+    provider TEXT NOT NULL,
+    size TEXT NOT NULL,
+    repo TEXT NOT NULL DEFAULT '',
+    snapshot TEXT,
+    stamp TEXT,
+    created_at INTEGER,
+    builder TEXT,
+    PRIMARY KEY (provider, size, repo)
+  );
+  INSERT INTO new_base_snapshots (provider, size, snapshot, stamp, created_at, builder)
+    SELECT provider, size, snapshot, stamp, created_at, builder FROM base_snapshots;
+  DROP TABLE base_snapshots;
+  ALTER TABLE new_base_snapshots RENAME TO base_snapshots;
+  CREATE TABLE repo_init_files (repo TEXT PRIMARY KEY, script TEXT, checked_at INTEGER NOT NULL);
+  `,
 ];
 
 /**

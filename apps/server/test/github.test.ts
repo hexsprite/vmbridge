@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
 import type { PullRequest } from "@vmbridge/contracts";
-import { fetchGitHubAccount, fetchPullRequest, GitHubRejected, PullRequests } from "../src/github.ts";
+import { fetchGitHubAccount, fetchPullRequest, fetchRepoFile, GitHubRejected, PullRequests } from "../src/github.ts";
 
 const answer = (response: Response) => spyOn(globalThis, "fetch").mockResolvedValue(response);
 
@@ -37,6 +37,23 @@ describe("GitHub token check", () => {
       scopes: null,
       expiresAt: Date.UTC(2026, 11, 21, 10),
     });
+  });
+});
+
+describe("a file in a repository", () => {
+  test("is read from the default branch, and one that is not there is told apart from GitHub not answering", async () => {
+    const fetch = answer(new Response("apt-get install jq\n"));
+    expect(await fetchRepoFile("acme/app", "vb-init.sh", 100, "github_pat_right")).toBe("apt-get install jq\n");
+    const [url, options] = fetch.mock.calls[0]!;
+    // No ref: GitHub then reads the default branch, never a pull request's.
+    expect(String(url)).toBe("https://api.github.com/repos/acme/app/contents/vb-init.sh");
+    expect(new Headers(options!.headers).get("accept")).toBe("application/vnd.github.raw+json");
+    answer(new Response("{}", { status: 404 }));
+    expect(await fetchRepoFile("acme/app", "vb-init.sh", 100)).toBeNull();
+    answer(new Response("{}", { status: 403 }));
+    await expect(fetchRepoFile("acme/app", "vb-init.sh", 100)).rejects.toBeInstanceOf(GitHubRejected);
+    answer(new Response("x".repeat(2049)));
+    await expect(fetchRepoFile("acme/app", "vb-init.sh", 2048)).rejects.toThrow("vb-init.sh in acme/app is over 2 KB.");
   });
 });
 

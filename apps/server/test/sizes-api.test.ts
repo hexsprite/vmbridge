@@ -50,3 +50,16 @@ test("a rule's size must be its provider's, or any provider's when the rule name
   // boxd's, kept whichever provider is the default.
   expect(await put("/repo-rules", { rules: [{ repo: "acme/api", provider: null, size: "4x16" }] })).toMatchObject({ status: 200 });
 });
+
+test("a repository's setup script is saved with its rule and listed, and a blank one is left out", async () => {
+  const rules = (setupScript?: unknown) => put("/repo-rules", { rules: [{ repo: "acme/api", provider: null, size: null, setupScript }] });
+  expect((await rules("sudo apt-get install -y jq\r\nmeteor --version\n")).body).toEqual([
+    { repo: "acme/api", provider: null, size: null, setupScript: "sudo apt-get install -y jq\nmeteor --version" },
+  ] as never);
+  const origin = `http://127.0.0.1:${bridge.port}`;
+  const overview = (await (await fetch(`${origin}/admin/api/overview`, { headers: { cookie } })).json()) as { repoSetups: unknown };
+  expect(overview.repoSetups).toEqual([{ repo: "acme/api", source: "dashboard", snapshot: { state: "none" } }]);
+  expect((await rules("  \n")).body).toEqual([{ repo: "acme/api", provider: null, size: null }] as never);
+  expect((await rules(42)).status).toBe(400);
+  expect(await rules("x".repeat(64 * 1024 + 1))).toEqual({ status: 400, body: { error: "Keep the setup script under 64 KB." } });
+});

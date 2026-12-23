@@ -61,6 +61,24 @@ export async function fetchGitHubRepos(token: string): Promise<string[]> {
 }
 
 /**
+ * A text file on the default branch of `repository` (`owner/name`), or null when it is not there, which is also GitHub's
+ * answer for a repository the token cannot see. Throws when GitHub does not say.
+ */
+export async function fetchRepoFile(repository: string, path: string, maxBytes: number, token?: string): Promise<string | null> {
+  const response = await fetch(`https://api.github.com/repos/${repository}/contents/${path}`, {
+    headers: { ...githubHeaders(token), accept: "application/vnd.github.raw+json" },
+    signal: AbortSignal.timeout(10_000),
+  }).catch(() => {
+    throw new GitHubRejected("Could not reach GitHub.");
+  });
+  if (response.status === 404) return null;
+  if (!response.ok) throw new GitHubRejected(`GitHub answered ${response.status} for ${path} in ${repository}.`);
+  const text = await response.text();
+  if (Buffer.byteLength(text) > maxBytes) throw new GitHubRejected(`${path} in ${repository} is over ${maxBytes / 1024} KB.`);
+  return text;
+}
+
+/**
  * The pull request from `branch` of `repository` (`owner/name`), the newest when there were several, or null when it
  * has none or GitHub did not answer in time.
  */

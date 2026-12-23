@@ -16,6 +16,7 @@ import { Hub } from "../src/gateway/hub.ts";
 import { Rpc, type RpcClient } from "../src/gateway/rpc.ts";
 import { threadStamp } from "../src/gateway/saved.ts";
 import type { Projection, Shell, Wire } from "../src/gateway/types.ts";
+import { SandboxError } from "@opencoredev/sandbox-sdk";
 import type { SandboxInfo } from "@opencoredev/sandbox-sdk/provider";
 import { providers, type Box, type Driver } from "../src/providers/index.ts";
 import { noCapacity } from "../src/providers/types.ts";
@@ -1305,6 +1306,79 @@ describe("placing new threads", () => {
       [primary, "/workspace/app"],
       [other, "/workspace/app"],
     ]);
+  });
+
+  /** `placed`, with a second repository that has a setup script. `steps` lists the scripts and clones in the order VMs got them. */
+  async function withScript() {
+    const context = await placed();
+    const { store, settings, box } = context;
+    store.insertProject({ id: "p2", url: "https://github.com/acme/meteor.git", branch: null, title: "meteor", createdAt: 0 });
+    settings.set("repoRules", [{ repo: "acme/meteor", provider: null, size: null, setupScript: "install meteor" }]);
+    const steps: string[] = [];
+    const script = { exit: 0, running: undefined as ReturnType<typeof gate> | undefined };
+    const run = box.run.bind(box);
+    box.run = (async (command: string, options?: { stdin?: string }) => {
+      const said = (stdout: string) => ({ ok: true, exitCode: 0, stdout, stderr: "", output: stdout });
+      const written = Object.entries(programFiles(options?.stdin ?? "")).find(([path]) => path.endsWith("/script"));
+      if (written) return steps.push(written[1]), said("started");
+      if (options?.stdin?.includes("state=running")) return await script.running?.promise, said(`exit ${script.exit}`);
+      if (options?.stdin?.includes("tail -c")) return said("E: no such package");
+      const cloned = /git clone .*github\.com\/([^']+)\.git/.exec(command)?.[1];
+      if (cloned) steps.push(`clone ${cloned}`);
+      return run(command, options);
+    }) as typeof box.run;
+    return { ...context, steps, script };
+  }
+
+  test("a repository with a setup script gets a VM of its own, where the script runs before the clone", async () => {
+    const { primary, fleet, store, settings, steps } = await withScript();
+    const own = await fleet.place("p2");
+    expect(own).not.toBe(primary);
+    expect(steps).toEqual(["install meteor", "clone acme/meteor"]);
+    // Both VMs have room, but only one is anyone's to join.
+    store.insertProject({ id: "p3", url: "https://github.com/acme/web.git", branch: null, title: "web", createdAt: 0 });
+    expect(await fleet.place("p3")).toBe(primary);
+
+    // A changed script is for new VMs: it never holds up one the repository is already on.
+    settings.set("repoRules", [{ repo: "acme/meteor", provider: null, size: null, setupScript: "install meteor 3" }]);
+    await fleet.sleep(own);
+    expect(await fleet.place("p2")).toBe(own);
+    expect(steps).toEqual(["install meteor", "clone acme/meteor", "clone acme/web"]);
+  });
+
+  test("no repository joins a VM while the setup script it was made for still runs there", async () => {
+    const { primary, turns, fleet, store, steps, script } = await withScript();
+    script.running = gate();
+    // Cancellable, as when T3 opens it: it is not on the VM's record until its checkout is.
+    const placing = fleet.place("p2", undefined, { signal: new AbortController().signal });
+    await until(() => steps.length === 1);
+    turns.set(primary, 4);
+    store.insertProject({ id: "p3", url: "https://github.com/acme/web.git", branch: null, title: "web", createdAt: 0 });
+    const third = await fleet.place("p3");
+    script.running.release();
+    expect(new Set([primary, await placing, third]).size).toBe(3);
+  });
+
+  test("with no room for a VM of its own, it shares one and runs the script there", async () => {
+    const { primary, fleet, driver, steps } = await withScript();
+    driver.create = async () => {
+      throw new SandboxError("Machine limit reached.", { code: "quota" });
+    };
+    expect(await fleet.place("p2")).toBe(primary);
+    expect(steps).toEqual(["install meteor", "clone acme/meteor"]);
+  });
+
+  test("a setup script that fails is reported, and the repository is set up without its tools", async () => {
+    const { fleet, store, recorded, steps, script } = await withScript();
+    const notices: string[] = [];
+    fleet.on("notice", (notice) => notices.push(`${notice.title}: ${notice.body}`));
+    script.exit = 100;
+    const own = await fleet.place("p2");
+    expect(steps).toEqual(["install meteor", "clone acme/meteor"]);
+    expect(store.vm(own)?.state).toBe("ready");
+    const reason = "The setup script failed (exit 100): E: no such package";
+    expect(notices).toEqual([`Setting up meteor did not finish: ${reason}`]);
+    expect(recorded).toContainEqual({ kind: "system", operation: "run the setup script of acme/meteor", vmId: own, status: "error", reason });
   });
 
   test("a repository named like one already on the VM goes in under its owner's name", async () => {

@@ -9,7 +9,7 @@ import { Secrets, Settings } from "../src/settings.ts";
 import { Skills } from "../src/skills.ts";
 import { Store } from "../src/store.ts";
 import type { Traffic } from "../src/traffic.ts";
-import { baseMaxAgeMs, baseSetupLimitMs, chooseBase } from "../src/vm/bases.ts";
+import { baseMaxAgeMs, baseSetupLimitMs, baseStamp, chooseBase } from "../src/vm/bases.ts";
 import { setupStamp } from "../src/vm/runtime.ts";
 import { testEncryption } from "./key.ts";
 
@@ -472,5 +472,130 @@ describe("setting up a provider", () => {
     settings.set("providers", []);
     const dropped = await Promise.race([fleet.bases.drop("boxd").then(() => true), Bun.sleep(500).then(() => false)]);
     expect(dropped).toBe(true);
+  });
+});
+
+describe("a repository's own snapshot", () => {
+  const url = "https://github.com/Acme/app.git";
+  const own = (store: Store) => store.base("boxd", "2x8", "acme/app");
+  const rule = (setupScript: string) => [{ repo: "Acme/app", provider: null, size: null, setupScript }];
+
+  /** `setup`, with the plain snapshot built, a repository opened, and the scripts each VM ran. */
+  function opened() {
+    const context = setup();
+    const { store, driver, settings } = context;
+    store.saveBase("boxd", "2x8", { snapshot: "plain", stamp, createdAt: Date.now() });
+    store.insertProject({ id: "p1", url, branch: null, title: "app", createdAt: 0 });
+    const ran: string[] = [];
+    const script = { exit: 0 };
+    const create = driver.create;
+    driver.create = async (input, from) => {
+      const box = await create(input, from);
+      const run = box.run.bind(box) as unknown as (command: string, options?: { stdin?: string }) => Promise<unknown>;
+      const answer = async (command: string, options?: { stdin?: string }) => {
+        const said = (stdout: string) => ({ ok: true, exitCode: 0, stdout, stderr: "", output: stdout });
+        const written = /\/script' <<'VMBRIDGE_FILE'\n([^]*?)VMBRIDGE_FILE/.exec(options?.stdin ?? "")?.[1];
+        if (written) {
+          ran.push(`${box.id}: ${Buffer.from(written, "base64").toString()}`);
+          return said("started");
+        }
+        if (options?.stdin?.includes("state=running")) return said(`exit ${script.exit}`);
+        if (options?.stdin?.includes("tail -c")) return said("Reading package lists\nE: no such package");
+        return run(command, options);
+      };
+      return Object.assign(box, { run: answer });
+    };
+    return { ...context, ran, script, prepare: async () => (await context.fleet.prepareRepos(), context.fleet.bases.settled()), setScript: (text: string) => settings.set("repoRules", rule(text)) };
+  }
+
+  test("is built from the plain one by running its script, and holds nothing for other repositories", async () => {
+    const { fleet, store, events, ran, prepare, setScript } = opened();
+    setScript("install meteor");
+    await prepare();
+    expect(events).toEqual(["create sb1 from plain", "snapshot sb1 as snap1", "destroy sb1"]);
+    expect(ran).toEqual(["sb1: install meteor"]);
+    expect(own(store)).toMatchObject({ snapshot: "snap1", stamp: baseStamp("1.0.0", { repo: "acme/app", script: "install meteor" }), builder: null });
+    expect(store.base("boxd", "2x8")?.snapshot).toBe("plain");
+    expect(fleet.repoSetups()).toEqual([{ repo: "Acme/app", source: "dashboard", snapshot: { state: "ready", updatingSince: null } }]);
+
+    events.length = 0;
+    await fleet.create({ init: fleet.initScript(url)! });
+    await fleet.create();
+    expect(events).toEqual(["create sb2 from snap1", "create sb3 from plain"]);
+  });
+
+  test("comes from the repository's vb-init.sh, unless a script is saved in the dashboard", async () => {
+    const { fleet, store, settings, ran, prepare, setScript } = opened();
+    const file = { text: "from file\r\n" as string | null };
+    fleet.readInitFile = async (repo) => (expect(repo).toBe("acme/app"), file.text);
+    const reread = () => store.saveInitFile("acme/app", store.initFile("acme/app")?.script ?? null, 0);
+    await prepare();
+    expect(fleet.repoSetups()[0]?.source).toBe("file");
+    setScript("from dashboard");
+    await prepare();
+    settings.set("repoRules", []);
+    // GitHub down: the script stays as last read.
+    fleet.readInitFile = async () => Promise.reject(new Error("Could not reach GitHub."));
+    reread();
+    await prepare();
+    expect(ran.map((line) => line.replace(/^sb\d+: /, ""))).toEqual(["from file\n", "from dashboard", "from file\n"]);
+
+    // Deleted from the repository: its snapshot goes too.
+    fleet.readInitFile = async () => null;
+    reread();
+    await prepare();
+    await until(() => own(store) === null);
+    expect(fleet.repoSetups()).toEqual([]);
+    expect(store.retiredSnapshots("boxd")).toEqual([]);
+  });
+
+  test("a new T3 version waits for the repository's next new VM, so one nobody uses costs nothing", async () => {
+    const { fleet, store, settings, events, prepare, setScript } = opened();
+    setScript("install meteor");
+    await prepare();
+    settings.set("t3Version", "1.0.1");
+    events.length = 0;
+    await prepare();
+    expect(events).toEqual([]);
+    await fleet.create({ init: fleet.initScript(url)! });
+    await fleet.bases.settled();
+    expect(events[0]).toBe("create sb2 from snap1");
+    expect(own(store)?.stamp).toBe(baseStamp("1.0.1", fleet.initScript(url)!));
+  });
+
+  test("a script that fails keeps the older snapshot, says why, and is not built again until it changes or on retry", async () => {
+    const { fleet, store, events, ran, script, prepare, setScript } = opened();
+    setScript("v1");
+    await prepare();
+    setScript("v2");
+    script.exit = 100;
+    await prepare();
+    expect(own(store)?.snapshot).toBe("snap1");
+    expect(fleet.repoSetups()[0]?.snapshot).toEqual({ state: "failed", reason: "The setup script failed (exit 100): E: no such package" });
+    // Its VM is gone, and the plain snapshot untouched.
+    expect(events.filter((event) => event.startsWith("destroy"))).toHaveLength(2);
+    expect(fleet.setup("boxd").state).toBe("ready");
+
+    await prepare();
+    await fleet.create({ init: fleet.initScript(url)! });
+    await fleet.bases.settled();
+    expect(ran).toHaveLength(2);
+    fleet.retryRepo("acme/app");
+    await fleet.bases.settled();
+    expect(ran).toHaveLength(3);
+    script.exit = 0;
+    setScript("v3");
+    await prepare();
+    expect(ran).toHaveLength(4);
+    expect(fleet.repoSetups()[0]?.snapshot.state).toBe("ready");
+  });
+
+  test("providers that cannot snapshot build nothing for it", async () => {
+    const { fleet, driver, events, prepare, setScript } = opened();
+    delete (driver as Partial<typeof driver>).snapshot;
+    setScript("install meteor");
+    await prepare();
+    expect(events).toEqual([]);
+    expect(fleet.repoSetups()[0]?.snapshot).toEqual({ state: "unsupported" });
   });
 });

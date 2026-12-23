@@ -104,10 +104,10 @@ const projectFields = { branch: "branch", title: "title" } as const;
 
 type ProjectUpdate = Partial<Pick<ProjectRow, keyof typeof projectFields>>;
 
-/** The snapshot new VMs of one provider and size start from. */
+/** The snapshot new VMs of one provider and size start from: any VM's, or one repository's with its tools installed. */
 export interface BaseSnapshot {
   snapshot: string | null;
-  /** `setupStamp` of what the snapshot holds. */
+  /** `baseStamp` of what the snapshot holds. */
   stamp: string | null;
   createdAt: number | null;
   /** The sandbox building the next snapshot, kept until it is deleted so a build cut short by a restart is cleaned up. */
@@ -260,36 +260,54 @@ export class Store extends EventEmitter<{ openCodeRevoked: [projectId: string] }
     if (sql) this.db.run(`UPDATE vms SET ${sql} WHERE id = ?`, ...values, id);
   }
 
-  base(provider: ProviderId, size: VmSize): BaseSnapshot | null {
+  /** `repo` is `owner/name` in lower case, or empty for the snapshot of any VM, here and below. */
+  base(provider: ProviderId, size: VmSize, repo = ""): BaseSnapshot | null {
     return this.db.one<BaseSnapshot>(
-      "SELECT snapshot, stamp, created_at AS createdAt, builder FROM base_snapshots WHERE provider = ? AND size = ?",
-      provider, size,
+      "SELECT snapshot, stamp, created_at AS createdAt, builder FROM base_snapshots WHERE provider = ? AND size = ? AND repo = ?",
+      provider, size, repo,
     ) ?? null;
   }
 
-  bases(provider: ProviderId): (BaseSnapshot & { size: VmSize })[] {
-    return this.db.all<BaseSnapshot & { size: VmSize }>(
-      "SELECT size, snapshot, stamp, created_at AS createdAt, builder FROM base_snapshots WHERE provider = ?",
+  bases(provider: ProviderId): (BaseSnapshot & { size: VmSize; repo: string })[] {
+    return this.db.all<BaseSnapshot & { size: VmSize; repo: string }>(
+      "SELECT size, repo, snapshot, stamp, created_at AS createdAt, builder FROM base_snapshots WHERE provider = ?",
       provider,
     );
   }
 
+  /** Which providers and sizes have a repository's own snapshot on record. */
+  repoBases(): { provider: ProviderId; size: VmSize; repo: string }[] {
+    return this.db.all<{ provider: ProviderId; size: VmSize; repo: string }>("SELECT provider, size, repo FROM base_snapshots WHERE repo != ''");
+  }
+
   /** Build VMs on record, of one provider or all. */
-  builders(provider?: ProviderId): { provider: ProviderId; size: VmSize; builder: string }[] {
-    return this.db.all<{ provider: ProviderId; size: VmSize; builder: string }>(
-      "SELECT provider, size, builder FROM base_snapshots WHERE builder IS NOT NULL AND (?1 IS NULL OR provider = ?1)",
+  builders(provider?: ProviderId): { provider: ProviderId; size: VmSize; repo: string; builder: string }[] {
+    return this.db.all<{ provider: ProviderId; size: VmSize; repo: string; builder: string }>(
+      "SELECT provider, size, repo, builder FROM base_snapshots WHERE builder IS NOT NULL AND (?1 IS NULL OR provider = ?1)",
       provider ?? null,
     );
   }
 
-  saveBase(provider: ProviderId, size: VmSize, update: Partial<BaseSnapshot>) {
+  saveBase(provider: ProviderId, size: VmSize, update: Partial<BaseSnapshot>, repo = "") {
     const { sql, values } = assignments(baseFields, update);
-    this.db.run("INSERT INTO base_snapshots (provider, size) VALUES (?, ?) ON CONFLICT DO NOTHING", provider, size);
-    if (sql) this.db.run(`UPDATE base_snapshots SET ${sql} WHERE provider = ? AND size = ?`, ...values, provider, size);
+    this.db.run("INSERT INTO base_snapshots (provider, size, repo) VALUES (?, ?, ?) ON CONFLICT DO NOTHING", provider, size, repo);
+    if (sql) this.db.run(`UPDATE base_snapshots SET ${sql} WHERE provider = ? AND size = ? AND repo = ?`, ...values, provider, size, repo);
   }
 
-  deleteBase(provider: ProviderId, size: VmSize) {
-    this.db.run("DELETE FROM base_snapshots WHERE provider = ? AND size = ?", provider, size);
+  deleteBase(provider: ProviderId, size: VmSize, repo = "") {
+    this.db.run("DELETE FROM base_snapshots WHERE provider = ? AND size = ? AND repo = ?", provider, size, repo);
+  }
+
+  /** A repository's vb-init.sh as last read, with a null script when it had none. Null when it was never read. */
+  initFile(repo: string): { script: string | null; checkedAt: number } | null {
+    return this.db.one<{ script: string | null; checkedAt: number }>("SELECT script, checked_at AS checkedAt FROM repo_init_files WHERE repo = ?", repo) ?? null;
+  }
+
+  saveInitFile(repo: string, script: string | null, checkedAt: number) {
+    this.db.run(
+      "INSERT INTO repo_init_files (repo, script, checked_at) VALUES (?, ?, ?) ON CONFLICT (repo) DO UPDATE SET script = excluded.script, checked_at = excluded.checked_at",
+      repo, script, checkedAt,
+    );
   }
 
   retiredSnapshots(provider: ProviderId): string[] {

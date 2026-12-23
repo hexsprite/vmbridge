@@ -7,7 +7,7 @@ import { DashboardAuth } from "./auth/dashboard.ts";
 import type { Passwords } from "./auth/password.ts";
 import { type Encryption, openEncryption, type KeySource } from "./encryption.ts";
 import { Fleet } from "./fleet.ts";
-import { PullRequests, fetchPullRequestStatus } from "./github.ts";
+import { PullRequests, fetchPullRequestStatus, fetchRepoFile } from "./github.ts";
 import { Clones } from "./gateway/clones.ts";
 import { FileTrees } from "./gateway/files.ts";
 import { T3Gateway } from "./gateway/http.ts";
@@ -26,6 +26,7 @@ import type { Sql } from "./sql.ts";
 import { Store } from "./store.ts";
 import { Traffic } from "./traffic.ts";
 import { Usage } from "./usage.ts";
+import { initFileName, initMaxBytes } from "./vm/init-script.ts";
 import { OpenCodeSessions } from "./vm/opencode-sessions.ts";
 import { Stats } from "./vm/stats.ts";
 import { WatchLinks } from "./watch/links.ts";
@@ -65,6 +66,7 @@ export function openBridge(runtime: BridgeRuntime) {
   const fleet = new Fleet(store, settings, secrets, traffic, agents, skills, runtime.openSocket);
   const boat = new BoatSignIn(secrets);
   fleet.signIns = { boat };
+  fleet.readInitFile = (repo) => fetchRepoFile(repo, initFileName, initMaxBytes, secrets.get("github.token"));
   skills.on("changed", () => {
     fleet.emit("changed");
     void fleet.shareSkills();

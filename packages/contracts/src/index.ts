@@ -116,6 +116,18 @@ export interface RepoRule {
   repo: string;
   provider: ProviderId | null;
   size: VmSize | null;
+  /** Installs the repository's tools on its VMs, instead of the `vb-init.sh` it may hold. Missing: that file, if any. */
+  setupScript?: string;
+}
+
+/** A repository with a setup script, which gets VMs of its own. */
+export interface RepoSetup {
+  /** `owner/name` */
+  repo: string;
+  /** `file`: the `vb-init.sh` on the repository's default branch. */
+  source: "dashboard" | "file";
+  /** The snapshot its new VMs start from, with its tools installed. Without one the script runs on each new VM. */
+  snapshot: ProviderSetup;
 }
 
 export interface SelectOption {
@@ -614,6 +626,7 @@ export interface Overview {
   providers: ProviderInfo[];
   defaultProvider: ProviderId | null;
   repoRules: RepoRule[];
+  repoSetups: RepoSetup[];
   github: GitHubAccount | null;
   agents: AgentProfile[];
   /** Names of the environment variables every VM gets. Their values never leave VM Bridge's server. */
