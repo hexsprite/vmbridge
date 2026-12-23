@@ -1,7 +1,7 @@
 // What `vmbridge opencode`, `vmbridge codex` and `vmbridge claude` share: a worktree of this repository on one of VM
 // Bridge's VMs with an agent ready in it, the agent's app in this terminal, then tidying up.
 import type { AgentKind, OpenCodeLaunchEvent, OpenCodeWorktrees } from "@vmbridge/contracts";
-import { launchView, type LaunchView, type Prompt, type Ready } from "./launch-view.ts";
+import { launchView, oneLine, type LaunchView, type Prompt, type Ready } from "./launch-view.ts";
 import { ask, type SignIn } from "./sign-in.ts";
 import { pickWorktree, worktreeList } from "./worktree-picker.ts";
 
@@ -138,6 +138,6 @@ async function open(
       signal: AbortSignal.timeout(5_000),
     }).catch(() => {});
     process.off("SIGINT", ignore);
-    console.log(`Cleaning up ${ready.branch} in the background. If it has work, \`vb ${agent.kind} resume ${ready.name}\` opens it again.`);
+    console.log(oneLine(`Cleaning up ${ready.branch} in the background. If it has work, \`vb ${agent.kind} resume ${ready.name}\` opens it again.`));
   }
 }
