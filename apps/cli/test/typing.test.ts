@@ -316,9 +316,9 @@ test("a suggestion in wide characters comes back as it was", async () => {
 
 test("letters after wide characters stop before the end of the line too", async () => {
   const terminal = setup();
-  await terminal.typing.started();
   await terminal.open();
   await terminal.draw("你".repeat(15));
+  await terminal.typing.started();
   await terminal.type(..."abcdefghijkl");
   expect(await terminal.input()).toBe(`❯ ${"你".repeat(15)}abcd|`);
   await terminal.typing.forget();
