@@ -7,7 +7,6 @@ import { fetchPullRequest } from "../github.ts";
 import { providers } from "../providers/index.ts";
 import type { Store } from "../store.ts";
 import type { Traffic } from "../traffic.ts";
-import type { OpenCodeServer } from "../vm/opencode.ts";
 import type { Clones } from "./clones.ts";
 import type { Hub } from "./hub.ts";
 import { githubName } from "./repos.ts";
@@ -158,10 +157,12 @@ async function launch({ store, hub, clones, traffic }: Deps, kind: AgentKind, ag
           };
           refuseOther(noted?.agent);
           step(`Opening ${noted?.branch ?? resume}`);
-          // Where it was noted, OpenCode starts as soon as the VM is ready, and answers whether the worktree is there.
-          let server: Promise<OpenCodeServer> | undefined;
-          const openCode = noted && kind === "opencode" ? (id: string) => (server ??= begin(hub.fleet.opencode(id, progress))) : undefined;
-          const found = await hub.fleet.findWorktree(project.id, resume, step, detail, noted?.vmId, openCode, leaving.signal).catch((error: unknown) => {
+          // Where it was noted, the agent starts as soon as the VM is ready. OpenCode also answers whether the worktree is there.
+          const ready = (id: string) => {
+            if (kind === "opencode") return begin(hub.fleet.opencode(id, progress));
+            void start(id);
+          };
+          const found = await hub.fleet.findWorktree(project.id, resume, step, detail, noted?.vmId, ready, leaving.signal).catch((error: unknown) => {
             // Only when it is gone: one git could not open is still there, with its work.
             if (noted && error instanceof WorktreeGone) store.removeOpenCodeWorktree(project.id, resume);
             throw error;

@@ -341,7 +341,7 @@ describe("launching other agents", () => {
     store.insertProject(project);
     store.insertVm({ id: "vm1", provider: "boat", name: "vm1", size: "2x4", state: "ready", createdAt: 0 });
     store.addProjectVm("p1", "vm1");
-    const calls: unknown[] = [];
+    const calls: unknown[][] = [];
     const fleet = {
       worktree: async (...args: unknown[]) => {
         calls.push(["worktree", ...args]);
@@ -404,6 +404,21 @@ describe("launching other agents", () => {
     expect((await post("codex", { remote: "x" })).at(-1)).toMatchObject({ ready: { path: "/codex/ab12cd34" } });
     codex.start = async () => Promise.reject(new Error("Codex did not start."));
     expect((await post("codex", { remote: "x" })).at(-1)).toEqual({ error: "Codex did not start." });
+  });
+
+  test("starts the agent of a worktree opened again while the worktree is looked for", async () => {
+    const { store, hub, codex, calls, post } = setup();
+    store.addOpenCodeWorktree({ projectId: "p1", vmId: "vm1", agent: "codex", name: "ab12cd34", branch: "codex/ab12cd34", base: null });
+    const begun = Promise.withResolvers<void>();
+    codex.start = async (vmId) => (calls.push(["start", vmId]), begun.resolve());
+    // Would never be found if starting waited for it.
+    hub.fleet.findWorktree = async (_project, _name, _progress, _detail, vmId, ready) => {
+      void ready?.(vmId!);
+      await begun.promise;
+      return { vmId: vmId!, path: "/workspace/.worktrees/app/ab12cd34", branch: "fix/login" };
+    };
+    expect((await post("codex", { remote: "x", resume: "ab12cd34" })).at(-1)).toMatchObject({ ready: { path: "/codex/ab12cd34", branch: "fix/login" } });
+    expect(calls.filter(([name]) => name === "start")).toEqual([["start", "vm1"]]);
   });
 
   test("does not open another agent's worktree, and has no address for an agent that cannot be launched", async () => {

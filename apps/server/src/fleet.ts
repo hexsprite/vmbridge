@@ -1844,9 +1844,9 @@ ${makeWorktreeProgram(checkout, name, branch, base)}`,
    * Finds a worktree `worktree` made, to open it again, on `vmId` when VM Bridge noted where it is. Otherwise it looks
    * on the project's awake VMs first, then wakes the others in turn. Answers its VM and branch.
    *
-   * With `openCode`, the noted VM's OpenCode, started as soon as the VM is ready, answers whether the folder is there in
-   * one request, where a program on the VM takes several. Its answer has no branch (null). The program still runs,
-   * unawaited, to mend the worktree's links after a wake and note its branch.
+   * `ready` is called once the noted VM is ready, to start the agent there meanwhile. When it answers with OpenCode, that
+   * says whether the folder is there in one request, where a program on the VM takes several. Its answer has no branch
+   * (null). The program still runs, unawaited, to mend the worktree's links after a wake and note its branch.
    */
   async findWorktree(
     projectId: string,
@@ -1854,7 +1854,7 @@ ${makeWorktreeProgram(checkout, name, branch, base)}`,
     progress: (detail: string) => void,
     detail?: (text: string) => void,
     vmId?: string,
-    openCode?: (vmId: string) => Promise<OpenCodeServer>,
+    ready?: (vmId: string) => Promise<OpenCodeServer> | void,
     leaving?: AbortSignal,
   ): Promise<{ vmId: string; path: string; branch: string | null }> {
     const project = this.project(projectId);
@@ -1874,8 +1874,9 @@ ${makeWorktreeProgram(checkout, name, branch, base)}`,
           .then((branch) => branch.trim())
           .finally(release);
       };
-      if (vmId && openCode) {
-        const there = await openCode(entry.vmId)
+      const openCode = vmId ? ready?.(entry.vmId) : undefined;
+      if (openCode) {
+        const there = await openCode
           .then((server) => server.hasFolder(path))
           .catch(() => null);
         if (there === false) break;
