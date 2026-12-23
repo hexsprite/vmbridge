@@ -16,6 +16,8 @@ const historyBytes = 200_000;
 const startLimitMs = 60_000;
 /** Claude Code misses a size that changes back sooner than a few milliseconds. */
 const redrawPauseMs = 50;
+/** Claude Code copies when told to, by a key or the mouse. This leaves time for a slow VM and a long text. */
+const copyMs = 30_000;
 /** How many times to try before the first connection counts as failed. Later ones are tried until the user leaves. */
 const firstTries = 5;
 
@@ -119,6 +121,8 @@ class VmTerminal {
   private signed = false;
   private held: Key[] = [];
   private order = 0;
+  /** When the program last got something the user did. */
+  private usedAt = -Infinity;
   /** The last the terminal said about the user coming to its window or leaving it. */
   private focus?: string;
   private startTimer?: Timer;
@@ -136,7 +140,9 @@ class VmTerminal {
     const { threadId, terminalId, pid } = options.terminal;
     this.id = { threadId, terminalId };
     this.pid = pid;
-    this.typing = new Typing(this.size, (text) => this.write(text), copyFromSequence);
+    this.typing = new Typing(this.size, (text) => this.write(text), (sequence) => {
+      if (performance.now() - this.usedAt < copyMs) copyFromSequence(sequence);
+    });
   }
 
   run() {
@@ -405,6 +411,7 @@ class VmTerminal {
     const { connection } = this;
     if (!connection) return;
     this.unanswered.add(order);
+    if (!notTyped.test(data)) this.usedAt = performance.now();
     // Only to this program: a new shell in its place must not get what was meant for it.
     connection.request("terminal.write", { ...this.id, data, expectedPid: this.pid }, (frame) => {
       this.unanswered.delete(order);

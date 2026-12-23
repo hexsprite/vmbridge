@@ -397,6 +397,13 @@ test("what Claude Code copies lands on this machine's clipboard, and the VM cann
   const clipboard = join(bin, "clipboard");
   writeFileSync(join(bin, "pbcopy"), `#!/bin/sh\ncat >> '${clipboard}'\n`, { mode: 0o755 });
   const client = await started(bin);
+  // Nobody did anything here yet that Claude Code could copy for.
+  client.event({ type: "output", data: `\x1b]52;c;${btoa("unasked")}\x07`, sequence: 3 });
+  await Bun.sleep(100);
+  expect(existsSync(clipboard)).toBe(false);
+  // Letting go of the mouse button copies what it marked.
+  client.type("\x1b[<0;10;5m");
+  await until("the mouse", () => client.typed().length === 2);
   const text = `naïve “copy” 日本\n${"long ".repeat(400)}`;
   const sequence = `\x1b]52;c;${Buffer.from(text).toString("base64")}\x07`;
   client.event({ type: "output", data: "\x1b]52;c;?\x07", sequence: 3 });
@@ -404,7 +411,7 @@ test("what Claude Code copies lands on this machine's clipboard, and the VM cann
   client.event({ type: "output", data: sequence.slice(0, 900), sequence: 4 });
   client.event({ type: "output", data: sequence.slice(900), sequence: 5 });
   await until("the copied text", () => existsSync(clipboard) && readFileSync(clipboard, "utf8") === text);
-  expect(client.typed()).toHaveLength(1);
+  expect(client.typed()).toHaveLength(2);
 });
 
 test("joining a running program types nothing and has it draw its screen at this size", async () => {
