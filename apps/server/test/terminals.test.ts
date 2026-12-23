@@ -34,6 +34,8 @@ function setup(backends: Record<string, Backend | undefined>) {
 
 function start(store: Store, backends: Record<string, Backend | undefined>) {
   const wakes: string[] = [];
+  /** For each wake or join, what ends when the one who asked leaves. */
+  const askers: (AbortSignal | undefined)[] = [];
   let wake = Promise.withResolvers<void>();
   const leases = new Map<string, number>();
   const touched: string[] = [];
@@ -41,9 +43,12 @@ function start(store: Store, backends: Record<string, Backend | undefined>) {
   const fleet = Object.assign(new EventEmitter(), {
     backend: (id: string) => backends[id],
     connected: () => Object.keys(backends).filter((id) => backends[id]),
-    ensure: async (id: string) => {
+    leaveMs: 5,
+    join: () => undefined,
+    ensure: async (id: string, signal?: AbortSignal) => {
       if (backends[id]) return backends[id];
       wakes.push(id);
+      askers.push(signal);
       await wake.promise;
       return backends[id];
     },
@@ -64,7 +69,7 @@ function start(store: Store, backends: Record<string, Backend | undefined>) {
     wake.resolve();
     wake = Promise.withResolvers();
   };
-  return { store, fleet, hub, rpc, wakes, finishWake, leases, touched, keptAlive };
+  return { store, fleet, hub, rpc, wakes, askers, finishWake, leases, touched, keptAlive };
 }
 
 function client() {
@@ -693,9 +698,43 @@ describe("terminal RPC", () => {
     backends.vm1 = undefined;
     await write(6, "\x1b[I");
     expect(wakes).toEqual([]);
+    // Neither do the answers of the terminal itself, nor the keys that quit.
+    for (const [index, data] of ["\x1b[?62;22c", "\x03", "\x1b[99;5u", "\x04", "\x1b[100;5u"].entries()) await write(10 + index, data);
+    expect(wakes).toEqual([]);
     // A click is something a person did.
     await write(7, "\x1b[<0;10;4M");
     expect(wakes).toEqual(["vm1"]);
+    hub.close();
+  });
+
+  test("a VM woken from Claude Code's terminal is needed until that terminal is gone, and closing it wakes nothing", async () => {
+    const vm1 = fakeVm();
+    const backends: Record<string, Backend | undefined> = { vm1: vm1.backend };
+    const { store, hub, rpc, askers, wakes } = setup(backends);
+    const { rpcClient, sent } = client();
+    const claude = { threadId: "vmbridge-claude-p1-ab12cd34", terminalId: "claude" };
+    await rpc.handle(rpcClient, request(1, "terminal.attach", { ...claude, cwd: "/vms/vm1/workspace/app" }));
+    await Bun.sleep(0);
+    vm1.chunk("terminal.attach", { type: "snapshot", snapshot: { ...claude, cwd: "/workspace/app", status: "running", pid: 10, history: "" } });
+    store.updateVm("vm1", { state: "sleeping" });
+    backends.vm1 = undefined;
+    vm1.disconnect();
+    hub.fleet.emit("offline", "vm1");
+
+    // What `vb` sends for keys it holds back, so it counts as typed.
+    await rpc.handle(rpcClient, request(2, "terminal.write", { ...claude, data: "" }));
+    expect(wakes).toEqual(["vm1"]);
+    const [signal] = askers;
+    expect(signal?.aborted).toBe(false);
+    await rpc.handle(rpcClient, request(3, "terminal.close", { ...claude, deleteHistory: true }));
+    expect(sent.findLast((frame) => frame.requestId === 3)?.exit).toMatchObject({ _tag: "Success" });
+    expect(wakes).toEqual(["vm1"]);
+
+    for (const cancel of [...rpcClient.cancels.values()]) cancel();
+    // A dropped connection comes back within seconds.
+    expect(signal?.aborted).toBe(false);
+    await Bun.sleep(20);
+    expect(signal?.aborted).toBe(true);
     hub.close();
   });
 });

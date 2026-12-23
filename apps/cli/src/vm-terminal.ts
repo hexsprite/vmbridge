@@ -2,7 +2,7 @@
 //
 // T3 on the VM hosts the terminal, and VM Bridge passes T3's terminal requests on. The program outlives the connection:
 // after a drop, or the VM's sleep, this attaches again from the last output it got.
-import type { AgentTerminal } from "@vmbridge/contracts";
+import { isCtrl, notTyped, type AgentTerminal } from "@vmbridge/contracts";
 import { copyFromSequence } from "./clipboard.ts";
 import { Connection, type Wire } from "./rpc-connection.ts";
 import { TerminalModes } from "./terminal-modes.ts";
@@ -28,21 +28,9 @@ const startModes = "\x1b[?25l\x1b[?2004h\x1b[?2031h\x1b[?1004h\x1b[>5u";
  */
 const readsKeys = "\x1b[?2004h";
 
-/** What a terminal sends by itself: pointer moves and focus changes. */
-const report = /^(?:\x1b\[<(?:3[2-9]|[45]\d|6[0-3]);\d+;\d+[Mm]|\x1b\[[IO])+$/;
 /** Claude Code says this after a first Ctrl+C or Ctrl+D, and the same again ends it. */
 const endsWith = { c: /ctrl.c again to exit/i, d: /ctrl.d again to exit/i };
-/** Reports, and answers to what a program asked the terminal. None of them changes what is typed. */
-const notTyped = /^(?:\x1b\[<(?:3[2-9]|[45]\d|6[0-3]);\d+;\d+[Mm]|\x1b\[[IO]|\x1b\[\?[\d;]*\$?[a-z]|\x1b[\]P][^\x07\x1b]*(?:\x07|\x1b\\))+$/;
-
-/** Whether `data` is Ctrl and this letter, sent plainly or in one of the keyboard modes Claude Code switches on. */
-export function isCtrl(data: string, letter: string) {
-  const code = letter.charCodeAt(0);
-  if (data === String.fromCharCode(code & 31)) return true;
-  const { key, modifiers } = (/^\x1b\[(?<key>\d+)(?::\d*)*;(?<modifiers>\d+)u$/.exec(data) ?? /^\x1b\[27;(?<modifiers>\d+);(?<key>\d+)~$/.exec(data))?.groups ?? {};
-  // Past the first six bits are Caps Lock and Num Lock.
-  return Number(key) === code && ((Number(modifiers) - 1) & 63) === 4;
-}
+const quits = (data: string) => isCtrl(data, "c") || isCtrl(data, "d");
 
 /** Cuts text into writes that fit, never inside a character of two units. */
 export function* writes(data: string) {
@@ -261,6 +249,13 @@ class VmTerminal {
         else this.done.reject(new Error(`The terminal on ${this.options.vm} was closed.`));
       },
     );
+    // VM Bridge stops waking a VM once whoever typed is gone, so it hears that they are back.
+    if (this.held.length) this.wake();
+  }
+
+  /** Input for a sleeping VM wakes it, even input as empty as this. The keys follow once it is back. */
+  private wake() {
+    if (this.cursor && this.hidden === null) this.connection?.request("terminal.write", { ...this.id, data: "" });
   }
 
   private receive(event: Wire) {
@@ -364,9 +359,9 @@ class VmTerminal {
   private typed(data: string) {
     if (this.finished) return;
     if (isCtrl(data, "z")) return void this.suspend();
-    // Claude Code cannot take it, and there would be no other way out.
-    if (!this.live && isCtrl(data, "c")) return this.done.resolve(130);
-    if (!this.live && report.test(data)) return;
+    // Claude Code cannot take them, and there would be no other way out.
+    if (!this.live && quits(data)) return this.done.resolve(130);
+    if (!this.live && notTyped.test(data)) return;
     const leaves = this.live && (["c", "d"] as const).some((letter) => isCtrl(data, letter) && this.typing.shows(endsWith[letter]));
     for (const part of writes(data)) {
       const key = { order: ++this.order, data: part };
@@ -382,9 +377,7 @@ class VmTerminal {
       this.connection?.request("terminal.close", { ...this.id, deleteHistory: true });
       return this.done.resolve(0);
     }
-    if (this.live) return;
-    // Input for a sleeping VM wakes it, even input as empty as this. The keys follow once it is back.
-    if (this.cursor && this.hidden === null) this.connection?.request("terminal.write", { ...this.id, data: "" });
+    if (!this.live) this.wake();
   }
 
   /** Sends a key without waiting for the last one's answer. The connection keeps their order. */
@@ -399,7 +392,8 @@ class VmTerminal {
       if (!failure) return void this.typing.taken(order);
       // Only a key VM Bridge says it did not send is sent again. Any other may have arrived.
       if (!/nothing was sent/i.test(failure)) return void this.typing.forget();
-      if (!report.test(data)) this.held.push({ order, data });
+      // One that quits must not wait for the VM either: it would quit Claude Code much later, or wake the VM for nobody.
+      if (!notTyped.test(data) && !quits(data)) this.held.push({ order, data });
       this.pause();
     });
   }

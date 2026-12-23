@@ -36,12 +36,14 @@ const pingMs = 10_000;
 const wakeLimitMs = 3 * 60_000;
 const wakeRetryMs = 2_000;
 /**
- * While the VM sleeps, the relay looks this often whether the app read the keyboard. Keys read in this many looks, all
- * within `typingMs`, are typing. A change of focus is one.
+ * While the VM sleeps, the relay looks this often whether the app read the keyboard. Keys read in this many looks within
+ * `typingMs`, the last at least `typedForMs` after the first, are typing. A change of focus is one, Ctrl+C twice are two,
+ * and `/quit` is over sooner.
  */
 const lookMs = 150;
 const typingLooks = 3;
-const typingMs = 3_000;
+const typingMs = 4_000;
+const typedForMs = 2_000;
 /** What Codex's server takes in one frame. */
 const maxFrame = 16 * 1024 * 1024;
 
@@ -159,7 +161,7 @@ class Connection {
       if (at === last) return;
       last = at;
       reads = [...reads.filter((read) => Date.now() - read < typingMs), Date.now()];
-      if (reads.length < typingLooks) return;
+      if (reads.length < typingLooks || reads.at(-1)! - reads[0]! < typedForMs) return;
       this.early = true;
       this.wake();
     }, lookMs);

@@ -2,9 +2,9 @@ import { afterEach, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { AgentTerminal } from "@vmbridge/contracts";
+import { isCtrl, type AgentTerminal } from "@vmbridge/contracts";
 import { claudeCode, draftKeys } from "../src/claude.ts";
-import { isCtrl, writes } from "../src/vm-terminal.ts";
+import { writes } from "../src/vm-terminal.ts";
 
 interface Request {
   id: string;
@@ -276,6 +276,40 @@ test("Ctrl+C leaves while the VM cannot be reached, and gives the terminal back"
   expect(await client.exited()).toBe(130);
   expect(client.typed()).toHaveLength(1);
   expect(client.shown()).toEndWith(`${switchedOff}\r\n`);
+});
+
+test("a Ctrl+C a sleeping VM did not get never reaches Claude Code later, and the next one leaves", async () => {
+  const client = await started();
+  client.vm.answer = () => "This terminal's VM is not connected, so nothing was sent.";
+  client.type("\x03");
+  await client.sees("Reconnecting to vm1");
+  client.vm.answer = () => "";
+  client.cut();
+  await client.attach({ pid: 7, history: " back", incremental: true, sequence: 2 });
+  await client.sees(" back");
+  client.type("a");
+  await until("a key", () => client.typed().includes("a"));
+  expect(client.typed().slice(1)).toEqual(["\x03", "a"]);
+
+  client.vm.answer = () => "This terminal's VM is not connected, so nothing was sent.";
+  client.type("\x03");
+  await until("a second Ctrl+C", () => client.typed().length === 4);
+  await Bun.sleep(50);
+  client.type("\x03");
+  expect(await client.exited()).toBe(130);
+});
+
+test("keys that wait for a VM say so again after a dropped connection, so it goes on waking", async () => {
+  const client = await started();
+  client.vm.answer = () => "This terminal's VM is not connected, so nothing was sent.";
+  client.type("h");
+  await client.sees("Reconnecting to vm1");
+  const wakes = () => client.requests.filter(({ tag, payload }) => tag === "terminal.write" && payload.data === "").length;
+  expect(wakes()).toBe(0);
+  client.cut();
+  await until("word that keys wait", () => wakes() === 1);
+  client.type("\x04");
+  expect(await client.exited()).toBe(130);
 });
 
 test("a signal gives the terminal back and leaves the program running", async () => {

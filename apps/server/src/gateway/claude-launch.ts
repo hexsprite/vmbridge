@@ -1,5 +1,5 @@
 // `vmbridge claude`'s side of a launch: Claude Code runs in a terminal of the VM's T3, which `vb` attaches to.
-import { portableClaudeSettings } from "@vmbridge/contracts";
+import { isCtrl, notTyped, portableClaudeSettings } from "@vmbridge/contracts";
 import { claudeCommand, claudeMarker, prepareClaude } from "../vm/claude.ts";
 import type { Hub } from "./hub.ts";
 import type { LaunchAgent } from "./opencode-launch.ts";
@@ -10,11 +10,11 @@ const threadPrefix = "vmbridge-claude-";
 /** Whether a terminal is one Claude Code was started in here, rather than one of T3's own. */
 export const isClaudeTerminal = (terminal: Wire) => String(terminal.threadId).startsWith(threadPrefix);
 
-/** What a terminal sends by itself as the pointer moves over it or its window gains or loses focus. */
-const report = /^(?:\x1b\[<(?:3[2-9]|[45]\d|6[0-3]);\d+;\d+[Mm]|\x1b\[[IO])+$/;
-
 /** Whether a write to Claude Code's terminal is nothing a person typed. It must not wake a VM or keep it awake. */
-export const isClaudeReport = (write: Wire) => isClaudeTerminal(write) && typeof write.data === "string" && report.test(write.data);
+export const isClaudeReport = (write: Wire) => isClaudeTerminal(write) && typeof write.data === "string" && notTyped.test(write.data);
+
+/** Whether a write to Claude Code's terminal is a key that quits it. That must not wake a VM either. */
+export const quitsClaude = (write: Wire) => isClaudeTerminal(write) && ["c", "d"].some((letter) => isCtrl(String(write.data), letter));
 
 export const claudeAgent = (hub: Hub): LaunchAgent => ({
   label: "Claude Code",

@@ -1,6 +1,6 @@
 import { message } from "../fleet.ts";
 import type { Backend, Frame } from "../vm/backend.ts";
-import { isClaudeReport, isClaudeTerminal } from "./claude-launch.ts";
+import { isClaudeReport, isClaudeTerminal, quitsClaude } from "./claude-launch.ts";
 import type { Hub } from "./hub.ts";
 import type { RpcClient } from "./rpc.ts";
 import { str, type Wire } from "./types.ts";
@@ -50,6 +50,8 @@ interface Grid {
 interface Viewer {
   terminals: Map<string, { streams: number; grid?: Grid }>;
   connection?: { main: Backend; ready: Promise<Backend>; socket?: Backend };
+  /** Aborts once the client is gone and did not come back. */
+  leaving: AbortController;
 }
 
 function grid(payload: Wire): Grid | undefined {
@@ -72,7 +74,8 @@ const key = (terminal: Wire | DraftOwner) => JSON.stringify([terminal.threadId, 
  * again once it is back from where the client is, so the client keeps its output and gets only what it missed.
  *
  * Input is never held or sent again: a write to a VM that is not connected fails. Opening or closing a terminal wakes
- * its VM, as does attaching one the client did not have attached before. Re-attaching (`resume`) and observing do not.
+ * its VM, as does attaching one the client did not have attached before. Re-attaching (`resume`) and observing do not,
+ * and neither does quitting Claude Code.
  *
  * VM Bridge keeps one metadata stream open to every awake VM, merged into one for clients. While a command runs in a
  * terminal, its VM holds a lease, so it does not sleep or restart under it.
@@ -200,7 +203,9 @@ export class Terminals {
     const { client, payload } = call;
     const id = String(call.id);
     const launch = call.tag === "terminal.open" ? this.placement(payload) : undefined;
-    const hosts = launch ? [launch.vmId] : [...this.closeHosts(payload)];
+    // `vb` closes Claude Code's terminal as it quits. On a sleeping VM it stays, and opening its worktree shows it again.
+    const quitting = !launch && isClaudeTerminal(payload);
+    const hosts = launch ? [launch.vmId] : [...this.closeHosts(payload)].filter((vmId) => !quitting || this.hub.fleet.backend(vmId));
     if (!hosts.length) {
       client.send({ _tag: "Exit", requestId: call.id, exit: { _tag: "Success", value: null } });
       return;
@@ -264,7 +269,9 @@ export class Terminals {
     let backend = main;
     if (terminal && call.tag !== "terminal.clear") backend = connection?.main === main ? connection?.socket : undefined;
     if (!backend?.open) {
-      if (!main && call.tag === "terminal.write" && !isClaudeReport(payload)) this.hub.prewake(vmId, "terminal input");
+      if (!main && call.tag === "terminal.write" && !isClaudeReport(payload) && !quitsClaude(payload)) {
+        this.hub.prewake(vmId, "terminal input", isClaudeTerminal(payload) ? viewer?.leaving.signal : undefined);
+      }
       throw new Error("This terminal's VM is not connected, so nothing was sent. Try again once the terminal is back.");
     }
     if (call.tag === "terminal.write" && !isClaudeReport(payload)) this.touch(vmId);
@@ -293,7 +300,7 @@ export class Terminals {
   private retain(client: RpcClient, vmId: string, payload: Wire) {
     const hosts = this.viewers.get(client.cancels) ?? new Map<string, Viewer>();
     this.viewers.set(client.cancels, hosts);
-    const viewer: Viewer = hosts.get(vmId) ?? { terminals: new Map() };
+    const viewer: Viewer = hosts.get(vmId) ?? { terminals: new Map(), leaving: new AbortController() };
     hosts.set(vmId, viewer);
     const id = key(payload);
     const terminal = viewer.terminals.get(id) ?? { streams: 0 };
@@ -322,6 +329,7 @@ export class Terminals {
         if (--terminal.streams === 0) viewer.terminals.delete(id);
         if (viewer.terminals.size) return;
         hosts.delete(vmId);
+        setTimeout(() => viewer.leaving.abort(), this.hub.fleet.leaveMs);
         void viewer.connection?.socket?.close();
       },
     };

@@ -1,5 +1,6 @@
 // Types shared by the VM Bridge server and its web dashboard. The admin API returns these shapes.
 export { portableClaudeSettings } from "./claude-settings.ts";
+export { isCtrl, notTyped } from "./terminal-keys.ts";
 
 export const providerIds = ["agent37", "aws", "boat", "boxd", "daytona", "e2b", "freestyle", "instabox", "kubi", "microsandbox", "railway", "superserve", "vast", "bead"] as const;
 export type ProviderId = (typeof providerIds)[number];

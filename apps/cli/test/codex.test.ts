@@ -179,9 +179,17 @@ describe("Codex relay", () => {
     await Bun.sleep(500);
     expect(vm.connections).toHaveLength(1);
 
+    // `/quit`, whose keys take the app well under a second.
+    for (let i = 0; i < 5; i++) {
+      keyboard.readAt++;
+      await Bun.sleep(200);
+    }
+    await Bun.sleep(300);
+    expect(vm.connections).toHaveLength(1);
+
     // The provider refuses the first start, which must not end the app: nobody sent anything.
     vm.wake.refused = 1;
-    for (let i = 0; i < 4 && vm.connections.length < 2; i++) {
+    for (let i = 0; i < 20 && vm.connections.length < 2; i++) {
       keyboard.readAt++;
       await Bun.sleep(200);
     }
