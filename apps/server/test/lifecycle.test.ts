@@ -1241,6 +1241,27 @@ describe("machines that stop and start without VM Bridge", () => {
     expect(events).toEqual(["create", "wake"]);
   });
 
+  test("a VM whose connection drops around the idle check is left to the reconnect, as work may have started on it", async () => {
+    const { fleet, store, t3, events } = idleFleet();
+    fleet.reconnectPausesMs = [20];
+    const vm = await fleet.create();
+    const drop = async () => {
+      for (const socket of t3.sockets) socket.close();
+      await until(() => !fleet.backend(vm.id));
+    };
+    for (const when of ["before", "during"]) {
+      await fleet.ensure(vm.id);
+      events.length = 0;
+      if (when === "before") await drop();
+      await fleet.sleep(vm.id, async () => {
+        if (when === "during") await drop();
+        return true;
+      });
+      expect([when, events]).toEqual([when, []]);
+      await until(() => store.vm(vm.id)?.state === "ready");
+    }
+  });
+
   test("a sleeping VM whose machine was started outside VM Bridge shows as awake, unless VM Bridge was putting it to sleep", async () => {
     const { fleet, driver, events } = idleFleet();
     let machine = "paused";

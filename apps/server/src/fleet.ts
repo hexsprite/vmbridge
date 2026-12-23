@@ -1142,14 +1142,17 @@ export class Fleet extends EventEmitter<FleetEvents> {
   /**
    * Puts a VM to sleep. With `idle`, this is an idle sleep: `idle` runs with the backend still
    * connected and says whether the VM is still idle, and the sleep is also dropped when a request
-   * holds the VM meanwhile. Once a sleep goes ahead, new requests wait for it and wake the VM again.
+   * holds the VM meanwhile, or when the connection drops, as work may have started on the VM since: `reconnect` sees to
+   * that. Once a sleep goes ahead, new requests wait for it and wake the VM again.
    */
   sleep(vmId: string, idle?: (backend: Backend) => Promise<boolean>) {
     return this.exclusive(vmId, async () => {
-      // Put to sleep, it no longer waits for a machine. The idle sweep leaves waiting VMs alone (see `waitingForMachine`).
-      this.waiting.delete(vmId);
-      // Kept while `idle` may still refuse, so the VM's provider taking it back is not told about twice.
-      if (!idle) this.reclaimed.delete(vmId);
+      // Put to sleep, it no longer waits for a machine. An idle sleep may still be refused: it leaves the tries going,
+      // and its provider taking it back is not told about twice.
+      if (!idle) {
+        this.waiting.delete(vmId);
+        this.reclaimed.delete(vmId);
+      }
       const vm = this.store.vm(vmId);
       const backend = this.backends.get(vmId);
       // A checkpoint means the sandbox is already gone, such as after a failed wake put the VM back to sleep.
@@ -1157,7 +1160,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       const started = performance.now();
       const driver = this.driver(vm.provider);
       const box = this.boxes.get(vmId) ?? (await driver.connect(vm.sandboxId));
-      if (idle && backend?.open && !(await idle(backend))) return;
+      if (idle && !(backend?.open && (await idle(backend)) && backend.open)) return;
       // Nothing may wait between this check and taking the backend away, or new work could start on a closing socket.
       if (idle && this.leased(vmId)) return;
       this.reclaimed.delete(vmId);
