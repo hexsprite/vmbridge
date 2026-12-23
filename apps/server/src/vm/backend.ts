@@ -147,7 +147,7 @@ export class Backend {
   /** T3 identifies a terminal viewer by its RPC socket. Close even a pending connection before the VM sleeps. */
   async connectViewer() {
     if (!this.open) throw new Error(`VM ${this.vmId} is disconnected.`);
-    const viewer = new Backend(this.vmId, this.preview, this.token, this.openSocket);
+    const viewer = new Backend(this.vmId, this.preview, this.token, this.openSocket, this.environmentId);
     const ready = viewer.connect().then(() => viewer);
     this.viewers.add(ready);
     try {
