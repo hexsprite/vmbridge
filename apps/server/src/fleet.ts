@@ -10,7 +10,7 @@ import { busyNotice, choose, maxVmsPerProject, overflowRetryMs, roomiest, type V
 import { primaryVm, type ProjectRow, type Store, type VmRow } from "./store.ts";
 import { sleep, type OpenSocket } from "./runtime.ts";
 import type { Traffic } from "./traffic.ts";
-import { Backend, TokenRejected } from "./vm/backend.ts";
+import { Backend, previewAnswers, TokenRejected } from "./vm/backend.ts";
 import type { AgentAuth } from "./agent-auth/profiles.ts";
 import { githubName } from "./gateway/repos.ts";
 import { hasLiveWork, type Shell } from "./gateway/types.ts";
@@ -848,6 +848,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
     let backend = new Backend(vm.id, preview, server.token, this.openSocket, server.descriptor.environmentId);
     this.emit("wakeDetail", vm.id, "Waiting for T3 to answer");
     try {
+      if (!setup.t3.descriptor || restart) await previewAnswers(preview);
       try {
         await backend.connect();
       } catch (error) {

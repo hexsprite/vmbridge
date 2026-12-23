@@ -7,6 +7,8 @@ import { opencodeConfigPath, screenToolsFiles, screenToolsSetup, type ScreenTool
 /** Everything VM Bridge installs or keeps lives here, on the disk that survives sleep. */
 export const root = "/workspace/.vmbridge";
 export const t3Port = 3773;
+/** Where T3 describes itself to anyone, so an answer there means it is up. */
+export const descriptorPath = "/.well-known/t3/environment";
 export const t3DataDir = `${root}/t3`;
 /** VM Bridge clones each project's repository here. */
 export const checkoutRoot = "/workspace";
@@ -332,7 +334,7 @@ exec t3 --base-dir ${t3DataDir} --host 0.0.0.0 --port ${t3Port} --no-browser
 `;
 
 /** Prints T3's environment descriptor, or exits 1 when no server answers. */
-const probeScript = `fetch("http://127.0.0.1:${t3Port}/.well-known/t3/environment",{signal:AbortSignal.timeout(10000)}).then(r=>r.ok?r.text():Promise.reject()).then(t=>process.stdout.write(t),()=>process.exit(1))`;
+const probeScript = `fetch("http://127.0.0.1:${t3Port}${descriptorPath}",{signal:AbortSignal.timeout(10000)}).then(r=>r.ok?r.text():Promise.reject()).then(t=>process.stdout.write(t),()=>process.exit(1))`;
 const probe = `. ${root}/env && node -e ${quote(probeScript)}`;
 
 /** T3's settings file, which it reloads whenever the file changes. */
@@ -607,7 +609,9 @@ export async function startT3(box: Box, token: string | null, restart = false, f
   if (!descriptor) {
     const options = {
       name: "t3",
-      ready: { http: { port: t3Port, path: "/.well-known/t3/environment" } },
+      // Asked inside the VM. Through the preview the SDK gives each try 1 second, which a VM far away never makes. Whether
+      // the preview works is for whoever connects through it (see `previewAnswers`).
+      ready: { http: { port: t3Port, path: descriptorPath }, from: "sandbox" as const },
       readyTimeoutMs: 120_000,
     };
     try {

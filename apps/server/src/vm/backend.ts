@@ -1,6 +1,7 @@
 import type { Preview } from "@opencoredev/sandbox-sdk";
 import { hashToken } from "../auth/tokens.ts";
-import type { OpenSocket } from "../runtime.ts";
+import { sleep, type OpenSocket } from "../runtime.ts";
+import { descriptorPath } from "./runtime.ts";
 
 /** One Effect RPC frame. VM Bridge forwards T3's payloads without modelling them. */
 export type Frame = { _tag: string; [key: string]: unknown };
@@ -27,6 +28,25 @@ export function previewTarget(preview: Preview | URL, path: string) {
   for (const key of new Set(base.searchParams.keys())) url.searchParams.delete(key);
   for (const [key, value] of base.searchParams) url.searchParams.append(key, value);
   return url;
+}
+
+/** How long one try to reach T3 may take. From Mumbai to a VM in Oregon, a first request took up to 2.6 seconds. */
+const previewTryMs = 10_000;
+
+/**
+ * Waits until T3 answers through a VM's preview. Right after T3 starts, the VM's address may not work yet: a new route on
+ * boxd takes up to about 20 seconds.
+ */
+export async function previewAnswers(preview: Preview, limitMs = 120_000) {
+  const url = previewTarget(preview, descriptorPath);
+  const deadline = Date.now() + limitMs;
+  for (;;) {
+    const response = await fetch(url, { headers: preview.headers, redirect: "error", signal: AbortSignal.timeout(previewTryMs) }).catch(() => null);
+    await response?.body?.cancel();
+    if (response?.ok) return;
+    if (Date.now() >= deadline) throw new Error(`T3 runs on the VM, but the VM's address ${response ? `answers ${response.status}` : "does not answer"}.`);
+    await sleep(250);
+  }
 }
 
 /**
