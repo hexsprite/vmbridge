@@ -128,6 +128,8 @@ async function open(
     await view.written();
     process.exitCode = await agent.run({ ready, session, root, view });
   } finally {
+    // The terminal is still the view's when the agent never took it, with a prompt that would be lost.
+    view.fail();
     // VM Bridge answers at once and removes the worktree in the background, unless it holds work.
     await fetch(new URL(path, session.url), {
       method: "DELETE",

@@ -78,7 +78,7 @@ interface Options {
   terminal: AgentTerminal;
   /** The VM's name, for the window title while it cannot be reached. */
   vm: string;
-  /** Whoever has the keyboard until the program reads keys. */
+  /** Whoever has the keyboard until the program reads keys. They keep it, and what was typed, when this fails before. */
   ahead: {
     /** Gives it up, and answers what was typed until then. */
     take(): string[];
@@ -174,7 +174,6 @@ class VmTerminal {
   async restore() {
     this.ended = true;
     this.live = false;
-    if (!this.listening) this.options.ahead.take();
     clearTimeout(this.startTimer);
     clearTimeout(this.retryTimer);
     this.connection?.close();

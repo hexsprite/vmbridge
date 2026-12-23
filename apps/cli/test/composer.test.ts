@@ -110,3 +110,21 @@ test("a prompt written for a launch that failed can still be copied", () => {
   view.fail();
   expect(written).toContain("a prompt longer than the terminal is wide\n");
 });
+
+test("so can one whose agent never opened, but not one the agent took", () => {
+  const open = () => {
+    const input = Object.assign(new EventEmitter(), { isTTY: true, setRawMode() {}, pause() {}, resume() {} });
+    let written = "";
+    const view = launchView({ isTTY: true, columns: 60, write: (text) => (written += text) }, [], undefined, "draft", input as unknown as Input);
+    input.emit("data", Buffer.from("fix it"));
+    view.ready(ready);
+    return { view, written: () => written };
+  };
+  const failed = open();
+  failed.view.fail();
+  expect(Bun.stripANSI(failed.written())).toMatch(/Ready in[^]*Your prompt was not sent:\nfix it\n/);
+  const taken = open();
+  taken.view.close();
+  taken.view.fail();
+  expect(taken.written()).not.toContain("not sent");
+});

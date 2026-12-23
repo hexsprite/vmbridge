@@ -204,7 +204,7 @@ export type Input = Pick<NodeJS.ReadStream, "isTTY" | "setRawMode" | "resume" | 
 
 export interface LaunchView {
   update(event: Update): void;
-  /** The launch failed. The caller prints why. */
+  /** The launch failed, or ended before the agent took the terminal. The caller prints why. Does nothing after `close`. */
   fail(): void;
   ready(ready: Ready): void;
   /** Resolves once the agent can open with what the user wrote: a draft it cannot take is finished here first. */
@@ -350,7 +350,7 @@ function liveView(out: Output, waiting: string[], now: () => number, prompt: Pro
       launch.end(now(), true);
       const unsent = composer?.draft.text.trim();
       // Written for nothing, unless it can be copied from here.
-      draw([...frame(launch, now(), width(), paint, true), ...(unsent ? ["", paint("muted", "  Your prompt was not sent:")] : [])]);
+      draw([...(result ?? frame(launch, now(), width(), paint, true)), ...(unsent ? ["", paint("muted", "  Your prompt was not sent:")] : [])]);
       if (unsent) out.write(`${unsent}\n\n`);
       stop();
     },
