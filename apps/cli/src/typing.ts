@@ -94,6 +94,8 @@ export class Typing {
   private drawn: { from: number; to: number; at: number } | null = null;
   /** What to say after a prompt that waits for the VM. Null while the VM can be reached. */
   private waiting: string | null = null;
+  /** Whether a narrower window wrapped the lines while the VM was away. Where the cursor went is not known until Claude Code draws again. */
+  private wrapped = false;
   /** Whether the user is in this window, once the terminal has said so. */
   private focused = false;
   private cutOff = "";
@@ -195,6 +197,7 @@ export class Typing {
   offline(note: string | null) {
     return this.next(() => {
       this.waiting = note;
+      if (note === null) this.wrapped = false;
       this.trustInput();
       this.redraw();
     });
@@ -211,12 +214,14 @@ export class Typing {
 
   resize(cols: number, rows: number) {
     return this.next(() => {
-      // The terminal has already moved its text around. Claude Code draws everything again, unless its VM is away.
-      if (this.waiting !== null) this.write(this.takeAllOff());
+      // The terminal has already moved its text around. Claude Code draws everything again, unless its VM is away. Then
+      // what was typed stays as it is in a narrower window.
+      if (this.waiting !== null && cols < this.screen.cols) this.wrapped = true;
+      if (this.waiting !== null && !this.wrapped) this.write(this.takeAllOff());
       this.drawn = null;
       this.selecting.forget();
       this.unknown();
-      this.trustInput();
+      if (!this.wrapped) this.trustInput();
       this.screen.resize(cols, rows);
       if (this.waiting !== null) this.redraw();
     });
@@ -258,6 +263,7 @@ export class Typing {
 
   /** What to draw over the VM's screen. A fault in it must not stop the VM's output, or giving the terminal back. */
   private overlay() {
+    if (this.wrapped) return "";
     try {
       return this.selecting.update() + this.update();
     } catch {

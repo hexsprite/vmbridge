@@ -352,6 +352,33 @@ test("Claude Code hears whether the user is in the window once the VM is back, a
   expect(client.typed().slice(3)).toEqual(["\x1b[I", "a"]);
 });
 
+test("a click wakes the VM though the connection is lost before it is heard, and coming to the window does not", async () => {
+  for (const [does, wakes] of [["\x1b[<0;10;10M", true], ["\x1b[I", false]] as const) {
+    for (const lost of ["before", "after"]) {
+      const client = await started();
+      const asked = () => client.requests.filter(({ tag, payload }) => tag === "terminal.write" && payload.data === "").length;
+      client.vm.answer = () => "This terminal's VM is not connected, so nothing was sent.";
+      if (lost === "before") {
+        client.vm.refuse = true;
+        client.cut();
+        await client.sees("Reconnecting to vm1");
+      }
+      client.type(does);
+      if (lost === "after") {
+        await client.sees("Reconnecting to vm1");
+        client.cut();
+      } else await Bun.sleep(50);
+      const before = asked();
+      const attaches = () => client.requests.filter(({ tag }) => tag === "terminal.attach").length;
+      const attached = attaches();
+      client.vm.refuse = false;
+      await until("the next attach", () => attaches() > attached);
+      await Bun.sleep(50);
+      expect([does, lost, asked() > before]).toEqual([does, lost, wakes]);
+    }
+  }
+});
+
 test("Ctrl+C leaves while the VM cannot be reached, and gives the terminal back", async () => {
   const client = await started();
   client.vm.refuse = true;

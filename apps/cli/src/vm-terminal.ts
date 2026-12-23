@@ -120,6 +120,8 @@ class VmTerminal {
   /** Whether the window's title says that the program cannot be reached. */
   private signed = false;
   private held: Key[] = [];
+  /** Whether the user typed or clicked since the program could last be reached, which wakes its VM. */
+  private wanted = false;
   private order = 0;
   /** When the program last got something the user did. */
   private usedAt = -Infinity;
@@ -265,7 +267,7 @@ class VmTerminal {
       },
     );
     // VM Bridge stops waking a VM once whoever typed is gone, so it hears that they are back.
-    if (this.held.length) this.wake();
+    if (this.wanted) this.wake();
   }
 
   /** Input for a sleeping VM wakes it, even input as empty as this. The keys follow once it is back. */
@@ -402,7 +404,9 @@ class VmTerminal {
       this.connection?.request("terminal.close", { ...this.id, deleteHistory: true });
       return this.done.resolve(0);
     }
-    if (!this.live) this.wake();
+    if (this.live) return;
+    this.wanted = true;
+    this.wake();
   }
 
   /** Sends a key without waiting for the last one's answer. The connection keeps their order. */
@@ -422,6 +426,7 @@ class VmTerminal {
       // One that quits must not wait for the VM either: it would quit Claude Code much later, or wake the VM for nobody.
       if (typed && !notTyped.test(typed) && !quits(typed)) this.held.push({ order, data: typed });
       else void this.typing.dropped(order);
+      if (!notTyped.test(data) && !quits(data)) this.wanted = true;
       this.pause();
     });
   }
@@ -429,6 +434,7 @@ class VmTerminal {
   private resume() {
     if (this.live) return;
     this.live = true;
+    this.wanted = false;
     void this.typing.offline(null);
     if (this.signed && !this.suspended) process.stdout.write(this.modes.title());
     this.signed = false;

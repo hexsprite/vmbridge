@@ -242,6 +242,29 @@ test("while the VM is away letters show though it never drew one, and after the 
   expect(await terminal.input()).toBe("❯ hi|");
 });
 
+test.each([30, 24, 60])("a window that becomes %d columns wide while the VM is away loses nothing on it", async (cols) => {
+  const user = new Terminal({ ...size, allowProposedApi: true, scrollback: 0 });
+  const typing = new Typing(size, (text) => user.write(text));
+  // All of it in order, however the lines are wrapped.
+  const shown = async () => {
+    await new Promise<void>((resolve) => user.write("", resolve));
+    const buffer = user.buffer.active;
+    return Array.from({ length: size.rows }, (_, y) => buffer.getLine(buffer.baseY + y)!.translateToString(true)).join("").replace(/\s/g, "");
+  };
+  await typing.output(`\x1b[H\x1b[2J${rule}\r\n❯\u00a0\r\n${rule}\r\n  ? for shortcuts\x1b[2A\x1b[3G`);
+  await typing.focus(true);
+  await typing.offline(" sends later");
+  for (const [id, letter] of [..."a text that is near thirty"].entries()) await typing.sent(id, letter);
+  const before = await shown();
+  expect(before).toBe(`${rule}❯atextthatisnearthirty${rule}?forshortcuts`);
+  user.resize(cols, size.rows);
+  await typing.resize(cols, size.rows);
+  expect(await shown()).toBe(before);
+  // Where the cursor is stays known only in a wider one.
+  await typing.sent(100, "X");
+  expect(await shown()).toBe(cols > size.cols ? before.replace("thirty", "thirtyX") : before);
+});
+
 test("a key that never got to the VM does not hold back the letters after it", async () => {
   const terminal = await ready();
   await terminal.typing.offline(" sends once vm1 is back");
