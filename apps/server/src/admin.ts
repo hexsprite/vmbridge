@@ -243,8 +243,11 @@ export class Admin {
       return json({ ok: true }, 202);
     }
     if (path === "/events" && method === "GET") {
-      // Only an app on this machine stands in for its notifications: one on another machine shows them there.
-      const notifies = new URL(request.url).searchParams.get("notifies") === "1" && isLoopback(address);
+      // Only an app on this machine stands in for its notifications: one on another machine shows them there. A proxy on
+      // this machine connects from loopback too, but keeps the name it was asked for.
+      const { hostname, searchParams } = new URL(request.url);
+      const local = isLoopback(address) && ["127.0.0.1", "localhost", "[::1]"].includes(hostname);
+      const notifies = searchParams.get("notifies") === "1" && local;
       return this.events(request, notifies);
     }
     if (path === "/traffic" && method === "GET") return json(this.deps.traffic.recent);
@@ -1007,6 +1010,7 @@ export class Admin {
         request.signal.addEventListener("abort", close);
       },
       cancel: () => {
+        if (closed) return;
         closed = true;
         cleanup();
       },
