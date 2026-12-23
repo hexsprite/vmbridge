@@ -261,7 +261,7 @@ class VmTerminal {
     if (this.hidden === null) this.resume();
   }
 
-  /** Types the command that turns the VM's shell into the program, and shows nothing and shows nothing until it has. */
+  /** Types the command that turns the VM's shell into the program, and shows nothing until it has. */
   private start(pid: number) {
     const { command } = this.options.terminal;
     this.pause();
