@@ -15,7 +15,7 @@ test("a prompt written while Claude Code started is printed when its terminal ne
       if (server.upgrade(request)) return;
       requests.push(request.method);
       if (request.method === "DELETE") return new Response(null, { status: 202 });
-      const event = { ready: { path: "/ws", projectId: "p", vmId: "v", vm: "vm1", name: "ab12", branch: "claude/ab12", base: null, terminal: { threadId: "t", terminalId: "claude", cwd: "/", command: "x", marker: "m", pid: null } } };
+      const event = { ready: { path: "/ws", projectId: "p", vmId: "v", vm: "vm1", name: "ab12", branch: "claude/ab12\x1b]0;title\x07", base: null, terminal: { threadId: "t", terminalId: "claude", cwd: "/", command: "x", marker: "m", pid: null } } };
       return new Response(
         new ReadableStream({
           async start(controller) {
@@ -65,6 +65,8 @@ await launch(claudeCode, {}).catch((error) => {
     expect(await child.exited).toBe(1);
     await Bun.sleep(20);
     expect(Bun.stripANSI(shown)).toMatch(/Your prompt was not sent:\r\nfix the login\r\n[^]*No terminal here\./);
+    // The branch comes from the VM.
+    expect(shown).toContain("Cleaning up claude/ab12 ]0;title  in the background.");
     expect(child.terminal!.localFlags).toBe(flags);
     expect(requests).toEqual(["POST", "DELETE"]);
   } finally {
