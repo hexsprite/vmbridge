@@ -19,7 +19,7 @@ const vmText = (worktree: OpenCodeWorktree) => `${worktree.vm} ${worktree.asleep
 const shown = 6;
 const maxWidth = 80;
 
-/** The picker's lines with `selected` highlighted, scrolled to keep it in view. */
+/** The picker's lines with `selected` highlighted, or none when it is -1, scrolled to keep it in view. */
 export function pickerFrame(project: string, worktrees: OpenCodeWorktree[], selected: number, now: number, width: number, paint: Paint) {
   const inner = Math.min(width - 1, maxWidth);
   const first = Math.min(Math.max(0, selected - shown + 1), Math.max(0, worktrees.length - shown));
@@ -80,8 +80,8 @@ export function worktreeList(agent: AgentKind, project: string, worktrees: OpenC
 
 /**
  * Lets the user pick a worktree with the keyboard. Answers its name, or null when they cancel. `checked` is the list
- * as it is now, which takes the place of `worktrees` once it comes. The list is cleared afterwards, so what runs next
- * starts where it began.
+ * as it is now, which takes the place of `worktrees` once it comes. When that is empty, this says so and answers null.
+ * The list is cleared afterwards, so what runs next starts where it began.
  */
 export function pickWorktree(
   project: string,
@@ -115,11 +115,14 @@ export function pickWorktree(
     };
     const onKey = (chunk: Buffer) => {
       const key = keyOf(chunk.toString());
-      if (key === "up") selected = (selected - 1 + worktrees.length) % worktrees.length;
+      if (key === "up") selected = selected > 0 ? selected - 1 : worktrees.length - 1;
       else if (key === "down") selected = (selected + 1) % worktrees.length;
-      else if (key === "open") return finish(worktrees[selected]!.name);
       else if (key === "cancel") return finish(null);
-      else return;
+      else {
+        const chosen = worktrees[selected];
+        if (key === "open" && chosen) finish(chosen.name);
+        return;
+      }
       render();
     };
     out.write("\x1b[?25l");
@@ -130,10 +133,15 @@ export function pickWorktree(
     render();
     void checked?.then(
       (fresh) => {
-        if (!open || !fresh.length) return;
-        // The one under the cursor stays there, wherever it is now.
-        const at = fresh.findIndex(({ name }) => name === worktrees[selected]!.name);
-        selected = at >= 0 ? at : Math.min(selected, fresh.length - 1);
+        if (!open) return;
+        if (!fresh.length) {
+          finish(null);
+          out.write(`No worktrees of ${project} to open again.\n`);
+          return;
+        }
+        // The one under the cursor stays there, wherever it is now. When it is gone none is, or an Enter meant for it
+        // would open another.
+        selected = fresh.findIndex(({ name }) => name === worktrees[selected]!.name);
         worktrees = fresh;
         render();
       },
