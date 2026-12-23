@@ -313,23 +313,37 @@ describe("the resume list", () => {
 });
 
 describe("closing vmbridge opencode", () => {
-  test("answers before the VM removes the worktree, then forgets it once removed", async () => {
+  const setup = () => {
     const db = openDatabase(":memory:");
     const store = new Store(db, testEncryption);
     store.insertProject({ id: "p1", url: "https://github.com/acme/app.git", branch: null, title: "app", createdAt: 0 });
     store.insertVm({ id: "vm1", provider: "boat", name: "vm1", size: "2x4", state: "ready", createdAt: 0 });
     store.addProjectVm("p1", "vm1");
     store.addOpenCodeWorktree({ projectId: "p1", vmId: "vm1", name: "ab12cd34", branch: "opencode/ab12cd34", base: "main" });
-    const removal = Promise.withResolvers<{ removed: boolean }>();
+    const removal = Promise.withResolvers<Awaited<ReturnType<Hub["fleet"]["removeWorktree"]>>>();
     const fleet = { removeWorktree: () => removal.promise } as unknown as Hub["fleet"];
     const handle = openCodeLauncher({ store, hub: { fleet } as Hub, clones: {} as never, traffic: new Traffic(db), githubToken: () => undefined });
     const body = JSON.stringify({ projectId: "p1", vmId: "vm1", name: "ab12cd34" });
-    const response = await handle(new Request("http://bridge.test/api/vmbridge/opencode", { method: "DELETE", body }));
-    expect(response.status).toBe(202);
+    const close = () => handle(new Request("http://bridge.test/api/vmbridge/opencode", { method: "DELETE", body }));
+    return { store, removal, close };
+  };
+
+  test("answers before the VM removes the worktree, then forgets it once removed", async () => {
+    const { store, removal, close } = setup();
+    expect((await close()).status).toBe(202);
     expect(store.openCodeWorktrees("p1")).toHaveLength(1);
     removal.resolve({ removed: true });
     await Bun.sleep(0);
     expect(store.openCodeWorktrees("p1")).toEqual([]);
+  });
+
+  test("notes the branch and the last prompt of one that is kept, on one line", async () => {
+    const { store, removal, close } = setup();
+    store.touchOpenCodeWorktree("p1", "ab12cd34", { sessionId: "ses_1", text: "before" });
+    await close();
+    removal.resolve({ removed: false, branch: "login", prompt: "fix the\n  login page" });
+    await Bun.sleep(0);
+    expect(store.openCodeWorktrees("p1")).toMatchObject([{ branch: "login", lastPrompt: "fix the login page", sessionId: "ses_1" }]);
   });
 });
 

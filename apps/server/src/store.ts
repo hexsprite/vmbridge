@@ -462,11 +462,11 @@ export class Store extends EventEmitter<{ openCodeRevoked: [projectId: string] }
   }
 
   /** Notes a use of a worktree, with the session it prompted in and the prompt when the use was one. */
-  touchOpenCodeWorktree(projectId: string, name: string, prompt?: { sessionId: string; text: string | null }) {
+  touchOpenCodeWorktree(projectId: string, name: string, prompt?: { sessionId?: string; text: string | null }) {
     if (prompt) {
       this.db.run(
-        "UPDATE opencode_worktrees SET last_used_at = ?, session_id = ?, last_prompt = COALESCE(?, last_prompt) WHERE project_id = ? AND name = ?",
-        Date.now(), prompt.sessionId, prompt.text, projectId, name,
+        "UPDATE opencode_worktrees SET last_used_at = ?, session_id = COALESCE(?, session_id), last_prompt = COALESCE(?, last_prompt) WHERE project_id = ? AND name = ?",
+        Date.now(), prompt.sessionId ?? null, prompt.text, projectId, name,
       );
     } else this.db.run("UPDATE opencode_worktrees SET last_used_at = ? WHERE project_id = ? AND name = ?", Date.now(), projectId, name);
   }

@@ -26,6 +26,8 @@ export interface TerminalProgram {
    * and `children` (see `helpers`).
    */
   idle: string;
+  /** A JavaScript function of a worktree: the last prompt the user sent there. It can use `read`, `newest` and `lastEntry`. */
+  lastPrompt: string;
 }
 
 export const terminalPrograms = [claude, pi];
@@ -121,6 +123,30 @@ node -e ${quote(joinScript)} /proc ${variable(program)} ${quote(folder)}`,
     60_000,
   );
   return pid ? Number(pid) : null;
+}
+
+/** Prints the last prompt the user sent in a worktree, or nothing. */
+const promptScript = (program: TerminalProgram) => `${helpers}
+// The log last written in a folder. A conversation opened again goes on in its old one.
+const newest = (folder) => list(folder).map((name) => folder + "/" + name).filter((path) => path.endsWith(".jsonl"))
+  .sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs)[0] ?? "";
+// What "pick" makes of the last entry of a log it takes. The very last may be half written.
+const lastEntry = (path, pick) => {
+  const lines = read(path).split("\\n");
+  for (let at = lines.length - 1; at >= 0; at--) {
+    try {
+      const found = pick(JSON.parse(lines[at]));
+      if (found) return found;
+    } catch {}
+  }
+};
+process.stdout.write((${program.lastPrompt})(process.argv[1]) ?? "");`;
+
+/** The last prompt the user sent to the agent in a worktree, from the agent's own files, or undefined when there is none. */
+export async function lastPrompt(box: Box, program: TerminalProgram, worktree: string) {
+  const script = `. ${root}/env
+node -e ${quote(promptScript(program))} ${quote(worktree)}`;
+  return (await runProgram(box, script, `Reading ${program.label}'s last prompt`, 30_000)) || undefined;
 }
 
 /** Whether one of these agents is working in a terminal on this VM, so it must not sleep or restart now. */

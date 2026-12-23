@@ -10,7 +10,7 @@ import type { Traffic } from "../traffic.ts";
 import type { Clones } from "./clones.ts";
 import type { Hub } from "./hub.ts";
 import { githubName } from "./repos.ts";
-import { openCodePrefix } from "./opencode.ts";
+import { openCodePrefix, promptText } from "./opencode.ts";
 import { issueSession } from "./opencode-auth.ts";
 
 /** A branch as the clone flow takes one. */
@@ -236,10 +236,10 @@ async function finish({ store, hub, traffic }: Deps, kind: LaunchKind, agent: La
     return Response.json({ error: "No such worktree." }, { status: 404 });
   }
   void hub.fleet.removeWorktree(vmId, projectId, name, kind).then(
-    ({ removed, branch }) => {
+    ({ removed, branch, prompt }) => {
       if (removed) store.removeOpenCodeWorktree(projectId, name);
       else {
-        store.touchOpenCodeWorktree(projectId, name);
+        store.touchOpenCodeWorktree(projectId, name, prompt ? { text: promptText({ text: prompt }) } : undefined);
         if (branch) store.setOpenCodeWorktreeBranch(projectId, name, branch);
       }
       traffic.record({ kind: "system", operation: `${agent.label} worktree ${name} ${removed ? "removed" : "kept"}`, vmId, status: "ok" });

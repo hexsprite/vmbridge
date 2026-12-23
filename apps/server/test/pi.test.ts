@@ -1,11 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, utimesSync } from "node:fs";
 import { isCtrl, notTyped, portablePiSettings } from "@vmbridge/contracts";
 import type { Hub } from "../src/gateway/hub.ts";
 import { isAgentReport, terminalAgents } from "../src/gateway/terminal-launch.ts";
 import { claude } from "../src/vm/claude.ts";
 import { pi } from "../src/vm/pi.ts";
-import { forgetProgram, installProgram, markerOf, prepareProgram, programsBusy } from "../src/vm/terminal-programs.ts";
+import { forgetProgram, installProgram, lastPrompt, markerOf, prepareProgram, programsBusy } from "../src/vm/terminal-programs.ts";
 import { vm, worktree } from "./terminal-vm.ts";
 
 const root = "/workspace/.vmbridge";
@@ -180,5 +180,27 @@ describe("whether Pi is working", () => {
     expect(await forgetProgram(box, pi, worktree, 100)).toBe(false);
     // Claude Code never ran in this worktree.
     expect(await forgetProgram(box, claude, worktree, 100)).toBe(true);
+  });
+});
+
+describe("the last prompt in a worktree", () => {
+  const lines = (...entries: unknown[]) => entries.map((entry) => `${JSON.stringify(entry)}\n`).join("");
+
+  test("is read from the conversation Pi last wrote to", async () => {
+    const { at, box, write } = vm(pi);
+    expect(await lastPrompt(box, pi, worktree)).toBeUndefined();
+    const folder = `${root}/pi/sessions/--${at(worktree).slice(1).replaceAll("/", "-")}--`;
+    const said = (role: string, ...texts: string[]) => ({ type: "message", message: { role, content: texts.map((text) => ({ type: "text", text })) } });
+    write(`${folder}/2026-01-01_a.jsonl`, lines({ type: "session" }, said("user", "first"), said("user", "fix the 'login'\npage"), said("assistant", "Done.")) + '{"type":"mess');
+    write(`${folder}/2026-01-02_b.jsonl`, lines({ type: "session" }, said("user", "older")));
+    utimesSync(at(`${folder}/2026-01-02_b.jsonl`), 1, 1);
+    expect(await lastPrompt(box, pi, worktree)).toBe("fix the 'login'\npage");
+  });
+
+  test("is read from Claude Code's own history, past the prompts of other worktrees", async () => {
+    const { at, box, write } = vm(claude);
+    expect(await lastPrompt(box, claude, worktree)).toBeUndefined();
+    write(`${root}/claude/history.jsonl`, lines({ display: "first", project: at(worktree) }, { display: "second", project: at(worktree) }, { display: "elsewhere", project: "/other" }));
+    expect(await lastPrompt(box, claude, worktree)).toBe("second");
   });
 });

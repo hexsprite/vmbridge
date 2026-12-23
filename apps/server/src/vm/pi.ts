@@ -96,4 +96,6 @@ ${ready}
 exec ${app}/pi --continue --approve -e ${quote(`${folder}/vmbridge.js`)}`,
   /** Pi runs each command, its own and those the user types after \`!\`, as a process group of its own. Anything not known here counts as work. */
   idle: `(pid, folder) => read(folder + "/state") === "idle" && !children(pid).some(({ id, group }) => id === group)`,
+  lastPrompt: `(worktree) => lastEntry(newest("${config}/sessions/--" + worktree.slice(1).replace(/[/:]/g, "-") + "--"), ({ message }) =>
+  message?.role === "user" && [message.content].flat().map((part) => part.text ?? part).filter((text) => typeof text === "string").join(" "))`,
 };

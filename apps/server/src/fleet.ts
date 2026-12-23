@@ -39,7 +39,7 @@ import {
 } from "./vm/opencode.ts";
 import { codexBusy, codexPort, startCodex, stopCodex } from "./vm/codex.ts";
 import { syncSkills } from "./vm/skills.ts";
-import { forgetProgram, programsBusy, terminalPrograms } from "./vm/terminal-programs.ts";
+import { forgetProgram, lastPrompt, programsBusy, terminalPrograms } from "./vm/terminal-programs.ts";
 import { checkoutRoot, cloneProgram, credentialsFingerprint, prepareVm, quote, readCodexAuth, root, runProgram, resolveT3Version, startT3, t3Port, writeCodexAuth, writeCredentials, type VmCredentials } from "./vm/runtime.ts";
 
 type FleetEvents = {
@@ -1969,21 +1969,25 @@ ${makeWorktreeProgram(checkout, name, branch, base)}`,
   /**
    * Removes a worktree `worktree` made once nothing in it would be lost (see `removeWorktreeProgram`). It stays while an
    * agent works on the VM, which may be in it, while its own agent is open in a terminal, as after the user's terminal
-   * closed, and when the VM is asleep, which is not worth waking for. Answers whether it is
-   * gone, and the branch a kept one is on when the VM said.
+   * closed, and when the VM is asleep, which is not worth waking for. Answers whether it is gone, and of a kept one the
+   * branch it is on and the last prompt in it, when the VM said.
    */
-  async removeWorktree(vmId: string, projectId: string, name: string, agent: LaunchKind = "opencode"): Promise<{ removed: boolean; branch?: string }> {
+  async removeWorktree(vmId: string, projectId: string, name: string, agent: LaunchKind = "opencode"): Promise<{ removed: boolean; branch?: string; prompt?: string }> {
     const box = this.boxes.get(vmId);
     const checkout = this.project(projectId).vms.find((entry) => entry.vmId === vmId)?.checkoutPath;
     if (!box || !checkout || !worktreeName.test(name)) return { removed: false };
     const release = this.lease(vmId);
     try {
-      if (await agentBusy(box)) return { removed: false };
+      const path = worktreePath(checkout, name);
       const program = terminalPrograms.find(({ kind }) => kind === agent);
-      if (program && !(await forgetProgram(box, program, worktreePath(checkout, name)))) return { removed: false };
+      // OpenCode's and Codex's prompts pass through VM Bridge, which notes them on the way.
+      const prompt = program ? lastPrompt(box, program, path).catch(() => undefined) : undefined;
+      const kept = async (branch?: string) => ({ removed: false, branch, prompt: await prompt });
+      if (await agentBusy(box)) return kept();
+      if (program && !(await forgetProgram(box, program, path))) return kept();
       const answer = await runProgram(box, removeWorktreeProgram(checkout, name, agent), "Removing a worktree");
       if (answer === "removed") return { removed: true };
-      return { removed: false, branch: answer.replace(/^kept ?/, "").trim() || undefined };
+      return kept(answer.replace(/^kept ?/, "").trim() || undefined);
     } finally {
       release();
     }
