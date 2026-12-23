@@ -1,0 +1,82 @@
+// `vmbridge codex`: the user's own Codex app, on the Codex server VM Bridge runs on a VM.
+import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { codexRelay } from "./codex-relay.ts";
+import type { TerminalAgent } from "./launch.ts";
+
+/**
+ * The settings of this computer's config.toml that mean the same on any machine. Nothing here can hold a secret or name
+ * a file, a command or a server.
+ */
+const portable = [
+  "model",
+  "model_reasoning_effort",
+  "model_reasoning_summary",
+  "model_verbosity",
+  "service_tier",
+  "personality",
+  "web_search",
+  "approval_policy",
+  "sandbox_mode",
+] as const;
+
+/**
+ * The portable settings in a config.toml. The relay sends them with each thread the app starts, so the VM's config.toml,
+ * which T3's threads share, stays as it is.
+ */
+export function portableSettings(toml: string) {
+  const config = Bun.TOML.parse(toml) as Record<string, unknown>;
+  const settings: Record<string, string> = {};
+  for (const name of portable) {
+    const value = config[name];
+    // Another provider's model means nothing to the VM's sign-in.
+    if (typeof value !== "string" || (name === "model" && (config.model_provider ?? "openai") !== "openai")) continue;
+    settings[name] = value;
+  }
+  return settings;
+}
+
+function localSettings() {
+  try {
+    return portableSettings(readFileSync(join(process.env.CODEX_HOME || join(homedir(), ".codex"), "config.toml"), "utf8"));
+  } catch {
+    // There is none, or Codex's app will say what is wrong with it.
+    return {};
+  }
+}
+
+/** Codex's app, recent enough to work on another machine. OpenAI calls that experimental, so it asks the app itself. */
+function checkCodex() {
+  const found = Bun.which("codex");
+  if (!found) throw new Error("Codex is not installed. Install it with `npm install -g @openai/codex`, then run this again.");
+  const ask = (option: string) => Bun.spawnSync([found, option], { stderr: "pipe" }).stdout.toString();
+  if (!ask("--help").includes("--remote-auth-token-env")) {
+    throw new Error(`This is ${ask("--version").trim() || "an unknown Codex"}, which cannot work on a VM. Update Codex, then run this again.`);
+  }
+  return found;
+}
+
+const tokenVariable = "VMBRIDGE_CODEX_TOKEN";
+
+export const codex: TerminalAgent = {
+  kind: "codex",
+  label: "Codex",
+  check: () => void checkCodex(),
+  async run({ ready, session, root }) {
+    const relay = codexRelay(new URL(ready.path, session.url), { password: ready.password, settings: localSettings() });
+    try {
+      const child = Bun.spawn(
+        [
+          checkCodex(),
+          ...(ready.sessionId ? ["resume", ready.sessionId] : []),
+          ...["--remote", relay.url, "--remote-auth-token-env", tokenVariable, "--cd", ready.directory],
+        ],
+        { cwd: root, env: { ...process.env, [tokenVariable]: relay.token }, stdio: ["inherit", "inherit", "inherit"] },
+      );
+      return await child.exited;
+    } finally {
+      relay.stop();
+    }
+  },
+};

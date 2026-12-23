@@ -5,6 +5,7 @@ import { parseArgs } from "node:util";
 import { compiled, linkManager, dashboardKey, dataDir, defaultPort, start, version } from "@vmbridge/server";
 import { pidFile, restartSignal, runningPid, stopProcess } from "./process.ts";
 import { protectLog, service, serviceAddresses } from "./service.ts";
+import { codex } from "./codex.ts";
 import { launch, resume, type TerminalAgent } from "./launch.ts";
 import { openCode } from "./opencode.ts";
 import { placementMcp } from "./placement-mcp.ts";
@@ -27,6 +28,8 @@ Usage:
   vmbridge password                                    Set a new dashboard password
   vmbridge opencode [--branch <name>]                  Open OpenCode on a VM, in a new worktree of this repository
   vmbridge opencode resume [<id>]                      Open a worktree again, picked from a list
+  vmbridge codex [--branch <name>]                     Open Codex on a VM, in a new worktree of this repository
+  vmbridge codex resume [<id>]                         Open a worktree again, picked from a list
   vmbridge login <pairing link>                        Sign this terminal in to VM Bridge on another machine
 
 \`vb\` is a short name for \`vmbridge\`.
@@ -205,7 +208,7 @@ async function stop() {
 }
 
 /** The agents that open on a VM, each its own command. */
-const terminalAgents: TerminalAgent[] = [openCode];
+const terminalAgents: TerminalAgent[] = [openCode, codex];
 
 async function main() {
   const { values, positionals } = parseArgs({
