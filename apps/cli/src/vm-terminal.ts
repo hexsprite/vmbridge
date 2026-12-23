@@ -6,7 +6,7 @@
 import { isCtrl, notTyped, type AgentTerminal } from "@vmbridge/contracts";
 import { claudeApp } from "./claude.ts";
 import { copyFromSequence } from "./clipboard.ts";
-import { released } from "./line-edit.ts";
+import { keysOf, plain, released } from "./line-edit.ts";
 import { Connection, type Wire } from "./rpc-connection.ts";
 import type { TerminalApp } from "./terminal-app.ts";
 import { TerminalModes } from "./terminal-modes.ts";
@@ -14,6 +14,10 @@ import { Typing } from "./typing.ts";
 
 /** The longest text one `terminal.write` takes, in UTF-16 units. */
 const writeLimit = 65_536;
+/** T3 takes writes side by side, so those that get there in the same moment can reach the program in another order. */
+const apartMs = 5;
+/** How long to wait for the next piece of a paste. A terminal hands over a long one in pieces of a kilobyte. */
+const pieceMs = 20;
 /** How much of the past output to read when joining a running program, to learn what it switched on in its terminal. */
 const historyBytes = 200_000;
 /** The shell takes a moment to become the program, longer on a VM that just woke. */
@@ -39,7 +43,6 @@ const namedEnter = "\x1b[13u";
 
 /** What the terminal says about the mouse, about the user coming to its window or leaving it, and about keys let go. */
 const reports = new RegExp(`\\x1b\\[(?:<\\d+;\\d+;\\d+[Mm]|[IO])|${released.source}`, "g");
-const endsInEnter = /(?:\r|\x1b\[13u)$/;
 const quits = (data: string) => isCtrl(data, "c") || isCtrl(data, "d");
 
 /** Cuts text into writes that fit, never inside a character of two units. */
@@ -66,6 +69,8 @@ interface Key {
   /** Whether it ends inside a paste, where a line's end is text and not Enter. */
   pasting: boolean;
 }
+
+const withNamedEnter = (key: Key) => (key.pasting ? key : { ...key, data: key.data.replace(/\r$/, namedEnter) });
 
 interface Snapshot extends Wire {
   status: string;
@@ -129,12 +134,15 @@ class VmTerminal {
   private size = this.localSize();
   /** The rows it has. Fewer than here while another terminal shows it too, as the smallest one counts. */
   private rows = this.size.rows;
-  /** Whether keys go to the program now. Otherwise they wait in `held`. */
+  /** Whether keys can go to the program now. */
   private live = false;
   /** Whether the window's title says that the program cannot be reached. */
   private signed = false;
+  /** Keys not sent yet, in the order they were typed. */
   private held: Key[] = [];
-  /** What the program wrote since it reads keys. Null once it takes an Enter: until then one waits in `held`, with all typed after it. */
+  /** Set while the next write waits, as the last one went only just now or more of a paste is to come. */
+  private nextTimer?: Timer;
+  /** What the program wrote since it reads keys. Null once it takes an Enter: until then one stays in `held`, with all typed after it. */
   private starting: string | null = null;
   /** Whether a paste has begun and not ended, with the end of what was typed last, as its marks can come in two pieces. */
   private paste = { open: false, tail: "" };
@@ -209,6 +217,7 @@ class VmTerminal {
     clearTimeout(this.enterTimer);
     clearTimeout(this.retryTimer);
     clearTimeout(this.goodbyeTimer);
+    clearTimeout(this.nextTimer);
     this.connection?.close();
     await this.typing.stop();
     const { stdin, stdout } = process;
@@ -398,7 +407,7 @@ class VmTerminal {
   private takesEnter() {
     clearTimeout(this.enterTimer);
     this.starting = null;
-    if (this.live) this.sendHeld();
+    if (!this.nextTimer) this.next();
   }
 
   /** Shows output, but for the program's advice on how to come back. That is the last it says, so this ends with it. */
@@ -490,7 +499,7 @@ class VmTerminal {
       // A click wakes the VM, but the screen it was meant for is gone by then.
       data = data.replace(reports, "");
     }
-    const leaves = this.live && !this.held.length && this.ends(pressed);
+    const leaves = this.live && this.starting === null && this.ends(pressed);
     for (const part of writes(data)) {
       const seen = this.paste.tail + part;
       const [begun, ended] = [seen.lastIndexOf("\x1b[200~"), seen.lastIndexOf("\x1b[201~")];
@@ -500,8 +509,13 @@ class VmTerminal {
       const keys = part.replace(reports, "");
       if (keys && !notTyped.test(keys)) void this.typing.sent(key.order, keys);
       if (part.includes("\x1b[<")) void this.typing.pointed(part);
-      this.pass(key);
+      // Pi waits for what the terminal says about its colors before it takes an Enter.
+      if (this.starting !== null && notTyped.test(part)) this.send([key]);
+      else this.held.push(key);
     }
+    if (leaves) while (this.held.length) this.sendNext();
+    else if (this.paste.open) this.nextTimer ??= setTimeout(this.next, pieceMs);
+    else if (!this.nextTimer) this.next();
     if (leaves && this.app.advice) return this.quit();
     // The program takes a moment to end, which is not worth a wait. VM Bridge tidies up once it has.
     if (leaves) {
@@ -525,25 +539,68 @@ class VmTerminal {
     return ends;
   }
 
-  /** Sends a key without waiting for the last one's answer. The connection keeps their order. */
-  private send({ order, data, pasting }: Key) {
+  /** Sends what is held, in as few writes as it takes and those a little apart. */
+  private readonly next = () => {
+    clearTimeout(this.nextTimer);
+    this.nextTimer = undefined;
+    if (this.live && this.sendNext()) this.nextTimer = setTimeout(this.next, this.paste.open ? pieceMs : apartMs);
+  };
+
+  private sendNext() {
+    const keys = this.held.splice(0, this.fitting());
+    // An Enter in one piece with text could be taken for a part of it.
+    if (keys.length > 1) keys.push(withNamedEnter(keys.pop()!));
+    if (keys.length) this.send(keys);
+    return keys.length > 0;
+  }
+
+  /**
+   * How many of the held keys go in the next write. The apps read each key in it on its own, but not what comes right
+   * behind an Enter, which is then a line's end to them, or behind an Esc, which is then Alt.
+   */
+  private fitting() {
+    let length = 0;
+    for (const [at, { data, pasting }] of this.held.entries()) {
+      length += data.length;
+      if (at && length > writeLimit) return at;
+      const last = pasting ? "" : plain(keysOf(data).at(-1) ?? "");
+      if (last === "\r" && this.starting !== null) return at;
+      if (last === "\r" || last === "\x1b") return at + 1;
+    }
+    return this.held.length;
+  }
+
+  /** Sends keys in one write, without waiting for the last one's answer. */
+  private send(keys: Key[]) {
     const { connection } = this;
     if (!connection) return;
-    this.unanswered.add(order);
+    const data = keys.map((key) => key.data).join("");
+    for (const { order } of keys) this.unanswered.add(order);
     if (!notTyped.test(data)) this.usedAt = performance.now();
     // Only to this program: a new shell in its place must not get what was meant for it.
     connection.request("terminal.write", { ...this.id, data, expectedPid: this.pid }, (frame) => {
-      this.unanswered.delete(order);
+      for (const { order } of keys) this.unanswered.delete(order);
       const failure = connection.failure(frame);
-      if (!failure) return void this.typing.taken(order);
+      if (!failure) {
+        for (const { order } of keys) void this.typing.taken(order);
+        return;
+      }
       // Only a key VM Bridge says it did not send is sent again. Any other may have arrived.
       if (!/nothing was sent/i.test(failure)) return void this.typing.forget();
-      const typed = data.replace(reports, "");
-      // One that quits must not wait for the VM either: it would quit the program much later, or wake the VM for nobody.
-      if (typed && !notTyped.test(typed) && !quits(typed)) this.held.push({ order, data: typed, pasting });
-      else void this.typing.dropped(order);
-      if (!notTyped.test(data) && !quits(data)) this.wanted = true;
+      this.held.push(...this.kept(keys));
       this.pause();
+    });
+  }
+
+  /** The keys that wait until the program is back, of those that were not sent. */
+  private kept(keys: Key[]) {
+    return keys.flatMap((key) => {
+      const data = key.data.replace(reports, "");
+      if (!notTyped.test(key.data) && !quits(key.data)) this.wanted = true;
+      // One that quits must not wait for the VM either: it would quit the program much later, or wake the VM for nobody.
+      if (data && !notTyped.test(data) && !quits(data)) return [{ ...key, data }];
+      void this.typing.dropped(key.order);
+      return [];
     });
   }
 
@@ -554,29 +611,17 @@ class VmTerminal {
     void this.typing.offline(null);
     if (this.signed && !this.suspended) process.stdout.write(this.modes.title());
     this.signed = false;
+    this.held = this.held.sort((a, b) => a.order - b.order).map(withNamedEnter);
     // It may have changed while the program could not hear of it.
-    if (this.focus) this.send({ order: ++this.order, data: this.focus, pasting: false });
-    this.sendHeld();
-  }
-
-  /** Sends what waited, in the order it was typed. */
-  private sendHeld() {
-    const keys = this.held.sort((a, b) => a.order - b.order);
-    this.held = [];
-    for (const key of keys) this.pass(key.pasting ? key : { ...key, data: key.data.replace(/\r$/, namedEnter) });
-  }
-
-  /** Sends a key, or keeps it until the program can take it. */
-  private pass(key: Key) {
-    const early = this.starting !== null && !notTyped.test(key.data) && (this.held.length > 0 || (!key.pasting && endsInEnter.test(key.data)));
-    if (this.live && !early) this.send(key);
-    else this.held.push(key);
+    if (this.focus) this.held.unshift({ order: ++this.order, data: this.focus, pasting: false });
+    this.next();
   }
 
   /** The program cannot be reached for now. */
   private pause() {
     if (!this.live) return;
     this.live = false;
+    this.held = this.kept(this.held);
     // What is typed meanwhile still shows, as it is sent once the program is back.
     void this.typing.offline(` sends once ${this.options.vm} is back`);
     // Only in the window's title: the screen is the program's. It is not noted as the title the program set.

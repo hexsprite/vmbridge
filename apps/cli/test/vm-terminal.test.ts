@@ -223,22 +223,22 @@ test("an Enter that waited with other keys goes out as a key of its own, which C
   };
   await type("fix it", "\r");
   client.event({ type: "output", data: `${marker}\x1b[?2004hWelcome`, sequence: 2 });
-  await until("the prompt", () => client.typed().length === 3);
-  expect(client.typed().slice(1)).toEqual(["fix it", "\x1b[13u"]);
+  await until("the prompt", () => client.typed().length === 2);
+  expect(client.typed()[1]).toBe("fix it\x1b[13u");
 
   client.cut();
   await client.sees("Reconnecting to vm1");
   await type("go on", "\r");
   await client.attach({ pid: 7, history: "", incremental: true, sequence: 2 });
-  await until("the next prompt", () => client.typed().length === 5);
-  expect(client.typed().slice(3)).toEqual(["go on", "\x1b[13u"]);
+  await until("the next prompt", () => client.typed().length === 3);
+  expect(client.typed()[2]).toBe("go on\x1b[13u");
 
   client.cut();
   await until("a second drop", () => client.shown().split("Reconnecting to vm1").length === 3);
   await type("and on\r");
   await client.attach({ pid: 7, history: "", incremental: true, sequence: 2 });
-  await until("the prompt that came with its Enter", () => client.typed().length === 6);
-  expect(client.typed().at(-1)).toBe("and on\x1b[13u");
+  await until("the prompt that came with its Enter", () => client.typed().length === 4);
+  expect(client.typed()[3]).toBe("and on\x1b[13u");
   // One typed while Claude Code can be reached stays as the terminal sent it.
   await type("\r");
   expect(client.typed().at(-1)).toBe("\r");
@@ -263,10 +263,10 @@ test("an Enter pressed while Pi is starting waits until Pi takes one, with what 
   }
   expect(client.typed().slice(1)).toEqual(["fix it", color]);
   client.event({ type: "output", data: plain.started.slice(at), sequence: 3 });
-  await until("the rest", () => client.typed().length === 6);
-  expect(client.typed().slice(3)).toEqual(["\x1b[13u", "and", "\x1b[13u"]);
+  await until("the rest", () => client.typed().length === 5);
+  expect(client.typed().slice(3)).toEqual(["\x1b[13u", "and\x1b[13u"]);
   client.type("\r");
-  await until("one pressed later", () => client.typed().length === 7);
+  await until("one pressed later", () => client.typed().length === 6);
 });
 
 test("an Enter does not wait for ever when Pi asks something as it starts", async () => {
@@ -290,8 +290,8 @@ test("a line's end at the end of one piece of a paste stays as it is, also when 
     await Bun.sleep(30);
   }
   await client.attach({ pid: 7, history: "", incremental: true, sequence: 2 });
-  await until("the rest", () => client.typed().length === 5);
-  expect(client.typed().slice(1)).toEqual(["\x1b[200~one\r", "two\r", "three\r\x1b[20", "1~\x1b[13u"]);
+  await until("the rest", () => client.typed().length === 3);
+  expect(client.typed().slice(1)).toEqual(["\x1b[200~one\r", "two\rthree\r\x1b[201~\x1b[13u"]);
 });
 
 test("the Ctrl+C that ends Claude Code ends this at once, without waiting for the VM", async () => {
@@ -359,8 +359,45 @@ test("only a key VM Bridge says it did not send goes out again once the VM is ba
   client.vm.answer = () => "";
   client.cut();
   await client.attach({ pid: 7, history: "", incremental: true, sequence: 2 });
-  await until("both keys", () => client.typed().includes("b"));
-  expect(client.typed().slice(1)).toEqual(["x", "a", "a", "b"]);
+  await until("both keys", () => client.typed().length === 4);
+  expect(client.typed().slice(1)).toEqual(["x", "a", "ab"]);
+});
+
+test("a long paste, which a terminal hands over in pieces, goes out in one write, as T3 can swap two that come together", async () => {
+  const client = await started();
+  const paste = `\x1b[200~${"some words\r".repeat(2_000)}\x1b[201~`;
+  client.type(paste);
+  await until("all of it", () => client.typed().slice(1).join("").length >= paste.length);
+  expect(client.typed().slice(1)).toEqual([paste]);
+  // Two that do not fit in one keep a distance.
+  const at: number[] = [];
+  client.vm.answer = () => (at.push(performance.now()), "");
+  const longer = `\x1b[200~${"some words\r".repeat(8_000)}\x1b[201~`;
+  client.type(longer);
+  await until("all of the longer one", () => client.typed().slice(2).join("").length >= longer.length);
+  expect(client.typed().slice(2).join("")).toBe(longer);
+  expect(at.length).toBeLessThan(10);
+  expect(Math.min(...at.slice(1).map((time, index) => time - at[index]!))).toBeGreaterThan(2);
+});
+
+test("keys that waited go out together, but nothing right behind an Enter or an Esc, whose meaning it would change", async () => {
+  const client = await started();
+  client.cut();
+  await client.sees("Reconnecting to vm1");
+  for (const key of ["f", "i", "x", "\r", "n", "o", "\x1b", "b", "y"]) {
+    client.type(key);
+    await Bun.sleep(30);
+  }
+  // Those still waiting for their turn when the VM goes again keep their place.
+  client.vm.answer = ({ payload }) => (payload.data ? "The VM is not reachable, so nothing was sent." : "");
+  await client.attach({ pid: 7, history: "", incremental: true, sequence: 2 });
+  await until("the first of them", () => client.typed().length > 1);
+  await Bun.sleep(50);
+  client.vm.answer = () => "";
+  client.cut();
+  await client.attach({ pid: 7, history: "", incremental: true, sequence: 2 });
+  await until("the last of them", () => client.typed().includes("by"));
+  expect(client.typed().slice(-3)).toEqual(["fix\x1b[13u", "no\x1b", "by"]);
 });
 
 test("a new shell in the program's place starts it again and gets none of its keys", async () => {
@@ -411,8 +448,8 @@ test("typing goes on in the old screen until Claude Code has started again on a 
   client.event({ type: "output", data: `${marker}\x1b[?2004hAgain`, sequence: 2 });
   await client.sees("Again");
   expect(client.shown()).toContain(switchedOff);
-  await until("both keys", () => client.typed().length === 5);
-  expect(client.typed().slice(3)).toEqual(["a", "b"]);
+  await until("both keys", () => client.typed().length === 4);
+  expect(client.typed()[3]).toBe("ab");
 });
 
 test.each(["\x1b[I", "\x1b[<0;10;10M\x1b[<0;10;10m"])("letters show when they come in one piece with word of the window or the mouse: %j", async (report) => {
@@ -442,8 +479,8 @@ test("Claude Code hears whether the user is in the window once the VM is back, a
   client.vm.answer = () => "";
   client.cut();
   await client.attach({ pid: 7, history: " back", incremental: true, sequence: 2 });
-  await until("the key", () => client.typed().includes("a"));
-  expect(client.typed().slice(3)).toEqual(["\x1b[I", "a"]);
+  await until("the key", () => client.typed().length === 4);
+  expect(client.typed()[3]).toBe("\x1b[Ia");
 });
 
 test("a click wakes the VM though the connection is lost before it is heard, and coming to the window does not", async () => {
