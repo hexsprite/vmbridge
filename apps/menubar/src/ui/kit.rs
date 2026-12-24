@@ -207,13 +207,21 @@ pub fn private(state: &State, value: &str) -> El {
     let label = if shown { "Hide" } else { "Show" };
     let words = if shown { value } else { "••••••••" };
     let value = value.to_owned();
-    say(words, SMALL, muted_text()).role("button").label(label).help(label).shrink().truncate().cursor(Cursor::Pointer).on_press(
-        move |state: &mut State| {
+    say(words, SMALL, muted_text())
+        .role("button")
+        .label(label)
+        .help(label)
+        .shrink()
+        .truncate()
+        .radius(4.0)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, primary().alpha(0.5))
+        .cursor(Cursor::Pointer)
+        .on_press(move |state: &mut State| {
             if !state.revealed.remove(&value) {
                 state.revealed.insert(value.clone());
             }
-        },
-    )
+        })
 }
 
 pub fn empty(words: &str) -> El {

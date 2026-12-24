@@ -455,6 +455,23 @@ mod tests {
     }
 
     #[test]
+    fn whatever_can_be_pressed_can_be_reached_with_tab() {
+        let sample: serde_json::Value = serde_json::from_str(include_str!("../../tests/sample.json")).unwrap();
+        for (tab, vm) in TABS.map(|(tab, ..)| (tab, None)).into_iter().chain([(Tab::Vms, Some("vm1")), (Tab::Vms, Some("vm2"))]) {
+            let mut state = State::new(None);
+            state.servers[0].overview = serde_json::from_value(sample["overview"].clone()).unwrap();
+            state.tab = tab;
+            state.vm = vm.map(str::to_owned);
+            let mut panel = Runtime::new(state, view, SIZE, Env::new(true, 2.0));
+            panel.frame(0.0);
+            let parts = panel.elements();
+            let pressed = parts.iter().filter(|part| matches!(part.role, "button" | "link" | "switch" | "tab") && !part.disabled);
+            let missed: Vec<_> = pressed.filter(|part| !part.focusable).map(|part| (&part.key, &part.label)).collect();
+            assert!(missed.is_empty(), "{tab:?} {vm:?}: {missed:?}");
+        }
+    }
+
+    #[test]
     fn enter_in_a_field_submits_it() {
         assert!(adding(Key::Enter).state.address_error.is_some());
     }

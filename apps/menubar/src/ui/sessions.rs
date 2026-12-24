@@ -107,6 +107,9 @@ fn pull_request(session: &str, pull: &PullRequest) -> El {
         .label(format!("{label} pull request #{}", pull.number))
         .gap(4.0)
         .items_center()
+        .radius(4.0)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, kit::primary().alpha(0.5))
         .cursor(Cursor::Pointer)
         .on_press(move |_: &mut State, tx: &mut Tx| {
             let _ = tx.open_url(&url);
