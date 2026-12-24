@@ -164,3 +164,14 @@ export function fleetCost(vms: VmInfo[]) {
   const unknown = vms.filter((vm) => vm.cost.hourly === null).length;
   return { hourly: vms.reduce((total, vm) => total + (vm.cost.hourly ?? 0), 0), unknown };
 }
+
+const unusedMs = 14 * 86_400_000;
+export const hoursPerMonth = 730;
+
+const lastUsedAt = (vm: VmInfo) => vm.lastActivityAt ?? vm.createdAt;
+
+/** VMs nobody used for 14 days that their provider still keeps. Most expensive first. */
+export const unusedVms = (vms: VmInfo[], now = Date.now()) =>
+  vms
+    .filter((vm) => vm.sandboxId !== null && now - lastUsedAt(vm) >= unusedMs)
+    .sort((a, b) => (b.cost.hourly ?? 0) - (a.cost.hourly ?? 0) || lastUsedAt(a) - lastUsedAt(b));

@@ -1,15 +1,19 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { Coins01Icon } from "@hugeicons/core-free-icons";
-import type { Estimate, Overview, ProviderPricing, UsageReport } from "@vmbridge/contracts";
+import type { Estimate, Overview, ProviderPricing, UsageReport, VmCost } from "@vmbridge/contracts";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import { FieldError } from "@/components/ui/field";
+import { useAction } from "@/hooks/use-action";
 import { cn } from "@/lib/utils";
-import { api, useTick } from "./api.ts";
+import { hoursPerMonth, isAwake, removeLabel, unusedVms, vmTitle } from "@/lib/vm-status";
+import { ago, api, useTick } from "./api.ts";
 import { ProviderLogo } from "./brand.tsx";
 import { BudgetSection } from "./Budget.tsx";
 import { Section } from "./Page.tsx";
+import { Confirm } from "./Vms.tsx";
 
 export const ranges = [
   { id: "month", label: "This month" },
@@ -48,9 +52,70 @@ export function Costs({ overview, range }: { overview: Overview; range: Range })
     <>
       <BudgetSection budget={overview.budget} />
       {error && <FieldError>{error}</FieldError>}
+      <UnusedVms overview={overview} />
       {report && <Report report={report} added={added} />}
     </>
   );
+}
+
+/** VMs nobody used for 14 days, with a way to delete each. Their prices are the VM list's. */
+function UnusedVms({ overview }: { overview: Overview }) {
+  const [asking, setAsking] = useState<{ id: string | null; open: boolean }>({ id: null, open: false });
+  const opener = useRef<HTMLElement | null>(null);
+  const remove = useAction();
+  const unused = unusedVms(overview.vms);
+  if (unused.length === 0) return null;
+  return (
+    <Section title="Unused for 14 days">
+      <div className="flex flex-col rounded-xl border text-sm">
+        {unused.map((vm) => {
+          const title = vmTitle(vm, overview.projects);
+          return (
+            <div key={vm.id} className="flex items-center gap-3 border-b px-4 py-3 last:border-b-0">
+              <ProviderLogo id={vm.provider} className="size-5" />
+              <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                <span className="truncate font-medium">{title}</span>
+                <span className="text-xs text-muted-foreground">
+                  {title !== vm.name && `${vm.name}, `}used {ago(vm.lastActivityAt ?? vm.createdAt)}
+                  {isAwake(vm) && ", still awake"}
+                </span>
+                <span className="tabular-nums sm:hidden">{monthlyPrice(vm.cost)}</span>
+              </div>
+              <span className="hidden shrink-0 text-right tabular-nums sm:inline">{monthlyPrice(vm.cost)}</span>
+              <Button
+                variant="destructive"
+                size="sm"
+                disabled={remove.busy}
+                aria-label={`${removeLabel([vm])} ${vm.name}`}
+                onClick={(event) => {
+                  opener.current = event.currentTarget;
+                  setAsking({ id: vm.id, open: true });
+                }}
+              >
+                {removeLabel([vm])}
+              </Button>
+            </div>
+          );
+        })}
+      </div>
+      {remove.error && <FieldError>{remove.error}</FieldError>}
+      <Confirm
+        action="delete"
+        open={asking.open}
+        vms={unused.filter((vm) => vm.id === asking.id)}
+        projects={overview.projects}
+        onClose={() => setAsking((current) => ({ ...current, open: false }))}
+        onClosed={() => opener.current?.focus({ preventScroll: true })}
+        onConfirm={([vm]) => vm && void remove.run(() => api(`/vms/${vm.id}`, { method: "DELETE" }))}
+      />
+    </Section>
+  );
+}
+
+function monthlyPrice({ hourly, diskOnly }: VmCost) {
+  if (hourly === null) return "Price unknown";
+  if (hourly === 0) return diskOnly ? "Disk only" : "Free";
+  return `${money({ amount: hourly * hoursPerMonth, partial: false })} a month`;
 }
 
 function Report({ report, added }: { report: UsageReport; added: string[] }) {

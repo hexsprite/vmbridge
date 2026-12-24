@@ -173,7 +173,7 @@ export function Vms({ overview, traffic, onPair }: { overview: Overview; traffic
 
 const refocus = (element: Element | null) => element instanceof HTMLElement && element.focus({ preventScroll: true });
 
-function Confirm({
+export function Confirm({
   action,
   open,
   vms,

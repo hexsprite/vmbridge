@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { ProjectInfo, SessionActivity, VmInfo, VmSession } from "@vmbridge/contracts";
-import { costNow, fleetCost, interrupts, nextAction, vmFilters, vmRank, vmStatus, vmTitle, wakeLabel } from "./vm-status.ts";
+import { costNow, fleetCost, interrupts, nextAction, unusedVms, vmFilters, vmRank, vmStatus, vmTitle, wakeLabel } from "./vm-status.ts";
 
 const now = 1_800_000_000_000;
 const min = 60_000;
@@ -128,4 +128,26 @@ test("a price VM Bridge does not know is never shown or added up as zero", () =>
   const cost = (hourly: number | null, diskOnly = false) => ({ hourly, diskOnly, month: { amount: 0, partial: false } });
   expect([cost(0.0342), cost(0.33), cost(0), cost(null), cost(0.001, true), cost(0.0004)].map(costNow)).toEqual(["$0.034/h", "$0.33/h", "Free", "Unknown", "Disk only", "<$0.001/h"]);
   expect(fleetCost([vm({ cost: cost(0.25) }), vm({ cost: cost(null) }), vm({ cost: cost(0.5) })])).toEqual({ hourly: 0.75, unknown: 1 });
+});
+
+test("VMs unused for 14 days are the ones to look at for deleting, most expensive first", () => {
+  const day = 86_400_000;
+  const now = 100 * day;
+  const unused = (id: string, daysAgo: number, hourly: number | null, more: Partial<VmInfo> = {}) =>
+    vm({ id, sandboxId: `box-${id}`, createdAt: 0, lastActivityAt: now - daysAgo * day, cost: { hourly, diskOnly: false, month: { amount: 0, partial: false } }, ...more });
+  const listed = unusedVms(
+    [
+      unused("free", 20, 0),
+      unused("unknown", 30, null),
+      unused("disk", 14, 0.011),
+      unused("recent", 13.9, 1),
+      unused("awake", 15, 0.036, { state: "ready" }),
+      // Never used since it was made, 100 days ago.
+      unused("new", 0, 0.001, { lastActivityAt: null }),
+      // The provider refused to create it, so there is nothing to pay for.
+      unused("never", 40, 0, { sandboxId: null, state: "error" }),
+    ],
+    now,
+  );
+  expect(listed.map((entry) => entry.id)).toEqual(["awake", "disk", "new", "unknown", "free"]);
 });
