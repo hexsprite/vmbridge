@@ -21,7 +21,7 @@ import { SandboxError } from "@opencoredev/sandbox-sdk";
 import type { SandboxInfo } from "@opencoredev/sandbox-sdk/provider";
 import type { BudgetStatus } from "@vmbridge/contracts";
 import { providers, sizeOf, type Box, type Driver } from "../src/providers/index.ts";
-import { noCapacity } from "../src/providers/types.ts";
+import { failureText, noCapacity } from "../src/providers/types.ts";
 import { saveEnvVars, Secrets, Settings } from "../src/settings.ts";
 import { skillDescription, Skills } from "../src/skills.ts";
 import type { VmLoad } from "../src/placement.ts";
@@ -701,6 +701,79 @@ describe("creating and deleting VMs", () => {
     expect(store.vm(vm!.id)).toBeNull();
     // Its name goes with it, as nothing else has it any more.
     expect(recorded.at(-1)).toMatchObject({ operation: "delete VM", vmId: vm!.id, vmName: vm!.name });
+  });
+
+  test("a VM the provider refused is created again as the same VM, once, with the provider and size it had", async () => {
+    const { fleet, store, driver, box, events } = setup();
+    const asked: { key: string; size: string }[] = [];
+    let refuse = true;
+    driver.create = (async ({ key, size }: { key: string; size: { id: string } }) => {
+      asked.push({ key, size: size.id });
+      if (refuse) throw new SandboxError("boxd create failed (429).", { code: "quota", provider: "boxd" });
+      return box;
+    }) as unknown as typeof driver.create;
+    await expect(fleet.create({ size: "4x16" })).rejects.toThrow("429");
+    const vm = store.vms()[0]!;
+    expect(vm).toMatchObject({ state: "error", sandboxId: null, error: "boxd create failed (429). Your boxd plan may be at its limit. Delete a VM you no longer need or upgrade the plan, then try again." });
+    await expect(fleet.createAgain(vm.id)).rejects.toThrow("429");
+    expect(store.vm(vm.id)?.state).toBe("error");
+
+    refuse = false;
+    const again = fleet.createAgain(vm.id);
+    expect(store.vm(vm.id)).toMatchObject({ state: "provisioning", error: null });
+    // A second click while the first is under way.
+    await expect(fleet.createAgain(vm.id)).rejects.toThrow("never created");
+    await again;
+    await fleet.ensure(vm.id);
+    expect(asked).toEqual([1, 2, 3].map(() => ({ key: vm.id, size: "4x16" })));
+    expect(store.vms().map(({ id, state }) => ({ id, state }))).toEqual([{ id: vm.id, state: "ready" }]);
+    // One that exists is woken, never created over.
+    await fleet.sleep(vm.id);
+    await expect(fleet.createAgain(vm.id)).rejects.toThrow("never created");
+    expect(events).toEqual(["wake", "sleep"]);
+  });
+
+  test("a VM created again is not deleted as one its failed create left behind", async () => {
+    const { fleet, store, settings, driver, box, events } = setup();
+    driver.create = async () => Promise.reject(new Error("The answer was lost."));
+    await fleet.create().catch(() => {});
+    const { id } = store.vms()[0]!;
+    // Made at the provider after all, under the VM's key.
+    const left = { id: "sb1", key: id, labels: { vmbridge: settings.get("bridgeId").slice(0, 12) }, state: "running", createdAt: 0 } as unknown as SandboxInfo;
+    const listing = gate();
+    driver.list = async () => (await listing.promise, [left]);
+    const clearing = fleet.clearFailedCreates();
+    driver.create = async () => box;
+    const again = fleet.createAgain(id);
+    listing.release();
+    await Promise.all([clearing, again]);
+    await fleet.clearFailedCreates(Date.now() + 60_000);
+    expect(events).not.toContain("destroy sb1");
+    expect(store.vm(id)?.sandboxId).toBe("sb1");
+  });
+
+  test("creating a refused VM again needs its provider and a budget that allows it", async () => {
+    const { fleet, store, driver, settings } = setup();
+    driver.create = async () => Promise.reject(new Error("No room."));
+    await fleet.create().catch(() => {});
+    const { id } = store.vms()[0]!;
+    fleet.refusal = () => "The budget is spent.";
+    await expect(fleet.createAgain(id)).rejects.toThrow("The budget is spent.");
+    fleet.refusal = () => null;
+    settings.set("providers", []);
+    await expect(fleet.createAgain(id)).rejects.toThrow("Add boxd in Accounts first.");
+    expect(store.vm(id)).toMatchObject({ state: "error", error: "No room." });
+  });
+
+  test("a failure says what to do about it, once", () => {
+    const text = (code: ConstructorParameters<typeof SandboxError>[1]["code"], message = "Request failed.") => failureText(new SandboxError(message, { code }), "Daytona");
+    expect(text("auth")).toBe("Request failed. Check your Daytona key in Accounts.");
+    expect(text("unavailable")).toBe("Request failed. Daytona may be full or down. Try again in a few minutes.");
+    expect(text("provider")).toBe("Request failed.");
+    // Already worded with what to do.
+    const full = "Your Instabox plan's machine limit is reached. Delete a machine or upgrade the plan.";
+    expect(text("quota", full)).toBe(full);
+    expect(failureText(new Error("Request failed."), "Daytona")).toBe("Request failed.");
   });
 
   test("two requests for T3's configuration at once start one VM", async () => {

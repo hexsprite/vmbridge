@@ -135,19 +135,17 @@ export function interrupts(vm: VmInfo, title: string): string[] {
 const failedWithSandbox = (vm: VmInfo) => vm.state === "error" && vm.sandboxId !== null;
 export const canSleep = (vm: VmInfo) => isAwake(vm) || failedWithSandbox(vm);
 export const canWake = (vm: VmInfo) => vm.state === "sleeping" || failedWithSandbox(vm);
-export const wakeLabel = (vm: VmInfo) => (vm.state === "error" && !mayStillRun(vm) ? "Try again" : "Wake");
+/** What brings up a VM that is not awake: a wake, or making it again when it was never created. */
+export const startAction = (vm: VmInfo): "wake" | "create" | null => (canWake(vm) ? "wake" : vm.state === "error" ? "create" : null);
+export const startLabel = (vm: VmInfo) => (vm.state === "error" && !mayStillRun(vm) ? "Try again" : "Wake");
 
 /** Deleting a VM on a machine the user already has (AWS) keeps the machine, so it is a release. */
 export const removeLabel = (vms: VmInfo[]) => (vms.length > 0 && vms.every((vm) => vm.existingMachine) ? "Release" : "Delete");
 
-export type VmAction = "sleep" | "wake" | "delete";
+export type VmAction = "sleep" | "wake" | "create" | "delete";
 
 /** The one most useful thing to do with the VM now. Null while it starts. */
-export function nextAction(vm: VmInfo): VmAction | null {
-  if (isAwake(vm) || mayStillRun(vm)) return "sleep";
-  if (canWake(vm)) return "wake";
-  return vm.state === "error" ? "delete" : null;
-}
+export const nextAction = (vm: VmInfo): VmAction | null => (isAwake(vm) || mayStillRun(vm) ? "sleep" : startAction(vm));
 
 const hourly = new Intl.NumberFormat(undefined, { style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: 3 });
 

@@ -49,6 +49,7 @@ function saveView(view: View) {
 const requests: Record<VmAction, (id: string) => Promise<unknown>> = {
   sleep: (id) => api(`/vms/${id}/sleep`, { body: {} }),
   wake: (id) => api(`/vms/${id}/wake`, { body: {} }),
+  create: (id) => api(`/vms/${id}/create`, { body: {} }),
   delete: (id) => api(`/vms/${id}`, { method: "DELETE" }),
 };
 
@@ -96,6 +97,8 @@ export function Vms({ overview, traffic, onPair }: { overview: Overview; traffic
     if (failed.length === 0) return;
     toast.error(vms.length === 1 ? `Could not ${action} ${vmTitle(vms[0]!, overview.projects)}` : `Could not ${action} ${failed.length} of ${vms.length} VMs`, {
       duration: 15_000,
+      // Not at the bottom, where it would cover the details' own buttons, such as "Try again".
+      position: "top-center",
       description: (
         <ul className="flex max-h-40 flex-col gap-1 overflow-y-auto">
           {failed.map((entry) => (

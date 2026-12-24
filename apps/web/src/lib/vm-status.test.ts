@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { ProjectInfo, SessionActivity, VmInfo, VmSession } from "@vmbridge/contracts";
-import { costNow, fleetCost, interrupts, nextAction, unusedVms, vmFilters, vmRank, vmStatus, vmTitle, wakeLabel } from "./vm-status.ts";
+import { costNow, fleetCost, interrupts, nextAction, startAction, unusedVms, vmFilters, vmRank, vmStatus, vmTitle, startLabel } from "./vm-status.ts";
 
 const now = 1_800_000_000_000;
 const min = 60_000;
@@ -107,13 +107,16 @@ test("sleep would interrupt running and waiting threads, and nothing on an idle 
   expect(interrupts(vm({ state: "error", sessions: [session("Fix the cart", "working")] }), "storefront")).toEqual(["“Fix the cart” is still running on storefront."]);
 });
 
-test("a failed VM offers what helps: sleep when it may still run, a new try when it has a disk, delete when it was never made", () => {
+test("a failed VM offers what helps: sleep when it may still run, a new try when it has a disk or was never made", () => {
   const failed = (over: Partial<VmInfo>) => vm({ state: "error", ...over });
   expect(nextAction(failed({}))).toBe("sleep");
-  expect(wakeLabel(failed({}))).toBe("Wake");
+  expect(startLabel(failed({}))).toBe("Wake");
   expect(nextAction(failed({ lastSleptAt: now }))).toBe("wake");
-  expect(wakeLabel(failed({ lastSleptAt: now }))).toBe("Try again");
-  expect(nextAction(failed({ lastConnectedAt: null, sandboxId: null }))).toBe("delete");
+  expect(startLabel(failed({ lastSleptAt: now }))).toBe("Try again");
+  const never = failed({ lastConnectedAt: null, sandboxId: null });
+  expect([nextAction(never), startLabel(never)]).toEqual(["create", "Try again"]);
+  // Its create is still under way.
+  expect(startAction(vm({ state: "provisioning", sandboxId: null }))).toBeNull();
   expect(["ready", "busy", "sleeping", "starting"].map((state) => nextAction(vm({ state: state as VmInfo["state"] })))).toEqual(["sleep", "sleep", "wake", null]);
 });
 

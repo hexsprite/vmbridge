@@ -8,7 +8,7 @@ import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/u
 import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group";
 import { Kbd } from "@/components/ui/kbd";
 import { cn } from "@/lib/utils";
-import { canSleep, canWake, costNow, fleetCost, isAwake, nextAction, removeLabel, vmFilters, vmRank, vmStatus, vmTitle, wakeLabel, type VmAction, type VmFilter } from "@/lib/vm-status";
+import { canSleep, canWake, costNow, fleetCost, isAwake, nextAction, removeLabel, startLabel, vmFilters, vmRank, vmStatus, vmTitle, type VmAction, type VmFilter } from "@/lib/vm-status";
 import { ProviderLogo } from "./brand.tsx";
 import { useNarrow } from "./Canvas.tsx";
 import { money } from "./Costs.tsx";
@@ -218,7 +218,7 @@ function VmRow({
 }) {
   const { kind, detail } = vmStatus(vm, Date.now());
   const next = nextAction(vm);
-  const label = next === "wake" ? wakeLabel(vm) : next === "sleep" ? "Sleep" : removeLabel([vm]);
+  const label = next === "sleep" ? "Sleep" : startLabel(vm);
   const failed = kind === "failed";
   const month = monthCost(vm.cost);
   return (
@@ -257,7 +257,7 @@ function VmRow({
         {next && (
           <Button
             data-control="act"
-            variant={next === "delete" ? "destructive" : failed ? "default" : "outline"}
+            variant={failed ? "default" : "outline"}
             size="sm"
             className="relative z-10 aria-disabled:opacity-50"
             aria-label={`${label}: ${title}`}

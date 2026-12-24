@@ -41,7 +41,7 @@ import { toast } from "sonner";
 import { useAction } from "@/hooks/use-action";
 import { sinceText } from "@/lib/devices";
 import { cn } from "@/lib/utils";
-import { canSleep, canWake, costNow, isAwake, removeLabel, vmStatus, vmTitle, wakeLabel, type VmAction } from "@/lib/vm-status";
+import { canSleep, costNow, isAwake, removeLabel, startAction, startLabel, vmStatus, vmTitle, type VmAction } from "@/lib/vm-status";
 import { ago, api, useTick } from "./api.ts";
 import { Logo, ProjectIcon, ProviderLogo } from "./brand.tsx";
 import { SizeOption } from "./price.tsx";
@@ -542,6 +542,7 @@ function CanvasMenu({
   children: ReactNode;
 }) {
   const create = (body: object) => attempt(api("/vms", { body }));
+  const start = target && startAction(target);
   return (
     <ContextMenu>
       <ContextMenuTrigger asChild>
@@ -561,10 +562,10 @@ function CanvasMenu({
                 Sleep
               </ContextMenuItem>
             )}
-            {canWake(target) && (
-              <ContextMenuItem onSelect={() => onAct("wake", [target])}>
+            {start && (
+              <ContextMenuItem onSelect={() => onAct(start, [target])}>
                 <HugeiconsIcon icon={PowerIcon} strokeWidth={1.75} />
-                {wakeLabel(target)}
+                {startLabel(target)}
               </ContextMenuItem>
             )}
             <ContextMenuSeparator />
@@ -795,6 +796,7 @@ export function VmDetails({
   const awake = isAwake(vm);
   const status = vmStatus(vm, now);
   const title = vmTitle(vm, overview.projects);
+  const start = startAction(vm);
   const rows: [string, string][] = [
     ["Cost now (estimate)", costNow(vm.cost)],
     ["This month (estimate)", monthCost(vm.cost)],
@@ -891,10 +893,10 @@ export function VmDetails({
       </div>
       <Separator />
       <footer className="flex gap-2 p-4">
-        {canWake(vm) && (
-          <Button variant={vm.state === "error" ? "default" : "outline"} size="lg" className="flex-1" disabled={busy} onClick={() => onAct("wake", [vm])}>
+        {start && (
+          <Button variant={vm.state === "error" ? "default" : "outline"} size="lg" className="flex-1" disabled={busy} onClick={() => onAct(start, [vm])}>
             <HugeiconsIcon icon={PowerIcon} data-icon="inline-start" strokeWidth={1.75} />
-            {wakeLabel(vm)}
+            {startLabel(vm)}
           </Button>
         )}
         {canSleep(vm) && (

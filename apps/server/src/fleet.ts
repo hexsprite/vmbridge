@@ -3,7 +3,7 @@ import { EventEmitter } from "node:events";
 import { SandboxError, type Preview } from "@opencoredev/sandbox-sdk";
 import type { ProviderId, ProviderSetup, StartPart, StartStep, Usage, VmFolder, VmProgress, VmSize, VmStart, VmState } from "@vmbridge/contracts";
 import { defaultIdleMinutes, hasSize, providers, sizeOf, type Box, type Driver } from "./providers/index.ts";
-import { isNoCapacity, isTakenBack, type CreateVm, type SignIn } from "./providers/types.ts";
+import { failureText, isNoCapacity, isTakenBack, type CreateVm, type SignIn } from "./providers/types.ts";
 import { median } from "./analytics.ts";
 import { BudgetReached } from "./budget.ts";
 import { envVars, type Settings, type Secrets } from "./settings.ts";
@@ -474,6 +474,28 @@ export class Fleet extends EventEmitter<FleetEvents> {
     if (choice.deleteAt) this.deleteAt(id, choice.deleteAt);
     this.store.insertVm({ id, provider, name: `vm-${id.slice(0, 6)}`, size, state: "provisioning", createdAt: Date.now() });
     this.emit("changed");
+    return this.make(id, provider, size, driver, choice);
+  }
+
+  /**
+   * Creates a VM its provider refused again, with the same provider and size. It keeps its ID, which is the provider's
+   * key for it, so a VM the first try did make after all is found rather than made twice.
+   */
+  async createAgain(vmId: string): Promise<VmRow> {
+    const vm = this.store.vm(vmId);
+    if (!vm || vm.sandboxId || vm.state !== "error") throw new Error("Only a VM that was never created can be created again.");
+    this.refuse();
+    if (!this.settings.get("providers").includes(vm.provider)) throw new Error(`Add ${providers[vm.provider].label} in Accounts first.`);
+    if (this.settingUp(vm.provider)) throw new SettingUp(vm.provider);
+    const driver = this.driver(vm.provider);
+    // From here a VM with this key is the one wanted, not one a failed create left (see `clearFailedCreates`).
+    this.failedCreates.delete(vmId);
+    this.setState(vmId, "provisioning");
+    return this.make(vmId, vm.provider, vm.size, driver);
+  }
+
+  /** Has the provider create the VM of a row that says it is being created. */
+  private make(id: string, provider: ProviderId, size: VmSize, driver: Driver, choice: { discardOnError?: boolean; signal?: AbortSignal } = {}): Promise<VmRow> {
     // Under the VM's lock, so deleting a VM that is still being created waits and then deletes it at the provider too.
     return this.exclusive(id, async () => {
       const started = performance.now();
@@ -494,7 +516,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
         if (choice.discardOnError || choice.signal?.aborted) {
           this.store.deleteVm(id);
           this.emit("changed");
-        } else this.setState(id, "error", message(error));
+        } else this.setState(id, "error", failureText(error, providers[provider].label));
         throw error;
       }
       const steps = this.endSteps(id);
@@ -540,8 +562,12 @@ export class Fleet extends EventEmitter<FleetEvents> {
       for (const sandbox of await driver.list(labels)) {
         const id = vmKey.exec(sandbox.key ?? "")?.[1];
         if (!id || this.failedCreates.get(id)?.provider !== provider || sandbox.labels.vmbridge !== labels.vmbridge) continue;
-        await driver.destroy(sandbox.id);
-        this.traffic.record({ kind: "provider", operation: "delete VM of a failed create", vmId: id, provider, status: "ok" });
+        // Under the VM's lock and asked again, as the user may be creating it again, which would find this one by its key.
+        await this.exclusive(id, async () => {
+          if (this.failedCreates.get(id)?.provider !== provider) return;
+          await driver.destroy(sandbox.id);
+          this.traffic.record({ kind: "provider", operation: "delete VM of a failed create", vmId: id, provider, status: "ok" });
+        });
       }
       for (const [id, failed] of this.failedCreates) if (failed.provider === provider && now - failed.at >= failedCreateMs) this.failedCreates.delete(id);
     };
@@ -893,7 +919,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
         throw signal.reason;
       }
       this.failed("wake VM", error, { vmId, provider: vm.provider });
-      const reason = isNoCapacity(error) ? `${error.message} ${error.hint}` : message(error);
+      const reason = isNoCapacity(error) ? `${error.message} ${error.hint}` : failureText(error, providers[vm.provider].label);
       // Once per wait for a machine: `retryWaiting` tries for as long as it takes.
       if (wasAsleep && !(isNoCapacity(error) && this.waiting.has(vmId))) this.store.recordStart(vm, kind, Math.round(performance.now() - started), steps, shortReason(reason));
       if (error instanceof DiskFull) this.fullDisks.set(vmId, error.folders);

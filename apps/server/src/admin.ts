@@ -736,6 +736,12 @@ export class Admin {
         void fleet.ensure(id).catch(() => {});
         return json({ ok: true });
       }
+      // Tries again on a VM the provider refused to create, which has nothing to wake.
+      if (action === "create" && method === "POST") {
+        await fleet.createAgain(id);
+        void fleet.ensure(id).catch(() => {});
+        return json({ ok: true });
+      }
       // A fresh reading for an open details panel. It never wakes the VM.
       if (action === "stats" && method === "GET") return json(await this.deps.stats.sample(id));
       if (action === "starts" && method === "GET") return json(store.starts(id));

@@ -28,6 +28,25 @@ export const isNoCapacity = (error: unknown): error is SandboxError =>
 /** A `noCapacity` error for a machine the provider took back. */
 export const isTakenBack = (error: unknown) => error instanceof SandboxError && error.hint === takenBackHint;
 
+/**
+ * What the user can do about a failure of each kind. A provider's 429 can mean too many VMs or too many requests, and
+ * its 503 no room or an outage, so these say "may".
+ */
+const advice: Partial<Record<SandboxError["code"], (label: string) => string>> = {
+  auth: (label) => `Check your ${label} key in Accounts.`,
+  quota: (label) => `Your ${label} plan may be at its limit. Delete a VM you no longer need or upgrade the plan, then try again.`,
+  unavailable: (label) => `${label} may be full or down. Try again in a few minutes.`,
+};
+/** Messages VM Bridge worded itself already end with what to do. */
+const advises = /\b(?:Accounts|Delete|Pick|Try|upgrade|free again|https:)/;
+
+/** Why a provider could not create or wake a VM, for the dashboard, with what to do about it when that is known. */
+export function failureText(error: unknown, label: string) {
+  const text = error instanceof Error ? error.message : String(error);
+  const next = error instanceof SandboxError && !advises.test(text) ? advice[error.code]?.(label) : undefined;
+  return next ? `${text} ${next}` : text;
+}
+
 export interface CreateVm {
   /** Stop before starting another attempt. A submitted create must return its handle for cleanup. */
   signal?: AbortSignal;
