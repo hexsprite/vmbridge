@@ -919,6 +919,10 @@ export class Store extends EventEmitter<{ openCodeRevoked: [projectId: string] }
     );
   }
 
+  deleteClone(projectId: string) {
+    this.db.run("DELETE FROM clones WHERE project_id = ?", projectId);
+  }
+
   recordVmEvent(vm: VmOfEvent, kind: VmEventKind, durationMs: number | null = null, at = Date.now()) {
     this.db.run(
       "INSERT INTO vm_events (at, vm_id, provider, size, machine, kind, duration_ms) VALUES (?, ?, ?, ?, ?, ?, ?)",

@@ -10,6 +10,9 @@ const canonical = (url: string) => {
   return github ? `github.com/${github.toLowerCase()}` : url.replace(/\/+$/, "").replace(/\.git$/, "");
 };
 
+/** How long a finished clone stays in the list, as in T3's own server. T3 announces it to each window that finds it there. */
+const doneShownMs = 30_000;
+
 /**
  * Projects VM Bridge knows, and T3's clone flow for adding one. "Cloning" a project places it on
  * a VM: create or reuse the VM, clone the repository there, and register it with that VM's T3.
@@ -26,15 +29,31 @@ export class Clones {
       if (snapshot.phase === "running") {
         const project = hub.store.project(projectId);
         const done = Boolean(project && primaryVm(project)?.checkoutPath);
-        this.snapshots.set(projectId, {
+        const ended = {
           ...snapshot,
           phase: done ? "done" : "failed",
           error: done ? null : "VM Bridge restarted during the clone. Retry to finish it.",
           endedAt: new Date().toISOString(),
           sequence: Number(snapshot.sequence) + 1,
-        });
+        };
+        this.snapshots.set(projectId, ended);
+        if (done) this.forgetDone(projectId, ended);
+      } else if (snapshot.phase === "done") {
+        // Saved by a version that kept finished clones.
+        hub.store.deleteClone(projectId);
       } else this.snapshots.set(projectId, snapshot);
     }
+  }
+
+  /** Forgets a finished clone: the saved one now, and the listed one once open windows had time to announce it. */
+  private forgetDone(projectId: string, snapshot: Wire) {
+    this.hub.store.deleteClone(projectId);
+    setTimeout(() => {
+      // The project may be cloning again.
+      if (this.snapshots.get(projectId) !== snapshot) return;
+      this.snapshots.delete(projectId);
+      this.hub.emit("clones");
+    }, doneShownMs).unref?.();
   }
 
   list() {
@@ -143,7 +162,8 @@ export class Clones {
       if (next) snapshot = { ...snapshot, ...next, sequence: Number(snapshot.sequence) + 1 };
       if (snapshot.phase !== "running") this.running.delete(project.id);
       this.snapshots.set(project.id, snapshot);
-      this.hub.store.saveClone(project.id, snapshot);
+      if (snapshot.phase === "done") this.forgetDone(project.id, snapshot);
+      else this.hub.store.saveClone(project.id, snapshot);
       this.hub.emit("clones");
     };
     signal.addEventListener("abort", () => publish({ phase: "cancelled", detail: null, endedAt: new Date().toISOString() }), { once: true });
