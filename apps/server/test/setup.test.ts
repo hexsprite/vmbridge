@@ -343,6 +343,12 @@ describe("VM setup", () => {
     expect(kept.codexAuth).toBe(auth("2026-01-02T00:00:00Z"));
     expect(readFileSync(vmFile("codex/auth.json"), "utf8")).toBe(auth("2026-01-02T00:00:00Z"));
 
+    // A VM that still has the refresh token of the sign-in VM Bridge holds, from before it stopped sending it, loses it.
+    writeFileSync(vmFile("codex/auth.json"), auth("2026-01-02T00:00:00Z"));
+    const stripped = JSON.stringify({ last_refresh: "2026-01-02T00:00:00Z", tokens: { refresh_token: "" } });
+    expect((await prepareVm(box, "1.0.0", { codexAuthJson: stripped }, "fingerprint")).codexAuth).toBeNull();
+    expect(readFileSync(vmFile("codex/auth.json"), "utf8")).toBe(stripped);
+
     // VM Bridge refreshed since: the VM gets its file.
     const replaced = await prepareVm(box, "1.0.0", { codexAuthJson: auth("2026-01-03T00:00:00Z") }, "fingerprint");
     expect(replaced.codexAuth).toBeNull();

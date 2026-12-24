@@ -2662,26 +2662,31 @@ describe("sign-in changes", () => {
     expect(server.restarts).toBe(1);
   });
 
-  test("adopting a VM's Codex tokens gives every VM the file, since that VM's refresh retired theirs", async () => {
-    const { fleet, files, signIns, agents, calls } = setup();
-    signIns.codexAuthJson = "bridge-tokens";
+  test("an awake VM gets a renewed Codex sign-in within the hour, again after a failed write, and only once", async () => {
+    const { fleet, files, signIns, calls, box, recorded } = setup();
+    const codexPath = "/workspace/.vmbridge/codex/auth.json";
+    const writes = () => calls.filter((call) => call === `write ${codexPath}`).length;
+    signIns.codexAuthJson = "first";
     const vm = await fleet.create();
     await fleet.ensure(vm.id);
-    const codexPath = "/workspace/.vmbridge/codex/auth.json";
-    files[codexPath] = "refreshed-on-vm";
-    // As AgentAuth does: the adopted tokens are fresh, so nothing is due afterwards.
-    Object.assign(agents, {
-      codexDue: () => true,
-      adoptCodex: async (text: string) => {
-        signIns.codexAuthJson = `${text} as VM Bridge saved it`;
-        return true;
-      },
-      refreshCodex: async (onlyChanged: boolean) => (onlyChanged ? undefined : signIns.codexAuthJson),
-    });
-    calls.length = 0;
+    expect(files[codexPath]).toBe("first");
+    // It got that one as it connected.
     await fleet.syncCodexAuth();
-    expect(calls).toContain(`write ${codexPath}`);
-    expect(files[codexPath]).toBe("refreshed-on-vm as VM Bridge saved it");
+    expect(writes()).toBe(0);
+
+    // Renewed as another VM woke, so nothing is due any more. The provider does not answer the first time.
+    signIns.codexAuthJson = "renewed";
+    const write = box.files.write;
+    box.files.write = async () => Promise.reject(new Error("The provider did not answer."));
+    await fleet.syncCodexAuth();
+    expect(files[codexPath]).toBe("first");
+    expect(recorded).toContainEqual(expect.objectContaining({ operation: "write Codex sign-in", vmId: vm.id, status: "error" }));
+
+    box.files.write = write;
+    await fleet.syncCodexAuth();
+    expect(files[codexPath]).toBe("renewed");
+    await fleet.syncCodexAuth();
+    expect(writes()).toBe(1);
   });
 
   test("after VM Bridge restarts, an idle VM with older sign-ins restarts T3 before it is used", async () => {

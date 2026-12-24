@@ -226,6 +226,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
   private t3Target: string | null = null;
   /** VMs that could not move to this T3 version, so the idle sweep stops trying until a newer one comes out. */
   private readonly notUpdated = new Map<string, string>();
+  /** The Codex auth.json each awake VM was last given, to tell which have yet to get the current one. */
+  private readonly codexGiven = new WeakMap<Box, string>();
   /** VMs installing a new T3 version while the old one still serves. */
   private readonly installingT3 = new Set<string>();
   /** When adding a VM to each project last failed. */
@@ -904,8 +906,9 @@ export class Fleet extends EventEmitter<FleetEvents> {
       this.openCodePreviews.set(box, preview);
     }
     this.step(vm.id, "vm", vm.t3Version && vm.t3Version !== version ? `Updating T3 to ${version}` : "Preparing the VM");
-    // Codex on this VM may have refreshed its own tokens while VM Bridge could not reach it. Refreshing here with the
-    // refresh token that retired would fail, so take the VM's first. Otherwise `prepareVm` keeps the newer file.
+    // Codex on a VM that still has a refresh token (see `adoptCodex`) may have used it while VM Bridge could not reach
+    // it. Refreshing here with the one that retired would fail, so take the VM's first. Otherwise `prepareVm` keeps the
+    // newer file.
     if (this.agents.codexDue()) {
       const codexAuth = await readCodexAuth(box);
       if (codexAuth) await this.agents.adoptCodex(codexAuth, vm.id);
@@ -925,13 +928,15 @@ export class Fleet extends EventEmitter<FleetEvents> {
     const preview = await previewing;
     signal?.throwIfAborted();
     watch.lap("prepare VM, preview URL");
+    let codexAuth = credentials.codexAuthJson;
     if (setup.codexAuth) {
       await this.agents.adoptCodex(setup.codexAuth, vm.id);
-      // A file VM Bridge did not adopt, such as another account's, is replaced after all.
-      const ours = (await this.credentials()).codexAuthJson;
-      if (ours && ours !== setup.codexAuth) await writeCodexAuth(box, ours);
+      // Replaced either way: adopted, by the same tokens without the refresh token, and otherwise by VM Bridge's own.
+      codexAuth = (await this.credentials()).codexAuthJson;
+      if (codexAuth) await writeCodexAuth(box, codexAuth);
       watch.lap("adopt Codex sign-in");
     }
+    if (codexAuth) this.codexGiven.set(box, codexAuth);
     signal?.throwIfAborted();
     // Before T3 starts or VM Bridge sends it anything, so no agent on a woken VM runs with old skills.
     if (await this.syncSkills(vm.id, box, setup.skillsManifest)) watch.lap("sync skills");
@@ -1075,17 +1080,14 @@ export class Fleet extends EventEmitter<FleetEvents> {
       const box = this.boxes.get(vmId);
       return box ? [{ vmId, box }] : [];
     });
-    // A VM's Codex may have refreshed its tokens since VM Bridge last saw them. Keep the newest before overwriting.
-    for (const { vmId, box } of awake) {
-      const current = await readCodexAuth(box);
-      if (current) await this.agents.adoptCodex(current, vmId);
-    }
     const credentials = await this.credentials();
     const fingerprint = credentialsFingerprint(credentials, this.store.encryption);
     await Promise.all(
       awake.map(({ vmId, box }) =>
         this.exclusive(vmId, async () => {
-          if (this.backend(vmId)) await writeCredentials(box, credentials, fingerprint);
+          if (!this.backend(vmId)) return;
+          await writeCredentials(box, credentials, fingerprint);
+          if (credentials.codexAuthJson) this.codexGiven.set(box, credentials.codexAuthJson);
         }).catch(() => this.traffic.record({ kind: "provider", operation: "write sign-ins", vmId, status: "error" })),
       ),
     );
@@ -2268,21 +2270,24 @@ printf '%s' "$base"`,
   }
 
   /**
-   * Refreshes the Codex sign-in when it is due and gives the new tokens to every awake VM, before
-   * Codex there refreshes on its own and retires the refresh token the other VMs hold.
+   * Refreshes the Codex sign-in when it is due, and gives it to every awake VM that does not have the current one: after
+   * a refresh here or as another VM woke, or when the last write failed. VMs cannot refresh it themselves.
    */
   async syncCodexAuth() {
-    if (!this.agents.codexDue()) return;
-    const boxes = [...this.boxes];
-    let adopted = false;
-    for (const [vmId, box] of boxes) {
-      const current = await readCodexAuth(box);
-      if (current && (await this.agents.adoptCodex(current, vmId))) adopted = true;
-    }
-    // The VM's own refresh retired the refresh token the other VMs hold, so they all need the adopted file.
-    const authJson = await this.agents.refreshCodex(!adopted);
-    if (!authJson) return;
-    await Promise.all(boxes.map(([, box]) => writeCodexAuth(box, authJson).catch(() => {})));
+    const { codexAuthJson } = await this.agents.vmSecrets();
+    if (!codexAuthJson) return;
+    await Promise.all(
+      [...this.boxes].map(async ([vmId, box]) => {
+        // One still being prepared gets it there, once VM Bridge has looked at the file it holds.
+        if (!this.prepared.has(vmId) || this.codexGiven.get(box) === codexAuthJson) return;
+        try {
+          await writeCodexAuth(box, codexAuthJson);
+          this.codexGiven.set(box, codexAuthJson);
+        } catch (error) {
+          this.failed("write Codex sign-in", error, { vmId });
+        }
+      }),
+    );
   }
 
   close() {

@@ -13,6 +13,7 @@ import {
   requestDeviceCode,
   SignInExpired,
   verificationUrl,
+  vmCodexAuth,
   type CodexAuthFile,
 } from "./codex.ts";
 
@@ -49,8 +50,11 @@ export type TokenInput =
 
 export class InvalidSignIn extends Error {}
 
-/** Refresh Codex well before its 10-day access token runs out, so no VM has to refresh it on its own. */
-const codexRefreshMarginMs = 2 * 24 * 60 * 60_000;
+/**
+ * Refresh Codex this long before its 10-day access token runs out. VMs cannot refresh it, so it is also how long Codex
+ * keeps working, at least, on a VM left awake while VM Bridge is off.
+ */
+const codexRefreshMarginMs = 5 * 24 * 60 * 60_000;
 /** A Codex access token lasts 10 days, so one running out much later than that did not come from OpenAI. */
 const codexAccessTokenMaxMs = 14 * 24 * 60 * 60_000;
 /** How far ahead a VM's clock may run when it stamps a refresh. */
@@ -240,7 +244,7 @@ export class AgentAuth {
     }
     const opencode = inUse.opencode ? this.find(inUse.opencode) : undefined;
     if (opencode) secrets.opencodeApiKey = opencode.token;
-    const codex = await this.refreshCodex(false);
+    const codex = await this.refreshCodex();
     const signedIn = this.codexInUse()?.profile;
     if (codex && signedIn) {
       secrets.codexAuthJson = codex;
@@ -255,26 +259,23 @@ export class AgentAuth {
     return Boolean(current && !current.profile.error && this.due(current.file));
   }
 
-  /**
-   * Refreshes the Codex sign-in in use when it is due. Returns the auth.json VMs should have:
-   * with `onlyChanged`, only when a refresh happened.
-   */
-  refreshCodex(onlyChanged: boolean): Promise<string | undefined> {
+  /** The auth.json VMs should have, after refreshing the Codex sign-in in use when it is due. */
+  private refreshCodex(): Promise<string | undefined> {
     const run = async () => {
       const current = this.codexInUse();
       if (!current) return undefined;
-      if (current.profile.error || !this.due(current.file)) return onlyChanged ? undefined : JSON.stringify(current.file, null, 2);
+      if (current.profile.error || !this.due(current.file)) return vmCodexAuth(current.file);
       try {
         const fresh = await refreshCodexAuth(current.file);
         this.writeCodex(current.profile.id, fresh);
-        return JSON.stringify(fresh, null, 2);
+        return vmCodexAuth(fresh);
       } catch (error) {
         if (error instanceof SignInExpired) {
           this.save({ ...current.profile, error: error.message });
           this.onChange();
         }
         // A failed refresh leaves the current tokens, which still work until they expire.
-        return onlyChanged ? undefined : JSON.stringify(current.file, null, 2);
+        return vmCodexAuth(current.file);
       }
     };
     const next = this.codexQueue.then(run, run);
@@ -284,7 +285,7 @@ export class AgentAuth {
 
   /**
    * Takes a VM's auth.json when Codex on that VM refreshed the tokens itself, which retires the refresh token
-   * VM Bridge holds. A VM can write anything to that file, so VM Bridge first asks ChatGPT whether the file's
+   * VM Bridge holds. Only a VM that has not connected since VM Bridge stopped sending it has a refresh token. A VM can write anything to that file, so VM Bridge first asks ChatGPT whether the file's
    * access token belongs to the same account. That check only reads: refreshing to check would retire the
    * refresh token Codex on the VM holds.
    */

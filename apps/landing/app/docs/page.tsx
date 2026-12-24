@@ -570,8 +570,8 @@ bun run compile        # dist/vmbridge
                 installed and signed in, so agents can open pull requests.
               </p>
               <p>
-                VM Bridge refreshes the Codex sign-in before it expires and gives the new tokens to every awake VM, so VMs never sign each
-                other out.
+                VMs get the Codex sign-in without the token that renews it, so a copy of the file stops working within 10 days. VM Bridge
+                renews it and gives it to every awake VM. While VM Bridge is off, Codex keeps working for at least 5 days on a VM left awake.
               </p>
               <p>
                 Signing in with your Claude account makes the same one-year token as <Code>claude setup-token</Code>. Approve on claude.ai, then
