@@ -80,6 +80,7 @@ const xml = (value: string) => value.replaceAll("&", "&amp;").replaceAll("<", "&
 const launchd = {
   plist: () => join(homedir(), "Library", "LaunchAgents", `${label}.plist`),
   domain: () => `gui/${process.getuid?.()}`,
+  installed: () => existsSync(launchd.plist()),
 
   async install(options: ServiceOptions) {
     const log = logPath();
@@ -186,6 +187,7 @@ const systemdQuote = (value: string) => `"${value.replaceAll("\\", "\\\\").repla
 /** Linux: a systemd user unit. Without lingering it runs only while the user is logged in. */
 const systemd = {
   unit: () => join(homedir(), ".config", "systemd", "user", "vmbridge.service"),
+  installed: () => existsSync(systemd.unit()),
 
   async install(options: ServiceOptions) {
     const env = Object.entries(environment())
@@ -264,6 +266,7 @@ WantedBy=default.target
 };
 
 const unsupported = {
+  installed: () => false,
   install: async (_: ServiceOptions) => {
     throw new Error("Background services work on macOS and Linux.");
   },

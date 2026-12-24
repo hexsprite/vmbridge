@@ -26,6 +26,7 @@ const help = `VM Bridge ${version}
 
 Usage:
   vmbridge [run] [--host <address>] [--port ${defaultPort}]   Start VM Bridge in this terminal
+  vmbridge start                                       Start the background service again after a stop
   vmbridge stop                                        Stop VM Bridge, including the background service
   vmbridge update [--check]                            Install the latest release and restart VM Bridge
   vmbridge backup [<file>]                             Save the database and its encryption key in one private file
@@ -187,7 +188,8 @@ async function run({ enabled, ...options }: ReturnType<typeof serverOptions>) {
   }
   // The dashboard installs updates only for the background service, which the update starts again. A terminal's VM
   // Bridge would end with nothing to start it, so its dashboard shows `vmbridge update` instead.
-  const asService = compiled && (await service.pid()) === process.pid;
+  const inBackground = (await service.pid()) === process.pid;
+  const asService = compiled && inBackground;
   const [{ start }, { updateFromDashboard }, { previousVersion, saveStartError, startLimitMs, undoHere }] = await Promise.all([
     loadServer(),
     import("./update.ts"),
@@ -200,7 +202,7 @@ async function run({ enabled, ...options }: ReturnType<typeof serverOptions>) {
     await ensureKey({ ask: false });
     server = await start({ ...options, ...(asService ? { installUpdate: updateFromDashboard } : {}), ...(previous ? { startWithinMs: startLimitMs() } : {}) });
   } catch (error) {
-    if (asService) saveStartError(error);
+    if (inBackground) saveStartError(error);
     throw previous ? undoHere(previous, error) : error;
   }
   mkdirSync(dataDir(), { recursive: true, mode: 0o700 });
@@ -261,13 +263,36 @@ async function backgroundNotice(pid: number) {
   console.log("To run it in this terminal instead, stop the background service first with `vmbridge stop`.");
 }
 
+/** Starts the installed background service, with the options it was installed with, and waits until it runs or fails. */
+async function startService() {
+  if (!service.installed()) {
+    throw new Error("The background service is not installed. Install it with `vmbridge service install`, or run `vmbridge` to start VM Bridge in this terminal.");
+  }
+  const existing = runningPid();
+  if (existing && existing === (await service.pid())) return backgroundNotice(existing);
+  if (existing) throw new Error(`VM Bridge is already running in a terminal (process ${existing}). Stop it first.`);
+
+  const { clearStartError, startError, startLimitMs } = await import("./undo.ts");
+  clearStartError();
+  await service.start();
+  const deadline = Date.now() + startLimitMs();
+  while (Date.now() < deadline) {
+    const pid = runningPid();
+    if (pid && pid === (await service.pid())) return console.log(`VM Bridge now runs in the background (process ${pid}). Logs: ${service.logLocation()}`);
+    const reason = startError();
+    if (reason) throw new Error(`VM Bridge did not start: ${reason} It keeps trying until \`vmbridge stop\`. Logs: ${service.logLocation()}`);
+    await Bun.sleep(200);
+  }
+  throw new Error(`VM Bridge has not started yet. Logs: ${service.logLocation()}`);
+}
+
 async function stop() {
   const stoppedService = await service.stop();
   const pid = runningPid();
   if (pid && !(await stopProcess(pid, "SIGTERM", stopDeadlineMs + 5_000))) console.log(`VM Bridge (process ${pid}) did not stop in time and was killed.`);
   if (!pid && !stoppedService) return console.log("VM Bridge is not running.");
   console.log("VM Bridge stopped.");
-  if (stoppedService) console.log("The background service starts again at next login, or now with `vmbridge service install`.");
+  if (stoppedService) console.log("The background service starts again at next login, or now with `vmbridge start`.");
 }
 
 /** The agents that open on a VM, each its own command. */
@@ -316,6 +341,8 @@ async function main() {
       return run(serverOptions(values));
     case "resume":
       return resume(terminalAgents, subcommand);
+    case "start":
+      return startService();
     case "stop":
       return stop();
     case "update":

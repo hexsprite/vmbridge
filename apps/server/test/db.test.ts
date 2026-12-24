@@ -59,6 +59,27 @@ test("migrations an older version applied by PRAGMA user_version are recorded, n
   }
 });
 
+test("a database from a build that had only the worktree columns after migration 30 gets every migration since", () => {
+  const db = new BunSql(new Database(":memory:"));
+  db.exec("PRAGMA foreign_keys = ON; CREATE TABLE migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL)");
+  // Written out, not read from the list: this is what those databases have, whatever order the list is in.
+  const applied = [
+    ...migrations.slice(0, 30),
+    "ALTER TABLE opencode_worktrees ADD COLUMN agent TEXT NOT NULL DEFAULT 'opencode';",
+    "ALTER TABLE opencode_worktrees ADD COLUMN unused INTEGER NOT NULL DEFAULT 0;",
+  ];
+  applied.forEach((sql, index) => {
+    db.exec(sql);
+    db.run("INSERT INTO migrations (version, applied_at) VALUES (?, 0)", index + 1);
+  });
+
+  migrate(db);
+  const fresh = new BunSql(new Database(":memory:"));
+  migrate(fresh);
+  const columns = (of: BunSql) => of.all("SELECT m.name AS tbl, c.name, c.type, c.\"notnull\", c.dflt_value FROM sqlite_master m, pragma_table_info(m.name) c WHERE m.type = 'table' ORDER BY 1, 2");
+  expect(columns(db)).toEqual(columns(fresh));
+});
+
 test("the database file gives back the space deleted rows left, at most every 3 days and only when there is enough", () => {
   const dir = mkdtempSync(join(tmpdir(), "vmbridge-db-"));
   try {

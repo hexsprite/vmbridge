@@ -72,6 +72,7 @@ Pair more devices under **Settings**, **Devices**.
 
 ```
 vmbridge [run] [--host <address>] [--port 3774]   Start in this terminal
+vmbridge start                                    Start the background service again after a stop
 vmbridge stop                                     Stop, including the background service
 vmbridge update [--check]                         Install the latest release and restart
 vmbridge backup [<file>]                          Save the database and its key in one private file

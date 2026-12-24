@@ -80,6 +80,18 @@ test("starts without a password, and keeps the setup code out of output that is 
   expect(output).not.toContain("#code=");
 }, 30_000);
 
+test("`vmbridge start` says how to start VM Bridge when there is no background service", async () => {
+  dir = mkdtempSync(join(tmpdir(), "vmbridge-cli-"));
+  const child = Bun.spawn(["bun", cli, "start"], {
+    env: { PATH: process.env.PATH ?? "", HOME: dir, VMBRIDGE_HOME: join(dir, "data") },
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  expect(await new Response(child.stderr).text()).toContain("vmbridge service install");
+  expect(await child.exited).toBe(1);
+}, 30_000);
+
 test("still takes the password from VMBRIDGE_PASSWORD", async () => {
   const { output, hasPassword } = await run({ VMBRIDGE_PASSWORD: "from the environment" });
   expect(hasPassword).toBe(true);

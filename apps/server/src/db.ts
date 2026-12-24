@@ -476,6 +476,10 @@ export const migrations = [
   `,
   `ALTER TABLE vm_snapshots ADD COLUMN opencode_due TEXT;`,
   moveLegacySizes(),
+  // `vmbridge codex` and `vmbridge claude` make worktrees too. Those from before are all OpenCode's.
+  `ALTER TABLE opencode_worktrees ADD COLUMN agent TEXT NOT NULL DEFAULT 'opencode';`,
+  // Whether its VM last said that nobody prompted an agent in it and it holds no work, so `vmbridge resume` leaves it out.
+  `ALTER TABLE opencode_worktrees ADD COLUMN unused INTEGER NOT NULL DEFAULT 0;`,
   // Kubi closed and is no longer supported. Its VMs go as if deleted in the dashboard: their projects stay and get a VM
   // elsewhere when next used. Usage history stays, at Kubi's price ($20 a month, awake or asleep), now that no list has it.
   // T3's config is kept when only Kubi VMs had one (see `Hub.forget`), or opening T3 would create a VM just to read it.
@@ -613,10 +617,6 @@ export const migrations = [
     PRIMARY KEY (vm_id, kind, name, fingerprint)
   );
   `,
-  // `vmbridge codex` and `vmbridge claude` make worktrees too. Those from before are all OpenCode's.
-  `ALTER TABLE opencode_worktrees ADD COLUMN agent TEXT NOT NULL DEFAULT 'opencode';`,
-  // Whether its VM last said that nobody prompted an agent in it and it holds no work, so `vmbridge resume` leaves it out.
-  `ALTER TABLE opencode_worktrees ADD COLUMN unused INTEGER NOT NULL DEFAULT 0;`,
   // Base snapshots can also be one repository's, with its tools installed (see vm/init-script.ts). '' is any VM's.
   // `repo_init_files` keeps each repository's vb-init.sh as last read from GitHub, null when it has none.
   `
