@@ -1,16 +1,19 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Box } from "../src/providers/index.ts";
-import { prepareVm, setupStamp, startT3, t3Port, writeCredentials, type VmCredentials } from "../src/vm/runtime.ts";
+import agents from "../src/vm/agents/package.json" with { type: "json" };
+import { clearCaches, partialClone, prepareBase, prepareVm, removeOldT3, settledRelease, setupStamp, startT3, t3Port, writeCredentials, writeGitHubTokens, type VmCredentials } from "../src/vm/runtime.ts";
 
 // A curl that logs every URL and answers only GitHub CLI release downloads, with a fake gh of the asked version,
-// and only when GH_DOWNLOADS is set. Everything else fails, as GitHub's API does for anonymous calls from boxd.
+// and only when GH_DOWNLOADS is set, and nodejs.org from the folder NODE_DIST. Everything else fails, as GitHub's API
+// does for anonymous calls from boxd.
 const fakeCurl = `#!/bin/bash
 for url; do :; done
 echo "$url" >> "$CURL_LOG"
 case "$url" in
+  https://nodejs.org/dist/latest-v22.x/*) cat "\${NODE_DIST:-/missing}/\${url##*/}" 2>/dev/null || exit 22 ;;
   https://github.com/cli/cli/releases/download/*)
     [ -n "\${GH_DOWNLOADS:-}" ] || exit 22
     version="\${url##*/gh_}"; version="\${version%%_linux*}"
@@ -22,17 +25,20 @@ esac
 `;
 
 // An npm that logs what it was asked to install and leaves each agent CLI in the prefix. The first BROKEN of those
-// do not run, as npm leaves a package when the download of its native binary fails.
+// do not run, as npm leaves a package when the download of its native binary fails. It also notes the variables it got,
+// and VM Bridge's files that hold a sign-in, as a package's install script could read them.
 const fakeNpm = [
   "#!/bin/bash",
   'echo "$*" >> "$NPM_LOG"',
+  'env >> "$NPM_LOG.env"',
+  'grep -rl s3cr3t "$HOME/.vmbridge" >> "$NPM_LOG.saw"',
   "prefix=",
   "while [ $# -gt 0 ]; do",
   '  case "$1" in',
   '    --prefix) prefix="$2"; shift ;;',
-  "    @openai/codex|@anthropic-ai/claude-code)",
-  '      name=codex; [ "$1" = @openai/codex ] || name=claude',
-  '      mkdir -p "$prefix/bin" "$prefix/lib/node_modules/$1"',
+  "    @openai/codex@*|@anthropic-ai/claude-code@*)",
+  '      name=codex; [[ "$1" == @openai/codex@* ]] || name=claude',
+  '      mkdir -p "$prefix/bin" "$prefix/lib/node_modules/${1%@*}"',
   '      count=$(cat "$NPM_LOG.broken" 2>/dev/null || echo 0)',
   '      if [ "$count" -lt "${BROKEN:-0}" ]; then echo $((count + 1)) > "$NPM_LOG.broken"; code=1; else code=0; fi',
   '      printf \'#!/bin/sh\\nexit %s\\n\' "$code" > "$prefix/bin/$name"; chmod +x "$prefix/bin/$name" ;;',
@@ -94,61 +100,41 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
+const claudePackage = `@anthropic-ai/claude-code@${agents.dependencies["@anthropic-ai/claude-code"]}`;
+
 const log = (name: string) => (existsSync(join(dir, name)) ? readFileSync(join(dir, name), "utf8").trim().split("\n") : []);
 const vmFile = (path: string) => join(dir, ".vmbridge", path);
 
+describe("the T3 release VMs take on their own", () => {
+  const now = Date.parse("2026-12-24T12:00:00Z");
+  /** A registry answer, given each version's age in days. */
+  const released = (latest: string, ages: Record<string, number>, deprecated?: string) => ({
+    "dist-tags": { latest },
+    time: Object.fromEntries(Object.entries(ages).map(([version, days]) => [version, new Date(now - days * 24 * 60 * 60_000).toISOString()])),
+    versions: Object.fromEntries(Object.keys(ages).map((version) => [version, version === deprecated ? { deprecated: "Broken." } : {}])),
+  });
+
+  test("is the newest one that has been out for 3 days", () => {
+    expect(settledRelease(released("0.1.10", { "0.1.8": 20, "0.1.9": 3, "0.1.10": 2.9 }), now)).toBe("0.1.9");
+    expect(settledRelease(released("0.1.10", { "0.1.8": 20, "0.1.9": 6, "0.1.10": 3 }), now)).toBe("0.1.10");
+  });
+
+  test("is never a nightly, a deprecated release, or one npm's latest tag was moved back from", () => {
+    expect(settledRelease(released("0.1.9", { "0.1.9": 9, "0.1.10-nightly.1": 5 }), now)).toBe("0.1.9");
+    expect(settledRelease(released("0.1.10", { "0.1.9": 9, "0.1.10": 5 }, "0.1.10"), now)).toBe("0.1.9");
+    expect(settledRelease(released("0.1.9", { "0.1.9": 9, "0.1.10": 5 }), now)).toBe("0.1.9");
+  });
+
+  test("is never one npm has no date for, or has removed", () => {
+    const removed = released("0.1.10", { "0.1.8": 20, "0.1.9": 9, "0.1.10": 5 });
+    delete (removed.versions as Record<string, object>)["0.1.10"];
+    delete removed.time["0.1.9"];
+    expect(settledRelease(removed, now)).toBe("0.1.8");
+    expect(() => settledRelease(released("0.1.10", { "0.1.10": 1 }), now)).toThrow("3 days old");
+  });
+});
+
 describe("VM setup", () => {
-  test("on a Kubi VM, installs the agents' screen tools and registers them with Claude Code, Codex and OpenCode", async () => {
-    // The screen has xdotool and scrot; sudo only records what it was asked.
-    for (const [name, text] of Object.entries({ xdotool: "#!/bin/sh\n", scrot: "#!/bin/sh\n", sudo: '#!/bin/sh\necho "$*" >> "$SUDO_LOG"\n' })) {
-      writeFileSync(join(dir, "bin", name), text);
-      chmodSync(join(dir, "bin", name), 0o755);
-    }
-    env.SUDO_LOG = join(dir, "sudo.log");
-    const kubiBox = { ...box, id: "scr_1" } as unknown as Box;
-    mkdirSync(vmFile("claude"), { recursive: true });
-    // What Claude Code keeps there itself, and a server the user added.
-    writeFileSync(vmFile("claude/.claude.json"), JSON.stringify({ numStartups: 3, mcpServers: { mine: { type: "stdio", command: "mine" } } }));
-    const claude = () => JSON.parse(readFileSync(vmFile("claude/.claude.json"), "utf8")) as { numStartups: number; mcpServers: Record<string, { args?: string[] }> };
-
-    await prepareVm(kubiBox, "1.0.0", { screen: { kubiKey: "kubi_agents" } }, "fingerprint");
-    expect(runs.at(-1)!.stderr).not.toContain("Could not set up the browser and desktop tools");
-    expect(log("npm.log")).toContain("install -g --prefix /workspace/.vmbridge/npm --no-audit --no-fund --loglevel=error @playwright/mcp@0.0.86".replace("/workspace", dir));
-    expect(claude().numStartups).toBe(3);
-    expect(Object.keys(claude().mcpServers)).toEqual(["mine", "browser", "desktop", "kubi"]);
-    expect(claude().mcpServers.desktop!.args).toEqual(["/workspace/.vmbridge/desktop-mcp.cjs".replace("/workspace", dir), "scr_1"]);
-    expect(log("sudo.log")).toEqual([`-n install -D -m 644 ${dir}/.vmbridge/codex-system.toml /etc/codex/config.toml`]);
-    const vmEnv = readFileSync(vmFile("env"), "utf8");
-    expect(vmEnv).toContain("export KUBI_API_KEY='kubi_agents'");
-    expect(vmEnv).toContain(`export OPENCODE_CONFIG='${dir}/.vmbridge/opencode.json'`);
-    // Only the env file holds the key.
-    for (const file of ["browser-mcp.sh", "desktop-mcp.cjs", "opencode.json", "codex-system.toml", "claude/.claude.json"]) {
-      expect(readFileSync(vmFile(file), "utf8")).not.toContain("kubi_agents");
-    }
-
-    // As npm would leave it, so later connects skip the install.
-    mkdirSync(vmFile("npm/lib/node_modules/@playwright/mcp"), { recursive: true });
-    writeFileSync(vmFile("npm/lib/node_modules/@playwright/mcp/package.json"), '{"version":"0.0.86"}');
-
-    // The key is removed: Kubi's own server goes, a copy the user changed stays.
-    const changed = { ...claude().mcpServers, kubi: { type: "http", url: "https://mcp.trykubi.com", headers: { Authorization: "Bearer kubi_mine" } } };
-    await prepareVm(kubiBox, "1.0.0", { screen: {} }, "fingerprint");
-    expect(Object.keys(claude().mcpServers)).toEqual(["mine", "browser", "desktop"]);
-    expect(claude().mcpServers.desktop!.args).toEqual(["/workspace/.vmbridge/desktop-mcp.cjs".replace("/workspace", dir)]);
-    expect(readFileSync(vmFile("env"), "utf8")).not.toContain("KUBI_API_KEY=");
-    writeFileSync(vmFile("claude/.claude.json"), JSON.stringify({ mcpServers: changed }));
-    await prepareVm(kubiBox, "1.0.0", { screen: {} }, "fingerprint");
-    expect(Object.keys(claude().mcpServers)).toContain("kubi");
-    expect(log("npm.log").filter((line) => line.includes("@playwright/mcp"))).toHaveLength(1);
-  });
-
-  test("other VMs get no screen tools", async () => {
-    await prepareVm(box, "1.0.0", {}, "fingerprint");
-    for (const file of ["browser-mcp.sh", "desktop-mcp.cjs", "opencode.json", "codex-system.toml", "claude/.claude.json"]) expect(existsSync(vmFile(file))).toBe(false);
-    expect(readFileSync(vmFile("env"), "utf8")).not.toMatch(/KUBI_API_KEY=|OPENCODE_CONFIG=/);
-    expect(log("npm.log").join("\n")).not.toContain("@playwright/mcp");
-  });
-
   test("finishes without the GitHub CLI when GitHub refuses its download", async () => {
     await prepareVm(box, "1.0.0", {}, "fingerprint");
     expect(runs.at(-1)!.stderr).toContain("Could not install the GitHub CLI");
@@ -175,7 +161,7 @@ describe("VM setup", () => {
     // OpenCode's CLI installs in the background, and may or may not have started by the time the log is read.
     const installs = () => log("npm.log").filter((line) => !line.includes("@opencode/cli@"));
     await prepareVm(box, "1.0.0", {}, "fingerprint");
-    expect(installs()).toEqual([expect.stringMatching(/ t3@1\.0\.0$/), expect.stringMatching(/ @anthropic-ai\/claude-code$/)]);
+    expect(installs()).toEqual([expect.stringMatching(/ t3@1\.0\.0$/), expect.stringMatching(new RegExp(` ${claudePackage}$`))]);
     expect(readFileSync(vmFile("setup-stamp"), "utf8")).toBe(setupStamp("1.0.0"));
 
     await prepareVm(box, "1.0.0", {}, "fingerprint");
@@ -188,20 +174,93 @@ describe("VM setup", () => {
     expect(readFileSync(vmFile("setup-stamp"), "utf8")).toBe(setupStamp("1.0.1"));
   });
 
+  test("installs on a new VM find no sign-in, neither in their variables nor in a file", async () => {
+    const credentials: VmCredentials = {
+      github: { token: "s3cr3t-github", login: "octo", name: "Octo Cat", email: "octo@example.test" },
+      codexAuthJson: '{"tokens":"s3cr3t-codex"}',
+      claudeOAuthToken: "s3cr3t-claude",
+      opencodeApiKey: "s3cr3t-opencode",
+      env: { DATABASE_URL: "s3cr3t-dashboard" },
+    };
+    // The shell that starts setup can hold an earlier set, as login shells read the env file.
+    Object.assign(env, { GH_TOKEN: "s3cr3t-shell", DATABASE_URL: "s3cr3t-shell", IMAGE_NODE_HOME: "/opt/node" });
+    // OpenCode's CLI installs in the background, past the point where the sign-ins are written.
+    writeFileSync(join(dir, "bin", "setsid"), "#!/bin/sh\n", { mode: 0o755 });
+    await prepareVm(box, "1.0.0", credentials, "fingerprint");
+
+    expect(log("npm.log").map((line) => line.replace(/^.* /, ""))).toEqual(["t3@1.0.0", claudePackage, `opencode-ai@${agents.dependencies["opencode-ai"]}`]);
+    const seen = readFileSync(join(dir, "npm.log.env"), "utf8");
+    expect(seen).not.toContain("s3cr3t");
+    expect(readFileSync(join(dir, "npm.log.saw"), "utf8")).toBe("");
+    // The image's own variables stay, as its Node may need them.
+    expect(seen).toContain("IMAGE_NODE_HOME=/opt/node");
+    // The agents still get theirs.
+    expect(readFileSync(vmFile("env"), "utf8")).toContain("export DATABASE_URL='s3cr3t-dashboard'");
+    expect(readFileSync(vmFile("codex/auth.json"), "utf8")).toContain("s3cr3t-codex");
+  });
+
+  describe("on an image with an old Node", () => {
+    const name = `node-v22.99.0-linux-${process.arch === "arm64" ? "arm64" : "x64"}.tar.gz`;
+
+    /** nodejs.org with one release, whose Node hands over to this machine's. */
+    function publishNode() {
+      const real = readlinkSync(join(dir, "bin", "node"));
+      env.NODE_DIST = join(dir, "node-dist");
+      mkdirSync(env.NODE_DIST);
+      mkdirSync(join(dir, "release", "node", "bin"), { recursive: true });
+      writeFileSync(join(dir, "release", "node", "bin", "node"), `#!/bin/sh\nexec "${real}" "$@"\n`, { mode: 0o755 });
+      expect(Bun.spawnSync(["tar", "-czf", join(env.NODE_DIST, name), "-C", join(dir, "release"), "node"]).exitCode).toBe(0);
+      const hash = new Bun.CryptoHasher("sha256").update(readFileSync(join(env.NODE_DIST, name))).digest("hex");
+      const others = [`${"0".repeat(64)}  ${name.replace(".tar.gz", "-musl.tar.gz")}`, `${"1".repeat(64)}  node-v22.99.0.tar.gz`];
+      writeFileSync(join(env.NODE_DIST, "SHASUMS256.txt"), `${others[0]}\n${hash}  ${name}\n${others[1]}\n`);
+      rmSync(join(dir, "bin", "node"));
+      writeFileSync(join(dir, "bin", "node"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    }
+
+    test("installs Node when the download matches its published hash", async () => {
+      publishNode();
+      await prepareVm(box, "1.0.0", {}, "fingerprint");
+      expect(existsSync(vmFile("node/bin/node"))).toBe(true);
+      expect(readFileSync(vmFile("setup-stamp"), "utf8")).toBe(setupStamp("1.0.0"));
+      expect(readdirSync(vmFile("")).filter((entry) => entry.startsWith("node."))).toEqual([]);
+    });
+
+    test("stops before anything is installed when the download does not match", async () => {
+      publishNode();
+      writeFileSync(join(env.NODE_DIST!, name), "another file");
+      await expect(prepareVm(box, "1.0.0", {}, "fingerprint")).rejects.toThrow("does not match its published hash");
+      expect(readdirSync(vmFile("")).filter((entry) => entry.startsWith("node"))).toEqual([]);
+      expect(log("npm.log")).toEqual([]);
+    });
+  });
+
+  test("agent CLIs are pinned to exact versions, and one already on the VM is left as it is", async () => {
+    // A range would let npm pick a release nobody here has seen.
+    for (const version of Object.values(agents.dependencies)) expect(version).toMatch(/^\d+\.\d+\.\d+$/);
+
+    // Newer than the pin, as after an update from T3.
+    const newer = '#!/bin/sh\necho "999.0.0 (Claude Code)"\n';
+    mkdirSync(vmFile("npm/bin"), { recursive: true });
+    writeFileSync(vmFile("npm/bin/claude"), newer, { mode: 0o755 });
+    await prepareVm(box, "1.0.0", {}, "fingerprint");
+    expect(log("npm.log").filter((line) => line.includes("claude-code"))).toEqual([]);
+    expect(readFileSync(vmFile("npm/bin/claude"), "utf8")).toBe(newer);
+  });
+
   test("T3's runtime downloads while npm installs the agent CLIs, and setup waits for both", async () => {
     // A launcher that takes a moment to download, and an npm that notes when it runs. Each writes to the same log.
     writeFileSync(join(dir, "bin", "t3"), '#!/bin/sh\necho "t3 start" >> "$NPM_LOG"; sleep 1; echo "t3 done" >> "$NPM_LOG"\n');
     await prepareVm(box, "1.0.0", {}, "fingerprint");
     const order = log("npm.log").filter((line) => !line.includes("@opencode/cli@")).map((line) => line.replace(/^install .* /, "npm "));
-    expect(order.toSorted()).toEqual(["npm @anthropic-ai/claude-code", "npm t3@1.0.0", "t3 done", "t3 start"]);
+    expect(order.toSorted()).toEqual([`npm ${claudePackage}`, "npm t3@1.0.0", "t3 done", "t3 start"]);
     // The download starts once T3 is installed, and the agents' install starts before it ends.
     expect(order.indexOf("npm t3@1.0.0")).toBeLessThan(order.indexOf("t3 start"));
-    expect(order.indexOf("npm @anthropic-ai/claude-code")).toBeLessThan(order.indexOf("t3 done"));
+    expect(order.indexOf(`npm ${claudePackage}`)).toBeLessThan(order.indexOf("t3 done"));
     expect(readFileSync(vmFile("setup-stamp"), "utf8")).toBe(setupStamp("1.0.0"));
   }, 15_000);
 
   test("an agent CLI npm left without its binary is installed again, and setup fails if it still does not run", async () => {
-    const claudeInstalls = () => log("npm.log").filter((line) => line.endsWith(" @anthropic-ai/claude-code"));
+    const claudeInstalls = () => log("npm.log").filter((line) => line.endsWith(` ${claudePackage}`));
     env.BROKEN = "1";
     await prepareVm(box, "1.0.0", {}, "fingerprint");
     expect(claudeInstalls()).toHaveLength(2);
@@ -213,7 +272,7 @@ describe("VM setup", () => {
     rmSync(vmFile("npm/bin/claude"));
     env.BROKEN = "9";
     await expect(prepareVm(box, "1.0.1", {}, "fingerprint")).rejects.toThrow();
-    expect(runs.at(-1)!.stderr).toContain("@anthropic-ai/claude-code installed but does not run, twice.");
+    expect(runs.at(-1)!.stderr).toContain(`${claudePackage} installed but does not run, twice.`);
     expect(claudeInstalls()).toHaveLength(4);
     expect(readFileSync(vmFile("setup-stamp"), "utf8")).toBe(setupStamp("1.0.0"));
   });
@@ -238,6 +297,9 @@ describe("VM setup", () => {
     writeFileSync(vmFile("t3/credentials"), "fingerprint");
     writeFileSync(vmFile("t3/version"), "1.0.0\n");
     writeFileSync(vmFile("skills.json"), '{"fingerprint":"f1","skills":{}}');
+    // A whole checkout, and one whose other branches were still being fetched.
+    for (const name of ["web", "app"]) mkdirSync(join(dir, name, ".git"), { recursive: true });
+    writeFileSync(join(dir, "app", partialClone), "");
     runs = [];
 
     const prepared = await prepareVm(box, "1.0.0", credentials, "fingerprint");
@@ -249,6 +311,7 @@ describe("VM setup", () => {
     expect(prepared).toEqual({
       codexAuth: null,
       skillsManifest: '{"fingerprint":"f1","skills":{}}',
+      partialClones: ["/workspace/app"],
       t3: { descriptor: '{"orchestrationProtocolVersion":2}', credentials: "fingerprint", version: "1.0.0" },
     });
   });
@@ -441,6 +504,67 @@ exec /bin/mv "$@"
     expect(statSync(vmFile("git-credentials")).mode & 0o777).toBe(0o600);
   });
 
+  test("with a GitHub App, git and gh use the current token of the repository's owner, read on each run", async () => {
+    const github = { login: "octo", name: "Octo", email: "octo@example.test" };
+    env.GH_DOWNLOADS = "1";
+    await prepareVm(box, "1.0.0", { github, githubTokens: [{ owner: "octo", token: "own-1" }, { owner: "acme", token: "work-1" }] }, "first");
+    writeFileSync(vmFile("gh/bin/gh"), '#!/bin/sh\necho "$GH_TOKEN"\n');
+    const atStart = readFileSync(vmFile("env"), "utf8");
+    // As an agent that started with that environment, whatever VM Bridge writes later.
+    const run = (command: string) => Bun.spawnSync(["bash", "-c", `${atStart}\n${command}`], { env, cwd: dir }).stdout.toString().trim();
+    const password = (url: string) => /^password=(.*)$/m.exec(run(`printf 'url=%s\\n\\n' '${url}' | git credential fill 2>/dev/null`))?.[1];
+    expect(run('echo "[$GH_TOKEN$GITHUB_TOKEN]"')).toBe("[]");
+    expect(password("https://github.com/AcMe/app.git")).toBe("work-1");
+    expect(password("https://github.com/octo/app")).toBe("own-1");
+    // Without a token for it, git goes on without one, and only github.com ever gets one.
+    expect(password("https://github.com/acme-tools/app")).toBeUndefined();
+    expect(password("https://github.com.example/acme/app")).toBeUndefined();
+
+    run("git init -q . && git remote add origin git@github.com:ACME/app.git");
+    const used = {
+      "gh pr list": "work-1",
+      "gh pr create --title octo/app --body x": "work-1",
+      "gh pr list -R octo/app": "own-1",
+      "gh pr view 3 --repo=octo/app": "own-1",
+      "GH_REPO=octo/app gh pr list": "own-1",
+      "gh api repos/octo/app/pulls": "own-1",
+      "gh api -X GET /orgs/ACME/members": "work-1",
+      "gh pr view https://github.com/octo/app/pull/1": "own-1",
+      "gh repo view --branch fix/login octo/app": "own-1",
+      "gh pr view fix/login": "work-1",
+      // Another account's public repository: any token reads it.
+      "cd / && gh repo view cli/cli": "own-1",
+      "GH_TOKEN=mine gh pr list": "mine",
+    };
+    for (const [command, token] of Object.entries(used)) expect([command, run(command)]).toEqual([command, token]);
+    run("git remote add upstream https://github.com/octo/app.git && git config remote.upstream.gh-resolved base");
+    expect(run("gh pr list")).toBe("own-1");
+
+    // An hour later: nothing restarts, and the next command has the new token.
+    await writeGitHubTokens(box, [{ owner: "octo", token: "own-2" }, { owner: "acme", token: "work-2" }]);
+    expect([password("https://github.com/acme/app"), run("gh pr list -R acme/app")]).toEqual(["work-2", "work-2"]);
+    for (const file of ["env", "gitconfig", "github-owners", "github-bin/gh"]) expect(readFileSync(vmFile(file), "utf8")).not.toMatch(/own-|work-/);
+    expect([statSync(vmFile("git-credentials")).mode & 0o777, statSync(vmFile("github-bin/gh")).mode & 0o777]).toEqual([0o600, 0o700]);
+  });
+
+  test("a saved token stands in for owners the app does not reach, and is all that is left once the app is gone", async () => {
+    const github = { login: "octo", name: "Octo", email: "octo@example.test" };
+    env.GH_DOWNLOADS = "1";
+    await prepareVm(box, "1.0.0", { github: { ...github, token: "saved" } }, "first");
+    writeFileSync(vmFile("gh/bin/gh"), '#!/bin/sh\necho "$GH_TOKEN"\n');
+    const run = (command: string) => Bun.spawnSync(["bash", "-c", `. "${vmFile("env")}"; ${command}`], { env, cwd: dir }).stdout.toString().trim();
+    const password = (url: string) => /^password=(.*)$/m.exec(run(`printf 'url=%s\\n\\n' '${url}' | git credential fill 2>/dev/null`))?.[1];
+    expect([password("https://github.com/acme/app"), run("gh pr list")]).toEqual(["saved", "saved"]);
+
+    await writeCredentials(box, { github, githubTokens: [{ owner: "octo", token: "hour" }, { owner: "*", token: "saved" }] }, "second");
+    expect([password("https://github.com/octo/app"), password("https://github.com/acme/app")]).toEqual(["hour", "saved"]);
+    expect([run("gh pr list -R octo/app"), run("gh pr list -R acme/app")]).toEqual(["hour", "saved"]);
+
+    await writeCredentials(box, { github: { ...github, token: "saved" } }, "third");
+    expect([password("https://github.com/octo/app"), run("gh pr list -R octo/app")]).toEqual(["saved", "saved"]);
+    expect(readFileSync(vmFile("git-credentials"), "utf8")).not.toContain("hour");
+  });
+
   test("switches OpenCode on in T3 with an OpenCode sign-in, keeping what the user set", async () => {
     const settings = () => JSON.parse(readFileSync(vmFile("t3/userdata/settings.json"), "utf8"));
     await prepareVm(box, "1.0.0", {}, "fingerprint");
@@ -472,11 +596,41 @@ exec /bin/mv "$@"
     expect(kept.codexAuth).toBe(auth("2026-01-02T00:00:00Z"));
     expect(readFileSync(vmFile("codex/auth.json"), "utf8")).toBe(auth("2026-01-02T00:00:00Z"));
 
+    // A VM that still has the refresh token of the sign-in VM Bridge holds, from before it stopped sending it, loses it.
+    writeFileSync(vmFile("codex/auth.json"), auth("2026-01-02T00:00:00Z"));
+    const stripped = JSON.stringify({ last_refresh: "2026-01-02T00:00:00Z", tokens: { refresh_token: "" } });
+    expect((await prepareVm(box, "1.0.0", { codexAuthJson: stripped }, "fingerprint")).codexAuth).toBeNull();
+    expect(readFileSync(vmFile("codex/auth.json"), "utf8")).toBe(stripped);
+
     // VM Bridge refreshed since: the VM gets its file.
     const replaced = await prepareVm(box, "1.0.0", { codexAuthJson: auth("2026-01-03T00:00:00Z") }, "fingerprint");
     expect(replaced.codexAuth).toBeNull();
     expect(readFileSync(vmFile("codex/auth.json"), "utf8")).toBe(auth("2026-01-03T00:00:00Z"));
     expect(readdirSync(vmFile("codex"))).toEqual(["auth.json"]);
+  });
+
+  test("npm's cache for VM Bridge's installs is its own, and goes once they are done", async () => {
+    // An npm that fills the cache it is told to use, as the real one does.
+    const npm = readFileSync(join(dir, "bin", "npm"), "utf8");
+    writeFileSync(join(dir, "bin", "npm"), npm.replace("  shift\n", '  [ "$1" != --cache ] || { mkdir -p "$2"; echo package > "$2/file"; }\n  shift\n'));
+    await prepareVm(box, "1.0.0", { opencodeApiKey: "opencode-secret" }, "fingerprint");
+    const installs = log("npm.log");
+    expect(installs.length).toBeGreaterThan(2);
+    for (const line of installs) expect(line).toContain(` --cache ${vmFile("")}`);
+    expect(existsSync(vmFile("npm-cache"))).toBe(false);
+  });
+
+  test("clearing the caches leaves the user's own npm cache and everything else", async () => {
+    await prepareVm(box, "1.0.0", {}, "fingerprint");
+    for (const folder of [".npm/_cacache", ".vmbridge/npm-cache/_cacache", ".vmbridge/opencode/npm-cache/_cacache", ".vmbridge/opencode/v2/data"]) {
+      mkdirSync(join(dir, folder), { recursive: true });
+    }
+    const before = readdirSync(vmFile("")).filter((name) => name !== "npm-cache").toSorted();
+    await box.run(clearCaches);
+    expect(readdirSync(vmFile("")).toSorted()).toEqual(before);
+    expect(existsSync(vmFile("opencode/npm-cache"))).toBe(false);
+    expect(existsSync(vmFile("opencode/v2/data"))).toBe(true);
+    expect(existsSync(join(dir, ".npm/_cacache"))).toBe(true);
   });
 
   /** What every command printed, with base64 words decoded too, as an encoded secret is still one. */
@@ -532,5 +686,177 @@ exec /bin/mv "$@"
     expect(modes).toEqual([0o600]);
     expect(printed()).not.toContain("t3-session-secret");
     expect(readdirSync(vmFile("")).filter((name) => name.startsWith("t3-session-"))).toEqual([]);
+  });
+});
+
+describe("old T3 versions", () => {
+  const versions = () => vmFile("t3-home/runtime/versions");
+  const kept = () => readdirSync(versions()).toSorted();
+  /** A version as T3's launcher leaves it, with a program that can run from it. */
+  const install = (version: string, { marker = version as string | null } = {}) => {
+    const folder = join(versions(), version);
+    mkdirSync(folder, { recursive: true });
+    copyFileSync("/bin/sleep", join(folder, "t3"));
+    chmodSync(join(folder, "t3"), 0o755);
+    if (marker !== null) writeFileSync(join(folder, ".install-complete"), `${marker}\n`);
+    return folder;
+  };
+  const npmHas = (version: string) => {
+    mkdirSync(vmFile("npm/lib/node_modules/t3"), { recursive: true });
+    writeFileSync(vmFile("npm/lib/node_modules/t3/package.json"), JSON.stringify({ version }));
+  };
+  const remove = () => Bun.spawnSync(["bash", "-c", local(removeOldT3)], { env }).exitCode;
+
+  test("go, except the one npm installed and one a process still runs from", () => {
+    for (const version of ["1.0.0", "1.1.0", "1.2.0", "1.3.0"]) install(version);
+    npmHas("1.3.0");
+    const running = Bun.spawn([join(versions(), "1.1.0", "t3"), "60"]);
+    const inside = Bun.spawn(["/bin/sleep", "60"], { cwd: join(versions(), "1.2.0") });
+    try {
+      expect(remove()).toBe(0);
+      expect(kept()).toEqual(["1.1.0", "1.2.0", "1.3.0"]);
+    } finally {
+      running.kill();
+      inside.kill();
+    }
+  });
+
+  test("a removal cut short is finished by the next one", () => {
+    install("1.0.0");
+    install(".pruned-1.0.0", { marker: "1.0.0" });
+    install("1.1.0");
+    npmHas("1.1.0");
+    expect(remove()).toBe(0);
+    expect(kept()).toEqual(["1.1.0"]);
+  });
+
+  test("leaves everything that is not a finished T3 version", () => {
+    npmHas("1.1.0");
+    install("1.1.0");
+    // A download under way, a folder and a file of someone's, and a version whose marker names another.
+    install("1.2.0.staging-abc", { marker: null });
+    install("1.0.0", { marker: null });
+    install("notes", { marker: "1.0.0" });
+    writeFileSync(join(versions(), "file"), "");
+    // A link to a version installed elsewhere.
+    const elsewhere = join(dir, "elsewhere", "0.9.0");
+    mkdirSync(elsewhere, { recursive: true });
+    writeFileSync(join(elsewhere, ".install-complete"), "0.9.0\n");
+    symlinkSync(elsewhere, join(versions(), "0.9.0"));
+    const before = kept();
+    expect(remove()).toBe(0);
+    expect(kept()).toEqual(before);
+    expect(existsSync(join(elsewhere, ".install-complete"))).toBe(true);
+  });
+
+  test("nothing goes when the installed version is unknown, T3's own installer runs there, or the folder is a link", () => {
+    install("1.0.0");
+    install("1.1.0");
+    expect(remove()).not.toBe(0);
+    npmHas("1.1.0");
+    writeFileSync(vmFile("t3-home/runtime/launchers"), "/usr/local/bin/t3\n");
+    expect(remove()).toBe(0);
+    expect(kept()).toEqual(["1.0.0", "1.1.0"]);
+
+    // The user's own T3 home in place of VM Bridge's.
+    rmSync(vmFile("t3-home/runtime/launchers"));
+    renameSync(vmFile("t3-home"), join(dir, "own"));
+    symlinkSync(join(dir, "own"), vmFile("t3-home"));
+    expect(remove()).not.toBe(0);
+    expect(kept()).toEqual(["1.0.0", "1.1.0"]);
+  });
+
+  test("T3 starts right away, and the clean-up does not hold its output open", async () => {
+    await prepareVm(box, "1.1.0", {}, "fingerprint");
+    install("1.0.0");
+    install("1.1.0");
+    npmHas("1.1.0");
+    writeFileSync(join(dir, "bin", "t3"), '#!/bin/sh\necho "started $*"\n');
+    // Its wait before cleaning up, cut short.
+    writeFileSync(join(dir, "bin", "sleep"), "#!/bin/sh\nexec /bin/sleep 1\n");
+    chmodSync(join(dir, "bin", "sleep"), 0o755);
+    const { stdout } = Bun.spawnSync(["bash", vmFile("start-t3.sh")], { env });
+    expect(stdout.toString()).toStartWith("started --base-dir ");
+    expect(kept()).toEqual(["1.0.0", "1.1.0"]);
+    for (let i = 0; i < 200 && kept().length > 1; i++) await Bun.sleep(50);
+    expect(kept()).toEqual(["1.1.0"]);
+  }, 15_000);
+});
+
+describe("T3's browser in a base snapshot", () => {
+  const archive = "the browser's archive";
+  const tools = () => vmFile("t3/tools/chrome-headless-shell");
+  const executable = (name: string, text: string) => {
+    writeFileSync(join(dir, "bin", name), text);
+    chmodSync(join(dir, "bin", name), 0o755);
+  };
+  const base = { ...box, start: async () => void (t3Up = true), process: () => ({ stop: async () => {} }) } as unknown as Box;
+
+  /** Everything the step uses from outside, faked: T3's program, the download, the unpacker, the user and sudo. */
+  function fakes({ user = 1000, sum = new Bun.CryptoHasher("sha256").update(archive).digest("hex"), download = `printf %s "${archive}" > "$out"`, sudo = 0 } = {}) {
+    mkdirSync(vmFile("t3-home/runtime/versions/1.0.0"), { recursive: true });
+    writeFileSync(vmFile("t3-home/runtime/versions/1.0.0/t3"), `\0const v="158.0.8127.88",sums={linux64:"${sum}"}\0`);
+    mkdirSync(vmFile("npm/lib/node_modules/t3"), { recursive: true });
+    writeFileSync(vmFile("npm/lib/node_modules/t3/package.json"), '{"version":"1.0.0"}');
+    // Set up already, as the tests above cover that.
+    writeFileSync(vmFile("setup-stamp"), setupStamp("1.0.0"));
+    executable("id", `#!/bin/sh\necho ${user}\n`);
+    executable("uname", "#!/bin/sh\necho x86_64\n");
+    // The real one waits for everything this machine has to write.
+    executable("sync", "#!/bin/sh\n");
+    executable("sudo", `#!/bin/sh\necho "$*" >> "${dir}/sudo.log"\nexit ${sudo}\n`);
+    executable("curl", `#!/bin/bash\nwhile [ $# -gt 1 ]; do [ "$1" != -o ] || out="$2"; shift; done\necho "$1" >> "$CURL_LOG"\ncase "$1" in *chrome-for-testing*) ${download} ;; *) exit 22 ;; esac\n`);
+    // `npm exec ... -- extract-zip <archive> <folder>`; anything else as before.
+    const npm = readFileSync(join(dir, "bin", "npm"), "utf8");
+    executable("npm", npm.replace("#!/bin/bash\n", `#!/bin/bash\nif [ "$1" = exec ]; then out="\${@: -1}/chrome-headless-shell-linux64"; mkdir -p "$out"; echo browser > "$out/chrome-headless-shell"; exit 0; fi\n`));
+  }
+  const build = async () => {
+    const errors = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await prepareBase(base, "1.0.0");
+      return errors.mock.calls.map(([line]) => String(line));
+    } finally {
+      errors.mockRestore();
+    }
+  };
+  /** T3 wrote its data while it ran, which no VM made from the base may get. */
+  const t3Data = () => {
+    mkdirSync(vmFile("t3/userdata"), { recursive: true });
+    writeFileSync(vmFile("t3/userdata/state.sqlite"), "");
+    writeFileSync(vmFile("t3/credentials"), "");
+  };
+
+  test("is there, set up, and all that stays of T3's data", async () => {
+    fakes();
+    t3Data();
+    expect(await build()).toEqual([]);
+    expect(readdirSync(vmFile("t3"))).toEqual(["tools"]);
+    expect(readdirSync(join(tools(), "linux64"))).toEqual(["158.0.8127.88"]);
+    expect(readFileSync(join(tools(), "linux64/158.0.8127.88/chrome-headless-shell"), "utf8")).toBe("browser\n");
+    expect(log("sudo.log")).toEqual([`-n ${vmFile("t3-home/runtime/versions/1.0.0/t3")} browser setup --base-dir ${vmFile("t3")}`]);
+    expect(existsSync(vmFile("env"))).toBe(false);
+  });
+
+  test.each([
+    ["a download that fails", { download: "exit 28" }, []],
+    ["another file than T3 expects", { sum: "0".repeat(64) }, []],
+    ["a VM without sudo", { sudo: 1 }, ["158.0.8127.88"]],
+  ])("%s leaves the base good, and is logged", async (_, options, kept) => {
+    fakes(options);
+    t3Data();
+    const errors = await build();
+    expect(errors).toEqual([expect.stringContaining("T3's browser is not ready in the base snapshot")]);
+    expect(readdirSync(vmFile("t3"))).toEqual(["tools"]);
+    // Nor a half download, which every VM made from the base would carry.
+    expect(readdirSync(join(tools(), "linux64"))).toEqual(kept);
+    expect(existsSync(vmFile("env"))).toBe(false);
+    expect(readFileSync(vmFile("setup-stamp"), "utf8")).toBe(setupStamp("1.0.0"));
+  });
+
+  test("is left out where commands run as root, as T3 does not start it there", async () => {
+    fakes({ user: 0 });
+    expect(await build()).toEqual([]);
+    expect(log("curl.log").filter((url) => url.includes("chrome"))).toEqual([]);
+    expect(existsSync(vmFile("t3/tools"))).toBe(false);
   });
 });

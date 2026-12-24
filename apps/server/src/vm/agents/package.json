@@ -1,0 +1,10 @@
+{
+  "name": "vm-agents",
+  "description": "The agent CLIs VM Bridge installs on VMs, at exact versions. Dependabot raises them weekly, to releases at least 3 days old.",
+  "private": true,
+  "dependencies": {
+    "@anthropic-ai/claude-code": "2.1.353",
+    "@openai/codex": "0.179.0",
+    "opencode-ai": "1.19.6"
+  }
+}

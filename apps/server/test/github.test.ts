@@ -16,7 +16,7 @@ test("owner tokens stay encrypted, override only that owner and can be checked, 
   const admin = new Admin({
     secrets, settings: new Settings(db),
     network: { allows: () => true }, auth: { authenticated: () => true },
-    fleet: { emit() {} }, hub: { emit() {}, credentialsChanged: async () => {} },
+    store: { db }, fleet: { emit() {}, githubApps: { repositories: async () => [] } }, hub: { emit() {}, credentialsChanged: async () => {} },
   } as unknown as AdminDeps);
   const request = (method: string, path: string, token?: string) => admin.fetch(
     new Request(`https://bridge.test/admin/api/github${path}`, {
@@ -143,6 +143,14 @@ describe("GitHub token check", () => {
       scopes: null,
       expiresAt: Date.UTC(2026, 11, 21, 10),
     });
+  });
+
+  test("reads an expiry GitHub gives with an offset, rather than taking the token for one that never expires", async () => {
+    const user = { id: 1, login: "octocat", name: null, avatar_url: "", html_url: "" };
+    answer(Response.json(user, { headers: { "github-authentication-token-expiration": "2026-12-21 10:00:00 +0200" } }));
+    expect((await fetchGitHubAccount("github_pat_right")).expiresAt).toBe(Date.UTC(2026, 11, 21, 8));
+    answer(Response.json(user));
+    expect((await fetchGitHubAccount("ghp_right")).expiresAt).toBeNull();
   });
 });
 

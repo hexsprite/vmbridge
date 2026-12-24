@@ -3,9 +3,10 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node
 import { hostname } from "node:os";
 import { join } from "node:path";
 import type { OpenCodeLaunchEvent, OpenCodeWorktrees } from "@vmbridge/contracts";
-import { databasePath, dataDir, defaultPort, pairThisMachine, tokenExchange } from "@vmbridge/server";
+import { databasePath, dataDir, pairThisMachine, tokenExchange } from "@vmbridge/server";
 import { launchView, type LaunchView } from "./launch-view.ts";
 import { sidebarConfig } from "./opencode-sidebar.ts";
+import { localAddress } from "./process.ts";
 import { pickWorktree, worktreeList } from "./worktree-picker.ts";
 
 interface SignIn {
@@ -13,33 +14,53 @@ interface SignIn {
   token: string;
   /** Paired from this machine's own data folder, so it can pair again on its own. */
   local: boolean;
+  /** From VMBRIDGE_URL and VMBRIDGE_TOKEN, so nothing is saved here. */
+  given?: boolean;
 }
 
 const signInPath = () => join(dataDir(), "cli.json");
 
 export function savedSignIn(): SignIn | null {
   try {
-    const value = JSON.parse(readFileSync(signInPath(), "utf8")) as Partial<SignIn>;
-    return typeof value.url === "string" && typeof value.token === "string" ? { url: value.url, token: value.token, local: value.local === true } : null;
+    const { url, token, local } = JSON.parse(readFileSync(signInPath(), "utf8")) as Partial<SignIn>;
+    if (typeof token !== "string") return null;
+    // Older versions saved a local address too, which was wrong for any port but the default one.
+    if (local === true) return { url: localAddress(), token, local };
+    return typeof url === "string" ? { url, token, local: false } : null;
   } catch {
     return null;
   }
 }
 
-function save(signIn: SignIn) {
+/** A local sign-in is saved without its address, which can change at every start. */
+function save({ url, token, local }: SignIn) {
   mkdirSync(dataDir(), { recursive: true, mode: 0o700 });
-  writeFileSync(signInPath(), JSON.stringify(signIn), { mode: 0o600 });
-  return signIn;
+  writeFileSync(signInPath(), JSON.stringify(local ? { token, local } : { url, token, local }), { mode: 0o600 });
 }
 
-/** The saved sign-in. On the machine VM Bridge runs on, the CLI pairs itself the first time; elsewhere it needs `login`. */
+/** The sign-in in the environment, for a CI job, whose disk starts empty. */
+function givenSignIn(): SignIn | null {
+  const { VMBRIDGE_URL: address, VMBRIDGE_TOKEN: token } = process.env;
+  if (!address && !token) return null;
+  if (!address || !token) throw new Error(`${address ? "VMBRIDGE_URL" : "VMBRIDGE_TOKEN"} is set without ${address ? "VMBRIDGE_TOKEN" : "VMBRIDGE_URL"}. Set both, or neither.`);
+  const url = URL.parse(address);
+  if (!url || !/^https?:$/.test(url.protocol)) throw new Error("VMBRIDGE_URL must be VM Bridge's address, such as https://bridge.example.com.");
+  return { url: url.origin, token: token.trim(), local: false, given: true };
+}
+
+/**
+ * The sign-in in the environment, or else the saved one. On the machine VM Bridge runs on, the CLI pairs itself the first
+ * time; elsewhere it needs `login`.
+ */
 export function signIn(): SignIn {
-  const existing = savedSignIn();
+  const existing = givenSignIn() ?? savedSignIn();
   if (existing) return existing;
   if (!existsSync(databasePath())) {
     throw new Error("Sign in to VM Bridge first with `vmbridge login <pairing link>`. Make the link in the dashboard, under Devices.");
   }
-  return save({ url: `http://127.0.0.1:${defaultPort}`, token: pairThisMachine(`Terminal on ${hostname()}`), local: true });
+  const paired = { url: localAddress(), token: pairThisMachine(`Terminal on ${hostname()}`), local: true };
+  save(paired);
+  return paired;
 }
 
 export async function login(link: string | undefined) {
@@ -69,7 +90,17 @@ export async function login(link: string | undefined) {
   console.log(`Signed in to VM Bridge at ${url.origin}.`);
 }
 
-function git(args: string[], cwd?: string) {
+/** Prints a token for the `vb` commands on VMs alone, for a CI job to have in VMBRIDGE_TOKEN. `name` is its name under Devices. */
+export async function makeToken(name: string | undefined) {
+  if (!name) throw new Error("Name the token, such as `vb token ci`.");
+  const { session, response } = await ask("/api/vmbridge/tokens", { method: "POST", body: JSON.stringify({ name }) });
+  const { token } = (await response.json()) as { token: string };
+  // Alone on stdout, so it can be piped into a CI service's own command for saving secrets.
+  console.log(token);
+  console.error(`It works for vb ls, new, wake, sleep, rm and exec, with VMBRIDGE_URL set to an address that reaches ${session.url}.\nIt is shown only now. Remove it under Settings > Devices.`);
+}
+
+export function git(args: string[], cwd?: string) {
   const result = Bun.spawnSync(["git", ...args], { cwd, stderr: "pipe" });
   return result.success ? result.stdout.toString().trim() : null;
 }
@@ -84,13 +115,29 @@ function checkOpenCode() {
   return found!;
 }
 
+/** VM Bridge refused a request, in its own words when it gave any. `running` is what a VM still runs, when that is why. */
+export class Refused extends Error {
+  constructor(
+    message: string,
+    readonly running: string[] = [],
+  ) {
+    super(message);
+  }
+}
+
+async function refusal(response: Response, url: string) {
+  const answer = (await response.json().catch(() => null)) as { error?: string; message?: string; running?: string[] } | null;
+  if (answer?.error === "unsupported_bridge_route") return new Refused(`VM Bridge at ${url} is too old for this command. Update it first.`);
+  return new Refused(answer?.message ?? answer?.error ?? `VM Bridge answered ${response.status}.`, answer?.running);
+}
+
 /**
- * Sends a request to `/api/vmbridge/opencode` with the saved sign-in. When VM Bridge has signed this terminal out, one
- * on the VM Bridge machine pairs again on its own; elsewhere the user has to sign in again.
+ * Sends a request to VM Bridge with the saved sign-in. When VM Bridge has signed this terminal out, one on the VM Bridge
+ * machine pairs again on its own; elsewhere the user has to sign in again.
  */
-async function ask(init: RequestInit & { query?: string }) {
+export async function ask(path: string, init: RequestInit) {
   const send = (signIn: SignIn) =>
-    fetch(new URL(`/api/vmbridge/opencode${init.query ?? ""}`, signIn.url), {
+    fetch(new URL(path, signIn.url), {
       ...init,
       headers: { authorization: `Bearer ${signIn.token}`, "content-type": "application/json" },
     }).catch(() => {
@@ -98,18 +145,21 @@ async function ask(init: RequestInit & { query?: string }) {
     });
   let session = signIn();
   let response = await send(session);
+  if (response.status === 401 && session.given) {
+    throw new Error("VM Bridge did not accept VMBRIDGE_TOKEN. It was removed under Devices, or went unused for 30 days. Make a new one with `vb token ci`.");
+  }
   if (response.status === 401) {
     rmSync(signInPath(), { force: true });
     if (!session.local) throw new Error("VM Bridge signed this terminal out. Sign in again with `vmbridge login <pairing link>`.");
     session = signIn();
     response = await send(session);
   }
-  if (!response.ok) throw new Error(`VM Bridge answered ${response.status}.`);
+  if (!response.ok) throw await refusal(response, session.url);
   return { session, response };
 }
 
 /** This repository's folder, its `origin` and its branch. */
-function repository() {
+export function repository() {
   const root = git(["rev-parse", "--show-toplevel"]);
   if (!root) throw new Error("Run this inside a git repository.");
   const remote = git(["remote", "get-url", "origin"], root);
@@ -160,7 +210,7 @@ export async function openCode(options: { branch?: string }) {
 export async function resumeOpenCode(name: string | undefined) {
   const { root, remote } = repository();
   if (!name) {
-    const { response } = await ask({ method: "GET", query: `?${new URLSearchParams({ remote })}` });
+    const { response } = await ask(`/api/vmbridge/opencode?${new URLSearchParams({ remote })}`, { method: "GET" });
     const { project, worktrees } = (await response.json()) as OpenCodeWorktrees;
     if (!project || worktrees.length === 0) {
       return console.log(`No worktrees of ${project ?? "this repository"} to open again. Start one with \`vb opencode\`.`);
@@ -176,7 +226,7 @@ export async function resumeOpenCode(name: string | undefined) {
 /** Launches OpenCode on a VM as `body` asks, runs its terminal app here, then tidies the worktree up. */
 async function open(root: string, body: { remote: string; branch: string | null; resume: string | null }) {
   const opencode = checkOpenCode();
-  const { session, response } = await ask({ method: "POST", body: JSON.stringify(body) });
+  const { session, response } = await ask("/api/vmbridge/opencode", { method: "POST", body: JSON.stringify(body) });
   // The steps every launch ends with, shown as waiting until they start. They match the server's step names.
   const ready = await follow(response, launchView(process.stdout, body.resume ? ["Starting OpenCode"] : ["Making a worktree", "Starting OpenCode"]));
 

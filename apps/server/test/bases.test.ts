@@ -458,6 +458,47 @@ describe("setting up a provider", () => {
     expect(fleet.setup("boxd")).toEqual({ state: "ready", updatingSince: null });
   });
 
+  test("a new region replaces the snapshot of every size, and no VM starts from the old region's meanwhile", async () => {
+    const { fleet, store, events } = setup();
+    store.saveBase("boxd", "2x8", { snapshot: "old", stamp, createdAt: Date.now() });
+    store.saveBase("boxd", "4x16", { snapshot: "old-large", stamp, createdAt: Date.now() });
+    fleet.bases.move("boxd");
+    fleet.prepareBase("boxd", true);
+    expect(fleet.setup("boxd").state).toBe("building");
+    await expect(fleet.create()).rejects.toThrow(SettingUp);
+    await fleet.bases.settled();
+    expect(events).toEqual(expect.arrayContaining(["delete old", "delete old-large"]));
+
+    events.length = 0;
+    await fleet.create();
+    expect(events).toEqual([expect.stringMatching(/^create sb\d+ from snap1$/)]);
+    // Another size has none until a VM needs it.
+    expect(store.base("boxd", "4x16")?.snapshot).toBeNull();
+  });
+
+  test("a build under way in the old region is never used, however late it ends", async () => {
+    const { fleet, store, driver, events } = setup();
+    let release = () => {};
+    const held = new Promise<void>((resolve) => (release = resolve));
+    const snapshot = driver.snapshot;
+    driver.snapshot = async (box) => (await held, snapshot(box));
+    fleet.prepareBase("boxd");
+    await until(() => Boolean(store.base("boxd", "2x8")?.builder));
+    const builder = store.base("boxd", "2x8")!.builder!;
+
+    driver.snapshot = snapshot;
+    fleet.bases.move("boxd");
+    fleet.prepareBase("boxd", true);
+    await fleet.bases.settled();
+    expect(events).toContain(`destroy ${builder}`);
+    expect(store.base("boxd", "2x8")).toMatchObject({ snapshot: "snap1", builder: null });
+
+    release();
+    await until(() => store.retiredSnapshots("boxd").includes("snap2"));
+    expect(store.base("boxd", "2x8")?.snapshot).toBe("snap1");
+    expect(fleet.setup("boxd")).toEqual({ state: "ready", updatingSince: null });
+  });
+
   test("removing a provider does not wait for a build that was given up", async () => {
     const { fleet, store, settings, driver } = setup();
     driver.snapshot = () => new Promise<string>(() => {});

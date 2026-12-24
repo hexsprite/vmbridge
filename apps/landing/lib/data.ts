@@ -1,4 +1,4 @@
-export type ProviderId = "boxd" | "instabox" | "daytona" | "boat" | "railway" | "e2b" | "freestyle" | "superserve" | "kubi" | "vast" | "agent37" | "microsandbox" | "cubicle" | "bead";
+export type ProviderId = "boxd" | "instabox" | "daytona" | "boat" | "railway" | "e2b" | "freestyle" | "superserve" | "vast" | "agent37" | "microsandbox" | "cubicle" | "bead";
 
 export interface Provider {
   id: ProviderId;
@@ -15,6 +15,8 @@ export interface Provider {
   sizes: string[];
   /** Used for new VMs unless Settings picks another. One of `sizes`. */
   defaultSize: string;
+  /** Minutes idle before its VMs sleep. Missing: 5. */
+  idleMinutes?: number;
   reach: string;
   safetyNet: string;
   /** Measured on fresh VMs in live runs. Missing when not measured yet. */
@@ -64,8 +66,8 @@ export const providers: Provider[] = [
     tile: "#000",
     inset: "24%",
     color: "#f4f4f5",
-    sleep: "Pause, memory kept",
-    wake: "Resume",
+    sleep: "Hibernate, memory kept",
+    wake: "Wake",
     sizes: ["1 vCPU, 4 GB", "2 vCPU, 8 GB", "4 vCPU, 16 GB", "8 vCPU, 32 GB"],
     defaultSize: "2 vCPU, 8 GB",
     reach: "Public proxy",
@@ -98,6 +100,7 @@ export const providers: Provider[] = [
     wake: "Resume",
     sizes: ["2 vCPU, 4 GB", "4 vCPU, 8 GB", "8 vCPU, 16 GB", "16 vCPU, 32 GB"],
     defaultSize: "2 vCPU, 4 GB",
+    idleMinutes: 30,
     reach: "Preview host with a cookie",
     safetyNet: "Stops 12 h after start",
   },
@@ -162,20 +165,6 @@ export const providers: Provider[] = [
     measured: { ready: "55 s", wakeSeconds: [16, 16], browseMs: 320 },
   },
   {
-    id: "kubi",
-    name: "Kubi",
-    logo: "/providers/kubi.svg",
-    tile: "#000",
-    inset: "18%",
-    color: "#4ca464",
-    sleep: "Stop, disk kept",
-    wake: "Start (a reboot)",
-    sizes: ["4 vCPU, 8 GB"],
-    defaultSize: "4 vCPU, 8 GB",
-    reach: "Private port with a token header",
-    safetyNet: "None",
-  },
-  {
     id: "vast",
     name: "Vast.ai",
     logo: "/providers/vast.svg",
@@ -186,6 +175,7 @@ export const providers: Provider[] = [
     wake: "Start (a reboot)",
     sizes: ["1 GPU, 4+ vCPU, 8+ GB", "1 GPU, 8+ vCPU, 16+ GB", "1 GPU, 16+ vCPU, 32+ GB", "1 GPU, 32+ vCPU, 64+ GB", "1 GPU, 64+ vCPU, 128+ GB"],
     defaultSize: "1 GPU, 4+ vCPU, 8+ GB",
+    idleMinutes: 30,
     reach: "SSH tunnel",
     safetyNet: "None",
   },
@@ -200,6 +190,7 @@ export const providers: Provider[] = [
     wake: "Start",
     sizes: ["2 vCPU, 4 GB", "4 vCPU, 8 GB", "8 vCPU, 16 GB", "16 vCPU, 16 GB", "32 vCPU, 32 GB"],
     defaultSize: "4 vCPU, 8 GB",
+    idleMinutes: 30,
     reach: "Public Service URL",
     safetyNet: "Stops after 60 min idle",
     measured: { ready: "24 s", wakeSeconds: [35, 35], browseMs: 113 },
@@ -248,6 +239,7 @@ export const commands = [
   { command: "vmbridge service uninstall", args: "", does: "Remove the background service" },
   { command: "vmbridge password", args: "", does: "Set a new dashboard password" },
   { command: "vmbridge update", args: "[--check]", does: "Install the latest release and restart the background service" },
+  { command: "vmbridge backup", args: "[<file>]", does: "Save the database and its encryption key in one private file" },
   { command: "vmbridge opencode", args: "[--branch <name>]", does: "Open OpenCode here, working in a new worktree on a VM" },
   { command: "vmbridge opencode resume", args: "[<id>]", does: "Open a worktree again, in its last session" },
   { command: "vmbridge login", args: "<pairing link>", does: "Sign in to VM Bridge on another computer" },
@@ -302,6 +294,12 @@ export const cliScripts: string[][] = [
     "Password saved.",
   ],
   ["$ vmbridge update", "VM Bridge 1.1.55 is up to date."],
+  [
+    "$ vmbridge backup",
+    "Saved to /Users/you/vmbridge-backup-20261224-0830.tar.gz (12 MB): VM Bridge's database, and the encryption key that opens it.",
+    "Anyone with this file can use your provider keys and sign-ins, so keep it somewhere private.",
+    "Don't start VM Bridge from it while you have newer VMs: VM Bridge deletes VMs it does not know.",
+  ],
   [
     "$ vmbridge opencode",
     "  ✓ Ready in 1.5s   opencode/18eb61dc from main on vm-df9bca",
@@ -370,7 +368,7 @@ export const faq = [
   {
     question: "Which cloud providers does VM Bridge support?",
     answer:
-      "VM Bridge supports Instabox (recommended), Agent37 (cheapest), boxd, Daytona, Boat, Railway, E2B, Freestyle, Superserve, Kubi, Vast.ai, microsandbox, Cubicle and bead. You can add several at once, pick a default for new VMs, and send a repository to a given provider.",
+      "VM Bridge supports Instabox (recommended), Agent37 (cheapest), boxd, Daytona, Boat, Railway, E2B, Freestyle, Superserve, Vast.ai, microsandbox, Cubicle and bead. You can add several at once, pick a default for new VMs, and send a repository to a given provider.",
   },
   {
     question: "Which coding agents can I use?",
@@ -410,7 +408,7 @@ export const faq = [
   {
     question: "How do sleep and wake work?",
     answer:
-      "A VM goes to sleep after it has been idle for a set time, 5 minutes by default, with no agent turn or OpenCode agent running. When you send a message in one of its threads, or a prompt from OpenCode, VM Bridge wakes the VM and then delivers it. Waking takes about 6 to 16 seconds on most providers and about 45 seconds on Railway.",
+      "A VM goes to sleep after it has been idle for a set time, 5 minutes by default (30 on Boat, microsandbox and Vast.ai), with no agent turn or OpenCode agent running. When you send a message in one of its threads, or a prompt from OpenCode, VM Bridge wakes the VM and then delivers it. Waking takes about 6 to 16 seconds on most providers and about 45 seconds on Railway.",
   },
   {
     question: "Where are my data and keys stored?",

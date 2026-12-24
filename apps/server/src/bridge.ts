@@ -1,5 +1,4 @@
 // VM Bridge's parts, wired together the same way on every runtime. Bun's entry is index.ts, a Worker's is workers/.
-import type { Address } from "@vmbridge/contracts";
 import { AgentAuth } from "./agent-auth/profiles.ts";
 import { Budget } from "./budget.ts";
 import { Clients } from "./auth/clients.ts";
@@ -9,16 +8,21 @@ import { type Encryption, openEncryption, type KeySource } from "./encryption.ts
 import { Fleet } from "./fleet.ts";
 import { PullRequests, fetchPullRequestStatus, githubTokenFor } from "./github.ts";
 import { Clones } from "./gateway/clones.ts";
+import { Commands } from "./gateway/exec.ts";
 import { FileTrees } from "./gateway/files.ts";
 import { T3Gateway } from "./gateway/http.ts";
 import { openCodeLauncher } from "./gateway/opencode-launch.ts";
 import { OpenCodeGateway } from "./gateway/opencode.ts";
+import { VmPorts } from "./gateway/vm-ports.ts";
 import { BoatSignIn } from "./providers/boat-sign-in.ts";
 import { Hub } from "./gateway/hub.ts";
 import { RemoteBranches } from "./gateway/repos.ts";
 import type { PeerRoutes } from "./gateway/peer-links.ts";
 import { Rpc } from "./gateway/rpc.ts";
+import { Moves } from "./moves.ts";
+import { Notifications } from "./notifications.ts";
 import { Terminals } from "./gateway/terminals.ts";
+import { isFree } from "./pricing.ts";
 import type { OpenSocket } from "./runtime.ts";
 import { Secrets, Settings } from "./settings.ts";
 import { Skills, type Machine } from "./skills.ts";
@@ -26,10 +30,9 @@ import type { Sql } from "./sql.ts";
 import { Store } from "./store.ts";
 import { Traffic } from "./traffic.ts";
 import { Usage } from "./usage.ts";
+import { VmFacts } from "./vm/facts.ts";
 import { OpenCodeSessions } from "./vm/opencode-sessions.ts";
 import { Stats } from "./vm/stats.ts";
-import { WatchLinks } from "./watch/links.ts";
-import { Watch } from "./watch/watch.ts";
 
 export interface BridgeRuntime {
   db: Sql;
@@ -41,11 +44,7 @@ export interface BridgeRuntime {
   /** Skills and instructions files on the machine VM Bridge runs on. Absent where there is none, such as on Workers. */
   machine?: Machine;
   peers?: (hub: Hub) => PeerRoutes;
-  /** Where VM Bridge can be reached now, for the watch links it gives out. Called only once the bridge is open. */
-  addresses: () => Promise<Address[]>;
   openCodeDomain?: string;
-  /** The watch page (see watch/). */
-  watchPage: () => Promise<Response>;
   /** Runs once encryption is open, before the fleet reads any saved value: moves older data in, seals or drops plain values. */
   prepare(parts: { encryption: Encryption; migrated: boolean; markMigrated: () => void; secrets: Secrets; store: Store; skills: Skills }): void;
 }
@@ -69,47 +68,52 @@ export function openBridge(runtime: BridgeRuntime) {
     fleet.emit("changed");
     void fleet.shareSkills();
   });
-  const stats = new Stats(fleet);
+  const stats = new Stats(fleet, store);
   const openCodeSessions = new OpenCodeSessions(fleet);
-  const githubToken = (repository: string) => githubTokenFor(secrets, repository);
+  // An app's token reads what it reaches, the saved tokens the rest.
+  const githubToken = async (repository: string) => (await fleet.githubApps.readToken(repository).catch(() => undefined)) ?? githubTokenFor(secrets, repository);
   const pullRequests = new PullRequests(githubToken, () => fleet.emit("changed"));
   const usage = new Usage(store, () => fleet.connected(), (vmId) => fleet.waitingForMachine(vmId));
   for (const event of ["changed", "awake", "offline"] as const) fleet.on(event, () => usage.sync());
   const branches = new RemoteBranches(githubToken, runtime.resolve);
   const files = new FileTrees(db, githubToken, branches);
   const budget = new Budget(settings, usage);
-  fleet.refusal = () => budget.refusal();
+  fleet.refusal = (provider) => (isFree(provider) ? null : budget.refusal());
+  const facts = new VmFacts(store, budget, fleet);
   const hub = new Hub(store, settings, fleet, traffic, stats, budget, files);
   agents.onChange = () => {
     fleet.emit("changed");
     void hub.credentialsChanged().catch(() => {});
   };
+  const notifications = new Notifications(secrets, settings, store, traffic);
+  hub.on("thread", (vmId, thread, before) => notifications.threadChanged(vmId, thread, before));
+  hub.on("close", () => notifications.close());
   const clones = new Clones(hub);
   const clients = new Clients(db);
   // What a VM's agents pushed before it slept is what the "@" menu lists while it sleeps, when the VM gave no list.
   fleet.on("offline", (vmId) => {
     if (store.vm(vmId)?.state === "sleeping") void files.refresh(store.projects().filter((project) => project.vms.some((entry) => entry.vmId === vmId)));
   });
-  const rpc = new Rpc(hub, clones, branches, traffic, () => secrets.has("github.token") || secrets.has("github.owners"), files, new Terminals(hub), runtime.peers?.(hub));
+  const rpc = new Rpc(hub, clones, branches, traffic, () => secrets.has("github.token") || secrets.has("github.owners") || fleet.githubApps.active, files, new Terminals(hub), runtime.peers?.(hub));
   const gateway = new T3Gateway(hub, rpc, clients, openCodeLauncher({ store, hub, clones, traffic, githubToken }));
+  const commands = new Commands(hub, clones);
+  gateway.commands = commands;
+  const moves = new Moves(store, fleet, hub, traffic, commands);
   const opencode = new OpenCodeGateway(
     store,
     fleet,
     traffic,
-    (repository, branch) => fetchPullRequestStatus(repository, branch, githubToken(repository)),
+    async (repository, branch) => fetchPullRequestStatus(repository, branch, await githubToken(repository)),
     runtime.openCodeDomain,
   );
-  const auth = new DashboardAuth(db, secrets, runtime.passwords);
-  const watch = new Watch({
-    links: new WatchLinks(db, encryption),
-    store,
-    fleet,
-    traffic,
-    openSocket: runtime.openSocket,
-    addresses: runtime.addresses,
-    page: runtime.watchPage,
+  const ports = new VmPorts(store, fleet, rpc.localServers, runtime.openCodeDomain);
+  fleet.on("distrusted", (vmId) => {
+    ports.end(vmId);
+    // Its move ends, which deletes the copy it was filling.
+    if (fleet.moving(vmId)) void moves.dismiss(vmId).catch(() => {});
   });
-  return { settings, encryption, key, secrets, store, traffic, agents, skills, fleet, boat, stats, openCodeSessions, pullRequests, usage, budget, hub, gateway, opencode, clients, auth, watch };
+  const auth = new DashboardAuth(db, secrets, runtime.passwords);
+  return { settings, encryption, key, secrets, store, traffic, agents, skills, fleet, boat, stats, openCodeSessions, pullRequests, usage, budget, facts, hub, moves, notifications, gateway, commands, opencode, ports, clients, auth };
 }
 
 export type Bridge = ReturnType<typeof openBridge>;

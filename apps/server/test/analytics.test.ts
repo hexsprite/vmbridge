@@ -5,7 +5,7 @@ import { openDatabase } from "../src/bun/sqlite.ts";
 import type { Fleet } from "../src/fleet.ts";
 import { Hub } from "../src/gateway/hub.ts";
 import type { Wire } from "../src/gateway/types.ts";
-import { eurUsd, pricing } from "../src/pricing.ts";
+import { pricing } from "../src/pricing.ts";
 import { Settings } from "../src/settings.ts";
 import { Store } from "../src/store.ts";
 import { Traffic } from "../src/traffic.ts";
@@ -78,7 +78,7 @@ describe("report", () => {
     expect(days[0]!.providers[0]!.estimate).toEqual({ amount: 2 * 0.036, partial: false });
     // boxd bills memory while paused: one hour awake, then 23 asleep.
     const boxd = pricing("boxd").sizes.find((price) => price.size === "2x8")!;
-    const boxdDay = (boxd.runningHourly! + 23 * boxd.asleepHourly!) * eurUsd.rate;
+    const boxdDay = boxd.runningHourly! + 23 * boxd.asleepHourly!;
     expect(days[1]!.providers[1]!.estimate.amount).toBeCloseTo(boxdDay, 6);
     // Matches what the Costs tab totals, in US dollars.
     expect(total.amount).toBeCloseTo(4 * 0.036 + boxdDay, 6);
@@ -130,7 +130,8 @@ describe("report", () => {
       [3, 3],
     ]);
     expect(result.threads).toBe(3);
-    expect(result.repos).toEqual([{ repo: "acme/app", awakeMs: hour, threads: 2, turns: 4 }]);
+    // Four of the five turns, so four fifths of the VM's hour (see Usage.report).
+    expect(result.repos).toEqual([{ repo: "acme/app", awakeMs: 0.8 * hour, threads: 2, turns: 4 }]);
     expect(result.agents).toEqual([
       { agent: "Codex", model: "gpt-5.5", threads: 1, turns: 3 },
       { agent: "Claude", model: "opus", threads: 1, turns: 1 },

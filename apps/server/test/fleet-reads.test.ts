@@ -25,7 +25,7 @@ function setup(backends: Record<string, Backend | undefined>, asleep: Record<str
   const store = new Store(openDatabase(":memory:"), testEncryption);
   for (const [index, vmId] of ["vm1", "vm2", "vm3"].entries()) {
     const n = index + 1;
-    store.insertVm({ id: vmId, provider: "kubi", name: vmId, size: "4x8", state: "ready", createdAt: 0 });
+    store.insertVm({ id: vmId, provider: "instabox", name: vmId, size: "4x8", state: "ready", createdAt: 0 });
     store.insertProject({ id: `p${n}`, url: `https://github.com/acme/app${n}.git`, branch: null, title: `app${n}`, createdAt: 0 });
     store.addProjectVm(`p${n}`, vmId);
     store.setCheckout(`p${n}`, vmId, `/workspace/app${n}`);

@@ -34,10 +34,13 @@ function setup(files?: FileTrees, budget?: ConstructorParameters<typeof Hub>[5])
 
   const backends = new Map<string, Backend>([["vm2", { call: async () => null } as unknown as Backend]]);
   const woken: string[] = [];
+  const created: string[] = [];
   const fleet = Object.assign(new EventEmitter(), {
     backend: (id: string) => backends.get(id),
     connected: () => [...backends.keys()],
     touch: () => {},
+    writingCredentials: () => false,
+    shareCredentials: async () => {},
     lease: () => () => {},
     ensure: (id: string) => {
       woken.push(id);
@@ -45,6 +48,7 @@ function setup(files?: FileTrees, budget?: ConstructorParameters<typeof Hub>[5])
     },
     // Placement keeps p1's new threads on its primary, vm1.
     nextThreadVm: (projectId: string) => (projectId === "p1" ? "vm1" : null),
+    createEarly: (id: string) => void created.push(id),
   }) as unknown as Fleet;
   const traffic = { record: () => {} } as unknown as Traffic;
   const hub = new Hub(store, new Settings(store.db), fleet, traffic, unmeasured, budget);
@@ -61,7 +65,7 @@ function setup(files?: FileTrees, budget?: ConstructorParameters<typeof Hub>[5])
       call("orchestration.dispatchCommand", { type: "thread.visit", commandId: crypto.randomUUID(), threadId, visitedAt: new Date().toISOString(), ...(opened && { opened }) });
     return { call, visit };
   };
-  return { woken, client, hub };
+  return { woken, created, client, hub };
 }
 
 const upload = { type: "file", name: "notes.txt", mimeType: "text/plain", sizeBytes: 3 };
@@ -101,6 +105,15 @@ describe("waking a thread's VM before its message", () => {
     expect(woken).toEqual(["vm1", "vm3"]);
   });
 
+  test("opening a new thread's composer with every VM full starts creating one, unless the month's budget is spent", async () => {
+    for (const within of [true, false]) {
+      const { created, client, hub } = setup(undefined, { allowsEarlyWake: () => within, notice: () => null, refusal: () => null });
+      Object.assign(hub.fleet, { nextThreadVm: () => null });
+      expect(await client().call("server.refreshProviders", { cwd: "/projects/p1/app", workspaceSnapshotsOnDemand: true })).toBe("Success");
+      expect(created).toEqual(within ? ["p1"] : []);
+    }
+  });
+
   test("refreshing agents with no workspace, as the model picker does, wakes nothing", async () => {
     const { woken, client } = setup();
     expect(await client().call("server.refreshProviders", { modelCatalogOnly: true })).toBe("Success");
@@ -124,6 +137,21 @@ describe("waking a thread's VM before its message", () => {
     const { woken, client } = setup(undefined, { allowsEarlyWake: () => false, notice: () => null, refusal: () => null });
     expect(await client().visit("t1", true)).toBe("Success");
     expect(woken).toEqual([]);
+  });
+
+  test("a spent budget does not hold back a VM that costs nothing", async () => {
+    const { hub, woken } = setup(undefined, { allowsEarlyWake: () => false, notice: () => null, refusal: () => "spent" });
+    const { store } = hub;
+    store.insertVm({ id: "free", provider: "docker", name: "free", size: "2x4", state: "sleeping", createdAt: 0 });
+    for (const id of ["vm1", "free"]) hub.prewake(id, "opened");
+    expect(woken).toEqual(["free"]);
+    // Nor its automations.
+    store.saveSnapshot("vm1", "opencode_due", 1);
+    store.saveSnapshot("free", "opencode_due", 1);
+    const started: string[] = [];
+    Object.assign(hub.fleet, { idleMinutes: () => 5, waitingForMachine: () => false, machine: async (id: string) => started.push(id), opencode: async () => {}, machineReady: () => false });
+    await hub.sweep(Date.now());
+    expect(started).toEqual(["free"]);
   });
 
   test("a wake past 80% of the budget tells the thread once a month", () => {

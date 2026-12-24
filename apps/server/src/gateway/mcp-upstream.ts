@@ -25,7 +25,6 @@ function bridgeToken(hub: Hub, token: string) {
       `SELECT 1 FROM clients WHERE token_hash = ?1
      UNION ALL SELECT 1 FROM admin_sessions WHERE token_hash = ?1
      UNION ALL SELECT 1 FROM pairing_links WHERE token_hash = ?1
-     UNION ALL SELECT 1 FROM watch_links WHERE token_hash = ?1
      UNION ALL SELECT 1 FROM attachment_uploads WHERE token_hash = ?1 LIMIT 1`,
       hash,
     ) !== undefined

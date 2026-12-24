@@ -1,5 +1,6 @@
 import type { GpuStats, Usage, VmStats } from "@vmbridge/contracts";
 import type { Fleet } from "../fleet.ts";
+import type { Store } from "../store.ts";
 import { checkoutRoot } from "./runtime.ts";
 
 /**
@@ -152,7 +153,10 @@ export class Stats {
   private readonly disks = new Map<string, Usage>();
   private readonly reading = new Map<string, Promise<VmStats | null>>();
 
-  constructor(private readonly fleet: Fleet) {
+  constructor(
+    private readonly fleet: Fleet,
+    private readonly store: Store,
+  ) {
     fleet.on("awake", (vmId) => void this.sample(vmId));
     fleet.on("offline", (vmId) => this.latest.delete(vmId));
   }
@@ -181,7 +185,11 @@ export class Stats {
         if (!result || result.exitCode === null || !result.stdout) return this.get(vmId);
         const stats = parseStats(result.stdout, Date.now());
         this.latest.set(vmId, stats);
-        if (stats.disk) this.disks.set(vmId, stats.disk);
+        if (stats.disk) {
+          this.disks.set(vmId, stats.disk);
+          this.fleet.diskRead(vmId, stats.disk);
+        }
+        this.store.raisePeak(vmId, stats.memory, stats.cpu?.usage ?? null, stats.at);
         this.fleet.emit("changed");
         return stats;
       })().finally(() => this.reading.delete(vmId));

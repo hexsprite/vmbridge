@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, mock, test } from "bun:test";
+import { projectHost } from "../src/gateway/opencode-auth.ts";
 import type { Job } from "../src/jobs.ts";
 import type { Env } from "../src/workers/env.ts";
 import { AlarmJobs, tickMs } from "../src/workers/jobs.ts";
@@ -142,6 +143,24 @@ describe("Worker entry", () => {
     for (const path of ["/admin/api/auth", "/ws", "/oauth/token", "/api/auth/session", "/.well-known/t3/environment"]) await get(path);
     expect(sent).toEqual(["/admin/api/auth", "/ws", "/oauth/token", "/api/auth/session", "/.well-known/t3/environment"]);
     expect((await get("/elsewhere")).status).toBe(404);
+  });
+
+  test("keeps OpenCode's web app off the dashboard's address, and clears what it left there once", async () => {
+    const { env: bindings, sent } = env({ VMBRIDGE_OPENCODE_DOMAIN: "oc.example.com" });
+    const get = (url: string, headers: Record<string, string> = {}) => worker.fetch(new Request(url, { headers }), bindings);
+    const shared = "https://bridge.example.com";
+    const cookie = "__Host-vmbridge_session=dashboard; vmb_opencode=old";
+    expect((await get(shared + "/", { cookie })).headers.get("location")).toBe("/dashboard");
+    expect((await get(shared + "/registerSW.js", { cookie })).status).toBe(404);
+    const page = await get(shared + "/dashboard", { cookie });
+    expect(page.headers.get("clear-site-data")).toBe('"cache", "storage"');
+    expect(page.headers.getSetCookie()).toEqual(["vmb_opencode=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"]);
+    expect((await get(shared + "/dashboard", { cookie: "__Host-vmbridge_session=dashboard" })).headers.has("clear-site-data")).toBe(false);
+    const script = { "service-worker": "script" };
+    expect(await (await get(shared + "/registerSW.js", script)).text()).toContain("unregister");
+    expect(sent).toEqual([]);
+    const own = `https://${projectHost("p1", "oc.example.com")}`;
+    for (const [path, headers] of [["/", {}], ["/sw.js", script]] as const) expect(await (await get(own + path, headers)).text()).toBe("bridge");
   });
 
   test("sends plain HTTP to HTTPS, where the dashboard's cookie works", async () => {

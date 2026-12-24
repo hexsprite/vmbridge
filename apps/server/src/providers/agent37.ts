@@ -1,12 +1,40 @@
 import { SandboxError } from "@opencoredev/sandbox-sdk";
 import { agent37 } from "@opencoredev/sandbox-sdk/agent37";
 import { sdkDriver } from "./sdk.ts";
-import { required, shape, type ProviderDefinition } from "./types.ts";
+import { regionField, required, shape, type MachineInfo, type ProviderDefinition } from "./types.ts";
 
 /**
- * Agent37 (agent37.com) through the SDK's adapter. Instances are `default` type (gVisor) in the `us` region, from the
- * `agent37-base` template. Sleep checkpoints memory, and any request to one of the instance's URLs wakes it.
+ * Agent37 (agent37.com) through the SDK's adapter, from the `agent37-base` template. Instances are `default` type
+ * (gVisor) in the US, and `vm` type in the other regions, which have no other. Sleep checkpoints memory, and any request
+ * to one of the instance's URLs wakes it.
  */
+
+/** Per hour for a `default` instance. Agent37 publishes monthly rates and meters them per minute over 730 hours. */
+export const agent37Rates = { vcpuHour: 0.8 / 730, gibHour: 0.7 / 730, diskGibHour: 0.08 / 730 };
+/** What a `vm` instance costs for CPU and memory, as a multiple of a `default` one. Its disk costs the same. */
+const vmCompute = 2.5;
+
+/** The regions besides the US. */
+const regions = [
+  { value: "eu", label: "Europe" },
+  { value: "ap-south", label: "Mumbai" },
+] as const;
+
+/** The parts of Agent37's instance object that set its price. */
+interface Instance {
+  type: string;
+  region: string;
+  resources: { cpu: number; memory: number; disk: number };
+}
+
+/** A `vm` instance's own price, which holds wherever new VMs go now. Others have the published one. */
+function machineInfo({ type, region, resources: { cpu, memory, disk } }: Instance): MachineInfo {
+  if (type !== "vm") return { name: null, machine: null, runningHourly: null, asleepHourly: null, spotCapacity: null };
+  const place = regions.find((entry) => entry.value === region)?.label ?? region;
+  const asleepHourly = disk * agent37Rates.diskGibHour;
+  const compute = cpu * agent37Rates.vcpuHour + memory * agent37Rates.gibHour;
+  return { name: null, machine: `${shape(cpu, memory).label}, ${place}`, runningHourly: compute * vmCompute + asleepHourly, asleepHourly, spotCapacity: null };
+}
 
 /**
  * The port's preview URL with the workspace key in a header, which Agent37's edge removes before it forwards the
@@ -32,7 +60,10 @@ export const agent37Provider: ProviderDefinition = {
   id: "agent37",
   label: "Agent37",
   website: "https://www.agent37.com/?ref=vmbridge",
-  fields: [{ key: "apiKey", label: "API key", kind: "secret", required: true, placeholder: "sk_live_..." }],
+  fields: [
+    { key: "apiKey", label: "API key", kind: "secret", required: true, placeholder: "sk_live_..." },
+    regionField([{ value: "", label: "US" }, ...regions], ` CPU and memory cost ${vmCompute} times as much outside the US.`),
+  ],
   features: {
     sleep: "pause",
     keepsDisk: true,
@@ -48,7 +79,10 @@ export const agent37Provider: ProviderDefinition = {
     // A VM keeps the driver it was opened with, so VMs already awake read the key saved now (as Boat does, see
     // `boatCredentials`): they use a new key, and stop once it is removed.
     const saved = () => (config.latest?.() ?? config.values).apiKey ?? "";
+    const region = regions.find((entry) => entry.value === config.values.region)?.value;
     const provider = agent37({
+      region,
+      type: region && "vm",
       // The SDK reads this at each request.
       get apiKey() {
         const key = saved();
@@ -56,7 +90,7 @@ export const agent37Provider: ProviderDefinition = {
         return key;
       },
     });
-    return sdkDriver({
+    const driver = sdkDriver({
       id: "agent37",
       provider: { ...provider, previewUrl: async (id, port) => agent37Preview(saved, id, port) },
       sleep: "pause",
@@ -64,5 +98,6 @@ export const agent37Provider: ProviderDefinition = {
       // ping on the T3 socket counts as traffic, so it never fires while VM Bridge holds the VM.
       create: { idleTimeoutMs: 60 * 60_000 },
     });
+    return { ...driver, machine: async (id) => machineInfo(await provider.api.request<Instance>("GET", `/instances/${encodeURIComponent(id)}`)) };
   },
 };

@@ -5,7 +5,7 @@ import type { BaseSnapshot, Store } from "../store.ts";
 import type { Traffic } from "../traffic.ts";
 import { prepareBase, setupStamp, t3Port } from "./runtime.ts";
 
-/** A base snapshot this old is rebuilt, so new VMs get recent agent CLIs, which setup installs at their latest. */
+/** A base snapshot this old is rebuilt, so new VMs get a recent image from the provider. New agent CLIs and T3 versions rebuild it sooner. */
 export const baseMaxAgeMs = 7 * 24 * 60 * 60_000;
 /** How long to wait after a failed build before trying again, when an older snapshot is still on record. */
 export const baseRetryMs = 10 * 60_000;
@@ -84,7 +84,7 @@ export class Bases {
     return chooseBase(this.store.base(provider, size), setupStamp(t3Version), Date.now());
   }
 
-  /** Forgets a snapshot a VM could not start from, which may be gone or belong to another account. */
+  /** Forgets a snapshot VMs cannot start from: it may be gone, belong to another account, or be in another region. */
   failed(provider: ProviderId, size: VmSize, snapshot: string) {
     if (this.store.base(provider, size)?.snapshot !== snapshot) return;
     this.store.saveBase(provider, size, { snapshot: null, stamp: null, createdAt: null });
@@ -122,6 +122,22 @@ export class Bases {
       else this.store.saveBase(provider, size, { snapshot: null, stamp: null, createdAt: null });
     }
     await this.sweep(provider);
+  }
+
+  /**
+   * The provider's region changed. Snapshots stay in the region they were made in, so none is used again, and a build
+   * under way in the old one is abandoned: it stops at its next step and deletes whatever it made.
+   */
+  move(provider: ProviderId) {
+    const own = (key: string) => key.startsWith(`${provider}:`);
+    for (const [key, { abort }] of this.building) {
+      if (!own(key)) continue;
+      abort.abort();
+      this.building.delete(key);
+    }
+    for (const key of this.failures.keys()) if (own(key)) this.failures.delete(key);
+    for (const { size, snapshot } of this.store.bases(provider)) if (snapshot) this.failed(provider, size, snapshot);
+    void this.reap(provider);
   }
 
   /**

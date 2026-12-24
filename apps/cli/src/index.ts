@@ -3,12 +3,19 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { compiled, linkManager, dashboardKey, dataDir, defaultPort, start, version } from "@vmbridge/server";
-import { pidFile, restartSignal, runningPid, stopProcess } from "./process.ts";
+import { backup } from "./backup.ts";
+import { pidFile, restartSignal, runningPid, saveAddress, stopProcess } from "./process.ts";
 import { protectLog, service, serviceAddresses } from "./service.ts";
-import { login, openCode, resumeOpenCode } from "./opencode.ts";
+import { exec, failedExit } from "./exec.ts";
+import { openShell } from "./shell.ts";
+import { copyFile } from "./cp.ts";
+import { login, makeToken, openCode, resumeOpenCode } from "./opencode.ts";
 import { placementMcp } from "./placement-mcp.ts";
 import { prepareLink } from "./peer-runs.ts";
+import { forwardPort } from "./port.ts";
+import { previousVersion, saveStartError, startLimitMs, undoHere } from "./undo.ts";
 import { update, updateFromDashboard } from "./update.ts";
+import { listVms, newVm, removeVm, sleepVm, wakeVm } from "./vms.ts";
 
 const help = `VM Bridge ${version}
 
@@ -16,6 +23,7 @@ Usage:
   vmbridge [run] [--host <address>] [--port ${defaultPort}]   Start VM Bridge in this terminal
   vmbridge stop                                        Stop VM Bridge, including the background service
   vmbridge update [--check]                            Install the latest release and restart VM Bridge
+  vmbridge backup [<file>]                             Save the database and its encryption key in one private file
   vmbridge service install [--host] [--port]           Run VM Bridge in the background at login
   vmbridge service uninstall                           Remove the background service
   vmbridge mcp                                         Serve the VM preparation tool over stdio
@@ -25,14 +33,38 @@ Usage:
   vmbridge password                                    Set a new dashboard password
   vmbridge opencode [--branch <name>]                  Open OpenCode on a VM, in a new worktree of this repository
   vmbridge opencode resume [<id>]                      Open a worktree again, picked from a list
+  vmbridge ls                                          List the VMs
+  vmbridge new [--provider <id>] [--size <id>]         Make a VM, such as --provider boat --size 4x8
+  vmbridge wake <vm>                                   Wake a VM, by its name or ID
+  vmbridge sleep <vm> [--force]                        Put a VM to sleep. --force does so while something runs on it.
+  vmbridge rm <vm> [--yes] [--force]                   Delete a VM. --yes does not ask first, and --force neither asks nor
+                                                       spares what runs on it.
+  vmbridge exec [--vm <vm> | --rm] -- <command...>     Run a command on a VM, and exit with its exit code
+  vmbridge port [<local port>:]<port> [<vm>]           Reach a web server on a VM at localhost on this computer
+  vmbridge cp <file> <vm>:<path> [--force]             Copy a file to a VM, or from one with <vm>:<file> <path>. Paths on a
+                                                       VM start at /workspace. --force replaces a file.
+  vmbridge shell <vm>                                  Open a shell on a VM, and exit with its exit code
   vmbridge login <pairing link>                        Sign this terminal in to VM Bridge on another machine
+  vmbridge token <name>                                Print a token for a CI job, for the VM commands only
+
+exec runs in a new checkout of this repository, on its VM. The checkout is of the current branch as origin has it, so
+push first. With --vm it runs on that VM instead, in /workspace, and with --rm on a new VM that is deleted afterwards.
+The command gets no input, and its output has to be text. Ctrl+C stops it. Exit code ${failedExit} means VM Bridge could not
+run it. For pipes and other shell syntax, run a shell: vb exec -- sh -c 'bun test | tail'
+
+ls, new, wake, sleep and rm take --json to print JSON. They exit with 1 when they fail, and say why on stderr.
+
+A CI job signs in with VMBRIDGE_URL, the address of VM Bridge, and VMBRIDGE_TOKEN, from vb token ci.
 
 \`vb\` is a short name for \`vmbridge\`.
 
 VM Bridge listens on this machine and on Tailscale. Turn on the local network in Settings > Addresses,
 or pass --host (or set VMBRIDGE_HOST) to listen on one address only: --host 0.0.0.0 is every network.
 Behind a proxy that serves VM Bridge on its own address, such as Railway, set VMBRIDGE_PUBLIC_URL to that address.
-Add --enable-aws-provider to run or service install (or set VMBRIDGE_ENABLE_AWS_PROVIDER=1) to use AWS, which is experimental.
+Three providers are experimental. To use one, add its flag to run or service install, or set its variable to 1:
+  --enable-aws-provider      VMBRIDGE_ENABLE_AWS_PROVIDER      EC2 instances you already have
+  --enable-docker-provider   VMBRIDGE_ENABLE_DOCKER_PROVIDER   Docker on this machine
+  --enable-ssh-provider      VMBRIDGE_ENABLE_SSH_PROVIDER      Your own Linux machines, over SSH
 The password can also come from VMBRIDGE_PASSWORD. Data lives in ${dataDir()}.
 Saved secrets are encrypted with the key in ${join(dataDir(), "encryption.key")}, or VMBRIDGE_ENCRYPTION_KEY (base64) when set.`;
 
@@ -72,10 +104,10 @@ async function readSecret(question: string): Promise<string> {
   }
 }
 
-async function chooseKey(): Promise<string> {
+async function chooseKey(minLength: number): Promise<string> {
   for (;;) {
-    const key = await readSecret("Choose a dashboard password (at least 8 characters): ");
-    if (key.length < 8) {
+    const key = await readSecret(`Choose a dashboard password (at least ${minLength} characters): `);
+    if (key.length < minLength) {
       console.log("Too short.");
       continue;
     }
@@ -100,7 +132,7 @@ async function ensureKey({ force = false, ask = true } = {}) {
     if (!process.stdin.isTTY) {
       throw new Error("Set a dashboard password first: run `vmbridge password` in a terminal, or set VMBRIDGE_PASSWORD.");
     }
-    await keys.set(await chooseKey());
+    await keys.set(await chooseKey(keys.minLength));
     console.log("Password saved.");
   } finally {
     keys.close();
@@ -112,17 +144,21 @@ function keyNotice(location: string) {
   console.log("Back it up. Without it, they have to be entered again.");
 }
 
-function serverOptions(values: { host?: string; port?: string; "enable-aws-provider"?: boolean }) {
+const experimentalProviders = ["aws", "docker", "ssh"] as const;
+type ExperimentalFlag = `enable-${(typeof experimentalProviders)[number]}-provider`;
+const experimentalVariable = (id: string) => `VMBRIDGE_ENABLE_${id.toUpperCase()}_PROVIDER`;
+
+function serverOptions(values: { host?: string; port?: string } & { [flag in ExperimentalFlag]?: boolean }) {
   const port = values.port === undefined ? defaultPort : Number(values.port);
   if (!Number.isInteger(port) || port < 1 || port > 65_535) throw new Error("--port must be a port number.");
   const host = values.host || process.env.VMBRIDGE_HOST || undefined;
-  const awsProvider = values["enable-aws-provider"] === true || process.env.VMBRIDGE_ENABLE_AWS_PROVIDER === "1";
-  return { host, port, awsProvider };
+  const enabled = experimentalProviders.filter((id) => values[`enable-${id}-provider`] || process.env[experimentalVariable(id)] === "1");
+  return { host, port, enabled };
 }
 
-async function run({ awsProvider, ...options }: ReturnType<typeof serverOptions>) {
-  // The server reads only the variable, so the flag and VMBRIDGE_ENABLE_AWS_PROVIDER=1 do the same.
-  if (awsProvider) process.env.VMBRIDGE_ENABLE_AWS_PROVIDER = "1";
+async function run({ enabled, ...options }: ReturnType<typeof serverOptions>) {
+  // The server reads only the variables, so a flag and its variable do the same.
+  for (const id of enabled) process.env[experimentalVariable(id)] = "1";
   const existing = runningPid();
   // The background service is left running: taken over, it would exit for good, and VM Bridge would stop with this
   // terminal. launchd and systemd only start it again after a crash.
@@ -132,13 +168,22 @@ async function run({ awsProvider, ...options }: ReturnType<typeof serverOptions>
     console.log(`Stopping the VM Bridge already running (process ${existing}).`);
     await stopProcess(existing, restartSignal, restartDeadlineMs + 5_000);
   }
-  await ensureKey({ ask: false });
   // The dashboard installs updates only for the background service, which the update starts again. A terminal's VM
   // Bridge would end with nothing to start it, so its dashboard shows `vmbridge update` instead.
   const asService = compiled && (await service.pid()) === process.pid;
-  const server = await start({ ...options, ...(asService ? { installUpdate: updateFromDashboard } : {}) });
+  // An update's first start. The service's is watched by the update itself, and a terminal's undoes the update here.
+  const previous = asService ? null : previousVersion();
+  let server: Awaited<ReturnType<typeof start>>;
+  try {
+    await ensureKey({ ask: false });
+    server = await start({ ...options, ...(asService ? { installUpdate: updateFromDashboard } : {}), ...(previous ? { startWithinMs: startLimitMs() } : {}) });
+  } catch (error) {
+    if (asService) saveStartError(error);
+    throw previous ? undoHere(previous, error) : error;
+  }
   mkdirSync(dataDir(), { recursive: true, mode: 0o700 });
   writeFileSync(pidFile(), String(process.pid));
+  saveAddress(options.host, server.port);
   // A service installed by an older version left its log readable by everyone.
   protectLog();
 
@@ -160,6 +205,7 @@ async function run({ awsProvider, ...options }: ReturnType<typeof serverOptions>
   else if (cloudflare.state === "failed") console.log(`\n  Cloudflare Tunnel did not start: ${cloudflare.error}`);
   else if (cloudflare.enabled && !cloudflare.url) console.log("\n  Cloudflare Tunnel is getting its address ready. It shows in Settings > Addresses once it works.");
   else if (cloudflare.mode === "quick" && cloudflare.url) console.log("\n  The Cloudflare Tunnel address changes every time VM Bridge restarts.");
+  if (server.shortPassword) console.log("\n  VM Bridge is on the internet, and its password has fewer than 12 characters. Choose a longer one in Settings > Password.");
   if (setupCode) console.log("\nOpen a link to choose your password and finish setup. Press Ctrl+C to stop.");
   else if (server.setupCode) console.log("\nNo dashboard password yet. Set one with `vmbridge password`, or start `vmbridge run` in a terminal for a setup link.");
   else console.log("\nOpen the dashboard to set up providers and pair devices. Press Ctrl+C to stop.");
@@ -203,8 +249,9 @@ async function stop() {
 }
 
 async function main() {
-  const { values, positionals } = parseArgs({
+  const { values, positionals, tokens } = parseArgs({
     allowPositionals: true,
+    tokens: true,
     options: {
       host: { type: "string" },
       port: { type: "string" },
@@ -214,7 +261,16 @@ async function main() {
       project: { type: "string" },
       run: { type: "string" },
       branch: { type: "string" },
+      json: { type: "boolean" },
+      force: { type: "boolean" },
+      yes: { type: "boolean", short: "y" },
+      provider: { type: "string" },
+      size: { type: "string" },
+      vm: { type: "string" },
+      rm: { type: "boolean" },
       "enable-aws-provider": { type: "boolean" },
+      "enable-docker-provider": { type: "boolean" },
+      "enable-ssh-provider": { type: "boolean" },
       help: { type: "boolean", short: "h" },
       version: { type: "boolean", short: "v" },
     },
@@ -230,6 +286,8 @@ async function main() {
       return stop();
     case "update":
       return update({ check: values.check === true });
+    case "backup":
+      return backup(subcommand);
     case "mcp":
       return placementMcp();
     case "links":
@@ -243,8 +301,33 @@ async function main() {
       if (subcommand === "resume") return resumeOpenCode(positionals[2]);
       if (subcommand) throw new Error(`Unknown command: vmbridge opencode ${subcommand}. Run vmbridge --help.`);
       return openCode({ branch: values.branch });
+    case "ls":
+      if (subcommand) throw new Error("Usage: vb ls [--json]");
+      return listVms(values);
+    case "new":
+      if (subcommand) throw new Error("Usage: vb new [--provider <id>] [--size <id>] [--json]");
+      return newVm({ provider: values.provider, size: values.size }, values);
+    case "wake":
+      return wakeVm(positionals.slice(1), values);
+    case "sleep":
+      return sleepVm(positionals.slice(1), values);
+    case "rm":
+      return removeVm(positionals.slice(1), values);
+    case "exec": {
+      // Everything after `--` is the command's, its own options too.
+      const end = tokens.find(({ kind }) => kind === "option-terminator")?.index ?? Infinity;
+      return exec(process.argv.slice(2).slice(end + 1), values);
+    }
+    case "port":
+      return forwardPort(positionals.slice(1));
+    case "cp":
+      return copyFile(positionals.slice(1), values);
+    case "shell":
+      return openShell(positionals.slice(1));
     case "login":
       return login(subcommand);
+    case "token":
+      return makeToken(subcommand);
     case "service":
       if (subcommand === "install") {
         await ensureKey();
@@ -265,13 +348,14 @@ async function main() {
       }
       throw new Error("Use `vmbridge service install` or `vmbridge service uninstall`.");
     default:
-      console.log(help);
-      process.exitCode = 1;
+      throw new Error(`Unknown command: vmbridge ${command}. Run vmbridge --help.`);
   }
 }
 
 main().catch((error: unknown) => {
-  console.error(error instanceof Error ? error.message : String(error));
-  process.exit(1);
+  // It may quote a VM, whose control characters would act on this terminal.
+  console.error((error instanceof Error ? error.message : String(error)).replace(/[^\P{Cc}\n]/gu, ""));
+  // Set apart from what a command on a VM can answer.
+  process.exit(process.argv[2] === "exec" ? failedExit : 1);
 });
 

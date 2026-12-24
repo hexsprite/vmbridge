@@ -52,7 +52,7 @@ export const copy = {
       },
       {
         title: "Choose a provider",
-        body: "Add a key for Instabox (recommended), Agent37 (cheapest) or twelve more. Then connect GitHub, sign in your agents, and set VM size and idle timeout.",
+        body: "Add a key for Instabox (recommended), Agent37 (cheapest) or eleven more. Then connect GitHub, sign in your agents, and set VM size and idle timeout.",
       },
       {
         title: "Pair T3 Code or OpenCode",
@@ -91,7 +91,7 @@ export const copy = {
     /** Each name 10, each body 110. */
     states: [
       { name: "Online", body: "The VM is running and connected to VM Bridge. Agents handle turns and stream replies back to T3 Code." },
-      { name: "Idle", body: "Nothing uses it: no turn, approval, automation or OpenCode agent. The 5-minute default timer starts." },
+      { name: "Idle", body: "Nothing uses it: no turn, approval, automation or OpenCode agent. The idle timer starts." },
       { name: "Asleep", body: "VM Bridge saves each thread and pauses, stops, or checkpoints the VM. Threads stay readable in T3 Code." },
       { name: "Waking", body: "Send a message or an OpenCode prompt and VM Bridge brings the VM back with your files, then delivers it." },
     ],
@@ -140,12 +140,12 @@ export const copy = {
     },
   },
 
-  /** The fourteen providers on a ring around the bridge mark. */
+  /** The thirteen providers on a ring around the bridge mark. */
   providers: {
     /** 40 */
-    title: "Fourteen supported sandbox providers",
+    title: "Thirteen supported sandbox providers",
     /** 150 */
-    body: "Use your own accounts and API keys, and add several providers at once.",
+    body: "Your agents, on any cloud, and you can leave whenever you like. Use your own accounts and API keys, with several providers at once.",
   },
 
   /** Screenshots of the dashboard behind four tabs. */

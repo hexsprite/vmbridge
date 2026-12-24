@@ -4,7 +4,13 @@
   "type": "module",
   "bin": { "vmbridge": "./src/index.ts" },
   "dependencies": {
+    "@sigstore/bundle": "5.0.1",
+    "@sigstore/tuf": "5.0.2",
+    "@sigstore/verify": "4.1.5",
     "@vmbridge/contracts": "workspace:*",
     "@vmbridge/server": "workspace:*"
+  },
+  "devDependencies": {
+    "@sigstore/protobuf-specs": "0.5.2"
   }
 }

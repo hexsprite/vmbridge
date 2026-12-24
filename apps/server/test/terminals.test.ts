@@ -21,7 +21,7 @@ const unmeasured = { get: () => null, lastDisk: () => null };
  */
 function setup(backends: Record<string, Backend | undefined>) {
   const store = new Store(openDatabase(":memory:"), testEncryption);
-  for (const id of ["vm1", "vm2"]) store.insertVm({ id, provider: "kubi", name: id, size: "4x8", state: "ready", createdAt: 0 });
+  for (const id of ["vm1", "vm2"]) store.insertVm({ id, provider: "instabox", name: id, size: "4x8", state: "ready", createdAt: 0 });
   store.insertProject({ id: "p1", url: "https://github.com/acme/app.git", branch: null, title: "app", createdAt: 0 });
   store.addProjectVm("p1", "vm1");
   store.addProjectVm("p1", "vm2");

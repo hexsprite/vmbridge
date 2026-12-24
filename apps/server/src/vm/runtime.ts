@@ -1,8 +1,10 @@
 import { createHash } from "node:crypto";
 import type { AgentSecrets } from "../agent-auth/profiles.ts";
 import type { Encryption } from "../encryption.ts";
+import type { OwnerToken } from "../github-app.ts";
 import type { Box } from "../providers/index.ts";
-import { opencodeConfigPath, screenToolsFiles, screenToolsSetup, type ScreenTools } from "./screen-tools.ts";
+import { isNewer } from "../release.ts";
+import agents from "./agents/package.json" with { type: "json" };
 
 /** Everything VM Bridge installs or keeps lives here, on the disk that survives sleep. */
 export const root = "/workspace/.vmbridge";
@@ -10,10 +12,36 @@ export const t3Port = 3773;
 export const t3DataDir = `${root}/t3`;
 /** VM Bridge clones each project's repository here. */
 export const checkoutRoot = "/workspace";
+/** In `root` on a machine the user owns: which VM has it (see providers/ssh-machine.ts). */
+export const claimFile = "claim.json";
+/**
+ * A shell word for the address T3, OpenCode and the dev server relay listen on. The ports of a machine the user owns can
+ * be open to its network or the internet, and VM Bridge reaches them over SSH, so there it is loopback.
+ */
+export const listenHost = `"$([ -e ${root}/${claimFile} ] && echo 127.0.0.1 || echo 0.0.0.0)"`;
 
+/** `value` as one word for any POSIX shell, whatever it holds. A shell word cannot hold a NUL byte. */
 export const quote = (value: string) => `'${value.replaceAll("'", `'\\''`)}'`;
 
+/** In a checkout that still lacks its repository's other branches and tags (see `fetchRestProgram`). */
+export const partialClone = ".git/vmbridge-partial";
+
 /**
+ * Kills a command that is still running, with everything it started. `tag` is a name of its own in the command's line,
+ * and the command must lead its process group, as GNU `timeout` does, so the negative PID reaches its children.
+ */
+export function killTagged(tag: string) {
+  // `[v]` keeps the pattern from matching this kill itself. No `--`: dash, the usual Linux `sh`, takes it for a PID and
+  // kills nothing.
+  const pattern = quote(`[${tag.slice(0, 1)}]${tag.slice(1)}`);
+  return `for p in $(pgrep -f ${pattern}); do kill -9 -"$p" 2>/dev/null; kill -9 "$p" 2>/dev/null; done; true`;
+}
+
+/**
+ * Clones one branch, `branch` or the default one, with its whole history: a repository's other branches can take longer
+ * than everything else a new thread waits for. Prints "partial" when `fetchRestProgram` has yet to fetch those. Any
+ * `git fetch` gets them too, as the clone is set to fetch every branch.
+ *
  * Each attempt has its own staging folder. Rename instead of moving into a directory a late attempt
  * may have created meanwhile. Exits 3 when `path` holds another repository.
  */
@@ -24,8 +52,56 @@ else
   staging=${quote(staging)}
   mkdir -m 700 -- "$staging"
   trap 'rm -rf "$staging"' EXIT
-  GIT_TERMINAL_PROMPT=0 git clone ${branch ? `--branch ${quote(branch)} ` : ""}-- ${quote(url)} "$staging/repository"
+  GIT_TERMINAL_PROMPT=0 git clone --single-branch ${branch ? `--branch ${quote(branch)} ` : ""}-- ${quote(url)} "$staging/repository"
+  git -C "$staging/repository" config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'
+  # An agent may fetch or push while the rest comes in. Git gives up on a branch another git holds after 0.1 seconds.
+  git -C "$staging/repository" config core.filesRefLockTimeout 10000
+  touch "$staging/repository/${partialClone}"
   node -e 'require("node:fs").renameSync(process.argv[1], process.argv[2])' "$staging/repository" ${quote(path)}
+fi
+[ ! -e ${quote(`${path}/${partialClone}`)} ] || echo partial`;
+}
+
+/**
+ * Fetches every branch and tag a clone left out, and notes origin's default branch, as a whole clone does. It waits for
+ * a run still going from before VM Bridge restarted. Agents may be working, so it makes way for them and leaves alone
+ * FETCH_HEAD, which a `git pull` reads. The second try is for an older git without that option, and for a branch that
+ * someone else fetched at the same moment, which fails the first.
+ */
+export function fetchRestProgram(path: string) {
+  return `cd ${quote(path)}
+exec 9<.git
+! command -v flock >/dev/null || flock 9
+[ -e ${partialClone} ] || exit 0
+export GIT_TERMINAL_PROMPT=0
+nice git fetch --quiet --tags --no-write-fetch-head origin || nice git fetch --quiet --tags origin
+git symbolic-ref --quiet refs/remotes/origin/HEAD >/dev/null || git remote set-head origin --auto >/dev/null 2>&1 || true
+git pack-refs --all
+rm -f ${partialClone}`;
+}
+
+/**
+ * Fetches `ref`, a branch, tag or whole commit ID, into a checkout that lacks it. Prints "wait" when only having every
+ * branch can tell what it is, such as a shortened commit ID, and nothing once there is no more to fetch for it.
+ */
+export function fetchRefProgram(path: string, ref: string) {
+  return `cd ${quote(path)}
+ref=${quote(ref)}
+has() { git rev-parse --verify --quiet "$1^{commit}" >/dev/null; }
+! has "$ref" || exit 0
+export GIT_TERMINAL_PROMPT=0
+name="\${ref#refs/remotes/}"
+name="\${name#origin/}"
+name="\${name#refs/heads/}"
+name="\${name#refs/tags/}"
+found="$(git ls-remote origin "refs/heads/$name" "refs/tags/$name" | cut -f2)"
+# A fetch that loses the race for the same ref to the one of every branch fails, but then the ref is there.
+if grep -qxF "refs/heads/$name" <<< "$found"; then
+  git fetch --quiet --no-tags origin "+refs/heads/$name:refs/remotes/origin/$name" || has "refs/remotes/origin/$name"
+elif grep -qxF "refs/tags/$name" <<< "$found"; then
+  git fetch --quiet --no-tags origin "refs/tags/$name:refs/tags/$name" || has "refs/tags/$name"
+elif [[ "$ref" == origin/HEAD || ( "$ref" != origin/* && "$ref" != refs/* ) ]]; then
+  { [[ "$ref" =~ ^[0-9a-f]{40}$ ]] && git fetch --quiet --no-tags origin "$ref" 2>/dev/null; } || echo wait
 fi`;
 }
 
@@ -40,12 +116,17 @@ const startedVersionPath = `${t3DataDir}/version`;
 
 /** Credentials VM Bridge passes into a VM. Agents and git use only these, never the provider's. */
 export interface VmCredentials extends AgentSecrets {
-  github?: { token: string; login: string; name: string; email: string };
+  /** Without a token when a GitHub App is installed, as then `githubTokens` holds them. */
+  github?: { token?: string; login: string; name: string; email: string };
+  /** Saved tokens for the repositories of one owner. `github` is for every other owner. */
   githubOwners?: { owner: string; login: string; name?: string; email?: string; token: string }[];
+  /**
+   * With a GitHub App, instead of the saved tokens: those for the repositories on this VM, by owner. An app's last an
+   * hour, so nothing keeps them in its environment. The owner `*`, which comes last, stands for every other one.
+   */
+  githubTokens?: OwnerToken[];
   /** Environment variables set in the dashboard. Absent rather than empty, so having none leaves the fingerprint as it was. */
   env?: Record<string, string>;
-  /** Set on Kubi VMs only, whose agents get browser and desktop tools (see screen-tools.ts). */
-  screen?: { kubiKey?: string };
 }
 
 /** Sign-in variables a provider may set on its machines. VM Bridge clears them and sets its own. */
@@ -61,7 +142,6 @@ const providerVars = [
   "OPENAI_API_KEY",
   "CODEX_API_KEY",
   "OPENCODE_API_KEY",
-  "KUBI_API_KEY",
 ];
 
 /** The variables VM Bridge sets itself. Every name in here is reserved: the dashboard cannot set it. */
@@ -82,9 +162,6 @@ function managedVars(credentials: VmCredentials): Record<string, string | undefi
     ANTHROPIC_AUTH_TOKEN: credentials.anthropicAuthToken,
     ANTHROPIC_BASE_URL: credentials.anthropicBaseUrl,
     OPENCODE_API_KEY: credentials.opencodeApiKey,
-    // The Kubi key for agents: read and control only (see kubi.ts), never the one VM Bridge itself uses.
-    KUBI_API_KEY: credentials.screen?.kubiKey,
-    OPENCODE_CONFIG: credentials.screen ? opencodeConfigPath() : undefined,
   };
 }
 
@@ -135,10 +212,14 @@ export function envValueProblem(value: string) {
   return null;
 }
 
+/** Puts what setup installs before what the image has. */
+export const toolPath = `export PATH="${root}/node/bin:${root}/npm/bin:${root}/gh/bin:$PATH"`;
+
 function envFile(credentials: VmCredentials, fingerprint: string) {
   const lines = [
     `unset ${providerVars.join(" ")} VMBRIDGE_GH_TOKEN_HASH`,
-    `export PATH="${root}/github-bin:${root}/node/bin:${root}/npm/bin:${root}/gh/bin:$PATH"`,
+    toolPath,
+    `export PATH="${root}/github-bin:$PATH"`,
     // Every VM is a sandbox. Some providers (Vast.ai) only give root, and Claude Code refuses to skip its permission
     // prompts as root unless this says it is in one.
     "export IS_SANDBOX=1",
@@ -162,8 +243,8 @@ const gitValue = (value: string) => `"${value.replaceAll("\\", "\\\\").replaceAl
  * Git setup every VM includes from its global config. The empty helper drops any credential helper
  * the provider set for github.com, so git only ever uses VM Bridge's token.
  */
-function gitConfig({ github, githubOwners }: VmCredentials) {
-  const hasGitHub = Boolean(github || githubOwners?.length);
+function gitConfig({ github, githubOwners, githubTokens }: VmCredentials) {
+  const hasGitHub = Boolean(github || githubOwners?.length || githubTokens);
   const lines = ['[credential "https://github.com"]', "\thelper ="];
   if (hasGitHub) lines.push("\tuseHttpPath = true", `\thelper = !bash ${root}/github-owners`);
   const author = github ?? githubOwners?.find((entry) => entry.email);
@@ -186,11 +267,13 @@ function gitConfig({ github, githubOwners }: VmCredentials) {
 }
 
 // Keep the secrets in the file older releases replace or remove on reconnect. Never source that file.
-function ownerCredentials({ github, githubOwners = [] }: VmCredentials) {
+function ownerCredentials({ github, githubOwners = [], githubTokens }: VmCredentials) {
+  // The user name GitHub documents for an app's token. It takes any for a saved one.
+  if (githubTokens) return githubTokens.map(({ owner, token }) => `${owner}\tx-access-token\t${token}\n`).join("");
   // The URL line keeps an older `store` gitconfig working across upgrade/downgrade; `github-owners` ignores lines without tabs.
-  const rows = github ? [`https://${encodeURIComponent(github.login)}:${encodeURIComponent(github.token)}@github.com`] : [];
+  const rows = github?.token ? [`https://${encodeURIComponent(github.login)}:${encodeURIComponent(github.token)}@github.com`] : [];
   for (const { owner, login, token } of githubOwners) rows.push(`${owner}\t${login}\t${token}`);
-  if (github) rows.push(`*\t${github.login}\t${github.token}`);
+  if (github?.token) rows.push(`*\t${github.login}\t${github.token}`);
   return rows.join("\n") + "\n";
 }
 
@@ -371,6 +454,10 @@ else
 fi
 if [ -n "$target_owner" ] && select_token "$target_owner"; then
   export GH_TOKEN="$password" GITHUB_TOKEN="$password"
+elif [ -z "\${GH_TOKEN:-}\${GITHUB_TOKEN:-}" ]; then
+  # Any of the VM's tokens reads other public repositories, and gh does nothing without one.
+  password=$(grep -m 1 $'\\t' ${gitCredentialsPath} 2>/dev/null | cut -f3)
+  [ -z "$password" ] || export GH_TOKEN="$password"
 fi
 exec gh "$@"
 `;
@@ -400,8 +487,15 @@ export const installOpenCodeCli = `if ! ${cliReady}; then
     ${openCodeCli} --version 2>/dev/null | grep -qxF "opencode v${openCodeCliVersion}" ||
       npm install -g --prefix ${openCodeDir}/cli --cache ${openCodeDir}/npm-cache --no-audit --no-fund --loglevel=error @opencode/cli@${openCodeCliVersion} >&2 || exit 1
     printf %s ${openCodeCliVersion} > ${checkedCli}
+    rm -rf ${openCodeDir}/npm-cache
   ) 9>${openCodeDir}/cli.lock
 fi`;
+
+/** An agent CLI's npm package at the version this VM Bridge release installs. */
+const agentPackage = (name: keyof typeof agents.dependencies) => `${name}@${agents.dependencies[name]}`;
+
+/** npm's cache for what VM Bridge installs, apart from the user's own. Hundreds of MB, and of no use once it is installed. */
+const npmCache = `${root}/npm-cache`;
 
 /**
  * Idempotent: installs Node when missing, the exact `t3` version, the agent CLIs, gh, and Git access. Connecting skips
@@ -410,9 +504,8 @@ fi`;
 const setupScript = `#!/bin/bash
 set -euo pipefail
 umask 077
-# First, so the script's own variables below replace any of the same name from the dashboard.
-. ${root}/env
-root=${root}
+# The variables of ${root}/env without any sign-in.
+${envFile({}, "")}root=${root}
 version="$1"
 stamp="$2"
 
@@ -445,9 +538,15 @@ node_ok() {
 if ! node_ok; then
   case "$(uname -m)" in x86_64) arch=x64 ;; aarch64|arm64) arch=arm64 ;; *) echo "unsupported CPU" >&2; exit 70 ;; esac
   base=https://nodejs.org/dist/latest-v22.x
-  file="$(fetch "$base/SHASUMS256.txt" | awk -v a="linux-$arch.tar.gz" '$2 ~ a { print $2 }')"
+  # The published hash and the file's name, as sha256sum reads them.
+  sum="$(fetch "$base/SHASUMS256.txt" | awk -v a="linux-$arch.tar.gz" '$2 ~ a')"
+  file="\${sum##* }"
+  nodenew="$(mktemp -d "$root/node.XXXXXX")"
+  { fetch "$base/$file" > "$nodenew/$file" && (cd "$nodenew" && printf '%s\\n' "$sum" | sha256sum -c - >/dev/null); } ||
+    { rm -rf "$nodenew"; echo "Could not download Node, or the download does not match its published hash." >&2; exit 1; }
   rm -rf "$root/node" && mkdir -p "$root/node"
-  fetch "$base/$file" | tar -xz -C "$root/node" --strip-components=1
+  tar -xzf "$nodenew/$file" -C "$root/node" --strip-components=1
+  rm -rf "$nodenew"
 fi
 
 if ! command -v git >/dev/null; then
@@ -460,10 +559,11 @@ fi
 mkdir -p ${openCodeDir}
 setsid nohup bash -c ${quote(installOpenCodeCli)} > ${openCodeDir}/install.log 2>&1 < /dev/null &
 
-# Images usually have Node and the agent CLIs already: install only what is missing. T3 goes first, on its own: its
-# npm launcher downloads T3's runtime on first use, which takes about as long as installing the agent CLIs, so that
-# download runs beside their npm install rather than during a request.
-npm_install() { npm install -g --prefix "$root/npm" --no-audit --no-fund --loglevel=error "$@"; }
+# Images usually have Node and the agent CLIs already: install only what is missing, so an agent that is newer than the
+# version pinned here, as after an update from T3, stays. T3 goes first, on its own: its npm launcher downloads T3's
+# runtime on first use, which takes about as long as installing the agent CLIs, so that download runs beside their npm
+# install rather than during a request.
+npm_install() { npm install -g --prefix "$root/npm" --cache ${npmCache} --no-audit --no-fund --loglevel=error "$@"; }
 installed="$(node -p "require('$root/npm/lib/node_modules/t3/package.json').version" 2>/dev/null || true)"
 [ "$installed" = "$version" ] || npm_install "t3@$version"
 # Tried twice: the launcher does not resume a download cut off partway, and the second try starts it over.
@@ -473,21 +573,22 @@ t3_pid=$!
 # without it and reports success. One that does not run is installed again, once, after removing what npm left.
 agents_to_install() {
   agents=()
-  codex --version >/dev/null 2>&1 || agents+=(@openai/codex)
-  claude --version >/dev/null 2>&1 || agents+=(@anthropic-ai/claude-code)
+  codex --version >/dev/null 2>&1 || agents+=(${agentPackage("@openai/codex")})
+  claude --version >/dev/null 2>&1 || agents+=(${agentPackage("@anthropic-ai/claude-code")})
 }
 agents_to_install
 if [ \${#agents[@]} -gt 0 ]; then
   npm_install "\${agents[@]}"
   agents_to_install
   if [ \${#agents[@]} -gt 0 ]; then
-    for package in "\${agents[@]}"; do rm -rf "$root/npm/lib/node_modules/$package"; done
+    for package in "\${agents[@]}"; do rm -rf "$root/npm/lib/node_modules/\${package%@*}"; done
     npm_install "\${agents[@]}"
     agents_to_install
     [ \${#agents[@]} -eq 0 ] || { echo "\${agents[*]} installed but does not run, twice. Setup will try again on the next connect." >&2; exit 1; }
   fi
 fi
 mkdir -p "$root/codex" "$root/claude"
+rm -rf ${npmCache}
 wait "$t3_pid"
 [ -z "\${gh_pid:-}" ] || wait "$gh_pid"
 
@@ -513,6 +614,51 @@ export function setupStamp(t3Version: string) {
   return createHash("sha256").update(`${setupScript}\n${t3Version}`).digest("hex");
 }
 
+/** Where T3's npm launcher keeps every version it ever ran, 460 to 490 MB each. It never removes one. */
+const t3Versions = `${root}/t3-home/runtime/versions`;
+
+/**
+ * Removes the T3 versions nothing uses, by the rules of T3's own prune, which only runs for its installer. A folder goes
+ * only when T3's marker in it names that same version, it is not the version npm installed, which starts next, and no
+ * process runs from it. When any of that cannot be told, nothing goes. It is renamed first, so a removal cut short never
+ * leaves half a version that still has its marker; the next run finishes it.
+ */
+const removeOldT3Script = `const fs = require("fs");
+const { dirname, join } = require("path");
+const [versions, installed] = process.argv.slice(1);
+const { version } = JSON.parse(fs.readFileSync(installed, "utf8"));
+if (typeof version !== "string" || !version) process.exit(1);
+const runtime = dirname(versions);
+// A link on the way could lead to T3 versions that are not VM Bridge's.
+for (const dir of [versions, runtime, dirname(runtime)]) if (!fs.lstatSync(dir).isDirectory()) process.exit(1);
+// Anything else here is from T3's own installer or service, which then looks after the versions itself.
+if (fs.readdirSync(runtime).length !== 1) process.exit(0);
+const read = (get) => { try { return get(); } catch { return ""; } };
+const remove = (name) => fs.rmSync(join(versions, name), { recursive: true, force: true });
+const names = fs.readdirSync(versions).filter((name) => fs.lstatSync(join(versions, name)).isDirectory());
+for (const name of names) if (name.startsWith(".pruned-")) remove(name);
+const old = names.filter((name) => name !== version && read(() => fs.readFileSync(join(versions, name, ".install-complete"), "utf8")).trim() === name);
+if (!old.length) process.exit(0);
+const used = fs.readdirSync("/proc").filter((pid) => /^[0-9]+$/.test(pid)).flatMap((pid) => [
+  read(() => fs.readlinkSync("/proc/" + pid + "/exe")),
+  read(() => fs.readlinkSync("/proc/" + pid + "/cwd")) + "/",
+  ...read(() => fs.readFileSync("/proc/" + pid + "/cmdline", "utf8")).split("\\0"),
+]);
+// Without this process in it, the list cannot be trusted to hold the others.
+if (!used.includes(process.execPath)) process.exit(1);
+const real = fs.realpathSync(versions);
+for (const name of old) {
+  if (used.some((path) => path.includes(join(versions, name) + "/") || path.includes(join(real, name) + "/"))) continue;
+  fs.renameSync(join(versions, name), join(versions, ".pruned-" + name));
+  remove(".pruned-" + name);
+}`;
+
+/** Fails when it could not tell what to remove. */
+export const removeOldT3 = `node -e ${quote(removeOldT3Script)} ${t3Versions} ${root}/npm/lib/node_modules/t3/package.json`;
+
+/** Frees what only VM Bridge put on the VM and can download again. It writes nothing, so it works on a full disk. */
+export const clearCaches = `rm -rf ${npmCache} ${openCodeDir}/npm-cache; [ ! -r ${root}/env ] || . ${root}/env; ${removeOldT3}`;
+
 // Sets only VMBRIDGE_ variables, which the dashboard cannot: assigning a name the env file exported would change it for T3
 // and its agents, and a value set in the dashboard would change the script.
 const startScript = `#!/bin/bash
@@ -528,7 +674,11 @@ if [ -f "$VMBRIDGE_RUNTIME" ]; then
   if [ -z "$VMBRIDGE_PID" ] || ! tr '\\0' ' ' < "/proc/$VMBRIDGE_PID/cmdline" 2>/dev/null | grep -q -- ${t3DataDir}; then rm -f "$VMBRIDGE_RUNTIME"; fi
 fi
 cd ${checkoutRoot}
-exec t3 --base-dir ${t3DataDir} --host 0.0.0.0 --port ${t3Port} --no-browser
+# In the background, once T3 is up and the server it replaced has ended. Whatever happens to it, T3 starts.
+if [ "$(ls -A ${t3Versions} 2>/dev/null | wc -l)" -gt 1 ]; then
+  ( { sleep 30; ${removeOldT3}; } < /dev/null > /dev/null 2>&1 & )
+fi
+exec t3 --base-dir ${t3DataDir} --host ${listenHost} --port ${t3Port} --no-browser
 `;
 
 /** Prints T3's environment descriptor, or exits 1 when no server answers. */
@@ -569,16 +719,43 @@ fs.renameSync(temp, path);`;
  */
 const newerScript = `const at=(p)=>Date.parse(JSON.parse(require("fs").readFileSync(p,"utf8")).last_refresh);let newer=false;try{newer=at(process.argv[1])>at(process.argv[2])}catch{}process.exit(newer?0:1)`;
 
-let latest: { version: string; at: number } | undefined;
+/** How long a T3 release is out before VMs take it on their own. A hijacked or broken one is usually pulled sooner. */
+export const t3ReleaseAgeMs = 3 * 24 * 60 * 60_000;
 
-/** Resolves the npm `t3` version to install: the pinned one, or the latest release. `fresh` skips the cached answer. */
-export async function resolveT3Version(pinned: string | null, fresh = false) {
-  if (pinned) return pinned;
-  if (!fresh && latest && Date.now() - latest.at < 10 * 60_000) return latest.version;
-  const response = await fetch("https://registry.npmjs.org/t3/latest", { signal: AbortSignal.timeout(15_000) });
+/** What npm's registry says about a package, as far as `settledRelease` needs it. */
+export interface NpmPackage {
+  "dist-tags": { latest: string };
+  /** When each version was published. Versions since removed stay listed here, but not in `versions`. */
+  time: Record<string, string>;
+  versions: Record<string, { deprecated?: string }>;
+}
+
+/** The newest release that has been out for `t3ReleaseAgeMs`. One past the `latest` tag was withdrawn, or is not out yet. */
+export function settledRelease({ "dist-tags": tags, time, versions }: NpmPackage, now: number) {
+  let settled: string | undefined;
+  for (const [version, { deprecated }] of Object.entries(versions)) {
+    if (version.includes("-") || deprecated || isNewer(version, tags.latest)) continue;
+    // False too without a date.
+    if (!(now - Date.parse(time[version] ?? "") >= t3ReleaseAgeMs)) continue;
+    if (!settled || isNewer(version, settled)) settled = version;
+  }
+  if (!settled) throw new Error("npm lists no T3 release that is 3 days old.");
+  return settled;
+}
+
+let settled: { version: string; at: number } | undefined;
+
+/**
+ * Resolves the npm `t3` version to install: the chosen one, however new, or the newest that is 3 days old. `fresh`
+ * skips the answer kept from the last hour.
+ */
+export async function resolveT3Version(chosen: string | null, fresh = false) {
+  if (chosen) return chosen;
+  if (!fresh && settled && Date.now() - settled.at < 60 * 60_000) return settled.version;
+  const response = await fetch("https://registry.npmjs.org/t3", { signal: AbortSignal.timeout(15_000) });
   if (!response.ok) throw new Error(`npm registry answered ${response.status} for t3.`);
-  const { version } = (await response.json()) as { version: string };
-  latest = { version, at: Date.now() };
+  const version = settledRelease((await response.json()) as NpmPackage, Date.now());
+  settled = { version, at: Date.now() };
   return version;
 }
 
@@ -591,28 +768,28 @@ export async function check(box: Box, command: string, what: string, timeoutMs =
 
 /**
  * Identifies the sign-ins and variables a T3 server starts with, to tell when a running one has older ones. Codex counts by
- * sign-in rather than by auth.json, which changes every time its tokens refresh and needs no restart.
+ * sign-in rather than by auth.json, which changes every time its tokens refresh and needs no restart. A GitHub App's
+ * tokens do not count either: git and gh read them on each run.
  */
 export function credentialsFingerprint(credentials: VmCredentials, encryption: Encryption) {
-  const { codexAuthJson: _refreshes, ...rest } = credentials;
+  const { codexAuthJson: _refreshes, githubTokens: _renews, ...rest } = credentials;
   // Older agents need one idle restart to inherit the permanent gh wrapper on PATH.
   return encryption.fingerprint(JSON.stringify({ ghWrapper: 1, ...rest }));
 }
 
 /** Installs the OpenCode CLI unless the VM has it. Its output goes to stderr, as stdout is for reports. */
-const installOpenCode = `command -v opencode >/dev/null || npm install -g --prefix ${root}/npm --no-audit --no-fund --loglevel=error opencode-ai >&2`;
+const installOpenCode = `command -v opencode >/dev/null || { npm install -g --prefix ${root}/npm --cache ${npmCache} --no-audit --no-fund --loglevel=error ${agentPackage("opencode-ai")} >&2 && rm -rf ${npmCache}; }`;
 
 /**
  * Writes a file atomically, creating its folder, from base64 on stdin. Its temporary file gets a new name every time:
  * while Boat restores a VM's disk after resuming it on another machine, a file made under a name that the disk's last
- * snapshot recorded as deleted can vanish, which a name reused on every wake always is.
+ * snapshot recorded as deleted can vanish, which a name reused on every wake always is. A script can be run from the
+ * moment it is there.
  */
 export const put = `put() {
   local temp
   mkdir -p "\${1%/*}" && temp="$(mktemp "$1.vmbridge-XXXXXX")" || return 1
-  base64 -d > "$temp" &&
-    { [ "$1" != ${ghWrapperPath} ] || chmod 700 "$temp"; } &&
-    mv -f "$temp" "$1" || { rm -f "$temp"; return 1; }
+  { base64 -d > "$temp" && { [ "$(head -c 2 "$temp" | tr -d '\\0')" != '#!' ] || chmod 700 "$temp"; } && mv -f "$temp" "$1"; } || { rm -f "$temp"; return 1; }
 }`;
 
 /**
@@ -667,8 +844,8 @@ export async function runProgram(box: Box, body: string, what: string, timeoutMs
 
 /** The sign-in files to write, Codex's aside, and those to delete because their sign-in is gone. */
 function signIns(credentials: VmCredentials, fingerprint: string) {
-  const { github, githubOwners, codexAuthJson } = credentials;
-  const hasGitHub = Boolean(github || githubOwners?.length);
+  const { github, githubOwners, githubTokens, codexAuthJson } = credentials;
+  const hasGitHub = Boolean(github || githubOwners?.length || githubTokens);
   const files: Record<string, string> = {
     [`${root}/env`]: envFile(credentials, fingerprint),
     [ghWrapperPath]: ghWrapper,
@@ -696,6 +873,11 @@ export async function writeCredentials(box: Box, credentials: VmCredentials, fin
   await runProgram(box, ["umask 077", put, writes(files), cleanup].join("\n"), "Writing sign-ins");
 }
 
+/** Replaces the GitHub App tokens on a VM. Git and gh read them on their next command. */
+export async function writeGitHubTokens(box: Box, tokens: OwnerToken[]) {
+  await runProgram(box, ["umask 077", put, writes({ [gitCredentialsPath]: ownerCredentials({ githubTokens: tokens }) })].join("\n"), "Writing GitHub tokens");
+}
+
 /** What `startT3` needs to know about a T3 server, as found in the VM. */
 export interface T3Status {
   /** The `/.well-known/t3/environment` text, or null when no server answers. */
@@ -711,6 +893,8 @@ export interface PreparedVm {
   codexAuth: string | null;
   /** The VM's skills manifest, or null when it has none. */
   skillsManifest: string | null;
+  /** Checkouts whose other branches were still being fetched when something, such as a sleep, stopped that. */
+  partialClones: string[];
   t3: T3Status;
 }
 
@@ -724,23 +908,24 @@ export async function prepareVm(box: Box, t3Version: string, credentials: VmCred
   const stamp = setupStamp(t3Version);
   // A new name each time, as for `put`.
   const incoming = `${codexAuthPath}.incoming-${crypto.randomUUID()}`;
-  const tools: ScreenTools | undefined = credentials.screen && { screenId: box.id, kubi: Boolean(credentials.screen.kubiKey) };
   const lines = [
     "umask 077",
     `mkdir -p ${root} && chmod 700 ${root}`,
     put,
-    writes({ ...files, ...(tools ? screenToolsFiles(tools) : {}), [`${root}/setup.sh`]: setupScript, [`${root}/start-t3.sh`]: startScript }),
     cleanup,
-    `. ${root}/env`,
+    writes({ [`${root}/setup.sh`]: setupScript, [`${root}/start-t3.sh`]: startScript }),
+    // Packages run scripts of their own as they install, so every install comes before the sign-ins and the dashboard's
+    // variables are written and read. The shell may hold an earlier set already, when it is a login shell.
+    `unset ${[...providerVars, ...Object.keys(credentials.env ?? {}).filter((name) => !envNameProblem(name))].join(" ")}`,
+    toolPath,
     // Setup's output goes to stderr: stdout is the report below. A VM that lost T3 since its stamp runs setup again.
     `if [ "$(cat ${setupStampPath} 2>/dev/null)" != ${quote(stamp)} ] || ! command -v t3 >/dev/null; then bash ${root}/setup.sh ${quote(t3Version)} ${quote(stamp)} >&2; fi`,
     // Outside setup, as it follows the sign-ins rather than the image. Only with a sign-in: without one the CLI is not
     // installed, and T3 would list OpenCode as broken.
-    `if [ -n "\${OPENCODE_API_KEY:-}" ]; then`,
-    `  ${installOpenCode}`,
-    `  node -e ${quote(enableOpenCodeScript)} ${t3SettingsPath}`,
-    "fi",
-    ...(tools ? [screenToolsSetup(tools)] : []),
+    ...(credentials.opencodeApiKey ? [installOpenCode] : []),
+    writes(files),
+    `. ${root}/env`,
+    ...(credentials.opencodeApiKey ? [`node -e ${quote(enableOpenCodeScript)} ${t3SettingsPath}`] : []),
   ];
   if (credentials.codexAuthJson) {
     lines.push(
@@ -753,6 +938,7 @@ export async function prepareVm(box: Box, t3Version: string, credentials: VmCred
   }
   lines.push(
     `[ ! -f ${root}/skills.json ] || echo "skills $(base64 < ${root}/skills.json | tr -d '\\n')"`,
+    `partial="$(cd ${checkoutRoot} && ls -d */${partialClone} 2>/dev/null | base64 | tr -d '\\n' || true)"; [ -z "$partial" ] || echo "partial $partial"`,
     `if answer="$(node -e ${quote(probeScript)})"; then echo "t3 $(printf '%s' "$answer" | base64 | tr -d '\\n')"; fi`,
     `[ ! -f ${startedCredentialsPath} ] || echo "started $(cat ${startedCredentialsPath})"`,
     `[ ! -f ${startedVersionPath} ] || echo "version $(cat ${startedVersionPath})"`,
@@ -773,6 +959,7 @@ export async function prepareVm(box: Box, t3Version: string, credentials: VmCred
   return {
     codexAuth,
     skillsManifest: decoded("skills"),
+    partialClones: (decoded("partial") ?? "").split("\n").filter(Boolean).map((marker) => `${checkoutRoot}/${marker.slice(0, -partialClone.length - 1)}`),
     t3: { descriptor: decoded("t3"), credentials: report.get("started") ?? null, version: report.get("version") ?? null },
   };
 }
@@ -870,15 +1057,51 @@ async function probeT3(box: Box) {
 }
 
 /**
+ * Puts T3's browser where T3 looks for it, then the libraries, fonts and sandbox permission it needs. T3 downloads its
+ * browser, about 130 MB, only once an agent opens a page, and has no command to do so before. So this fetches the version
+ * T3's own program names, and keeps it only if that program holds the download's checksum too.
+ */
+const browserScript = `. ${root}/env
+# T3 does not start its browser as root, so there it would only fill the disk.
+[ "$(id -u)" != 0 ] || exit 0
+case "$(uname -m)" in x86_64) platform=linux64 ;; aarch64|arm64) platform=linux-arm64 ;; *) exit 0 ;; esac
+t3="${t3Versions}/$(node -p 'require(process.argv[1]).version' ${root}/npm/lib/node_modules/t3/package.json)/t3"
+version="$(grep -aoE '[0-9]{3}[.]0[.][0-9]{4,5}[.][0-9]{1,3}' "$t3" | sort -u)"
+folder=${t3DataDir}/tools/chrome-headless-shell/$platform
+mkdir -p "$folder"
+staging="$(mktemp -d "$folder/.install-XXXXXX")"
+trap 'rm -rf "$staging"' EXIT
+zip="$staging/browser.zip"
+url="https://storage.googleapis.com/chrome-for-testing-public/$version/$platform/chrome-headless-shell-$platform.zip"
+# A download that stalls is given up within seconds.
+if command -v curl >/dev/null; then curl -fsSL --connect-timeout 10 --speed-limit 100000 --speed-time 15 --max-time 180 -o "$zip" "$url"
+else timeout 180 wget -q -T 15 -t 1 -O "$zip" "$url"; fi
+sum="$(sha256sum "$zip" | cut -d ' ' -f 1)"
+grep -qaF "$sum" "$t3" || { echo "The download is not the browser T3 expects." >&2; exit 1; }
+timeout 120 npm exec --yes --cache "$staging/npm" --package=extract-zip@2.0.1 -- extract-zip "$zip" "$staging" >&2
+mv "$staging/chrome-headless-shell-$platform" "$folder/$version"
+timeout 180 sudo -n "$t3" browser setup --base-dir ${t3DataDir} >&2`;
+
+/**
  * Sets up a VM to save as a base snapshot for new VMs: the tools only, with no sign-ins, variables or GitHub token.
- * Checks that T3 starts, then stops it and removes its data, so each VM made from the base gets its own T3 server.
+ * Checks that T3 starts, then stops it and removes its data, so each VM made from the base gets its own T3 server. Only
+ * T3's browser stays (see `browserScript`).
  * The setup stamp stays, so those VMs skip setup when they first connect.
  */
 export async function prepareBase(box: Box, t3Version: string) {
   // No sign-ins, so nothing to fingerprint; the env file goes before the snapshot anyway.
   await prepareVm(box, t3Version, {}, "");
+  // Beside T3's start, to take less time. Without it the base is as good as before: T3 gets its browser on first use.
+  const browser = runProgram(box, browserScript, "Preparing T3's browser", 7 * 60_000).catch((error: unknown) =>
+    console.error(`T3's browser is not ready in the base snapshot: ${error instanceof Error ? error.message : String(error)}`),
+  );
   await startT3(box, null);
   await box.process("t3").stop();
+  await browser;
   // Providers snapshot a running VM like a power cut (Instabox says so), so writes still in memory would be lost.
-  await check(box, `rm -rf ${t3DataDir} ${root}/env ${gitConfigPath} && sync`, "Clearing the base VM");
+  await check(
+    box,
+    `{ [ ! -d ${t3DataDir} ] || find ${t3DataDir} -mindepth 1 -maxdepth 1 ! -name tools -exec rm -rf {} +; } && rm -rf ${root}/env ${gitConfigPath} && sync`,
+    "Clearing the base VM",
+  );
 }

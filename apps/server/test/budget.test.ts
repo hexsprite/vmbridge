@@ -51,6 +51,12 @@ describe("monthly budget", () => {
     expect(setup(hoursFor(2), { monthlyUsd: null, stopAtLimit: true }).budget.status(at).level).toBe("ok");
   });
 
+  test("splits the month's estimate by VM", () => {
+    const { budget } = setup(hoursFor(0.5));
+    expect(budget.vms(october + 30 * 24 * hour).get("a")?.amount).toBeCloseTo(0.5);
+    expect(budget.vms(november + hour).get("a")?.amount).toBe(0);
+  });
+
   test("refuses new VMs and wakes at 100% only when the setting is on", () => {
     const at = october + 30 * 24 * hour;
     expect(setup(hoursFor(1.1)).budget.refusal(at)).toBeNull();

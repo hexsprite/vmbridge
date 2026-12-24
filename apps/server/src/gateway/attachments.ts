@@ -1,4 +1,5 @@
 import { hashToken, newToken } from "../auth/tokens.ts";
+import { vmSandbox } from "../security-headers.ts";
 import type { Sql } from "../sql.ts";
 import type { Backend } from "../vm/backend.ts";
 import { ChatAttachments, storedId } from "./chat-attachments.ts";
@@ -312,8 +313,8 @@ export function heldAssetUrl(upload: { id: string; name: string }) {
 
 /** Headers of a VM's asset response that clients get, such as the ranges a video player asks for. */
 const assetHeaders = ["content-type", "content-length", "content-range", "accept-ranges", "content-disposition", "content-security-policy", "cache-control", "etag", "last-modified"];
-/** T3's policy for HTML it serves: scripts run, in an opaque origin with no cookies or storage. */
-const sandbox = "sandbox allow-scripts allow-forms allow-popups allow-downloads";
+/** One plain media type, with any parameters. Anything else is sandboxed. */
+const mediaType = /^(?:(?:image|audio|video)\/[\w.-]+|application\/pdf)\s*(?:;[^,]*)?$/i;
 
 /**
  * A VM's asset response, as VM Bridge passes it on. VM Bridge's origin also serves the dashboard, and an agent can
@@ -327,8 +328,7 @@ export function relayedAsset(upstream: Response) {
     if (value !== null) headers.set(name, value);
   }
   headers.set("x-content-type-options", "nosniff");
-  const media = /^(?:image\/(?!svg)|audio\/|video\/|application\/pdf\b)/i.test(headers.get("content-type") ?? "");
   // A second policy of VM Bridge's own: browsers enforce every policy, so the VM's can only add restrictions.
-  if (!media) headers.append("content-security-policy", sandbox);
+  if (!mediaType.test(headers.get("content-type") ?? "")) headers.append("content-security-policy", vmSandbox);
   return new Response(upstream.body, { status: upstream.status, headers });
 }

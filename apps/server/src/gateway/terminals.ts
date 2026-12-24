@@ -1,4 +1,5 @@
-import { message } from "../fleet.ts";
+import { shellThreadPrefix } from "@vmbridge/contracts";
+import { message, NotTrusted } from "../fleet.ts";
 import type { Backend, Frame } from "../vm/backend.ts";
 import type { Hub } from "./hub.ts";
 import type { RpcClient } from "./rpc.ts";
@@ -63,6 +64,7 @@ function failureFrame(error: unknown): Frame {
   return { _tag: "Exit", exit: { _tag: "Failure", cause: [{ _tag: "Die", defect: message(error) }] } };
 }
 
+const isShell = (terminal: Wire) => String(terminal.threadId).startsWith(shellThreadPrefix);
 const key = (terminal: Wire | DraftOwner) => JSON.stringify([terminal.threadId, terminal.terminalId]);
 
 /**
@@ -95,6 +97,8 @@ export class Terminals {
   private readonly vms = new Map<string, VmTerminals>();
   private readonly watchers = new Set<(event: Wire) => void>();
   private readonly touched = new Map<string, number>();
+  /** The shells a `vb shell` shows now. Nothing else can show them, so any other is closed (see `closeShell`). */
+  private readonly shells = new Set<string>();
 
   constructor(private readonly hub: Hub) {
     const owners = hub.settings.get("terminalOwners");
@@ -340,6 +344,8 @@ export class Terminals {
     const vmId = placement?.vmId ?? this.owner(payload);
     if (!vmId) throw new Error("This terminal has no VM.");
     const viewer = attaching ? this.retain(client, vmId, payload) : undefined;
+    const shell = attaching && isShell(payload);
+    if (shell) this.shells.add(key(payload));
     const firstAttach = attaching && payload.resume !== true;
     let release = firstAttach ? this.hub.fleet.lease(vmId) : undefined;
     const initialized = () => {
@@ -389,6 +395,7 @@ export class Terminals {
       this.hub.off("awake", onAwake);
       this.hub.off("offline", onOffline);
       client.cancels.delete(id);
+      if (shell && this.shells.delete(key(payload))) this.closeShell(vmId, payload);
     };
 
     const attach = async () => {
@@ -452,6 +459,11 @@ export class Terminals {
     const onOffline = (offline: string) => {
       if (offline !== vmId || closed) return;
       const vm = this.hub.store.vm(vmId);
+      if (vm && vm.distrustedAt !== null) {
+        cancel();
+        client.send({ ...failureFrame(new NotTrusted(vm.name)), requestId: call.id });
+        return;
+      }
       if (vm && vm.state !== "gone") {
         upstream?.stop?.();
         upstream = undefined;
@@ -465,8 +477,8 @@ export class Terminals {
     this.hub.on("awake", onAwake);
     this.hub.on("offline", onOffline);
     client.cancels.set(id, cancel);
-    const state = this.hub.store.vmState(vmId);
-    if (!state || state === "gone") return onOffline(vmId);
+    const vm = this.hub.store.vm(vmId);
+    if (!vm || vm.state === "gone" || vm.distrustedAt !== null) return onOffline(vmId);
     if (this.hub.fleet.backend(vmId)) return attach();
     // Re-attaching and observing wait for the VM. A first attach means someone opened the terminal, so it wakes the VM.
     if (!firstAttach) return;
@@ -536,6 +548,16 @@ export class Terminals {
     }
   }
 
+  /**
+   * Ends a shell once its `vb shell` is gone, as after a dropped connection. What runs in it would hold the VM awake with
+   * nobody to see it. One on a VM that is not connected is closed when the VM lists it again (see `receive`).
+   */
+  private closeShell(vmId: string, { threadId, terminalId }: Wire) {
+    this.hub.fleet.backend(vmId)?.request("terminal.close", { threadId, terminalId, deleteHistory: true }, (frame) => {
+      if (frame._tag === "Exit" && (frame.exit as Wire)._tag === "Success") this.forget(vmId, { threadId, terminalId });
+    });
+  }
+
   /** A VM can confirm an existing reservation, but cannot claim another VM's terminal. */
   private receive(vmId: string, vm: VmTerminals, event: Wire) {
     let changed = false;
@@ -564,6 +586,7 @@ export class Terminals {
       }
       if (changed) this.saveDrafts();
       this.broadcast(this.snapshot());
+      for (const terminal of (event.terminals ?? []) as Wire[]) if (isShell(terminal) && !this.shells.has(key(terminal))) this.closeShell(vmId, terminal);
     } else if (event.type === "upsert" && event.terminal && owned(event.terminal as Wire)) {
       const terminal = this.hub.out(event.terminal, vmId) as Wire;
       vm.terminals.set(key(terminal), terminal);

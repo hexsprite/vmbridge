@@ -35,13 +35,13 @@ function setup(backends: Record<string, Backend | undefined>, waking: Record<str
   const traffic = new Traffic(db);
   for (const [index, vmId] of ["vm1", "vm2", "vm3"].entries()) {
     const n = index + 1;
-    store.insertVm({ id: vmId, provider: "kubi", name: vmId, size: "4x8", state: vmId === "vm3" ? "sleeping" : "ready", createdAt: 0 });
+    store.insertVm({ id: vmId, provider: "instabox", name: vmId, size: "4x8", state: vmId === "vm3" ? "sleeping" : "ready", createdAt: 0 });
     store.insertProject({ id: `p${n}`, url: `https://github.com/acme/app${n}.git`, branch: null, title: `app${n}`, createdAt: 0 });
     store.addProjectVm(`p${n}`, vmId);
     store.setCheckout(`p${n}`, vmId, `/workspace/app${n}`);
     store.setThreadVm(`t${n}`, vmId);
   }
-  store.insertVm({ id: "vm4", provider: "kubi", name: "vm4", size: "4x8", state: "gone", createdAt: 0 });
+  store.insertVm({ id: "vm4", provider: "instabox", name: "vm4", size: "4x8", state: "gone", createdAt: 0 });
   store.setThreadVm("t4", "vm4");
   const woken: string[] = [];
   const leases: string[] = [];

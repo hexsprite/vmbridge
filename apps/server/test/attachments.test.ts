@@ -63,7 +63,7 @@ function fakeVm() {
 
 function setup(backends: Record<string, Backend | undefined>, capabilities?: Wire) {
   const store = new Store(openDatabase(":memory:"), testEncryption);
-  for (const id of ["vm1", "vm2"]) store.insertVm({ id, provider: "kubi", name: id, size: "4x8", state: "ready", createdAt: 0 });
+  for (const id of ["vm1", "vm2"]) store.insertVm({ id, provider: "instabox", name: id, size: "4x8", state: "ready", createdAt: 0 });
   if (capabilities) store.saveSnapshot("vm1", "config", { environment: { environmentId: "env1", orchestrationProtocolVersion: 2, capabilities } });
   store.setThreadVm(threadUuid, "vm1");
   store.setThreadVm("Thread One", "vm2");
@@ -291,6 +291,21 @@ describe("attachments through VM Bridge", () => {
       const page = await fetch("/api/assets/vm1.other.signature/page.html");
       // Two policies, both enforced: the VM's can only narrow VM Bridge's.
       expect(page.headers.get("content-security-policy")).toBe(`${policy}, ${bridgePolicy}`);
+    }
+    // Only one plain media type is left out.
+    for (const [type, policy] of [
+      ["image/png", null],
+      ["video/mp4; codecs=avc1", null],
+      ["application/pdf", null],
+      ["image/png, text/html", bridgePolicy],
+      ["image/png; a=b, text/html", bridgePolicy],
+      ["image/svg+xml", bridgePolicy],
+      ["image/x+xml", bridgePolicy],
+      ["application/pdfx", bridgePolicy],
+    ] as const) {
+      vm1.serve(() => new Response("bytes", { headers: { "content-type": type } }));
+      const file = await fetch("/api/assets/vm1.other.signature/file");
+      expect({ type, policy: file.headers.get("content-security-policy") }).toEqual({ type, policy });
     }
     expect((await fetch("/api/assets/nope.payload.signature/image.png")).status).toBe(404);
     close();

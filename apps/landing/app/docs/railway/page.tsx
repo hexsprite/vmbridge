@@ -186,7 +186,7 @@ export default function RailwayGuide() {
                   and click <strong>Deploy Now</strong>.
                 </li>
                 <li>
-                  Keep the generated password and encryption key, or type your own password of at least 8 characters. The{" "}
+                  Keep the generated password and encryption key, or type your own password of at least 12 characters. The{" "}
                   <a href="#variables" className={link}>
                     other variables
                   </a>{" "}
@@ -233,7 +233,7 @@ vb opencode`}</Block>
                   [
                     <Name key="n">VMBRIDGE_PASSWORD</Name>,
                     <Value key="v" value="generated">
-                      The first dashboard password, at least 8 characters. VM Bridge saves it on its first start, and changing the variable later
+                      The first dashboard password, at least 12 characters. VM Bridge saves it on its first start, and changing the variable later
                       does nothing. Change the password in the dashboard, under <strong>Settings</strong>, <strong>Password</strong>.
                     </Value>,
                   ],
@@ -264,7 +264,7 @@ vb opencode`}</Block>
                   ],
                 ]}
               />
-              <p>Two more are optional:</p>
+              <p>Three more are optional:</p>
               <List
                 items={[
                   <>
@@ -280,6 +280,10 @@ vb opencode`}</Block>
                       AWS
                     </a>
                     , which is experimental.
+                  </>,
+                  <>
+                    <Code>VMBRIDGE_ENABLE_SSH_PROVIDER</Code>: set it to <Code>1</Code> to use your own Linux machines over SSH, which is experimental
+                    too.
                   </>,
                 ]}
               />
@@ -321,7 +325,7 @@ vb opencode`}</Block>
                     It can&apos;t read the skills or <Code>AGENTS.md</Code> on your computer. Upload skills, and paste <Code>AGENTS.md</Code> and{" "}
                     <Code>CLAUDE.md</Code>, under <strong>Skills</strong> in the dashboard.
                   </>,
-                  "Everyone reaches it through Railway's proxy, so all visitors share one limit on failed logins.",
+                  "Everyone reaches it through Railway's proxy, so new browsers share one limit on failed logins. A browser that logged in before has its own.",
                 ]}
               />
             </Section>

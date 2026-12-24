@@ -2,6 +2,7 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { keptIconHeaders } from "../src/gateway/icons.ts";
 import { withSecurityHeaders } from "../src/security-headers.ts";
 import { start } from "../src/index.ts";
 
@@ -37,6 +38,12 @@ test("a trailing slash on a dashboard page redirects to the page, keeping the qu
 test("other paths are left alone", async () => {
   expect((await get("/admin/api/")).status).not.toBe(302);
   expect((await get("/nothing/")).status).toBe(404);
+});
+
+test("a project's logo keeps its own policy beside the dashboard's", () => {
+  const policy = withSecurityHeaders(new Response("<svg/>", { headers: keptIconHeaders("image/svg+xml") })).headers.get("content-security-policy");
+  expect(policy).toContain("sandbox, ");
+  expect(policy).toContain("frame-ancestors 'none'");
 });
 
 test("the dashboard, its files and its API are sent with security headers", async () => {

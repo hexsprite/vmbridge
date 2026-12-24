@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SandboxError } from "@opencoredev/sandbox-sdk";
-import { maxPrice, parseLabel, skipMachine, skippedMachines, sshTarget, vast } from "../src/providers/vast.ts";
+import { maxPrice, parseLabel, skipMachine, skippedMachines, sshTarget, vast, vastProvider } from "../src/providers/vast.ts";
 import type { RunOptions, RunResult, Transport } from "../src/providers/ssh.ts";
 
 interface Call {
@@ -121,6 +121,18 @@ describe("Vast.ai instances", () => {
     expect(calls.filter((call) => call.path === "/v0/asks/101/")).toHaveLength(1);
     expect(calls.some((call) => call.method === "POST" && call.path === "/v0/instances/7/ssh/")).toBe(true);
     expect(commands.at(-1)).toContain("mkdir -p /workspace");
+  });
+
+  test("a VM's prices are its rented machine's, and unknown when Vast.ai leaves them out", async () => {
+    let extra: Record<string, unknown> = { gpu_name: "H100 PCIE", cpu_cores_effective: 16.5, dph_total: 2.5444, storage_total_cost: 0.0111 };
+    const { fetch } = fakeApi((call) => (call.path === "/v0/instances/7/" ? { json: { instances: instance("running", extra) } } : undefined));
+    const provider = vast({ apiKey: "vast_secret", fetch, transport: recordingTransport().transport, publicKey, timing });
+    const unnamed = { name: null, spotCapacity: null };
+    expect(await provider.machine("7")).toEqual({ ...unnamed, machine: "H100 PCIE, 16 vCPU", runningHourly: 2.5444, asleepHourly: 0.0111 });
+    extra = {};
+    expect(await provider.machine("7")).toEqual({ ...unnamed, machine: "1 GPU", runningHourly: null, asleepHourly: null });
+    // The fleet reads prices only from a driver that has this.
+    expect(vastProvider.open({ values: { apiKey: "vast_secret" } }).machine).toBeFunction();
   });
 
   test("a machine whose container stops while starting is deleted, and the next offer is rented", async () => {

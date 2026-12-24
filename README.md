@@ -17,13 +17,17 @@ On a budget? Agent37 is the cheapest provider VM Bridge supports.
 ## Features
 
 - Works with Instabox (recommended), Agent37 (cheapest), boxd, Daytona, Boat, Railway, E2B, Freestyle,
-  Superserve, Kubi, Vast.ai, microsandbox, Cubicle and bead, several at once.
+  Superserve, Vast.ai, microsandbox, Cubicle and bead, several at once.
+- Your agents, on any cloud, and you can leave whenever you like: move a VM to another provider with its
+  threads, repositories and unpushed files.
 - VMs sleep when idle and wake when you send a message, so you only pay for what runs.
 - Repositories share VMs with room, and VM Bridge makes a new one only when none has room.
 - One dashboard for providers, GitHub, agent sign-ins, devices and your VMs.
 - Environment variables, skills and your `AGENTS.md` / `CLAUDE.md` reach every VM.
 - Monthly spending budget with a warning at 80%.
-- Secrets are encrypted at rest.
+- A message on your phone or in Slack when a thread needs you, finishes or fails.
+- Provider keys, sign-ins and saved conversations are encrypted in the database. That protects a copy of the
+  database file alone: the key is in the same folder, `~/.vmbridge`, unless you set `VMBRIDGE_ENCRYPTION_KEY`.
 - Reach it over Tailscale, Cloudflare Tunnel or your local network, or deploy it to Cloudflare
   Workers or Railway.
 
@@ -36,7 +40,8 @@ curl -fsSL https://raw.githubusercontent.com/vkpdeveloper/vmbridge/main/install.
 ```
 
 This installs `vmbridge` (and `vb` as a short name) in `~/.local/bin`. Run `vmbridge update` to
-update.
+update: it only installs programs that GitHub confirms were built by this repository's release workflow
+from `main`. If the new version does not start, the version before comes back with its data.
 
 Or run it on Cloudflare with no machine of your own:
 
@@ -54,8 +59,10 @@ See [docs/railway.md](docs/railway.md).
 
 1. Run `vmbridge` and open the setup link it prints.
 2. Set a dashboard password, add a provider and sign in your agents.
-3. Under **Settings**, **Devices**, create a pairing link and paste it into T3 Code as a remote
-   environment. For OpenCode, run `vb opencode` in a repository instead.
+3. Scan the last step's QR code with T3 Code, or paste its link there as a remote environment. For
+   OpenCode, run `vb opencode` in a repository instead.
+
+Pair more devices under **Settings**, **Devices**.
 
 ## Commands
 
@@ -63,33 +70,87 @@ See [docs/railway.md](docs/railway.md).
 vmbridge [run] [--host <address>] [--port 3774]   Start in this terminal
 vmbridge stop                                     Stop, including the background service
 vmbridge update [--check]                         Install the latest release and restart
+vmbridge backup [<file>]                          Save the database and its key in one private file
 vmbridge service install [--host] [--port]        Run in the background at login
 vmbridge service uninstall                        Remove the background service
 vmbridge password                                 Set a new dashboard password
 vmbridge opencode [--branch <name>]               Open OpenCode on a VM, in a new worktree
 vmbridge opencode resume [<id>]                   Open a worktree again, picked from a list
+vmbridge ls                                       List the VMs
+vmbridge new [--provider <id>] [--size <id>]      Make a VM
+vmbridge wake <vm>                                Wake a VM, by its name or ID
+vmbridge sleep <vm> [--force]                     Put a VM to sleep
+vmbridge rm <vm> [--yes] [--force]                Delete a VM
+vmbridge exec [--vm <vm> | --rm] -- <command...>  Run a command on a VM, and exit with its exit code
+vmbridge port [<local port>:]<port> [<vm>]        Reach a web server on a VM at localhost
+vmbridge cp <file> <vm>:<path> [--force]          Copy a file to a VM, or from one with <vm>:<file> <path>
+vmbridge shell <vm>                               Open a shell on a VM
 vmbridge login <pairing link>                     Sign this terminal in to another VM Bridge
 ```
 
+`ls`, `new`, `wake`, `sleep` and `rm` take `--json` for scripts. They wait until the VM is ready, asleep or gone,
+and exit with 1 when that failed, with the reason on stderr. `sleep` and `rm` refuse while an agent works on the VM,
+unless you add `--force`. Every device paired with full access to all projects can use them.
+
+`vb exec -- bun test` runs `bun test` on this repository's VM, in a new checkout of your current branch as `origin` has
+it, so push first. Its output and exit code are the command's. `--vm` runs it on a VM you name, in `/workspace`, and `--rm`
+on a new VM that is deleted afterwards. The command gets no input, its output has to be text, and Ctrl+C stops it. The VM
+stays awake until it ends. Exit code 125 means VM Bridge could not run it. For pipes, run a shell:
+`vb exec -- sh -c 'bun test | tail'`.
+
+`vb port 5173` makes a dev server on port 5173 of an awake VM answer at `localhost:5173`, for programs on this computer
+only, until you press Ctrl+C. When that port is taken here, put a free one in front: `vb port 5174:5173`. When several VMs
+have a server on it, add the VM's name. An open page does not keep its VM awake.
+
+`vb cp build.log vm-3f2a1c:` copies a file to a VM, and `vb cp vm-3f2a1c:app/build.log .` copies one from it. A sleeping VM
+wakes for it. Paths on the VM start at `/workspace`, or with `~/` at its home folder. The copy keeps the file's permissions
+and never replaces a file unless you add `--force`. It copies single files: use Git to move code.
+
+`vb shell vm-3f2a1c` opens a shell on a VM in `/workspace`, waking it first, and exits with the shell's exit code. The VM
+stays awake while a command runs in it. At an idle prompt it goes to sleep as usual, and the next key wakes it. When the
+connection drops or you close the window, the shell ends with what runs in it, as with SSH.
+
+A CI job signs in with two variables: `VMBRIDGE_URL`, VM Bridge's address, and `VMBRIDGE_TOKEN`. `vb token ci` prints a token
+for these commands only, which you can remove under **Devices**. The routes behind them are on the
+[API page](https://vmbridge.ordinity.com/docs/api).
+
 Data lives in `~/.vmbridge` (set `VMBRIDGE_HOME` to move it).
 
-AWS, which uses EC2 instances you already have, is experimental: it shows under **Accounts** only when
-VM Bridge starts with `--enable-aws-provider` (on `run` or `service install`) or with
-`VMBRIDGE_ENABLE_AWS_PROVIDER=1` set. See [docs/PROVIDERS.md](docs/PROVIDERS.md).
+`vmbridge backup` works while VM Bridge runs. The file holds your saved keys and sign-ins together with the
+encryption key that opens them, so keep it private. There is no restore command yet: VM Bridge deletes VMs
+it does not know, so one started from an old backup would delete the VMs made since.
+
+Three providers are experimental. Each shows under **Accounts** only when VM Bridge starts with its flag (on `run` or
+`service install`) or with its variable set to `1`:
+
+- AWS, on EC2 instances you already have: `--enable-aws-provider`, `VMBRIDGE_ENABLE_AWS_PROVIDER`
+- Docker, on the computer VM Bridge runs on: `--enable-docker-provider`, `VMBRIDGE_ENABLE_DOCKER_PROVIDER`
+- Your own Linux machines, over SSH: `--enable-ssh-provider`, `VMBRIDGE_ENABLE_SSH_PROVIDER`
+
+See [docs/PROVIDERS.md](docs/PROVIDERS.md).
 
 ## OpenCode connections
 
 Open a project's OpenCode address from the dashboard and sign in as `opencode` with the project
 password. An authenticated `POST /api/pair` also creates a single-use code valid for five minutes.
-Opening `/auth/connect/<code>` in a browser signs it in. An API client receives a session token instead.
+Opening `/auth/connect/<code>` in a browser signs it in, until it goes unused for 30 days. An API client receives a session token instead.
 Changing the project password revokes those sessions. Projects on one VM share the same OpenCode
 server and filesystem. The project and worktree select the default directory.
 
-On a shared hostname, the browser opens one project at a time at `/`. The dashboard stays at
-`/dashboard`. For separate browser sessions, service workers and machine links that drop the project
-path, set `VMBRIDGE_OPENCODE_DOMAIN` to a bare domain such as `oc.example.com` in the server
-environment or Worker variables. Route `*.oc.example.com` to the bridge with wildcard DNS and TLS,
-preserving the hostname and WebSocket upgrades. Use the new project addresses in the dashboard.
+In a browser, each project's OpenCode opens at its own address, apart from the dashboard. The
+OpenCode app and `vb opencode` work with any of VM Bridge's addresses.
+
+- On the computer that runs VM Bridge, open the project's `localhost` or `127.0.0.1` address and
+  follow the link to its own, `http://oc-<id>.localhost:3774`. Safari can open it on macOS 26 or
+  later.
+- Anywhere else, such as your local network, Tailscale, a tunnel, Railway or Cloudflare Workers, set
+  `VMBRIDGE_OPENCODE_DOMAIN` to a bare domain such as `oc.example.com` in the server environment or
+  Worker variables. Route `*.oc.example.com` to the bridge with wildcard DNS and TLS, preserving the
+  hostname and WebSocket upgrades. Use the new project addresses in the dashboard.
+
+The dashboard links to what listens on a VM, such as a dev server, in the VM's details. Each port of
+each VM opens at an address of its own in the same way, `http://port-<port>-<vm>.localhost:3774` or
+under your domain.
 
 The bridge checks for active sessions, jobs and shells before idle sleep. It wakes the VM ahead of
 scheduled OpenCode automations when the budget allows. Active event triggers keep the VM awake.

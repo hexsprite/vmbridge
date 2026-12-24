@@ -1,4 +1,4 @@
-import type { ClientInfo, TrafficEvent } from "@vmbridge/contracts";
+import type { ClientInfo, DeviceAccess, ProjectInfo, TrafficEvent } from "@vmbridge/contracts";
 
 /** A failed request this recent, with none from the device working since, shows on the device. */
 export const failingMs = 10 * 60_000;
@@ -22,6 +22,15 @@ export function failingDevices(clients: ClientInfo[], traffic: TrafficEvent[], n
     const reason = failingReason(client.id, traffic, now);
     return reason ? [{ id: client.id, name: client.name, reason }] : [];
   });
+}
+
+/** What a device paired for less than everything may do, such as "View only, shop and api". Null for full access. */
+export function accessLabel({ level, projects }: DeviceAccess, known: Pick<ProjectInfo, "id" | "title">[]): string | null {
+  if (level === "vms") return "VM commands only";
+  const titles = projects?.map((id) => known.find((project) => project.id === id)?.title ?? "a removed project");
+  const only = titles && new Intl.ListFormat("en").format(titles);
+  if (level === "view") return only ? `View only, ${only}` : "View only";
+  return only ? `Only ${only}` : null;
 }
 
 const timeFormat = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", hour12: false });

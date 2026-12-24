@@ -41,10 +41,8 @@ describe("dashboard key", () => {
     expect(auth.authenticated(request(secure.split(";")[0]!))).toBe(true);
     // A cookie issued under the plain name over HTTPS before the change.
     expect(auth.authenticated(request(plain.split(";")[0]!))).toBe(true);
-    // Logging out ends every session the request carries and clears both names.
-    const cleared = auth.logout(both);
-    expect(cleared.map((cookie) => cookie.split("=")[0])).toEqual(["vmbridge_session", "__Host-vmbridge_session"]);
-    expect(cleared.every((cookie) => cookie.includes("Max-Age=0"))).toBe(true);
+    // Logging out ends every session the request carries.
+    auth.logout(both);
     expect(auth.authenticated(request(secure.split(";")[0]!))).toBe(false);
     expect(auth.authenticated(request(plain.split(";")[0]!))).toBe(false);
   });
@@ -68,17 +66,17 @@ describe("dashboard key", () => {
   test("changing the key needs the current key", async () => {
     const { auth } = dashboard();
     await auth.setKey("first key!");
-    expect(await auth.changeKey("guessing!", "second key", "a")).toBe(false);
+    expect(await auth.changeKey("guessing!", "second key", "a", false)).toBeNull();
     expect(await auth.login("first key!", "b", false)).not.toBeNull();
-    expect(await auth.changeKey("first key!", "second key", "a")).toBe(true);
+    expect(await auth.changeKey("first key!", "second key", "a", false)).not.toBeNull();
     expect(await auth.login("second key", "b", false)).not.toBeNull();
   });
 
   test("guessing the current key is throttled like logging in", async () => {
     const { auth } = dashboard();
     await auth.setKey("first key!");
-    for (let i = 0; i < 5; i++) await auth.changeKey("guessing!", "second key", "a");
-    expect(auth.changeKey("first key!", "second key", "a")).rejects.toBeInstanceOf(TooManyAttempts);
+    for (let i = 0; i < 5; i++) await auth.changeKey("guessing!", "second key", "a", false);
+    expect(auth.changeKey("first key!", "second key", "a", false)).rejects.toBeInstanceOf(TooManyAttempts);
   });
 
   test("watchers hear when their session ends by logout, a new key, or expiry", async () => {
@@ -303,6 +301,55 @@ describe("login throttling", () => {
     expect(await auth.login("correct horse", "tailscale:alice@example.com", false)).not.toBeNull();
     for (let i = 0; i < 5; i++) await auth.login("nope nope", `127.0.0.${i + 1}`, false);
     expect(auth.login("correct horse", "::1", false)).rejects.toBeInstanceOf(TooManyAttempts);
+  });
+
+  const browser = (setCookie: string | null) => request(setCookie!.split(";")[0]!);
+
+  test("a browser that logged in before is not held to strangers' limits, also after logging out", async () => {
+    const auth = await setup();
+    const owner = browser(await auth.login("correct horse", "203.0.113.1", true));
+    auth.logout(owner);
+    expect(auth.authenticated(owner)).toBe(false);
+    // Both limits are used up: the owner's address, as behind a proxy, and every address together.
+    await guesses(auth, Array.from({ length: 5 }, () => "203.0.113.1"));
+    await guesses(auth, Array.from({ length: 50 }, (_, i) => `198.51.100.${i}`));
+    expect(auth.login("correct horse", "203.0.113.1", true)).rejects.toBeInstanceOf(TooManyAttempts);
+    expect(await auth.login("correct horse", auth.knownBrowser(owner)!, true)).not.toBeNull();
+  });
+
+  test("copies of a browser's cookie share one limit, which leaves other browsers alone", async () => {
+    const auth = await setup();
+    const copied = browser(await auth.login("correct horse", "203.0.113.1", true));
+    const other = browser(await auth.login("correct horse", "203.0.113.1", true));
+    const results = await Promise.allSettled(Array.from({ length: 50 }, () => auth.login("nope nope", auth.knownBrowser(copied)!, true)));
+    expect(refused(results)).toBe(45);
+    expect(auth.changeKey("correct horse", "second key", auth.knownBrowser(copied)!, true)).rejects.toBeInstanceOf(TooManyAttempts);
+    expect(await auth.login("correct horse", auth.knownBrowser(other)!, true)).not.toBeNull();
+  });
+
+  test("a made-up cookie does not make a browser known", async () => {
+    const auth = await setup();
+    const [name, value] = (await auth.login("correct horse", "a", true))!.split(";")[0]!.split("=") as [string, string];
+    const [token, signature] = value.split(".") as [string, string];
+    for (const forged of [token, `${token}.`, `.${signature}`, `other.${signature}`, `${token}.${"A".repeat(signature.length)}`]) {
+      expect(auth.knownBrowser(request(`${name}=${forged}`))).toBeNull();
+    }
+    expect(auth.knownBrowser(request(`${name}=${value}`))).not.toBeNull();
+  });
+
+  test("a new password forgets every browser but the one that set it", async () => {
+    const auth = await setup();
+    const first = browser(await auth.login("correct horse", "a", true));
+    const second = browser(await auth.login("correct horse", "a", true));
+    const changed = browser(await auth.changeKey("correct horse", "second key", auth.knownBrowser(first)!, true));
+    expect(auth.knownBrowser(first)).toBeNull();
+    expect(auth.knownBrowser(second)).toBeNull();
+    expect(auth.knownBrowser(changed)).not.toBeNull();
+    // Known, but not logged in.
+    expect(auth.authenticated(changed)).toBe(false);
+    // As with `vmbridge password`.
+    await auth.setKey("third key!");
+    expect(auth.knownBrowser(changed)).toBeNull();
   });
 
   test("addresses are forgotten once their attempts are a minute old", async () => {

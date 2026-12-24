@@ -6,7 +6,7 @@ import { AuthenticationError, ConflictError, MachineFileNotFoundError, NotFoundE
 import { connectSandbox, SandboxError } from "@opencoredev/sandbox-sdk";
 import type { ExecInput, OutputChunk } from "@opencoredev/sandbox-sdk/provider";
 import { boxdWeb, boxdWebError, useBoxdWeb, type BoxdWebClient } from "../src/providers/boxd-web.ts";
-import { sizeOf } from "../src/providers/index.ts";
+import { boxdSleep, sizeOf } from "../src/providers/index.ts";
 import { sdkDriver } from "../src/providers/sdk.ts";
 
 type FakeMachine = { id: string; name: string; status: Machine["status"]; createdAt: Date | null };
@@ -77,12 +77,15 @@ function fakeBoxd(options: { local?: boolean } = {}) {
         commands.push(params.command);
         return run(params.command);
       },
-      async pause(id) {
-        record("pause", id);
-        machine(id).status = "suspended";
+      async hibernate(id) {
+        record("hibernate", id);
+        machine(id).status = "hibernated";
       },
-      async resume(id) {
-        record("resume", id);
+      // boxd: "back to running from hibernated or standby", which the SDK calls suspended.
+      async wake(id) {
+        record("wake", id);
+        const { status } = machine(id);
+        if (status !== "hibernated" && status !== "suspended") throw new ConflictError(`machine is ${status}`, 9);
         machine(id).status = "running";
       },
       async setBotProtection(id, mode) {
@@ -100,6 +103,9 @@ function fakeBoxd(options: { local?: boolean } = {}) {
           return data.length;
         },
         async download(id, path) {
+          record("download", id);
+          // boxd's docs do not say that reading a file wakes a hibernated machine.
+          if (machines.get(id)?.status === "hibernated") throw new ConflictError("machine is hibernated", 9);
           const data = options.local ? await Bun.file(path).bytes() : files.get(`${id}:${path}`);
           if (!data) throw new MachineFileNotFoundError("open: no such file or directory", 5, path);
           return data;
@@ -264,7 +270,7 @@ describe("the provider maps boxd calls", () => {
     await provider.create({ key: "b", labels: { vmbridge: "other" } });
     await provider.create({ key: "c", labels: { vmbridge: "bridge-1" } });
     machines.set("not-sdk", { id: "not-sdk", name: "my-box", status: "running", createdAt: null });
-    await provider.pause?.("vm-3");
+    machines.get("vm-3")!.status = "suspended";
 
     expect((await provider.list({ vmbridge: "bridge-1" })).map((info) => info.key)).toEqual(["a"]);
     expect(await provider.listSleeping()).toEqual([{ id: "vm-3", state: "paused" }]);
@@ -277,7 +283,7 @@ describe("the provider maps boxd calls", () => {
     const provider = boxdWeb(client, { apiKey });
     await provider.create({ key: "healthy", labels: { vmbridge: "bridge-1" } });
     await provider.create({ key: "sleeping-healthy", labels: { vmbridge: "bridge-1" } });
-    await provider.pause?.("vm-2");
+    machines.get("vm-2")!.status = "suspended";
     machines.set("corrupt-json", { id: "corrupt-json", name: "sbxsdk-corrupt", status: "running", createdAt: null });
     machines.set("corrupt-labels-array", { id: "corrupt-labels-array", name: "sbxsdk-array", status: "running", createdAt: null });
     machines.set("corrupt-label-value", { id: "corrupt-label-value", name: "sbxsdk-num", status: "running", createdAt: null });
@@ -333,10 +339,17 @@ describe("the provider maps boxd calls", () => {
 });
 
 describe("VM Bridge's driver on the gRPC-web provider", () => {
+  function bridgeDriver() {
+    const fake = fakeBoxd();
+    const provider = boxdWeb(fake.client, { apiKey });
+    const base = sdkDriver({ id: "boxd", provider, sleep: "pause", listSleeping: provider.listSleeping });
+    const driver = boxdSleep(base, provider, apiKey, (request) => request(fake.client.machines));
+    const wake = (sandboxId = "vm-1") => driver.wake({ key: "vm-a", size: sizeOf("boxd", "2x8"), labels: {}, ports: [], sandboxId, checkpoint: null });
+    return { ...fake, provider, driver, wake, methods: () => fake.calls.map((call) => call.method) };
+  }
+
   test("creates, runs with stdin, sleeps, wakes and lists through the SDK's handle", async () => {
-    const { client, calls, commands } = fakeBoxd();
-    const provider = boxdWeb(client, { apiKey });
-    const driver = sdkDriver({ id: "boxd", provider, sleep: "pause", listSleeping: provider.listSleeping });
+    const { driver, wake, calls, methods, machines, commands } = bridgeDriver();
 
     const box = await driver.create({ key: "vm-a", size: sizeOf("boxd", "2x8"), labels: { vmbridge: "b1" }, ports: [3773] });
     expect(box.id).toBe("vm-1");
@@ -348,15 +361,65 @@ describe("VM Bridge's driver on the gRPC-web provider", () => {
     expect(commands.at(-1)).toContain(`< '${String(upload?.args[1])}'`);
 
     expect(await driver.sleep(box)).toEqual({});
+    // Hibernated, not paused: boxd bills a paused machine for its memory.
+    expect(machines.get("vm-1")?.status).toBe("hibernated");
     expect(await driver.states({ vmbridge: "b1" })).toEqual(new Map([["vm-1", "paused"]]));
-    const woken = await driver.wake({ key: "vm-a", size: sizeOf("boxd", "2x8"), labels: {}, ports: [], sandboxId: "vm-1", checkpoint: null });
-    expect(woken.id).toBe("vm-1");
-    expect(calls.map((call) => call.method)).toContain("resume");
+    calls.length = 0;
+    expect((await wake()).id).toBe("vm-1");
+    // Awake before anything reads a file in it.
+    expect(methods().slice(0, 2)).toEqual(["wake", "download"]);
     expect(await driver.states({ vmbridge: "b1" })).toEqual(new Map([["vm-1", "running"]]));
 
     await driver.destroy("vm-1");
     await driver.destroy("vm-1");
     expect(await driver.list({ vmbridge: "b1" })).toEqual([]);
+  });
+
+  test("a VM an older VM Bridge paused wakes, and one already awake is not asked to", async () => {
+    const { provider, machines, wake, calls, methods } = bridgeDriver();
+    await provider.create({ key: "a", labels: {} });
+    machines.get("vm-1")!.status = "suspended";
+    calls.length = 0;
+    expect((await wake()).id).toBe("vm-1");
+    expect(methods()).toContain("wake");
+    expect(machines.get("vm-1")?.status).toBe("running");
+
+    calls.length = 0;
+    expect((await wake()).id).toBe("vm-1");
+    expect(methods()).not.toContain("wake");
+  });
+
+  test("a wake boxd refuses is tried again until the machine runs, and any other failure is final", async () => {
+    const { client, provider, driver, machines, wake } = bridgeDriver();
+    const box = await driver.create({ key: "a", size: sizeOf("boxd", "2x8"), labels: {}, ports: [] });
+    await driver.sleep(box);
+    // A request to one of its URLs woke it between the look at its status and the wake.
+    const real = client.machines.wake;
+    client.machines.wake = async (id) => {
+      machines.get(id)!.status = "running";
+      return real(id);
+    };
+    expect((await wake()).id).toBe("vm-1");
+
+    await driver.sleep(box);
+    client.machines.wake = async () => {
+      throw new AuthenticationError(`invalid key ${apiKey}`, 16);
+    };
+    const failure = await wake().catch((error: unknown) => error);
+    expect(failure).toMatchObject({ code: "auth", provider: "boxd" });
+    expect(String(failure)).not.toContain(apiKey);
+    await expect(wake("gone")).rejects.toMatchObject({ code: "not_found" });
+    expect(await provider.listSleeping()).toEqual([{ id: "vm-1", state: "paused" }]);
+  });
+
+  test("a sleeping VM is deleted without waking it", async () => {
+    const { driver, machines, calls, methods } = bridgeDriver();
+    const box = await driver.create({ key: "a", size: sizeOf("boxd", "2x8"), labels: {}, ports: [] });
+    await driver.sleep(box);
+    calls.length = 0;
+    await driver.destroy(box.id);
+    expect(methods()).toEqual(["delete"]);
+    expect(machines.size).toBe(0);
   });
 
   test("connecting to a VM the other boxd driver made reads the same metadata", async () => {

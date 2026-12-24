@@ -11,20 +11,23 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { useAction } from "@/hooks/use-action";
 import { failingDevices, sinceText } from "@/lib/devices";
 import { cn } from "@/lib/utils";
-import { api, onLoggedOut, useLive, useTick } from "./api.ts";
+import { api, loopback, onLoggedOut, useLive, useTick } from "./api.ts";
 import { Logo } from "./brand.tsx";
 import { Accounts } from "./Accounts.tsx";
-import { Canvas } from "./Canvas.tsx";
 import { BudgetBanner } from "./Budget.tsx";
+import { Distrust } from "./Distrust.tsx";
 import { Logs } from "./Logs.tsx";
+import { MoveDialog } from "./MoveVm.tsx";
 import { boxStyle, NavIndicator, useSlidingNav } from "./nav.tsx";
 import { Onboarding } from "./Onboarding.tsx";
 import { Settings, type SettingsTab } from "./Settings.tsx";
 import { Skills } from "./Skills.tsx";
 import { Usage, type UsageTab } from "./Usage.tsx";
+import { VmMenu } from "./VmMenu.tsx";
+import { Vms } from "./Vms.tsx";
 
 const views = [
-  { id: "canvas", label: "Canvas", icon: FlowConnectionIcon },
+  { id: "canvas", label: "VMs", icon: FlowConnectionIcon },
   { id: "logs", label: "Logs", icon: File01Icon },
   { id: "usage", label: "Usage", icon: Analytics01Icon },
   { id: "accounts", label: "Accounts", icon: UserAccountIcon },
@@ -40,15 +43,16 @@ interface ViewTabs {
   settings: SettingsTab;
 }
 
-type Place = { [V in View]: { view: V; tab?: V extends keyof ViewTabs ? ViewTabs[V] : never } }[View];
+type Place = { [V in View]: { view: V; tab?: V extends keyof ViewTabs ? ViewTabs[V] : never; vm?: V extends "canvas" ? string : never } }[View];
 
 /**
- * The view and its page's tab live in the URL so a reload keeps your place. A new view starts on its first tab unless the link names one.
+ * The view, its page's tab and the open VM (see Vms.tsx) live in the URL so a reload keeps your place. A new view starts on its first tab unless the link names one.
  * Links from before pages were merged are rewritten in main.tsx.
  */
 function useView() {
-  const [{ view, tab }, setUrl] = useQueryStates({ view: parseAsStringLiteral(views.map((entry) => entry.id)), tab: parseAsString });
-  return [view, tab, (next: Place) => void setUrl({ view: next.view, tab: next.tab ?? null })] as const;
+  // `q` is the search in Logs, which a link can fill in (see VmLogsLink). It does not outlast the visit.
+  const [{ view, tab }, setUrl] = useQueryStates({ view: parseAsStringLiteral(views.map((entry) => entry.id)), tab: parseAsString, q: parseAsString, vm: parseAsString });
+  return [view, tab, (next: Place) => void setUrl({ view: next.view, tab: next.tab ?? null, q: null, vm: next.vm ?? null })] as const;
 }
 
 interface AuthState {
@@ -86,7 +90,7 @@ export function App() {
 }
 
 // Loopback traffic never leaves the machine, so plain HTTP is only a concern from other addresses.
-const unencrypted = location.protocol === "http:" && !/^(localhost|127(\.\d+){3}|\[::1\])$/.test(location.hostname);
+const unencrypted = location.protocol === "http:" && !loopback;
 
 function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
   const [key, setKey] = useState("");
@@ -144,6 +148,8 @@ function Dashboard({ onLoggedOut }: { onLoggedOut: () => void }) {
           {online ? "Live" : "Reconnecting"}
         </div>
       </header>
+      {overview && <VmMenu overview={overview} onOpen={(vm) => go({ view: "canvas", vm })} />}
+      {overview && <MoveDialog overview={overview} />}
       {overview && <BudgetBanner budget={overview.budget} onView={() => go({ view: "usage", tab: "costs" })} />}
 
       <div className="flex min-h-0 flex-1 flex-col sm:flex-row">
@@ -165,6 +171,14 @@ function Dashboard({ onLoggedOut }: { onLoggedOut: () => void }) {
               </Button>
             </div>
           )}
+          {overview?.password.short && !(view === "settings" && tab === "password") && (
+            <div role="status" className="flex items-center gap-3 rounded-xl border border-warning/40 bg-warning/10 px-3 py-2 text-sm">
+              <span className="min-w-0 flex-1">VM Bridge is on the internet with a password of fewer than {overview.password.minLength} characters.</span>
+              <Button variant="outline" size="sm" onClick={() => go({ view: "settings", tab: "password" })}>
+                Change it
+              </Button>
+            </div>
+          )}
           {failing.length > 0 && !(view === "settings" && tab === "devices") && (
             <div role="status" className="flex items-center gap-3 rounded-xl border border-warning/40 bg-warning/10 px-3 py-2 text-sm">
               <span className="min-w-0 flex-1">
@@ -180,7 +194,7 @@ function Dashboard({ onLoggedOut }: { onLoggedOut: () => void }) {
             </div>
           )}
           <main className="relative min-h-0 flex-1 overflow-hidden rounded-xl border bg-background [view-transition-name:panel]">
-            {overview && view === "canvas" && <Canvas overview={overview} traffic={traffic} onPair={() => go({ view: "settings", tab: "devices" })} />}
+            {overview && view === "canvas" && <Vms overview={overview} traffic={traffic} onPair={() => go({ view: "settings", tab: "devices" })} />}
             {overview && view === "logs" && <Logs overview={overview} traffic={traffic} />}
             {overview && view === "usage" && <Usage overview={overview} />}
             {overview && view === "accounts" && <Accounts overview={overview} />}
@@ -189,6 +203,7 @@ function Dashboard({ onLoggedOut }: { onLoggedOut: () => void }) {
           </main>
         </div>
       </div>
+      {overview && <Distrust overview={overview} />}
     </div>
   );
 }

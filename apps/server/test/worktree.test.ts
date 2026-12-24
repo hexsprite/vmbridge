@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { networkInterfaces, tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { devRelayHeaders, devRelayScript, findWorktreeProgram, fixWorktreeLinks, listWorktreesProgram, readWorktreeState, removeWorktreeProgram, worktreePath, worktreeStateProgram } from "../src/vm/opencode.ts";
-import { cloneProgram, quote } from "../src/vm/runtime.ts";
+import { cloneProgram, fetchRefProgram, fetchRestProgram, partialClone, quote } from "../src/vm/runtime.ts";
 import { openDatabase } from "../src/bun/sqlite.ts";
 import type { OpenCodeWorktrees } from "@vmbridge/contracts";
 import type { Clones } from "../src/gateway/clones.ts";
@@ -146,6 +146,106 @@ describe("cloning a repository onto a VM", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  /**
+   * An origin with a commit on main tagged v1, then branches feat/login and feat/other, feat/other's tagged v2, and a pull
+   * request's head. `app` is a new clone of it, of `branch` when given.
+   */
+  function cloned(branch: string | null = null) {
+    const dir = mkdtempSync(join(tmpdir(), "vmb-clone-"));
+    dirs.push(dir);
+    const url = `file://${dir}/origin`;
+    const at = (name: string) => sh(`git rev-parse '${name}^{commit}'`, join(dir, "origin")).trim();
+    sh(`git init -q -b main origin && cd origin
+git config user.email t@t && git config user.name t
+git commit -q --allow-empty -m first && git tag v1 && git commit -q --allow-empty -m second
+git switch -q -c feat/login && git commit -q --allow-empty -m login
+git switch -q -c feat/other main && git commit -q --allow-empty -m other && git tag v2 && git commit -q --allow-empty -m later
+git switch -q --detach main && git commit -q --allow-empty -m pull && git update-ref refs/pull/7/head HEAD && git switch -q main`, dir);
+    const answer = sh(`mkdir temp\n${cloneProgram(url, `${dir}/app`, branch, `${dir}/temp/attempt`)}`, dir).trim();
+    const app = join(dir, "app");
+    const refs = (checkout = app) => sh("git for-each-ref --format='%(refname) %(objectname) %(symref)' refs/remotes refs/tags", checkout);
+    /** Where a new worktree from `ref` starts, as T3 makes one. */
+    const startsAt = (ref: string) => {
+      const path = join(dir, `wt-${crypto.randomUUID()}`);
+      sh(`git worktree add -q --detach ${path} '${ref}'`, app);
+      return sh("git rev-parse HEAD", path).trim();
+    };
+    return { dir, url, app, at, answer, refs, startsAt, fetchRef: (ref: string) => sh(fetchRefProgram(app, ref)).trim() };
+  }
+
+  test.each([null, "feat/login"])("brings one branch first (%s), then all a whole clone has", (branch) => {
+    const { dir, url, app, answer, refs } = cloned(branch);
+    expect(answer).toBe("partial");
+    expect(refs()).not.toContain("feat/other");
+    expect(sh("git rev-parse --is-shallow-repository", app).trim()).toBe("false");
+
+    sh(fetchRestProgram(app));
+    sh(`git clone -q ${branch ? `--branch ${branch}` : ""} ${url} whole`, dir);
+    expect(refs()).toBe(refs(join(dir, "whole")));
+    expect(existsSync(join(app, partialClone))).toBe(false);
+    expect(sh("git config --get-regexp '^(remote|branch)[.]'", app)).toBe(sh("git config --get-regexp '^(remote|branch)[.]'", join(dir, "whole")));
+    // Cloning again finds it whole, and fetching the rest again has nothing to do.
+    expect(sh(cloneProgram(url, app, branch, `${dir}/temp/attempt`))).toBe("");
+    sh(fetchRestProgram(app));
+  });
+
+  test("a thread can start from another branch, a tag, a commit or a pull request before the rest is there", () => {
+    const { app, at, refs, startsAt, fetchRef } = cloned();
+    for (const [ref, there] of [["main", "main"], ["v1", "v1"], ["origin/feat/login", "feat/login"], ["v2", "v2"]] as const) {
+      expect(fetchRef(ref)).toBe("");
+      expect(startsAt(ref)).toBe(at(there));
+    }
+    const commit = at("feat/other");
+    expect(fetchRef(commit)).toBe("");
+    expect(startsAt(commit)).toBe(commit);
+    expect(refs()).not.toContain("feat/other");
+    sh("git fetch -q --no-tags origin +refs/pull/7/head:refs/heads/pr-7", app);
+    expect(startsAt("pr-7")).toBe(at("refs/pull/7/head"));
+  });
+
+  test("only what may be on any branch waits for the rest, and a branch origin lacks does not", () => {
+    const { at, fetchRef } = cloned();
+    expect(fetchRef(at("feat/other").slice(0, 9))).toBe("wait");
+    expect(fetchRef("v9")).toBe("wait");
+    expect(fetchRef("origin/feat/unpushed")).toBe("");
+    // The clone of another branch does not say which one is origin's default.
+    expect(cloned("feat/login").fetchRef("origin/HEAD")).toBe("wait");
+  });
+
+  test("a remote that cannot be reached fails, rather than start a thread somewhere else", () => {
+    const { dir, app, fetchRef } = cloned();
+    rmSync(join(dir, "origin"), { recursive: true });
+    expect(() => fetchRef("origin/feat/login")).toThrow();
+    expect(() => sh(fetchRestProgram(app))).toThrow();
+    expect(existsSync(join(app, partialClone))).toBe(true);
+  });
+
+  test("an agent's fetch waits for a branch the fetch of the rest is writing", async () => {
+    const { app, at } = cloned();
+    const lock = join(app, ".git/refs/remotes/origin/feat/login.lock");
+    mkdirSync(dirname(lock), { recursive: true });
+    writeFileSync(lock, "");
+    const fetching = Bun.spawn(["git", "fetch", "--quiet", "origin", "feat/login"], { cwd: app, stderr: "pipe" });
+    await Bun.sleep(500);
+    rmSync(lock);
+    expect([await fetching.exited, await new Response(fetching.stderr).text()]).toEqual([0, ""]);
+    expect(sh("git rev-parse origin/feat/login", app).trim()).toBe(at("feat/login"));
+  });
+
+  test("an agent's own fetch or push gets on with the one of the rest", async () => {
+    const { app, at, refs, fetchRef } = cloned();
+    sh("git switch -q -c work && git -c user.name=t -c user.email=t@t commit -q --allow-empty -m work", app);
+    const run = async (program: string) => {
+      const child = Bun.spawn(["bash", "-c", `set -euo pipefail\n${program}`], { cwd: app, stdout: "pipe", stderr: "pipe" });
+      return (await child.exited) === 0 ? "" : new Response(child.stderr).text();
+    };
+    const both = await Promise.all([run(fetchRestProgram(app)), run(fetchRestProgram(app)), run(fetchRefProgram(app, "origin/feat/login")), run("git push -q -u origin work")]);
+    expect(both).toEqual(["", "", "", ""]);
+    expect(sh("git rev-parse origin/feat/login origin/work", app).trim().split("\n")).toEqual([at("feat/login"), at("work")]);
+    expect(refs()).toContain("feat/other");
+    expect(fetchRef("v2")).toBe("");
+  });
 });
 
 describe("the sidebar's look at a worktree", () => {
@@ -189,13 +289,16 @@ describe("relaying a dev server on its VM", () => {
     dirs.push(dir);
     const [passwordFile, file] = [join(dir, "password"), join(dir, "relay")];
     writeFileSync(passwordFile, "secret");
-    const relay = Bun.spawn(["node", "-e", devRelayScript, "0", passwordFile, file], { stdio: ["ignore", "ignore", "inherit"] });
+    const relay = Bun.spawn(["node", "-e", devRelayScript, "0", passwordFile, file, "127.0.0.1"], { stdio: ["ignore", "ignore", "inherit"] });
     try {
       let port = "";
       for (let tries = 0; !port && tries < 100; tries++) {
         await Bun.sleep(50);
         port = (await Bun.file(file).exists()) ? (await Bun.file(file).text()).split("\t")[1]! : "";
       }
+      // On a machine the user owns it listens for that machine alone.
+      const network = Object.values(networkInterfaces()).flat().find((entry) => entry?.family === "IPv4" && !entry.internal)?.address;
+      if (network) await expect(fetch(`http://${network}:${port}/`)).rejects.toThrow();
       const ask = (headers: Record<string, string>) =>
         fetch(`http://127.0.0.1:${port}/`, { headers: { host: "box-4797.provider.dev", "x-forwarded-host": "box-4797.provider.dev", ...headers } });
       expect((await ask({ [devRelayHeaders.port]: String(dev.port) })).status).toBe(403);
