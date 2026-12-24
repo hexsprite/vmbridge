@@ -98,7 +98,7 @@ function VmSettings({ overview }: { overview: Overview }) {
             <Switch id="pick-vms" checked={form.pickVms} onCheckedChange={(pickVms) => setForm({ ...form, pickVms })} />
             <FieldContent>
               <FieldLabel htmlFor="pick-vms">Pick the VM for me</FieldLabel>
-              <FieldDescription>Compares your providers on price and speed, and uses a bigger VM when a project needs more memory. Repository rules still win.</FieldDescription>
+              <FieldDescription>New VMs go to the provider with the best mix of price and speed, not your default one. Projects that need more memory get a bigger VM, which costs more. Repository rules still win.</FieldDescription>
             </FieldContent>
           </Field>
           {sized.length > 0 && (
