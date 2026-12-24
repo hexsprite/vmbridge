@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { Coins01Icon } from "@hugeicons/core-free-icons";
-import type { Estimate, ExchangeRate, Overview, ProviderPricing, UsageReport } from "@vmbridge/contracts";
+import type { Estimate, Overview, ProviderPricing, UsageReport } from "@vmbridge/contracts";
 import { Badge } from "@/components/ui/badge";
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import { FieldError } from "@/components/ui/field";
@@ -56,7 +56,6 @@ export function Costs({ overview, range }: { overview: Overview; range: Range })
 function Report({ report, added }: { report: UsageReport; added: string[] }) {
   const awake = report.providers.reduce((total, provider) => total + provider.awakeMs, 0);
   const asleep = report.providers.reduce((total, provider) => total + provider.asleepMs, 0);
-  const asOf = report.prices[0]?.asOf;
   // Providers in use first, then the rest. One that prices each VM on its own (AWS) has nothing to show until added.
   const prices = [...report.prices]
     .filter((price) => added.includes(price.provider) || price.sizes.some((size) => size.runningHourly !== null))
@@ -74,10 +73,9 @@ function Report({ report, added }: { report: UsageReport; added: string[] }) {
           <Tile label="Asleep">{hours(asleep)}</Tile>
         </div>
         <p className="text-xs text-muted-foreground">
-          Estimate from each provider's published prices{asOf && ` as of ${day(asOf)}`}, at full use of each VM's size
+          Estimate from each provider's published prices, at full use of each VM's size
           {report.vms.some((vm) => vm.machine) && ", or from the machine's own price on AWS and Vast.ai"}. Storage billed per GiB is not included
           {report.total.partial && ", and + marks time without a known price"}.
-          {report.prices.some((price) => price.currency === "EUR") && ` Euro prices convert at €1 = ${usd(report.eurUsd.rate)}, the European Central Bank rate of ${day(report.eurUsd.asOf)}.`}
         </p>
       </div>
 
@@ -170,7 +168,7 @@ function Report({ report, added }: { report: UsageReport; added: string[] }) {
       <Section title="Prices">
         <div className="grid items-start gap-4 xl:grid-cols-2">
           {prices.map((price) => (
-            <PriceCard key={price.provider} price={price} eurUsd={report.eurUsd} />
+            <PriceCard key={price.provider} price={price} />
           ))}
         </div>
       </Section>
@@ -237,21 +235,7 @@ export function Bars({ rows }: { rows: { key: string; title: React.ReactNode; de
   );
 }
 
-function PriceCard({ price, eurUsd }: { price: ProviderPricing; eurUsd: ExchangeRate }) {
-  const toUsd = price.currency === "EUR" ? eurUsd.rate : 1;
-  // Prices in another currency keep the published figure, with the US dollar one beside it.
-  const inUsd = (amount: number) => (toUsd === 1 ? null : `about ${perHour(amount * toUsd, "USD")}`);
-  const rate = (amount: number | null) => {
-    if (amount === null) return "Unknown";
-    if (amount === 0) return "Free";
-    const converted = inUsd(amount);
-    return (
-      <>
-        {perHour(amount, price.currency)}/h
-        {converted && <span className="block text-xs text-muted-foreground">{converted}</span>}
-      </>
-    );
-  };
+function PriceCard({ price }: { price: ProviderPricing }) {
   return (
     <div className="flex flex-col gap-4 rounded-xl border p-4">
       <div className="flex items-center justify-between gap-3">
@@ -283,7 +267,7 @@ function PriceCard({ price, eurUsd }: { price: ProviderPricing; eurUsd: Exchange
         <dd>
           {price.storageGibMonth === null
             ? "Included or not published"
-            : [`${perHour(price.storageGibMonth, price.currency)} per GiB-month`, inUsd(price.storageGibMonth)].filter(Boolean).join(", ")}
+            : `${unitPrice(price.storageGibMonth)} per GiB-month`}
         </dd>
         <dt className="text-muted-foreground">Asleep</dt>
         <dd>{price.sleeping}</dd>
@@ -317,8 +301,6 @@ export function days(ms: number) {
 /** For a provider VM Bridge no longer supports, whose usage history stays. */
 export const nameFromId = (id: string) => id[0]!.toUpperCase() + id.slice(1);
 
-const usd = (amount: number) => new Intl.NumberFormat(undefined, { style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: 3 }).format(amount);
-
 export function money({ amount, partial }: Estimate) {
   const format = new Intl.NumberFormat(undefined, { style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: 2 });
   const text = amount > 0 && amount < 0.01 ? `<${format.format(0.01)}` : format.format(amount);
@@ -326,8 +308,12 @@ export function money({ amount, partial }: Estimate) {
 }
 
 /** Small unit prices keep enough digits to tell providers apart. */
-function perHour(amount: number, currency: ProviderPricing["currency"]) {
-  return new Intl.NumberFormat(undefined, { style: "currency", currency, minimumFractionDigits: 2, maximumSignificantDigits: 3 }).format(amount);
+const unitPrice = (amount: number) => new Intl.NumberFormat(undefined, { style: "currency", currency: "USD", minimumFractionDigits: 2, maximumSignificantDigits: 3 }).format(amount);
+
+/** A price per hour. Null: not published. */
+function rate(hourly: number | null) {
+  if (hourly === null) return "Unknown";
+  return hourly === 0 ? "Free" : `${unitPrice(hourly)}/h`;
 }
 
 const day = (date: string) => new Date(`${date}T00:00:00`).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });

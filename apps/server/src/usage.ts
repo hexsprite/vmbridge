@@ -2,7 +2,7 @@ import type { Sql } from "./sql.ts";
 import { providerIds, type Estimate, type PastProviderId, type ProviderId, type SnapshotUsage, type UsageReport, type VmCost, type VmSize } from "@vmbridge/contracts";
 import { githubName } from "./gateway/repos.ts";
 import { mayBeAwake } from "./fleet.ts";
-import { asleepDiskOnly, cost, estimate, eurUsd, pricing } from "./pricing.ts";
+import { asleepDiskOnly, cost, estimate, pricing } from "./pricing.ts";
 import { pastSizeLabel } from "./providers/index.ts";
 import type { Store, VmRow } from "./store.ts";
 
@@ -31,7 +31,7 @@ export interface VmInterval {
 
 /** The cost of part of an interval: at the VM's own price when it has one, else at the provider's published prices. */
 export function intervalCost(interval: Pick<VmInterval, "provider" | "size" | "hourly">, awakeMs: number, asleepMs: number) {
-  if (interval.hourly !== null) return cost(interval.provider, awakeMs, interval.hourly, asleepMs, interval.hourly);
+  if (interval.hourly !== null) return cost(awakeMs, interval.hourly, asleepMs, interval.hourly);
   // microsandbox bills awake time by each VM's compute tier (Shared vs Performance), recorded via Driver.machine.
   // When the tier is unknown, keep asleep disk pricing exact and mark awake time partial rather than assuming Shared.
   if (interval.provider === "microsandbox" && awakeMs > 0) {
@@ -300,7 +300,6 @@ export class Usage {
         .sort((a, b) => b.awakeMs - a.awakeMs),
       snapshots: [...snapshots.values()].map(({ names, ...entry }) => entry),
       total: combine(providers.map((provider) => provider.estimate)),
-      eurUsd,
     };
   }
 }

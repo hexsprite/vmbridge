@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { providerIds, type ProviderId, type VmSize } from "@vmbridge/contracts";
 import { openDatabase } from "../src/bun/sqlite.ts";
-import { estimate, eurUsd, pricing } from "../src/pricing.ts";
+import { estimate, pricing } from "../src/pricing.ts";
 import { Store } from "../src/store.ts";
 import { Usage } from "../src/usage.ts";
 import { testEncryption } from "./key.ts";
@@ -371,6 +371,5 @@ describe("costs", () => {
     const report = usage.report(0, hour, hour);
     expect(report.total.amount).toBeCloseTo(0.036 + hourly("boxd", "2x8")!, 6);
     expect(report.total.partial).toBe(false);
-    expect(report.eurUsd).toEqual(eurUsd);
   });
 });

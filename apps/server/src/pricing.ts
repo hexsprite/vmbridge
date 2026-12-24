@@ -1,13 +1,13 @@
-import type { Currency, Estimate, PastProviderId, ProviderId, ProviderPricing, VmShape, VmSize } from "@vmbridge/contracts";
+import type { Estimate, PastProviderId, ProviderId, ProviderPricing, VmShape, VmSize } from "@vmbridge/contracts";
 import { isProvider, providers, sizeOf } from "./providers/index.ts";
 import { microsandboxRates } from "./providers/microsandbox.ts";
 
 /**
  * Each provider's published prices for the machines VM Bridge creates, read from its pricing page on `asOf`.
- * A price the provider does not publish is null and shows as unknown, never as a guess. Update `asOf` with any change.
+ * In US dollars. A price the provider does not publish is null and shows as unknown, never as a guess. Update `asOf`
+ * with any change.
  */
 interface Published {
-  currency: Currency;
   source: string;
   asOf: string;
   /**
@@ -25,14 +25,6 @@ interface Published {
   caveat?: string;
 }
 
-const asOf = "2026-11-23";
-
-/** Estimates are in US dollars, so a price set in euros converts at this ECB reference rate. Update it with the prices. */
-export const eurUsd = {
-  rate: 1.0678,
-  source: "https://www.ecb.europa.eu/stats/policy_and_exchange_rates/euro_reference_exchange_rates/html/eurofxref-graph-usd.en.html",
-  asOf: "2026-12-23",
-};
 const hoursPerMonth = 730;
 
 const agent37DiskGibHour = 0.08 / hoursPerMonth;
@@ -40,9 +32,8 @@ const agent37DiskGibHour = 0.08 / hoursPerMonth;
 const published: Record<ProviderId, Published> = {
   // Default (gVisor) instances. Agent37 publishes monthly rates and meters them per minute over 730 hours.
   agent37: {
-    currency: "USD",
     source: "https://www.agent37.com/pricing?ref=vmbridge",
-    asOf: "2026-12-23",
+    asOf: "2026-12-24",
     running: { vcpuHour: 0.8 / hoursPerMonth, gibHour: 0.7 / hoursPerMonth, diskGibHour: agent37DiskGibHour },
     asleep: { diskGibHour: agent37DiskGibHour },
     storageGibMonth: 0.08,
@@ -52,9 +43,8 @@ const published: Record<ProviderId, Published> = {
   },
   // The user's own instances: VM Bridge reads each one's price from AWS when it wakes (see providers/aws.ts).
   aws: {
-    currency: "USD",
     source: "https://aws.amazon.com/ec2/pricing",
-    asOf,
+    asOf: "2026-11-23",
     running: null,
     asleep: null,
     storageGibMonth: null,
@@ -64,18 +54,16 @@ const published: Record<ProviderId, Published> = {
     caveat: "Costs use the price when each VM woke. Spot prices change while it runs, and data transfer is left out.",
   },
   boat: {
-    currency: "USD",
     source: "https://docs.boat.dev/pricing",
-    asOf: "2026-12-17",
+    asOf: "2026-12-24",
     running: { perSize: { "2x4": 0.018, "4x8": 0.036, "8x16": 0.072, "16x32": 0.2 } },
     asleep: 0,
     storageGibMonth: null,
     sleeping: "Free. A stopped VM keeps its disk for free for at least 14 days.",
-    snapshots: "Automatic snapshots are free. Saved snapshots: 10 included per $20 of plan, then $0.0448 a day each.",
+    snapshots: "Automatic snapshots are free. The base snapshot for new VMs needs the $100 plan or higher, unless the account is from before December 2026. 10 are included per $20 of plan, then $0.0448 a day each.",
     plans: "From $20 a month, all of it paid back as VM time. 8 vCPU machines from $100 a month, 16 vCPU from $250. 7 day trial with a card.",
   },
   boxd: {
-    currency: "USD",
     source: "https://boxd.sh/pricing",
     asOf: "2026-12-24",
     running: { vcpuHour: 0.047, gibHour: 0.014 },
@@ -88,9 +76,8 @@ const published: Record<ProviderId, Published> = {
     caveat: "boxd bills only busy vCPUs and memory in use, so the estimate is the most it could cost. An account billed in euros pays €0.039 per vCPU and €0.012 per GiB an hour.",
   },
   cubicle: {
-    currency: "USD",
     source: "https://cubicle.sh/pricing",
-    asOf: "2026-12-22",
+    asOf: "2026-12-24",
     running: { vcpuHour: 0.0036, gibHour: 0.0012 },
     asleep: 0,
     storageGibMonth: null,
@@ -100,9 +87,8 @@ const published: Record<ProviderId, Published> = {
     caveat: "Pay as you go allows 2 and 4 vCPU machines and deletes a VM left asleep for 14 days. Team adds 8 vCPU, Scale 16 vCPU, and both keep sleeping VMs.",
   },
   daytona: {
-    currency: "USD",
     source: "https://www.daytona.io/pricing",
-    asOf,
+    asOf: "2026-12-24",
     running: { vcpuHour: 0.0504, gibHour: 0.0162, diskGibHour: 0.000108 },
     asleep: { diskGibHour: 0.000108 },
     storageGibMonth: 0.0788,
@@ -112,9 +98,8 @@ const published: Record<ProviderId, Published> = {
     caveat: "The estimate leaves out Daytona's first 5 GiB of free disk.",
   },
   e2b: {
-    currency: "USD",
     source: "https://e2b.dev/pricing",
-    asOf,
+    asOf: "2026-12-24",
     running: { vcpuHour: 0.0504, gibHour: 0.0162 },
     asleep: null,
     storageGibMonth: null,
@@ -123,9 +108,8 @@ const published: Record<ProviderId, Published> = {
     plans: "Hobby: $100 one-time credit, 10 sandboxes, 1 hour sessions. Pro: $150 a month plus usage.",
   },
   freestyle: {
-    currency: "USD",
     source: "https://www.freestyle.sh/pricing",
-    asOf,
+    asOf: "2026-12-24",
     running: { vcpuHour: 0.04032, gibHour: 0.0129 },
     asleep: 0,
     storageGibMonth: 0.000086 * hoursPerMonth,
@@ -134,9 +118,8 @@ const published: Record<ProviderId, Published> = {
     plans: "Every plan includes 200 vCPU hours and 400 GiB hours a month. Free stops at the allowance; Hobby is $50 a month.",
   },
   instabox: {
-    currency: "USD",
     source: "https://instabox.sh/docs/pricing.md",
-    asOf,
+    asOf: "2026-12-24",
     running: { vcpuHour: 0.004, gibHour: 0.00225 },
     asleep: 0,
     storageGibMonth: 0.08,
@@ -146,19 +129,17 @@ const published: Record<ProviderId, Published> = {
   },
   // Shared compute, VM Bridge's default. Performance compute (dedicated CPU) is selectable in microsandbox settings.
   microsandbox: {
-    currency: "USD",
     source: "https://microsandbox.dev/pricing",
-    asOf: "2026-12-17",
+    asOf: "2026-12-24",
     running: microsandboxRates.shared,
     asleep: { diskGibHour: microsandboxRates.shared.diskGibHour },
     storageGibMonth: 0.08,
     sleeping: "Stopped sandboxes pay for their retained NVMe root disk only ($0.0000625/GiB-hour).",
     snapshots: "$0.08 per GiB a month until deleted.",
-    plans: "Free trial with $10 one-time credit. Builder is $20 a month and Teams $200, fully applied to usage.",
+    plans: "Builder is $20 a month and Teams $200, fully applied to usage. The free trial allows 1 GB of memory, too little for the smallest size here.",
     caveat: "Table shows Shared compute. Performance compute (dedicated CPU), picked in microsandbox settings, costs $0.048/vCPU-hour and $0.003/GiB-hour; usage and budget estimates use each VM's compute tier.",
   },
   railway: {
-    currency: "USD",
     source: "https://railway.com/pricing",
     asOf: "2026-12-24",
     // The rates for sandboxes, which are twice those for services. Published per minute.
@@ -172,9 +153,8 @@ const published: Record<ProviderId, Published> = {
     caveat: "Railway bills only the CPU and memory in use, so the estimate is the most it could cost.",
   },
   superserve: {
-    currency: "USD",
     source: "https://superserve.ai/pricing",
-    asOf,
+    asOf: "2026-12-24",
     running: { vcpuHour: 0.0504, gibHour: 0.0162 },
     asleep: 0,
     storageGibMonth: 0.000108 * hoursPerMonth,
@@ -183,7 +163,6 @@ const published: Record<ProviderId, Published> = {
     plans: "Developer: $20 a month, all of it usage. Pro: $250.",
   },
   vast: {
-    currency: "USD",
     source: "https://vast.ai/pricing",
     asOf: "2026-12-24",
     // The cheapest offers found by the driver's own search. Costs use each rented machine's price (see Driver.machine).
@@ -196,7 +175,6 @@ const published: Record<ProviderId, Published> = {
     caveat: "These are the cheapest offers for any GPU, and picking a GPU model costs more. Your costs use the price of the machine each VM rented, without its data transfer.",
   },
   bead: {
-    currency: "USD",
     source: "https://bead.run/pricing.json",
     asOf: "2026-12-24",
     running: { vcpuHour: 0.004, gibHour: 0.00225 },
@@ -251,16 +229,15 @@ const hourMs = 3_600_000;
  * at a price that is not published, or on a provider VM Bridge no longer supports.
  */
 export function estimate(provider: PastProviderId, size: VmSize, awakeMs: number, asleepMs: number): Estimate {
-  if (!isProvider(provider)) return cost(provider, awakeMs, null, asleepMs, null);
+  if (!isProvider(provider)) return cost(awakeMs, null, asleepMs, null);
   const shape = sizeOf(provider, size);
-  return cost(provider, awakeMs, runningHourly(provider, shape), asleepMs, asleepHourly(provider, shape));
+  return cost(awakeMs, runningHourly(provider, shape), asleepMs, asleepHourly(provider, shape));
 }
 
 /** Time awake and asleep at the given rates, in US dollars. `partial` when time passed at a rate that is unknown. */
-export function cost(provider: PastProviderId, awakeMs: number, running: number | null, asleepMs: number, asleep: number | null): Estimate {
-  const toUsd = isProvider(provider) && published[provider].currency === "EUR" ? eurUsd.rate : 1;
+export function cost(awakeMs: number, running: number | null, asleepMs: number, asleep: number | null): Estimate {
   return {
-    amount: ((awakeMs / hourMs) * (running ?? 0) + (asleepMs / hourMs) * (asleep ?? 0)) * toUsd,
+    amount: (awakeMs / hourMs) * (running ?? 0) + (asleepMs / hourMs) * (asleep ?? 0),
     partial: (running === null && awakeMs > 0) || (asleep === null && asleepMs > 0),
   };
 }

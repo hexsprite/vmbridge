@@ -726,14 +726,10 @@ export interface BudgetStatus {
   level: "ok" | "warning" | "over";
 }
 
-export type Currency = "USD" | "EUR";
-
-/** A provider's published prices for the machines VM Bridge creates. Null: the provider does not publish it. */
+/** A provider's published prices, in US dollars, for the machines VM Bridge creates. Null: the provider does not publish it. */
 export interface ProviderPricing {
   provider: ProviderId;
   label: string;
-  /** The currency the provider publishes its prices in. Estimates convert them to US dollars. */
-  currency: Currency;
   /** The pricing page the numbers come from. */
   source: string;
   /** When they were read from it, YYYY-MM-DD. */
@@ -814,15 +810,6 @@ export interface UsageReport {
   repos: RepoUsage[];
   snapshots: SnapshotUsage[];
   total: Estimate;
-  /** The fixed rate euro prices convert to US dollars at. */
-  eurUsd: ExchangeRate;
-}
-
-/** US dollars per euro, from `source` on `asOf` (YYYY-MM-DD). */
-export interface ExchangeRate {
-  rate: number;
-  source: string;
-  asOf: string;
 }
 
 /** One provider's time and estimated cost on one day. */

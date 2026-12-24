@@ -710,8 +710,9 @@ export const boatProvider: ProviderDefinition = {
 
       connect,
 
-      // Boat keeps saved snapshots until deleted. A plan includes at least 10; past that each one is billed to the
-      // wallet, and a save with an empty wallet fails with credit_required.
+      // Boat keeps saved snapshots until deleted. New accounts need the $100 plan to save one (plan_required below it),
+      // which includes 50; past that each one is billed to the wallet, and a save with an empty wallet fails with
+      // credit_required.
       async snapshot(box) {
         const name = `vmbridge-base-${crypto.randomUUID().replaceAll("-", "").slice(0, 16)}`;
         try {
