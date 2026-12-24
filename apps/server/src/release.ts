@@ -4,7 +4,8 @@ import { githubHeaders } from "./github.ts";
 import type { Job } from "./jobs.ts";
 import type { Settings } from "./settings.ts";
 
-export const releaseRepo = "vkpdeveloper/vmbridge";
+// This fork: never replace it with an upstream release, neither from the dashboard nor with `vmbridge update`.
+export const releaseRepo = "hexsprite/vmbridge";
 
 /** Checked at most this often for the dashboard, since GitHub limits requests without a token to 60 an hour. */
 export const releaseCheckMs = 6 * 60 * 60_000;
