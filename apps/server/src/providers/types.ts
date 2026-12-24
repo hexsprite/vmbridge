@@ -15,11 +15,11 @@ const noCapacityHint = "VM Bridge keeps trying and tells you when it is up.";
 const takenBackHint = "VM Bridge connects to it once it starts again, and tells you when it is up.";
 
 /**
- * The provider has no machine for the VM right now, but should later: AWS with no spot capacity to start it, or
- * `takenBack`, a spot instance AWS stopped to take its capacity back, which only AWS can start again. The fleet keeps
+ * The provider has no machine for the VM right now, but should later: AWS with no spot capacity to start it, Cubicle
+ * with no host that has room, or `takenBack`, a spot instance AWS stopped to take its capacity back, which only AWS can start again. The fleet keeps
  * trying (see `Fleet.retryWaiting`) instead of giving up on the VM.
  */
-export const noCapacity = (message: string, provider: string, sandboxId: string, takenBack = false) =>
+export const noCapacity = (message: string, provider: string, sandboxId?: string, takenBack = false) =>
   new SandboxError(message, { code: "unavailable", provider, sandboxId, retryable: true, hint: takenBack ? takenBackHint : noCapacityHint });
 
 export const isNoCapacity = (error: unknown): error is SandboxError =>

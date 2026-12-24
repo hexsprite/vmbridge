@@ -1251,6 +1251,30 @@ describe("machines that stop and start without VM Bridge", () => {
   });
 });
 
+describe("a provider with no room to wake a VM", () => {
+  // As on Cubicle, whose machines are its own, so it never takes one back.
+  test("is tried again until it has, then says the VM is up, and does not count as a risk of losing the VM", async () => {
+    const { fleet, store, driver } = idleFleet();
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    await fleet.sleep(vm.id);
+    const { wake } = driver;
+    driver.wake = async () => {
+      throw noCapacity("Cubicle has no room for this VM right now.", "cubicle", "sb1");
+    };
+    const notices: string[] = [];
+    fleet.on("notice", (notice) => notices.push(notice.title));
+    await expect(fleet.ensure(vm.id)).rejects.toThrow("no room");
+    expect(store.vm(vm.id)?.error).toBe("Cubicle has no room for this VM right now. VM Bridge keeps trying and tells you when it is up.");
+    expect(store.vmEventTimes(vm.id, "no_capacity", 0)).toEqual([]);
+
+    driver.wake = wake;
+    fleet.retryWaiting(Date.now() + 5_000);
+    await until(() => Boolean(fleet.backend(vm.id)));
+    expect(notices).toEqual([`${vm.name} is up`]);
+  });
+});
+
 describe("VMs that run without a connection", () => {
   const days = () => Date.now() + 3 * 24 * 60 * 60_000;
   /** Past the wait after a create or sleep. */

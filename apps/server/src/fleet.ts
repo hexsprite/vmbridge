@@ -222,7 +222,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
   /** When each provider was last checked for untracked VMs, and the check running now. */
   private readonly reconciledAt = new Map<ProviderId, number>();
   private readonly reconciling = new Map<ProviderId, Promise<void>>();
-  /** VMs the provider had no machine for, such as AWS without spot capacity, when VM Bridge last tried each, and how often it tried again. */
+  /** VMs the provider had no machine for, such as AWS without spot capacity or a full Cubicle, when VM Bridge last tried each, and how often it tried again. */
   private readonly waiting = new Map<string, { at: number; tries: number }>();
   /** VMs whose machine the provider took back, or is about to, recorded once each until the VM connects again. */
   private readonly reclaimed = new Set<string>();
@@ -804,11 +804,12 @@ export class Fleet extends EventEmitter<FleetEvents> {
       // Once per wait for a machine: `retryWaiting` tries for as long as it takes.
       if (wasAsleep && !(isNoCapacity(error) && this.waiting.has(vmId))) this.store.recordStart(vm, kind, Math.round(performance.now() - started), steps, shortReason(reason));
       // For how likely the provider is to take the VM back (see spot-risk.ts): each time it took the machine back, once,
-      // even when the warning was missed, and each time it had no machine to start, once per wait.
+      // even when the warning was missed, and each time it had no machine to start, once per wait. Only a provider of the
+      // user's own machines takes them back, so elsewhere no room says nothing about that.
       if (isTakenBack(error) && !this.reclaimed.has(vmId)) {
         this.reclaimed.add(vmId);
         this.store.recordVmEvent(vm, "reclaim");
-      } else if (isNoCapacity(error) && !isTakenBack(error) && !this.waiting.has(vmId)) this.store.recordVmEvent(vm, "no_capacity");
+      } else if (isNoCapacity(error) && !isTakenBack(error) && providers[vm.provider].existingMachines && !this.waiting.has(vmId)) this.store.recordVmEvent(vm, "no_capacity");
       // Kept trying by `retryWaiting`. Any other failure ends the wait: a person asks again.
       if (isNoCapacity(error)) this.waiting.set(vmId, { at: Date.now(), tries: this.waiting.get(vmId)?.tries ?? 0 });
       else this.waiting.delete(vmId);

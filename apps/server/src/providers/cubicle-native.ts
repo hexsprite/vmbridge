@@ -4,6 +4,7 @@ import {
 } from "@cubicle-hq/sdk";
 import { SandboxError, type ErrorCode } from "@opencoredev/sandbox-sdk";
 import type { CreateInput, ExecInput, ExecResult, FileInfo, Preview, Provider, SandboxInfo } from "@opencoredev/sandbox-sdk/provider";
+import { noCapacity } from "./types.ts";
 
 /**
  * Cubicle (cubicle.sh) through `@cubicle-hq/sdk`, which only uses `fetch`, so the same driver runs on Bun and on
@@ -75,15 +76,16 @@ function apiMessage(cause: CubicleApiError) {
   if (cause.code === "plan_required") return "Your Cubicle plan does not allow this. Pick a smaller VM size or upgrade the plan at https://app.cubicle.sh.";
   if (cause.code === "quota_exceeded") return "Your Cubicle plan's limit is reached. Delete a VM or a snapshot, or upgrade the plan at https://app.cubicle.sh.";
   if (cause.code === "billing_required") return "Cubicle needs a payment method or credit on the account: https://app.cubicle.sh.";
-  if (cause.code === "capacity") return "Cubicle has no room for this VM right now. Try again later.";
   return `Cubicle refused the request (HTTP ${cause.status} ${cause.reason ?? cause.code}): ${cause.message}`;
 }
 
 function mapError(cause: unknown, sandboxId?: string): SandboxError {
   if (cause instanceof SandboxError) return cause;
   if (cause instanceof CubicleApiError) {
+    // No host has room for a new Box, or for a paused one to start again.
+    if (cause.code === "capacity") return noCapacity("Cubicle has no room for this VM right now.", "cubicle", sandboxId);
     const code = apiCode(cause);
-    const retryable = cause.status === 429 || cause.code === "capacity" || isBusy(cause) || cause.reason === "retry";
+    const retryable = cause.status === 429 || isBusy(cause) || cause.reason === "retry";
     return fail(apiMessage(cause), code, sandboxId, retryable);
   }
   if (cause instanceof CubicleTimeoutError) return fail(`Cubicle took too long: ${cause.message}`, "timeout", sandboxId);
