@@ -171,7 +171,7 @@ export async function start(options: StartOptions = {}) {
       if (!migrated) markMigrated();
     },
   });
-  const { settings, key: encryptionKey, secrets, traffic, skills, fleet, boat, stats, openCodeSessions, usage, budget, hub, gateway, opencode, auth, watch } = bridge;
+  const { settings, key: encryptionKey, secrets, traffic, skills, fleet, boat, stats, openCodeSessions, usage, budget, hub, linkedTasks, gateway, opencode, auth, watch } = bridge;
   if (process.platform === "darwin") fleet.on("notice", notifyMac);
   // Defined before the server starts listening; its listener only opens once the tunnel is on.
   let tunnel: CloudflareTunnel;
@@ -322,7 +322,7 @@ export async function start(options: StartOptions = {}) {
   void compact.run();
   if (compiled) void release.job.run();
   const stopJobs = runJobs([
-    ...bridgeJobs({ hub, fleet, boat, stats, openCodeSessions, usage, budget, traffic, watch }),
+    ...bridgeJobs({ hub, linkedTasks, fleet, boat, stats, openCodeSessions, usage, budget, traffic, watch }),
     localSkills,
     compact,
     ...(host ? [] : [addresses]),

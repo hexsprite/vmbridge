@@ -2,6 +2,7 @@ import type { Budget } from "./budget.ts";
 import type { BoatSignIn } from "./providers/boat-sign-in.ts";
 import type { Fleet } from "./fleet.ts";
 import type { Hub } from "./gateway/hub.ts";
+import type { LinkedTasks } from "./gateway/linked-tasks.ts";
 import type { Traffic } from "./traffic.ts";
 import { heartbeatMs, type Usage } from "./usage.ts";
 import type { OpenCodeSessions } from "./vm/opencode-sessions.ts";
@@ -16,8 +17,8 @@ export interface Job {
 }
 
 /** VM Bridge's periodic work. Each run handles its own failures. */
-export function bridgeJobs(deps: { hub: Hub; fleet: Fleet; boat: BoatSignIn; stats: Stats; openCodeSessions: OpenCodeSessions; usage: Usage; budget: Budget; traffic: Traffic; watch: Watch }): Job[] {
-  const { hub, fleet, boat, stats, openCodeSessions, usage, budget, traffic, watch } = deps;
+export function bridgeJobs(deps: { hub: Hub; linkedTasks: LinkedTasks; fleet: Fleet; boat: BoatSignIn; stats: Stats; openCodeSessions: OpenCodeSessions; usage: Usage; budget: Budget; traffic: Traffic; watch: Watch }): Job[] {
+  const { hub, linkedTasks, fleet, boat, stats, openCodeSessions, usage, budget, traffic, watch } = deps;
   let budgetLevel = budget.status().level;
   return [
     {
@@ -28,6 +29,7 @@ export function bridgeJobs(deps: { hub: Hub; fleet: Fleet; boat: BoatSignIn; sta
           traffic.record({ kind: "system", operation: "idle sweep", status: "error", reason: error instanceof Error ? error.message : String(error) });
         }),
     },
+    { name: "linked tasks", everyMs: 15_000, run: () => linkedTasks.watch() },
     // Cheap unless a VM waits for a machine: each second, so the first tries come close to 5 seconds apart.
     { name: "retry waiting VMs", everyMs: 1_000, run: async () => fleet.retryWaiting() },
     // Finds machines started outside VM Bridge, and VMs waiting for one whose machine runs, within half a minute.

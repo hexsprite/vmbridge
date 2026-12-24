@@ -15,6 +15,7 @@ import { openCodeLauncher } from "./gateway/opencode-launch.ts";
 import { OpenCodeGateway } from "./gateway/opencode.ts";
 import { BoatSignIn } from "./providers/boat-sign-in.ts";
 import { Hub } from "./gateway/hub.ts";
+import { LinkedTasks } from "./gateway/linked-tasks.ts";
 import { RemoteBranches } from "./gateway/repos.ts";
 import type { PeerRoutes } from "./gateway/peer-links.ts";
 import { Rpc } from "./gateway/rpc.ts";
@@ -89,7 +90,10 @@ export function openBridge(runtime: BridgeRuntime) {
   fleet.on("offline", (vmId) => {
     if (store.vm(vmId)?.state === "sleeping") void files.refresh(store.projects().filter((project) => project.vms.some((entry) => entry.vmId === vmId)));
   });
-  const rpc = new Rpc(hub, clones, branches, traffic, () => secrets.has("github.token"), files, new Terminals(hub), runtime.peers?.(hub));
+  const peers = runtime.peers?.(hub);
+  const linkedTasks = new LinkedTasks(hub, peers);
+  hub.awaitsLinked = (vmId, threads) => linkedTasks.holds(vmId, threads);
+  const rpc = new Rpc(hub, clones, branches, traffic, () => secrets.has("github.token"), files, new Terminals(hub), peers);
   const gateway = new T3Gateway(hub, rpc, clients, openCodeLauncher({ store, hub, clones, traffic, githubToken: () => secrets.get("github.token") }));
   const opencode = new OpenCodeGateway(
     store,
@@ -108,7 +112,7 @@ export function openBridge(runtime: BridgeRuntime) {
     addresses: runtime.addresses,
     page: runtime.watchPage,
   });
-  return { settings, encryption, key, secrets, store, traffic, agents, skills, fleet, boat, stats, openCodeSessions, pullRequests, usage, budget, hub, gateway, opencode, clients, auth, watch };
+  return { settings, encryption, key, secrets, store, traffic, agents, skills, fleet, boat, stats, openCodeSessions, pullRequests, usage, budget, hub, linkedTasks, gateway, opencode, clients, auth, watch };
 }
 
 export type Bridge = ReturnType<typeof openBridge>;

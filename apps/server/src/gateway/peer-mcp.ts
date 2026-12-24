@@ -29,7 +29,7 @@ function matchesSender(pin: Pin, headers: Headers) {
   return env && thread && decodeURIComponent(env) === pin.senderEnvironmentId && decodeURIComponent(thread) === pin.senderThreadId;
 }
 
-async function decode(response: Response) {
+export async function decode(response: Response) {
   const raw = await response.text();
   const text = response.headers.get("content-type")?.includes("text/event-stream")
     ? raw

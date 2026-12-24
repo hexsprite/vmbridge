@@ -6,13 +6,16 @@ import { join } from "node:path";
 import type { ServerWebSocket } from "bun";
 import type { AgentAuth, AgentSecrets } from "../src/agent-auth/profiles.ts";
 import { BudgetReached } from "../src/budget.ts";
+import { hashToken } from "../src/auth/tokens.ts";
 import { bunMachine } from "../src/bun/machine.ts";
+import { PrivatePeers } from "../src/bun/peer-routes.ts";
 import { openSocket } from "../src/bun/socket.ts";
 import { openDatabase } from "../src/bun/sqlite.ts";
 import { Fleet } from "../src/fleet.ts";
 import { Clones } from "../src/gateway/clones.ts";
 import { FileTrees } from "../src/gateway/files.ts";
 import { Hub } from "../src/gateway/hub.ts";
+import { LinkedTasks } from "../src/gateway/linked-tasks.ts";
 import { Rpc, type RpcClient } from "../src/gateway/rpc.ts";
 import { threadStamp } from "../src/gateway/saved.ts";
 import type { Projection, Shell, Wire } from "../src/gateway/types.ts";
@@ -2690,5 +2693,163 @@ describe("automations", () => {
     expect(store.vm(vm.id)?.state).toBe("sleeping");
     await hub.sweep(Date.now() + 61 * minute);
     expect(events).toEqual(["create", "wake", "sleep", "wake", "sleep"]);
+  });
+});
+
+describe("tasks on linked machines", () => {
+  const later = () => Date.now() + 24 * 60 * 60_000;
+  const port = 46672;
+  const bearer = "Bearer link-token";
+  const waiting = { id: "t1", status: "completed", pendingBackgroundTasks: [{ taskId: "node:delegated-task:1", kind: "subagent" }] };
+  const done = { id: "t1", status: "completed", pendingBackgroundTasks: [] };
+
+  /** T3 on the Mac VM Bridge runs on: what it answers a `t3_thread_wait` with, and every call it got. */
+  function fakeMac() {
+    const calls: { authorization: string | null; session: string | null; arguments: Wire }[] = [];
+    const state = { calls, online: true, answer: (): Response => wait(true) };
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(request) {
+        if (!state.online) return new Response(null, { status: 502 });
+        if (new URL(request.url).pathname !== "/mcp") return Response.json({ environmentId: "mac", label: "Mac mini" });
+        const { params } = (await request.json()) as { params: { name: string; arguments: Wire } };
+        expect(params.name).toBe("t3_thread_wait");
+        calls.push({ authorization: request.headers.get("authorization"), session: request.headers.get("mcp-session-id"), arguments: params.arguments });
+        return state.answer();
+      },
+    });
+    servers.push(server);
+    return Object.assign(state, { port: server.port });
+  }
+  const wait = (timedOut: boolean) =>
+    new Response(`event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: JSON.stringify({ threadId: "remote", timedOut }) }] } })}\n\n`, {
+      headers: { "content-type": "text/event-stream" },
+    });
+
+  /** An awake VM whose thread t1 ended its turn after giving a task to an agent on `environmentId`. */
+  async function delegated(environmentId = "mac", target = "local") {
+    const context = idleFleet();
+    const { fleet, hub, store, settings, driver, t3 } = context;
+    const mac = fakeMac();
+    let relay = 0;
+    // As on AWS: the VM reaches the relay through a reverse SSH tunnel.
+    Object.assign(driver, { reverse: async (_id: string, _remote: number, local: number) => ((relay = local), () => {}) });
+    const vm = await fleet.create();
+    if (environmentId === "mac") settings.set("peerRoutes", [{ source: vm.id, target, environmentId, port, bearerHash: hashToken(bearer) }]);
+    const restart = () => {
+      const peers = new PrivatePeers(hub, async () => mac.port);
+      const tasks = new LinkedTasks(hub, peers);
+      hub.awaitsLinked = (vmId, threads) => tasks.holds(vmId, threads);
+      return { peers, tasks };
+    };
+    const { peers, tasks } = restart();
+    const projection = {
+      thread: { id: "t1" },
+      updatedAt: "2026-01-01T00:00:00.000Z",
+      subagents: [
+        { completedAt: "2026-01-01T00:00:00.000Z", remoteChild: { environmentId, threadId: "earlier", runId: "r0" } },
+        { completedAt: null, remoteChild: { environmentId, threadId: "remote", runId: "r1" } },
+      ],
+    };
+    t3.state.shell = { threads: [waiting] };
+    t3.state.thread = async () => Response.json({ projection });
+    await fleet.ensure(vm.id);
+    store.setThreadVm("t1", vm.id);
+    hub.cacheProjection("t1", vm.id, projection);
+    /** What T3 on the VM does while it is awake: it waits for the task over its link. */
+    const follow = async () => {
+      await until(() => relay > 0);
+      const headers = { host: `127.0.0.1:${port}`, authorization: bearer, "mcp-session-id": "s1", "content-type": "application/json" };
+      const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "t3_thread_wait", arguments: { threadId: "remote", timeoutMs: 600_000 } } });
+      expect((await fetch(`http://127.0.0.1:${relay}/mcp`, { method: "POST", headers, body })).status).toBe(200);
+      mac.calls.length = 0;
+    };
+    return { ...context, vm, mac, peers, tasks, follow, restart };
+  }
+
+  test("the VM sleeps while a task runs on the Mac, and wakes once it ended", async () => {
+    const { fleet, hub, vm, mac, peers, tasks, events, follow, t3 } = await delegated();
+    await follow();
+    await hub.sweep(later());
+    expect(events).toEqual(["create", "wake", "sleep"]);
+
+    await tasks.watch();
+    // The Mac sleeps too, or T3 there is closed: nothing to wake for yet.
+    mac.online = false;
+    await tasks.watch();
+    mac.online = true;
+    mac.answer = () => new Response(null, { status: 503 });
+    await tasks.watch();
+    expect(events).toEqual(["create", "wake", "sleep"]);
+    expect(mac.calls[0]).toEqual({
+      authorization: bearer,
+      session: "s1",
+      arguments: { threadId: "remote", runId: "r1", timeoutMs: 1, untilDelegatedWorkSettled: true },
+    });
+
+    mac.answer = () => wait(false);
+    await tasks.watch();
+    await until(() => Boolean(fleet.backend(vm.id)));
+    expect(events).toEqual(["create", "wake", "sleep", "wake"]);
+
+    // T3 took the result, and the thread went on and ended: the VM sleeps again and stays asleep.
+    t3.state.shell = { threads: [done] };
+    await hub.sweep(later());
+    await tasks.watch();
+    expect(events).toEqual(["create", "wake", "sleep", "wake", "sleep"]);
+    peers.close();
+  });
+
+  test("after VM Bridge restarts, the VM wakes to use its link again, 3 times at most if its task never settles", async () => {
+    const { fleet, hub, vm, mac, peers, events, follow, restart } = await delegated();
+    await follow();
+    await hub.sweep(later());
+    peers.close();
+    const next = restart();
+    for (let i = 0; i < 5; i++) {
+      await next.tasks.watch();
+      await until(() => i >= 3 || Boolean(fleet.backend(vm.id)));
+      await hub.sweep(later());
+    }
+    expect(events.filter((event) => event === "wake")).toHaveLength(1 + 3);
+    expect(mac.calls).toEqual([]);
+    next.peers.close();
+  });
+
+  test("a spent budget leaves the VM asleep", async () => {
+    const { fleet, hub, mac, peers, tasks, events, follow } = await delegated();
+    await follow();
+    await hub.sweep(later());
+    mac.answer = () => wait(false);
+    fleet.refusal = () => "This month's budget is spent.";
+    await tasks.watch();
+    expect(events).toEqual(["create", "wake", "sleep"]);
+    peers.close();
+  });
+
+  test("a link VM Bridge does not carry keeps the VM awake until the task ends", async () => {
+    const { hub, peers, events, t3 } = await delegated("msi");
+    await hub.sweep(later());
+    await hub.sleepIdle(1_000);
+    expect(events).toEqual(["create", "wake"]);
+
+    t3.state.shell = { threads: [done] };
+    await hub.sweep(later() + 24 * 60 * 60_000);
+    expect(events).toEqual(["create", "wake", "sleep"]);
+    peers.close();
+  });
+
+  test("a task on another VM ends once its thread there has nothing left to wait for", async () => {
+    const { hub, vm, peers } = await delegated("mac", "vm2");
+    const ended = (thread: Wire) => {
+      Object.assign(hub, { vmThreads: () => [{ id: "remote", ...thread }] });
+      return peers.settled(vm.id, { environmentId: "mac", threadId: "remote", runId: "r1" });
+    };
+    expect(await ended({ status: "running" })).toBe(false);
+    expect(await ended({ status: "completed", pendingBackgroundTasks: [{ kind: "subagent" }] })).toBe(false);
+    // A dev server it left running is not part of its answer.
+    expect(await ended({ status: "completed", pendingBackgroundTasks: [{ kind: "command" }] })).toBe(true);
+    peers.close();
   });
 });
