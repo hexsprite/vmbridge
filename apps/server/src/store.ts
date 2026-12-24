@@ -30,6 +30,8 @@ export interface VmRow {
   lastActivityAt: number | null;
   lastConnectedAt: number | null;
   lastSleptAt: number | null;
+  /** The user asked for it to sleep as soon as nothing runs on it. */
+  sleepWhenDone: boolean;
   /** The VM's own machine and prices, from providers that price each VM (see Driver.machine). */
   machine: string | null;
   runningHourly: number | null;
@@ -38,8 +40,8 @@ export interface VmRow {
   spotCapacity: SpotCapacity | null;
 }
 
-/** A VM as its row holds it: the spot capacity as JSON. */
-type StoredVm = Omit<VmRow, "spotCapacity"> & { spotCapacity: string | null };
+/** A VM as its row holds it: the spot capacity as JSON, and a yes or no as 1 or 0. */
+type StoredVm = Omit<VmRow, "spotCapacity" | "sleepWhenDone"> & { spotCapacity: string | null; sleepWhenDone: number };
 
 /** One VM holding a project. */
 export interface ProjectVm {
@@ -78,7 +80,7 @@ export const primaryVm = (project: ProjectRow): ProjectVm | undefined => project
 
 const vmColumns = `id, provider, sandbox_id AS sandboxId, name, size, state, error, t3_token AS t3Token, opencode_password AS opencodePassword,
   t3_version AS t3Version, t3_credentials AS t3Credentials, skills, checkpoint, created_at AS createdAt, last_activity_at AS lastActivityAt,
-  last_connected_at AS lastConnectedAt, last_slept_at AS lastSleptAt, machine, running_hourly AS runningHourly, asleep_hourly AS asleepHourly,
+  last_connected_at AS lastConnectedAt, last_slept_at AS lastSleptAt, sleep_when_done AS sleepWhenDone, machine, running_hourly AS runningHourly, asleep_hourly AS asleepHourly,
   spot_capacity AS spotCapacity`;
 
 const projectColumns = `id, url, branch, title, created_at AS createdAt`;
@@ -97,6 +99,7 @@ const vmFields = {
   lastActivityAt: "last_activity_at",
   lastConnectedAt: "last_connected_at",
   lastSleptAt: "last_slept_at",
+  sleepWhenDone: "sleep_when_done",
   machine: "machine",
   runningHourly: "running_hourly",
   asleepHourly: "asleep_hourly",
@@ -223,6 +226,7 @@ export class Store extends EventEmitter<{ openCodeRevoked: [projectId: string] }
   private openVm(vm: StoredVm): VmRow {
     return {
       ...vm,
+      sleepWhenDone: vm.sleepWhenDone === 1,
       spotCapacity: vm.spotCapacity ? (JSON.parse(vm.spotCapacity) as SpotCapacity) : null,
       t3Token: vm.t3Token && this.encryption.open(vm.t3Token, `vm:${vm.id}:t3Token`),
       opencodePassword: vm.opencodePassword && this.encryption.open(vm.opencodePassword, `vm:${vm.id}:opencodePassword`),
@@ -261,7 +265,11 @@ export class Store extends EventEmitter<{ openCodeRevoked: [projectId: string] }
   }
 
   updateVm(id: string, update: VmUpdate) {
-    const sealed = { ...update, ...(update.spotCapacity !== undefined && { spotCapacity: update.spotCapacity && JSON.stringify(update.spotCapacity) }) };
+    const sealed = {
+      ...update,
+      ...(update.spotCapacity !== undefined && { spotCapacity: update.spotCapacity && JSON.stringify(update.spotCapacity) }),
+      ...(update.sleepWhenDone !== undefined && { sleepWhenDone: Number(update.sleepWhenDone) }),
+    };
     if (update.t3Token) sealed.t3Token = this.encryption.seal(update.t3Token, `vm:${id}:t3Token`);
     if (update.opencodePassword) sealed.opencodePassword = this.encryption.seal(update.opencodePassword, `vm:${id}:opencodePassword`);
     const { sql, values } = assignments(vmFields, sealed);

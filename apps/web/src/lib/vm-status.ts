@@ -78,16 +78,19 @@ export function vmStatus(vm: VmInfo, now: number): VmStatus {
     const verb = asking.activity.state === "input" ? "Answer" : "Approve";
     return { kind: "needs-you", label: timed("Waiting for you", asking.activity.since, now), detail: `${verb} ${quoted(asking.title)}` };
   }
+  const then = vm.sleepWhenDone ? ", then sleeps" : "";
   if (vm.state === "busy") {
     const running = sessions.filter(runs);
     const first = longest(running);
     return {
       kind: "working",
-      label: timed("Working", first?.activity.since ?? null, now),
+      label: timed("Working", first?.activity.since ?? null, now) + then,
       detail: first ? (running.length > 1 ? `${first.title}, and ${running.length - 1} more` : first.title) : null,
     };
   }
-  if (inUse(vm)) return { kind: "working", label: "In use", detail: "A command or request is running" };
+  if (inUse(vm)) return { kind: "working", label: `In use${then}`, detail: "A command or request is running" };
+  // Its background tasks still run, or the next check is seconds away.
+  if (then) return { kind: "working", label: "Finishing, then sleeps", detail: latest };
   const minutes = Math.ceil(((vm.sleepsAt ?? now) - now) / 60_000);
   return { kind: "idle", label: minutes > 0 ? `Idle, sleeps in ${minutes} min` : "Idle, sleeps soon", detail: vm.problem ?? highMemory(vm) ?? latest };
 }
@@ -131,9 +134,14 @@ export function interrupts(vm: VmInfo, title: string): string[] {
   return lines;
 }
 
+/** Something runs on it that ends by itself, unlike a question only the user can answer. */
+export const works = (vm: VmInfo) => isAwake(vm) && (sessionsOf(vm).some(runs) || inUse(vm) || (vm.state === "busy" && !sessionsOf(vm).some(asksUser)));
+
 /** Without a sandbox there is nothing to wake or put to sleep: the provider refused to create it. */
 const failedWithSandbox = (vm: VmInfo) => vm.state === "error" && vm.sandboxId !== null;
 export const canSleep = (vm: VmInfo) => isAwake(vm) || failedWithSandbox(vm);
+/** A sleep, or taking back one that waits for the VM's work. */
+export const sleepAction = (vm: VmInfo): "sleep" | "cancel-sleep" | null => (!canSleep(vm) ? null : vm.sleepWhenDone ? "cancel-sleep" : "sleep");
 export const canWake = (vm: VmInfo) => vm.state === "sleeping" || failedWithSandbox(vm);
 /** What brings up a VM that is not awake: a wake, or making it again when it was never created. */
 export const startAction = (vm: VmInfo): "wake" | "create" | null => (canWake(vm) ? "wake" : vm.state === "error" ? "create" : null);
@@ -142,10 +150,14 @@ export const startLabel = (vm: VmInfo) => (vm.state === "error" && !mayStillRun(
 /** Deleting a VM on a machine the user already has (AWS) keeps the machine, so it is a release. */
 export const removeLabel = (vms: VmInfo[]) => (vms.length > 0 && vms.every((vm) => vm.existingMachine) ? "Release" : "Delete");
 
-export type VmAction = "sleep" | "wake" | "create" | "delete";
+/** `sleep` is refused while something runs on the VM. `sleep-now` is not, and `sleep-when-done` waits for it. */
+export type VmAction = "sleep" | "sleep-now" | "sleep-when-done" | "cancel-sleep" | "wake" | "create" | "delete";
+
+export const actionLabel = (action: VmAction, vm: VmInfo) =>
+  action === "delete" ? removeLabel([vm]) : action === "cancel-sleep" ? "Cancel sleep" : action === "wake" || action === "create" ? startLabel(vm) : "Sleep";
 
 /** The one most useful thing to do with the VM now. Null while it starts. */
-export const nextAction = (vm: VmInfo): VmAction | null => (isAwake(vm) || mayStillRun(vm) ? "sleep" : startAction(vm));
+export const nextAction = (vm: VmInfo): VmAction | null => (isAwake(vm) || mayStillRun(vm) ? sleepAction(vm) : startAction(vm));
 
 const hourly = new Intl.NumberFormat(undefined, { style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: 3 });
 

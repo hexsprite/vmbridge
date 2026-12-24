@@ -107,7 +107,7 @@ function UnusedVms({ overview }: { overview: Overview }) {
         projects={overview.projects}
         onClose={() => setAsking((current) => ({ ...current, open: false }))}
         onClosed={() => opener.current?.focus({ preventScroll: true })}
-        onConfirm={([vm]) => vm && void remove.run(() => api(`/vms/${vm.id}`, { method: "DELETE" }))}
+        onConfirm={(_, [vm]) => vm && void remove.run(() => api(`/vms/${vm.id}`, { method: "DELETE" }))}
       />
     </Section>
   );

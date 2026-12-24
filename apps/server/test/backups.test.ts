@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { afterEach, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,6 +12,10 @@ const temps: string[] = [];
 afterEach(() => {
   for (const dir of temps.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
+
+// A latest migration that can run on a database that already had it, which the real one may not.
+beforeAll(() => void migrations.push("CREATE TABLE IF NOT EXISTS added_by_this_test (x)"));
+afterAll(() => void migrations.pop());
 
 /** A database from before the latest migration, with one setting saved. */
 function olderDatabase() {

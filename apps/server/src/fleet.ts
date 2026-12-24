@@ -1350,6 +1350,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       this.backends.delete(vmId);
       // Not ready from here, so a wake asked for while the sleep finishes waits for it and wakes the VM again.
       this.prepared.delete(vmId);
+      this.store.updateVm(vmId, { sleepWhenDone: false });
       // Before the socket closes, so streams it ends see a VM going to sleep rather than a dropped connection.
       this.setState(vmId, "sleeping");
       await backend?.close();

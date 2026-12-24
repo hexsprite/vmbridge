@@ -135,7 +135,7 @@ test("the upgrade enables existing devices and pending links once, then preserve
   db.exec(
     `ALTER TABLE vm_snapshots DROP COLUMN opencode_due; ALTER TABLE clients DROP COLUMN manage_links; ALTER TABLE pairing_links DROP COLUMN manage_links;
      ALTER TABLE vm_events DROP COLUMN steps; ALTER TABLE vm_events DROP COLUMN error; ALTER TABLE errors DROP COLUMN vm_name;
-     DROP TABLE webhook_requests;`,
+     DROP TABLE webhook_requests; ALTER TABLE vms DROP COLUMN sleep_when_done;`,
   );
   db.run("DELETE FROM migrations WHERE version > ?", migrations.findIndex((sql) => sql.includes("ADD COLUMN manage_links")));
   db.run("INSERT INTO settings (key, value) VALUES ('linkManagers', '[]')");
@@ -155,7 +155,7 @@ test("the move to each provider's own sizes keeps every VM's machine, and one ba
   const store = new Store(db, testEncryption);
   store.insertVm({ id: "a", provider: "boxd", name: "a", size: "large", state: "ready", createdAt: 0 });
   store.insertVm({ id: "b", provider: "freestyle", name: "b", size: "small", state: "ready", createdAt: 0 });
-  store.recordVmEvent(store.vm("a")!, "create");
+  store.recordVmEvent({ id: "a", provider: "boxd", size: "large" }, "create");
   store.saveBase("boxd", "medium", { snapshot: "boxd-base", createdAt: 1 });
   // Freestyle's three sizes were one machine: the newest snapshot stays, and an older one is deleted at Freestyle.
   store.saveBase("freestyle", "small", { snapshot: "older", createdAt: 1 });

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { ProjectInfo, SessionActivity, VmInfo, VmSession } from "@vmbridge/contracts";
-import { costNow, fleetCost, interrupts, nextAction, startAction, unusedVms, vmFilters, vmRank, vmStatus, vmTitle, startLabel } from "./vm-status.ts";
+import { costNow, fleetCost, interrupts, nextAction, startAction, unusedVms, vmFilters, vmRank, vmStatus, vmTitle, startLabel, works } from "./vm-status.ts";
 
 const now = 1_800_000_000_000;
 const min = 60_000;
@@ -30,6 +30,7 @@ const vm = (over: Partial<VmInfo>): VmInfo => ({
   lastConnectedAt: now - 60 * min,
   lastSleptAt: null,
   idleMinutes: 5,
+  sleepWhenDone: false,
   sleepsAt: now + 2 * min,
   projects: ["p1"],
   sessions: [],
@@ -72,6 +73,22 @@ test("an idle VM counts down to its sleep, and one a command holds awake does no
   expect(status(vm({ sleepsAt: now - min }))).toEqual(["Idle, sleeps soon", null]);
   expect(status(vm({ sleepsAt: null }))).toEqual(["In use", "A command or request is running"]);
   expect(status(vm({ problem: "Could not write the sign-ins.", sessions: [session("New", "done", 3)] }))[1]).toBe("Could not write the sign-ins.");
+});
+
+test("a VM asked to sleep when done says so until it sleeps, and offers to take that back", () => {
+  const asked = { ...busy(session("Fix the cart", "working", 4)), sleepWhenDone: true };
+  expect(status(asked)).toEqual(["Working, 4 min, then sleeps", "Fix the cart"]);
+  expect(nextAction(asked)).toBe("cancel-sleep");
+  // Its turn ended, and a task it started goes on.
+  expect(status({ ...vm({ sessions: [session("Deploy", "waiting")] }), sleepWhenDone: true })[0]).toBe("Finishing, then sleeps");
+  // The user's answer is still what it needs first.
+  expect(status({ ...busy(session("Move the API", "approval", 9)), sleepWhenDone: true })[0]).toBe("Waiting for you, 9 min");
+});
+
+test("only work that ends by itself is worth waiting for", () => {
+  expect([busy(session("A", "working")), busy(), vm({ sleepsAt: null }), vm({ sessions: [session("A", "waiting")] })].map(works)).toEqual([true, true, true, true]);
+  // An unanswered question can take days, and a failed VM cannot say when it is done.
+  expect([busy(session("A", "approval")), vm({}), vm({ state: "error", sessions: [session("A", "working")] })].map(works)).toEqual([false, false, false]);
 });
 
 test("sleeping, starting and failed VMs", () => {

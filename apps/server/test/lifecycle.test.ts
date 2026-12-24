@@ -16,6 +16,7 @@ import { Hub } from "../src/gateway/hub.ts";
 import { Rpc, type RpcClient } from "../src/gateway/rpc.ts";
 import { projectRoot } from "../src/gateway/paths.ts";
 import { threadStamp } from "../src/gateway/saved.ts";
+import { sleepUnlessRunning, sleepWhenDone } from "../src/gateway/sleep.ts";
 import type { Projection, Shell, Wire } from "../src/gateway/types.ts";
 import { SandboxError } from "@opencoredev/sandbox-sdk";
 import type { SandboxInfo } from "@opencoredev/sandbox-sdk/provider";
@@ -2699,6 +2700,85 @@ describe("idle sleep", () => {
       t3.release();
     }
     await until(() => !!fleet.backend(vm.id));
+  });
+
+  describe("asked for on the dashboard", () => {
+    const thread = (over: Wire) => ({ id: "t1", title: "Fix the cart", status: "idle", ...over });
+    const awake = async () => {
+      const context = idleFleet();
+      const vm = await context.fleet.create();
+      await context.fleet.ensure(vm.id);
+      const runs = (over: Wire) => void (context.t3.state.shell.threads = [thread(over)]);
+      const deps = { store: context.store, hub: context.hub, openCodeSessions: { get: () => [] }, commands: { on: () => [] } };
+      return { ...context, id: vm.id, runs, sleep: () => sleepUnlessRunning(deps, vm.id), whenDone: () => sleepWhenDone(deps, vm.id) };
+    };
+
+    test("goes ahead on an idle VM and names what runs on any other, whatever the dashboard last heard", async () => {
+      const { fleet, events, opencode, runs, id, sleep } = await awake();
+      const refused = async (...running: string[]) => {
+        expect(await sleep()).toEqual(running);
+        expect(fleet.backend(id)).toBeDefined();
+      };
+      runs({ status: "running" });
+      await refused("Fix the cart");
+      runs({ status: "completed", pendingBackgroundTasks: [{ id: "b1" }] });
+      await refused("Fix the cart");
+      runs({});
+      const release = fleet.lease(id);
+      await refused("A command or request");
+      release();
+      await fleet.opencode(id);
+      opencode.busy = true;
+      await refused("OpenCode");
+      opencode.busy = false;
+      expect(await sleep()).toEqual([]);
+      expect(events).toEqual(["create", "wake", "sleep"]);
+    });
+
+    test("is refused when an agent starts while the threads are being saved", async () => {
+      const { hub, t3, events, runs, sleep } = await awake();
+      hub.saveBeforeSleep = async () => runs({ status: "running" });
+      expect(await sleep()).toEqual(["Fix the cart"]);
+      expect(events).toEqual(["create", "wake"]);
+      expect(t3.sockets.size).toBe(1);
+    });
+
+    test("when done, waits for the work and its background tasks, then sleeps without the idle minutes", async () => {
+      const { hub, store, events, runs, id, whenDone } = await awake();
+      runs({ status: "running" });
+      expect(await whenDone()).toEqual([]);
+      expect(store.vm(id)?.sleepWhenDone).toBe(true);
+      await hub.sweep();
+      runs({ status: "completed", pendingBackgroundTasks: [{ id: "b1" }] });
+      await hub.sweep();
+      expect(events).toEqual(["create", "wake"]);
+      runs({ status: "completed" });
+      await hub.sweep();
+      expect(events).toEqual(["create", "wake", "sleep"]);
+      // Once: after the next wake it idles as any other.
+      expect(store.vm(id)).toMatchObject({ state: "sleeping", sleepWhenDone: false });
+    });
+
+    test("when done, sleeps at once with nothing running, and not at all once taken back", async () => {
+      const { hub, store, events, runs, id, whenDone } = await awake();
+      runs({ status: "running" });
+      await whenDone();
+      store.updateVm(id, { sleepWhenDone: false });
+      runs({ status: "completed" });
+      await hub.sweep();
+      expect(events).toEqual(["create", "wake"]);
+      expect(await whenDone()).toEqual([]);
+      expect(events).toEqual(["create", "wake", "sleep"]);
+    });
+
+    test("a failed VM is refused while its last thread ran, as nobody can tell when it is done", async () => {
+      const { hub, fleet, store, id, whenDone } = await awake();
+      hub.vmThreads = () => [thread({ status: "running" })];
+      fleet.backend = () => undefined;
+      store.updateVm(id, { state: "error" });
+      expect(await whenDone()).toEqual(["Fix the cart"]);
+      expect(store.vm(id)?.sleepWhenDone).toBe(false);
+    });
   });
 
   test("a late idle probe cannot erase the timer sampled during manual sleep", async () => {

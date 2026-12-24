@@ -31,6 +31,7 @@ import { threadStamp } from "./saved.ts";
 import { hookPrefix, Webhooks } from "./webhooks.ts";
 import {
   hasLiveWork,
+  inBackground,
   isWorking,
   str,
   threadsOf,
@@ -1978,6 +1979,7 @@ export class Hub extends EventEmitter<HubEvents> {
    * turn, queued work, a pending approval, or an automation about to run keeps it awake, and so does an agent running
    * in OpenCode. An idle VM still running with older sign-ins restarts T3 to take the new ones, and one about to sleep
    * first moves to a newer T3, as nobody waits for it then.
+   * A VM the user asked to sleep when done does not wait out the minutes, but waits for its background tasks.
    */
   async sweep(now = Date.now()) {
     const sleeps: Promise<unknown>[] = [];
@@ -2059,7 +2061,9 @@ export class Hub extends EventEmitter<HubEvents> {
     const idleMs = minutes * 60_000;
     // Only asked when the VM would otherwise restart or sleep, as asking runs a command on it. A busy OpenCode counts as
     // activity, so the next sweeps leave it for another idle period.
-    const due = this.fleet.stale(vmId) || now - (vm.lastActivityAt ?? vm.createdAt) >= idleMs;
+    const idle = now - (vm.lastActivityAt ?? vm.createdAt) >= idleMs;
+    const done = vm.sleepWhenDone && !threadsOf(shell).some(inBackground);
+    const due = this.fleet.stale(vmId) || idle || done;
     const openCode = due && !hasLiveWork(shell) && (await this.fleet.openCodeBusy(vmId));
     if (!openCode && (await this.updateCredentials(vmId, shell))) return;
     if (hasLiveWork(shell) || openCode || this.runDue(vmId, now)) {
@@ -2070,16 +2074,17 @@ export class Hub extends EventEmitter<HubEvents> {
     }
     this.setBusy(vmId, false);
     this.updateForModels(vmId);
-    // An update holds the VM awake until it is done.
-    if (this.fleet.leased(vmId) || now - (vm.lastActivityAt ?? vm.createdAt) < idleMs) return;
+    // An update holds the VM awake until it is done. The user may have taken a sleep back while the VM was asked what runs.
+    const wanted = () => idle || (done && this.store.vm(vmId)?.sleepWhenDone);
+    if (this.fleet.leased(vmId) || !wanted()) return;
     let current: Shell | undefined = shell;
     if (this.fleet.t3Update(vm)) {
       await this.restartT3(vmId);
       // Used meanwhile, so it stays awake another idle period. Failed or not, an update never keeps it from sleeping.
-      if (this.store.vm(vmId)?.lastActivityAt !== vm.lastActivityAt) return;
+      if (this.store.vm(vmId)?.lastActivityAt !== vm.lastActivityAt || !wanted()) return;
       current = undefined;
     }
-    this.traffic.record({ kind: "system", operation: `Idle ${minutes} min, sleeping VM`, vmId });
+    this.traffic.record({ kind: "system", operation: idle ? `Idle ${minutes} min, sleeping VM` : "Work done, sleeping VM", vmId });
     await this.sleepVm(vmId, current);
   }
 

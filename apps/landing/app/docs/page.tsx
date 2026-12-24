@@ -467,6 +467,10 @@ bun run compile        # dist/vmbridge
                 readable in T3 Code while it sleeps.
               </p>
               <p>
+                You can also put a VM to sleep in the dashboard. While an agent works on it, <strong>Sleep when done</strong> waits for the work and any
+                background tasks to finish.
+              </p>
+              <p>
                 Send a message in a sleeping thread and T3 Code shows <Code>Waking the boxd VM...</Code> until the VM answers. Then the message goes
                 through as usual. A prompt or request from OpenCode wakes a sleeping VM the same way.
               </p>

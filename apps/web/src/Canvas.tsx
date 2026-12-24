@@ -41,7 +41,7 @@ import { toast } from "sonner";
 import { useAction } from "@/hooks/use-action";
 import { sinceText } from "@/lib/devices";
 import { cn } from "@/lib/utils";
-import { canSleep, costNow, isAwake, removeLabel, startAction, startLabel, vmStatus, vmTitle, type VmAction } from "@/lib/vm-status";
+import { actionLabel, costNow, isAwake, removeLabel, sleepAction, startAction, vmStatus, vmTitle, type VmAction } from "@/lib/vm-status";
 import { ago, api, useTick } from "./api.ts";
 import { Logo, ProjectIcon, ProviderLogo } from "./brand.tsx";
 import { SizeOption } from "./price.tsx";
@@ -542,6 +542,7 @@ function CanvasMenu({
   children: ReactNode;
 }) {
   const create = (body: object) => attempt(api("/vms", { body }));
+  const sleep = target && sleepAction(target);
   const start = target && startAction(target);
   return (
     <ContextMenu>
@@ -556,16 +557,16 @@ function CanvasMenu({
               <HugeiconsIcon icon={InformationCircleIcon} strokeWidth={1.75} />
               Details
             </ContextMenuItem>
-            {canSleep(target) && (
-              <ContextMenuItem onSelect={() => onAct("sleep", [target])}>
+            {sleep && (
+              <ContextMenuItem onSelect={() => onAct(sleep, [target])}>
                 <HugeiconsIcon icon={Moon02Icon} strokeWidth={1.75} />
-                Sleep
+                {actionLabel(sleep, target)}
               </ContextMenuItem>
             )}
             {start && (
               <ContextMenuItem onSelect={() => onAct(start, [target])}>
                 <HugeiconsIcon icon={PowerIcon} strokeWidth={1.75} />
-                {startLabel(target)}
+                {actionLabel(start, target)}
               </ContextMenuItem>
             )}
             <ContextMenuSeparator />
@@ -796,6 +797,7 @@ export function VmDetails({
   const awake = isAwake(vm);
   const status = vmStatus(vm, now);
   const title = vmTitle(vm, overview.projects);
+  const sleep = sleepAction(vm);
   const start = startAction(vm);
   const rows: [string, string][] = [
     ["Cost now (estimate)", costNow(vm.cost)],
@@ -896,13 +898,13 @@ export function VmDetails({
         {start && (
           <Button variant={vm.state === "error" ? "default" : "outline"} size="lg" className="flex-1" disabled={busy} onClick={() => onAct(start, [vm])}>
             <HugeiconsIcon icon={PowerIcon} data-icon="inline-start" strokeWidth={1.75} />
-            {startLabel(vm)}
+            {actionLabel(start, vm)}
           </Button>
         )}
-        {canSleep(vm) && (
-          <Button variant="outline" size="lg" className="flex-1" disabled={busy} onClick={() => onAct("sleep", [vm])}>
+        {sleep && (
+          <Button variant="outline" size="lg" className="flex-1" disabled={busy} onClick={() => onAct(sleep, [vm])}>
             <HugeiconsIcon icon={Moon02Icon} data-icon="inline-start" strokeWidth={1.75} />
-            Sleep
+            {actionLabel(sleep, vm)}
           </Button>
         )}
         <Button variant="destructive" size="lg" className="flex-1" disabled={busy} onClick={() => onAct("delete", [vm])}>

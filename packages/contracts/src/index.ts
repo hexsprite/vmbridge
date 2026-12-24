@@ -415,6 +415,8 @@ export interface VmInfo {
   lastSleptAt: number | null;
   /** Minutes it sits idle before it sleeps. */
   idleMinutes: number;
+  /** The user asked for it to sleep as soon as nothing runs on it. */
+  sleepWhenDone: boolean;
   /** When the idle timer will put the VM to sleep, if it is awake and idle. */
   sleepsAt: number | null;
   projects: string[];

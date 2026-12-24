@@ -15,8 +15,8 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { ButtonGroup } from "@/components/ui/button-group";
-import { interrupts, removeLabel, vmTitle, type VmAction } from "@/lib/vm-status";
-import { api } from "./api.ts";
+import { interrupts, isAwake, removeLabel, vmTitle, works, type VmAction } from "@/lib/vm-status";
+import { api, ApiError } from "./api.ts";
 import { Canvas, NewVm, VmDetails } from "./Canvas.tsx";
 import { VmList } from "./VmList.tsx";
 
@@ -46,23 +46,41 @@ function saveView(view: View) {
   } catch {}
 }
 
-const requests: Record<VmAction, (id: string) => Promise<unknown>> = {
-  sleep: (id) => api(`/vms/${id}/sleep`, { body: {} }),
-  wake: (id) => api(`/vms/${id}/wake`, { body: {} }),
-  create: (id) => api(`/vms/${id}/create`, { body: {} }),
-  delete: (id) => api(`/vms/${id}`, { method: "DELETE" }),
+const actions: Record<VmAction, { send: (id: string) => Promise<unknown>; verb: string }> = {
+  sleep: { send: (id) => api(`/vms/${id}/sleep`, { body: {} }), verb: "sleep" },
+  "sleep-now": { send: (id) => api(`/vms/${id}/sleep`, { body: { force: true } }), verb: "sleep" },
+  "sleep-when-done": { send: (id) => api(`/vms/${id}/sleep`, { body: { whenDone: true } }), verb: "sleep" },
+  "cancel-sleep": { send: (id) => api(`/vms/${id}/sleep`, { method: "DELETE" }), verb: "cancel the sleep of" },
+  wake: { send: (id) => api(`/vms/${id}/wake`, { body: {} }), verb: "wake" },
+  create: { send: (id) => api(`/vms/${id}/create`, { body: {} }), verb: "create" },
+  delete: { send: (id) => api(`/vms/${id}`, { method: "DELETE" }), verb: "delete" },
 };
+
+interface Failure {
+  vm: VmInfo;
+  reason: string;
+  /** Something runs on the VM, which the user can decide about. */
+  running: boolean;
+}
+
+interface Question {
+  action: "sleep" | "delete";
+  ids: string[];
+  open: boolean;
+  /** What the server said still runs, by VM: more than the dashboard may know yet. */
+  running?: Record<string, string>;
+}
 
 /** One request per VM, and those that failed. Four at a time: browsers allow six to a server, and the live updates hold one. */
 export async function sendEach(action: VmAction, vms: VmInfo[]) {
   const queue = [...vms];
-  const failed: { vm: VmInfo; reason: string }[] = [];
+  const failed: Failure[] = [];
   const worker = async () => {
     for (let vm = queue.shift(); vm; vm = queue.shift()) {
       try {
-        await requests[action](vm.id);
+        await actions[action].send(vm.id);
       } catch (error) {
-        failed.push({ vm, reason: error instanceof Error ? error.message : String(error) });
+        failed.push({ vm, reason: error instanceof Error ? error.message : String(error), running: error instanceof ApiError && error.status === 409 });
       }
     }
   };
@@ -75,7 +93,7 @@ export function Vms({ overview, traffic, onPair }: { overview: Overview; traffic
   const [selected, setSelected] = useState<string | null>(null);
   const [checked, setChecked] = useState<ReadonlySet<string>>(new Set());
   const [pending, setPending] = useState<ReadonlySet<string>>(new Set());
-  const [asking, setAsking] = useState<{ action: "sleep" | "delete"; ids: string[]; open: boolean }>({ action: "sleep", ids: [], open: false });
+  const [asking, setAsking] = useState<Question>({ action: "sleep", ids: [], open: false });
   // Closing the details puts the keyboard back where it was.
   const opener = useRef<Element | null>(null);
   const asker = useRef<Element | null>(null);
@@ -90,12 +108,20 @@ export function Vms({ overview, traffic, onPair }: { overview: Overview; traffic
   const run = async (action: VmAction, vms: VmInfo[]) => {
     const ids = new Set(vms.map((entry) => entry.id));
     setPending((current) => new Set([...current, ...ids]));
-    const failed = await sendEach(action, vms);
+    const results = await sendEach(action, vms);
     setPending((current) => new Set([...current].filter((id) => !ids.has(id))));
     // Those that failed stay checked, to try again.
-    setChecked((current) => new Set([...current].filter((id) => !ids.has(id) || failed.some((entry) => entry.vm.id === id))));
+    setChecked((current) => new Set([...current].filter((id) => !ids.has(id) || results.some((entry) => entry.vm.id === id))));
+    // Work started just before the click, so the user gets the question after all.
+    const refused = action === "sleep" ? results.filter((entry) => entry.running) : [];
+    if (refused.length > 0) {
+      asker.current = document.activeElement;
+      setAsking({ action: "sleep", ids: refused.map((entry) => entry.vm.id), open: true, running: Object.fromEntries(refused.map((entry) => [entry.vm.id, entry.reason])) });
+    }
+    const failed = results.filter((entry) => !refused.includes(entry));
     if (failed.length === 0) return;
-    toast.error(vms.length === 1 ? `Could not ${action} ${vmTitle(vms[0]!, overview.projects)}` : `Could not ${action} ${failed.length} of ${vms.length} VMs`, {
+    const { verb } = actions[action];
+    toast.error(vms.length === 1 ? `Could not ${verb} ${vmTitle(vms[0]!, overview.projects)}` : `Could not ${verb} ${failed.length} of ${vms.length} VMs`, {
       duration: 15_000,
       // Not at the bottom, where it would cover the details' own buttons, such as "Try again".
       position: "top-center",
@@ -166,9 +192,10 @@ export function Vms({ overview, traffic, onPair }: { overview: Overview; traffic
         // Looked up on each render, so it names work that started, or a repository that joined, while it was open.
         vms={overview.vms.filter((entry) => asking.ids.includes(entry.id))}
         projects={overview.projects}
+        running={asking.running}
         onClose={() => setAsking((current) => ({ ...current, open: false }))}
         onClosed={() => refocus(asker.current)}
-        onConfirm={(vms) => void run(asking.action, vms)}
+        onConfirm={(action, vms) => void run(action, vms)}
       />
     </div>
   );
@@ -181,6 +208,7 @@ export function Confirm({
   open,
   vms,
   projects,
+  running: refused = {},
   onClose,
   onClosed,
   onConfirm,
@@ -189,12 +217,20 @@ export function Confirm({
   open: boolean;
   vms: VmInfo[];
   projects: ProjectInfo[];
+  running?: Record<string, string>;
   onClose: () => void;
   onClosed: () => void;
-  onConfirm: (vms: VmInfo[]) => void;
+  onConfirm: (action: VmAction, vms: VmInfo[]) => void;
 }) {
   const [only] = vms.length === 1 ? vms : [];
-  const running = vms.flatMap((vm) => interrupts(vm, vmTitle(vm, projects)));
+  const running = vms.flatMap((vm) => {
+    const title = vmTitle(vm, projects);
+    const lines = interrupts(vm, title);
+    const reason = refused[vm.id];
+    return lines.length > 0 || !reason ? lines : [only ? reason : `${title}: ${reason}`];
+  });
+  // A question waits for the user however long, so only for work that ends by itself.
+  const canWait = action === "sleep" && vms.some((vm) => works(vm) || (refused[vm.id] && isAwake(vm)));
   // Deleting several names each one, since only their number is in the title.
   const lines = action === "delete" && !only ? [...running, ...vms.map((vm) => vmTitle(vm, projects))] : running;
   const verb = action === "sleep" ? "Sleep" : removeLabel(vms);
@@ -229,9 +265,14 @@ export function Confirm({
         </AlertDialogHeader>
         <AlertDialogFooter>
           <AlertDialogCancel>Cancel</AlertDialogCancel>
-          <AlertDialogAction variant={action === "delete" ? "destructive" : "default"} disabled={vms.length === 0} onClick={() => onConfirm(vms)}>
-            {action === "delete" ? verb : running.length > 0 ? "Sleep anyway" : "Sleep"}
+          <AlertDialogAction
+            variant={action === "delete" ? "destructive" : canWait ? "outline" : "default"}
+            disabled={vms.length === 0}
+            onClick={() => onConfirm(action === "sleep" && running.length > 0 ? "sleep-now" : action, vms)}
+          >
+            {action === "delete" ? verb : running.length > 0 ? "Sleep now" : "Sleep"}
           </AlertDialogAction>
+          {canWait && <AlertDialogAction onClick={() => onConfirm("sleep-when-done", vms)}>Sleep when done</AlertDialogAction>}
         </AlertDialogFooter>
       </AlertDialogContent>
     </AlertDialog>

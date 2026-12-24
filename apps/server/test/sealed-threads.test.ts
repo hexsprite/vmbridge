@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDatabase } from "../src/bun/sqlite.ts";
-import { migrate, migrations } from "../src/db.ts";
+import { migrations } from "../src/db.ts";
 import { SavedThreadSearch } from "../src/gateway/search.ts";
 import type { Projection } from "../src/gateway/types.ts";
 import { databasePath, start } from "../src/index.ts";
@@ -16,8 +16,6 @@ afterEach(() => {
   for (const dir of temps.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
-const step = migrations.findIndex((sql) => sql.includes("unsealed_projections"));
-
 /** A thread whose one message is `text`, padded over several stored parts when `long`. */
 const thread = (text: string, long = false): Projection => ({
   visibleTurnItems: [{ visibility: "local", item: { type: "user_message", messageId: "m", text } }],
@@ -25,11 +23,9 @@ const thread = (text: string, long = false): Projection => ({
   ...(long ? { filler: "é".repeat(1_300_000) } : {}),
 });
 
-/** Saves threads the way versions before this one did, in a database that then gets the change. */
+/** Saves threads the way versions before this one did, then makes the change to the database that marks them. */
 function withOldThreads(path: string, threads: Record<string, Projection>) {
   const db = openDatabase(path);
-  db.exec("DROP TABLE unsealed_projections");
-  db.run("DELETE FROM migrations WHERE version > ?", step);
   db.run("INSERT INTO vms (id, provider, name, size, state, created_at) VALUES ('vm', 'e2b', 'vm', '2x2', 'sleeping', 0)");
   for (const [id, data] of Object.entries(threads)) {
     const text = JSON.stringify(data);
@@ -38,6 +34,7 @@ function withOldThreads(path: string, threads: Record<string, Projection>) {
       db.run("INSERT INTO projection_parts (thread_id, seq, data) VALUES (?, ?, ?)", id, seq, text.slice(seq * 600_000, (seq + 1) * 600_000));
     }
   }
+  db.exec(migrations.find((sql) => sql.includes("unsealed_projections"))!);
   return db;
 }
 
@@ -47,7 +44,6 @@ const stored = (db: Pick<ReturnType<typeof openDatabase>, "all">) =>
 test("threads saved before stay readable and searchable while they are encrypted, a few at a time", async () => {
   const threads = { a: thread("the zebra password", true), b: thread("a second zebra"), c: thread("nothing here") };
   const db = withOldThreads(":memory:", threads);
-  migrate(db);
   const store = new Store(db, testEncryption);
   const search = async () => {
     const saved = Object.keys(threads).map((threadId) => ({ threadId, projectId: "p", vmId: "vm", version: "1" }));
@@ -72,7 +68,6 @@ test("threads saved before stay readable and searchable while they are encrypted
 
 test("a thread saved again before its turn is encrypted by that", () => {
   const db = withOldThreads(":memory:", { a: thread("old") });
-  migrate(db);
   const store = new Store(db, testEncryption);
   store.saveProjection("a", "vm", "2", null, thread("new"));
   expect(store.hasUnsealedProjections()).toBe(false);

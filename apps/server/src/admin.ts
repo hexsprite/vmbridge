@@ -30,6 +30,8 @@ import { FolderNotListed, message, providerValues, type Fleet, type Notice } fro
 import type { Hub } from "./gateway/hub.ts";
 import { keptIconHeaders, projectIcon } from "./gateway/icons.ts";
 import type { T3Gateway } from "./gateway/http.ts";
+import type { Commands } from "./gateway/exec.ts";
+import { sleepUnlessRunning, sleepWhenDone } from "./gateway/sleep.ts";
 import { projectHost } from "./gateway/opencode-auth.ts";
 import { openCodePrefix, type OpenCodeGateway } from "./gateway/opencode.ts";
 import { newToken } from "./auth/tokens.ts";
@@ -101,6 +103,7 @@ export interface AdminDeps {
   usage: Usage;
   budget: Budget;
   notifications: Notifications;
+  commands: Commands;
 }
 
 export class BadRequest extends Error {}
@@ -745,8 +748,21 @@ export class Admin {
       // A fresh reading for an open details panel. It never wakes the VM.
       if (action === "stats" && method === "GET") return json(await this.deps.stats.sample(id));
       if (action === "starts" && method === "GET") return json(store.starts(id));
+      // Refused while something runs, which may have started since the dashboard last heard, unless told to go ahead
+      // (`force`) or to wait for it (`whenDone`).
       if (action === "sleep" && method === "POST") {
-        await hub.sleepNow(id);
+        const { force, whenDone } = await body(request);
+        if (force === true) await hub.sleepNow(id);
+        else {
+          const running = await (whenDone === true ? sleepWhenDone : sleepUnlessRunning)(this.deps, id);
+          if (running.length > 0) return json({ error: `Still running: ${running.join(", ")}.` }, 409);
+        }
+        return json({ ok: true });
+      }
+      // Takes back a sleep asked for with `whenDone`.
+      if (action === "sleep" && method === "DELETE") {
+        store.updateVm(id, { sleepWhenDone: false });
+        fleet.emit("changed");
         return json({ ok: true });
       }
       if (action === "delete-folder" && method === "POST") {
@@ -943,6 +959,7 @@ export class Admin {
           lastConnectedAt: vm.lastConnectedAt,
           lastSleptAt: vm.lastSleptAt,
           idleMinutes,
+          sleepWhenDone: vm.sleepWhenDone,
           sleepsAt: idle ? (vm.lastActivityAt ?? vm.createdAt) + idleMinutes * 60_000 : null,
           projects: projects.filter((project) => project.vms.some((entry) => entry.vmId === vm.id)).map((project) => project.id),
           sessions: hub.vmThreads(vm.id).map((thread) => {

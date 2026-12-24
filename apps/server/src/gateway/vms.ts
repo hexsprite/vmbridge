@@ -1,14 +1,11 @@
 // `vb ls`, `new`, `wake`, `sleep` and `rm`: what the dashboard does with VMs, for paired devices.
 import type { DeviceVm, Overview, VmActionEvent } from "@vmbridge/contracts";
 import { BadRequest, body, vmChoice } from "../admin.ts";
-import { mayBeAwake, message, type Fleet } from "../fleet.ts";
+import { message, type Fleet } from "../fleet.ts";
 import { providers } from "../providers/index.ts";
 import type { Store, VmRow } from "../store.ts";
-import { describeOpenCodeSessions, type OpenCodeSessions } from "../vm/opencode-sessions.ts";
-import type { Commands } from "./exec.ts";
-import type { Hub } from "./hub.ts";
 import { jsonLines } from "./json-lines.ts";
-import { hasLiveWork, str, threadActivity, threadsOf, type Shell } from "./types.ts";
+import { runningOn, type SleepDeps } from "./sleep.ts";
 
 const vmsPath = "/api/vmbridge/vms";
 const vmPath = /^\/api\/vmbridge\/vms\/([^/]+)(?:\/(wake|sleep))?$/;
@@ -26,34 +23,8 @@ export function findVm(store: Store, reference: string): VmRow {
   return vm;
 }
 
-interface Deps {
-  store: Store;
-  hub: Hub;
-  openCodeSessions: OpenCodeSessions;
-  commands: Commands;
+interface Deps extends SleepDeps {
   overview: () => Overview;
-}
-
-/** Titles of what runs on a VM, which a sleep or delete would cut off. */
-async function runningOn({ store, hub, openCodeSessions, commands }: Deps, vm: VmRow): Promise<string[]> {
-  const { fleet } = hub;
-  if (!mayBeAwake(vm) && !fleet.machineReady(vm.id)) return [];
-  const backend = fleet.backend(vm.id);
-  const [shell, openCodeBusy] = await Promise.all([
-    backend?.json<Shell>("/api/orchestration/shell").catch(() => null),
-    backend && fleet.openCodeBusy(vm.id),
-  ]);
-  // What the VM last reported stands in for one that does not answer now.
-  const running = (shell ? threadsOf(shell) : hub.vmThreads(vm.id))
-    // A thread that waits for a background task counts here too: the sleep would end that task.
-    .filter((thread) => hasLiveWork({ threads: [thread] }) || threadActivity(thread).state === "waiting")
-    .map((thread) => str(thread.title) ?? "Untitled");
-  const openCode = describeOpenCodeSessions(openCodeSessions.get(vm.id), vm.id, store)
-    .filter((session) => session.activity.state === "working")
-    .map((session) => session.title);
-  // Its sessions are read only every few seconds, so OpenCode itself says whether any agent runs now.
-  if (openCodeBusy ?? openCode.length) running.push(...(openCode.length ? openCode : ["OpenCode"]));
-  return [...running, ...commands.on(vm.id)];
 }
 
 /** Why a wake failed, as the dashboard shows it. */

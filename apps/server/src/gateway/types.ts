@@ -80,6 +80,9 @@ export function threadActivity(thread: Wire): SessionActivity {
   return { state: "idle", since: null };
 }
 
+/** Nothing runs in the thread itself, but a task it started does, or it waits for another thread. */
+export const inBackground = (thread: Wire) => threadActivity(thread).state === "waiting";
+
 /** Working threads keep a VM awake. Open UIs do not. */
 export const hasLiveWork = (shell: Shell) => threadsOf(shell).some((thread) => {
   const state = (thread.handoff as Wire | undefined)?.state;

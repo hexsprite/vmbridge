@@ -547,6 +547,8 @@ export const migrations = [
   CREATE TABLE IF NOT EXISTS unsealed_projections (thread_id TEXT PRIMARY KEY);
   INSERT OR IGNORE INTO unsealed_projections (thread_id) SELECT thread_id FROM projections;
   `,
+  // VMs asked to sleep once their work is done (see gateway/sleep.ts).
+  `ALTER TABLE vms ADD COLUMN sleep_when_done INTEGER NOT NULL DEFAULT 0;`,
 ];
 
 /**
