@@ -360,6 +360,12 @@ export interface Usage {
   total: number;
 }
 
+/** A folder on a VM, with everything in it. */
+export interface VmFolder {
+  path: string;
+  bytes: number;
+}
+
 /** One reading of an awake VM's resources. A part the VM could not report is null. */
 export interface VmStats {
   /** When VM Bridge took the reading. */
@@ -432,6 +438,8 @@ export interface VmInfo {
   spotRisk: SpotRisk | null;
   cost: VmCost;
   progress: VmProgress | null;
+  /** The largest folders that can be deleted, when a full disk kept the VM from waking. */
+  fullDisk: VmFolder[] | null;
 }
 
 /** What a VM costs, estimated in US dollars as the Usage page does. */

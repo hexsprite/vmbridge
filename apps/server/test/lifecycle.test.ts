@@ -9,7 +9,7 @@ import { BudgetReached } from "../src/budget.ts";
 import { bunMachine } from "../src/bun/machine.ts";
 import { openSocket } from "../src/bun/socket.ts";
 import { openDatabase } from "../src/bun/sqlite.ts";
-import { Fleet, watchRunningMs } from "../src/fleet.ts";
+import { Fleet, FolderNotListed, watchRunningMs } from "../src/fleet.ts";
 import { Clones } from "../src/gateway/clones.ts";
 import { FileTrees } from "../src/gateway/files.ts";
 import { Hub } from "../src/gateway/hub.ts";
@@ -1063,7 +1063,43 @@ describe("waking", () => {
     await expect(fleet.ensure(vm.id)).rejects.toThrow("Disk full. Largest folders: /workspace/app/node_modules (2.0 GB)");
     expect(cleared).toHaveLength(1);
     expect(events).toEqual(["wake", "sleep"]);
-    expect(store.vm(vm.id)).toMatchObject({ state: "error", error: "Disk full. Largest folders: /workspace/app/node_modules (2.0 GB)" });
+    expect(store.vm(vm.id)).toMatchObject({ state: "error", error: "Disk full." });
+    expect(fleet.fullDisk(vm.id)).toEqual([{ path: "/workspace/app/node_modules", bytes: 2 * 2 ** 30 }]);
+  });
+
+  test("a listed folder is deleted once the user says so, as part of the wake that follows, and never later", async () => {
+    const { fleet, vm, box } = await fullDisk(false);
+    const path = "/workspace/app/node_modules";
+    const deletes: string[] = [];
+    const run = box.run.bind(box);
+    let room = false;
+    let denied = true;
+    box.run = (async (command: string, options?: { stdin?: string }) => {
+      if (command.startsWith("rm -rf -- ")) {
+        deletes.push(command);
+        if (denied) return { ...failed, output: "rm: cannot remove 'x': Permission denied" };
+        room = true;
+        return ok();
+      }
+      return room && command === "bash -s" ? ok() : run(command, options);
+    }) as Box["run"];
+
+    // Nothing was listed yet.
+    expect(() => fleet.deleteFolder(vm.id, path)).toThrow(FolderNotListed);
+    await fleet.ensure(vm.id).catch(() => {});
+    for (const other of ["/workspace/app", `${path}/`, "/"]) expect(() => fleet.deleteFolder(vm.id, other)).toThrow(FolderNotListed);
+    expect(deletes).toEqual([]);
+
+    // One that could not be deleted says why, stays listed, and is not tried by the next wake.
+    await expect(fleet.deleteFolder(vm.id, path)).rejects.toThrow("Permission denied");
+    expect(fleet.fullDisk(vm.id)).toHaveLength(1);
+    await fleet.ensure(vm.id).catch(() => {});
+    expect(deletes).toHaveLength(1);
+
+    denied = false;
+    await fleet.deleteFolder(vm.id, path).catch(() => {});
+    expect(deletes).toEqual([`rm -rf -- '${path}'`, `rm -rf -- '${path}'`]);
+    expect(fleet.fullDisk(vm.id)).toBeNull();
   });
 
   test("a full disk is cleared for a wake OpenCode asked for too", async () => {

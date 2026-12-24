@@ -1,17 +1,12 @@
+import type { VmFolder } from "@vmbridge/contracts";
 import type { Box } from "../providers/index.ts";
-import { checkoutRoot, root, t3DataDir } from "./runtime.ts";
-
-/** A folder on a VM, with everything in it. */
-export interface Folder {
-  path: string;
-  bytes: number;
-}
+import { check, checkoutRoot, quote, root, t3DataDir } from "./runtime.ts";
 
 const gigabytes = (bytes: number) => `${(bytes / 2 ** 30).toFixed(1)} GB`;
 
 /** A VM that could not wake for lack of disk space, even without VM Bridge's own caches. */
 export class DiskFull extends Error {
-  constructor(readonly folders: Folder[]) {
+  constructor(readonly folders: VmFolder[]) {
     const largest = folders.slice(0, 3).map(({ path, bytes }) => `${path} (${gigabytes(bytes)})`);
     super(largest.length ? `Disk full. Largest folders: ${largest.join(", ")}` : "Disk full.");
   }
@@ -39,6 +34,9 @@ export async function largestFolders(box: Box) {
   return pickFolders(result?.stdout ?? "");
 }
 
+/** Deletes a folder the user picked from `largestFolders` and confirmed. */
+export const deleteFolder = (box: Box, path: string) => check(box, `rm -rf -- ${quote(path)}`, `Deleting ${path}`, 5 * 60_000);
+
 const isInside = (path: string, folder: string) => path.startsWith(`${folder}/`);
 /** Taken whole: nobody deletes part of a `node_modules` or a hidden folder. The hidden ones named here hold several things. */
 const insideWhole = /\/(?:node_modules|\.(?!cache\/|local\/|worktrees\/|vmbridge\/)[^/]+)\/./;
@@ -50,7 +48,7 @@ const worktreeFolders = [`${t3DataDir}/worktrees`, `${checkoutRoot}/.worktrees`]
  * nowhere else, and what fills it, such as its `node_modules`, is listed instead. Nor what VM Bridge, T3 and OpenCode
  * keep on the VM. A folder mostly filled by one of its own stands aside for that one, and none is listed inside another.
  */
-export function pickFolders(output: string): Folder[] {
+export function pickFolders(output: string): VmFolder[] {
   const home = /^home (\/[^/\n].*?)\/*$/m.exec(output)?.[1];
   const bases = home ? [checkoutRoot, home] : [checkoutRoot];
   const kept = [root, ...(home ? [`${home}/.local/share/opencode`] : [])];

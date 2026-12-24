@@ -26,7 +26,7 @@ import { InvalidPassword, TooManyAttempts, type DashboardAuth } from "./auth/das
 import { testAddress } from "./connection-test.ts";
 import { fetchGitHubAccount, fetchGitHubRepos, GitHubRejected, type PullRequests } from "./github.ts";
 import type { Clients } from "./auth/clients.ts";
-import { message, providerValues, type Fleet, type Notice } from "./fleet.ts";
+import { FolderNotListed, message, providerValues, type Fleet, type Notice } from "./fleet.ts";
 import type { Hub } from "./gateway/hub.ts";
 import { keptIconHeaders, projectIcon } from "./gateway/icons.ts";
 import type { T3Gateway } from "./gateway/http.ts";
@@ -197,7 +197,7 @@ export class Admin {
       return await this.route(request, path, address);
     } catch (error) {
       if (error instanceof TooManyAttempts) return json({ error: error.message }, 429);
-      if (error instanceof BadRequest || error instanceof InvalidPassword || error instanceof InvalidSignIn || error instanceof GitHubRejected || error instanceof SkillError || error instanceof InstructionsError) return json({ error: error.message }, 400);
+      if (error instanceof BadRequest || error instanceof InvalidPassword || error instanceof InvalidSignIn || error instanceof GitHubRejected || error instanceof SkillError || error instanceof InstructionsError || error instanceof FolderNotListed) return json({ error: error.message }, 400);
       return json({ error: message(error) }, 500);
     }
   }
@@ -742,6 +742,13 @@ export class Admin {
         await hub.sleepNow(id);
         return json({ ok: true });
       }
+      if (action === "delete-folder" && method === "POST") {
+        const { path } = await body(request);
+        // Exactly as listed, so not trimmed. The fleet refuses any other.
+        if (typeof path !== "string") throw new BadRequest("Name the folder.");
+        void fleet.deleteFolder(id, path).catch(() => {});
+        return json({ ok: true });
+      }
       if (!action && method === "DELETE") {
         await hub.deleteVm(id);
         return json({ ok: true });
@@ -964,6 +971,7 @@ export class Admin {
           ),
           cost: { ...(costs.get(vm.id) ?? { hourly: null, diskOnly: false }), month: month.get(vm.id) ?? { amount: 0, partial: false } },
           progress: fleet.progress(vm.id),
+          fullDisk: fleet.fullDisk(vm.id),
         };
       });
     return {

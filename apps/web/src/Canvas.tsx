@@ -47,6 +47,7 @@ import { Logo, ProjectIcon, ProviderLogo } from "./brand.tsx";
 import { SizeOption } from "./price.tsx";
 import { CopyButton } from "./CopyButton.tsx";
 import { VmLogsLink } from "./Logs.tsx";
+import { LargestFolders } from "./LargestFolders.tsx";
 import { ConnectOpenCode } from "./OpenCode.tsx";
 import { AgentAvatar, OpenCodeSessionItem, T3SessionItem } from "./SessionRow.tsx";
 import { RecentStarts, StartLine, StartSteps } from "./VmStarts.tsx";
@@ -842,6 +843,7 @@ export function VmDetails({
         </div>
         {vm.progress && <StartSteps progress={vm.progress} />}
         {vm.error && <p className="rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-[13px] text-destructive">{vm.error}</p>}
+        {vm.state === "error" && vm.fullDisk && <LargestFolders vm={vm} folders={vm.fullDisk} />}
         {vm.state !== "error" && vm.problem && (
           <p className="rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-[13px] text-destructive">{vm.problem}</p>
         )}

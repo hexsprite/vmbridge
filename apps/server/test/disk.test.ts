@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Box } from "../src/providers/index.ts";
-import { DiskFull, isDiskFull, largestFolders, pickFolders } from "../src/vm/disk.ts";
+import { deleteFolder, DiskFull, isDiskFull, largestFolders, pickFolders } from "../src/vm/disk.ts";
 
 const temps: string[] = [];
 afterEach(() => {
@@ -106,6 +106,27 @@ describe("the folders to free space from", () => {
     } as unknown as Box;
     expect((await largestFolders(box)).map(({ path }) => path)).toEqual(["/workspace/my app/node_modules", join(dir, "home/.cache/tool")]);
   });
+});
+
+test("deleting a folder deletes that one only, whatever its name", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "vmbridge-disk-"));
+  temps.push(dir);
+  const box = {
+    run: async (command: string) => {
+      const run = Bun.spawnSync(["bash", "-c", command], { cwd: dir });
+      return { ok: run.exitCode === 0, exitCode: run.exitCode, stdout: "", output: run.stderr.toString() };
+    },
+  } as unknown as Box;
+  mkdirSync(join(dir, "elsewhere/kept"), { recursive: true });
+  for (const name of ["it's $(touch ran) `touch ran` \"x\" *", "-rf", "two words"]) {
+    mkdirSync(join(dir, "in", name, "deep"), { recursive: true });
+    symlinkSync(join(dir, "elsewhere"), join(dir, "in", name, "link"));
+    mkdirSync(join(dir, "in", "two"), { recursive: true });
+    await deleteFolder(box, join(dir, "in", name));
+    expect(readdirSync(join(dir, "in"))).toEqual(["two"]);
+  }
+  expect(readdirSync(dir).toSorted()).toEqual(["elsewhere", "in"]);
+  expect(existsSync(join(dir, "elsewhere/kept"))).toBe(true);
 });
 
 describe("a full disk", () => {

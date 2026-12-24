@@ -1,8 +1,8 @@
 import { randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { SandboxError, type Preview } from "@opencoredev/sandbox-sdk";
-import type { ProviderId, ProviderSetup, StartPart, StartStep, Usage, VmProgress, VmSize, VmStart, VmState } from "@vmbridge/contracts";
-import { type Box, defaultIdleMinutes, type Driver, hasSize, providers, sizeOf } from "./providers/index.ts";
+import type { ProviderId, ProviderSetup, StartPart, StartStep, Usage, VmFolder, VmProgress, VmSize, VmStart, VmState } from "@vmbridge/contracts";
+import { defaultIdleMinutes, hasSize, providers, sizeOf, type Box, type Driver } from "./providers/index.ts";
 import { isNoCapacity, isTakenBack, type CreateVm, type SignIn } from "./providers/types.ts";
 import { median } from "./analytics.ts";
 import { BudgetReached } from "./budget.ts";
@@ -18,7 +18,7 @@ import { githubName } from "./gateway/repos.ts";
 import { hasLiveWork, type Shell } from "./gateway/types.ts";
 import type { Skills } from "./skills.ts";
 import { Bases } from "./vm/bases.ts";
-import { DiskFull, isDiskFull, largestFolders } from "./vm/disk.ts";
+import { deleteFolder, DiskFull, isDiskFull, largestFolders } from "./vm/disk.ts";
 import { newToken } from "./auth/tokens.ts";
 import {
   findWorktreeProgram,
@@ -81,6 +81,8 @@ export class NoProvider extends Error {
 
 /** A worktree `findWorktree` looked for is on none of the project's VMs, as opposed to one it could not open. */
 export class WorktreeGone extends Error {}
+
+export class FolderNotListed extends Error {}
 
 export class SettingUp extends Error {
   constructor(provider: ProviderId) {
@@ -250,6 +252,9 @@ export class Fleet extends EventEmitter<FleetEvents> {
   private readonly foundRunning = new Set<string>();
   /** Awake or asleep VMs the user was told are low on disk space (see `diskRead`). */
   private readonly lowDisks = new Set<string>();
+  /** The largest folders on VMs that could not wake for a full disk, and the one the user asked to delete on the next wake. */
+  private readonly fullDisks = new Map<string, VmFolder[]>();
+  private readonly deleting = new Map<string, string>();
   private closed = false;
   readonly bases: Bases;
 
@@ -821,6 +826,14 @@ export class Fleet extends EventEmitter<FleetEvents> {
       this.saveMachine(vmId, driver, box.id);
       if (wasAsleep && !providers[vm.provider].features.keepsMemory) this.restarted.add(box);
       const woken = box;
+      const folder = this.deleting.get(vmId);
+      if (folder) {
+        this.emit("wakeDetail", vmId, `Deleting ${folder}`);
+        await deleteFolder(box, folder);
+        this.traffic.record({ kind: "system", operation: `Deleted ${folder}`, vmId });
+        watch.lap("delete folder");
+      }
+      this.fullDisks.delete(vmId);
       // A T3 server still running from before VM Bridge restarted may be in the middle of a turn: then the idle sweep restarts it later.
       const backend = await this.withRoom(vmId, box, signal, async () => this.connect(vm, woken, await version, async (preview, descriptor) => {
         if (wasAsleep || !vm.t3Token) return true;
@@ -861,6 +874,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       const reason = isNoCapacity(error) ? `${error.message} ${error.hint}` : message(error);
       // Once per wait for a machine: `retryWaiting` tries for as long as it takes.
       if (wasAsleep && !(isNoCapacity(error) && this.waiting.has(vmId))) this.store.recordStart(vm, kind, Math.round(performance.now() - started), steps, shortReason(reason));
+      if (error instanceof DiskFull) this.fullDisks.set(vmId, error.folders);
       // For how likely the provider is to take the VM back (see spot-risk.ts): each time it took the machine back, once,
       // even when the warning was missed, and each time it had no machine to start, once per wait. Only a provider of the
       // user's own machines takes them back, so elsewhere no room says nothing about that.
@@ -886,7 +900,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
         if (wasAsleep && usedByOpenCode) this.store.updateVm(vmId, { lastConnectedAt: Date.now() });
         // Woken but unusable: put it back to sleep so it does not run, and bill, outside the idle sweep.
         if (box && (wasAsleep || unused) && !usedByOpenCode) await this.sleepBox(vmId, this.driver(vm.provider), box).catch((sleepError) => this.failed("sleep VM", sleepError, { vmId, provider: vm.provider }));
-        this.setState(vmId, "error", reason);
+        // The dashboard lists the folders itself.
+        this.setState(vmId, "error", error instanceof DiskFull ? "Disk full." : reason);
       }
       this.emit("wakeFailed", vmId, reason);
       throw error;
@@ -915,6 +930,23 @@ export class Fleet extends EventEmitter<FleetEvents> {
       this.emit("wakeDetail", vmId, "Disk full, finding the largest folders");
       throw new DiskFull(await largestFolders(box));
     }
+  }
+
+  /** The largest folders on a VM that could not wake for a full disk, or null when its last wake got further. */
+  fullDisk(vmId: string) {
+    return this.fullDisks.get(vmId) ?? null;
+  }
+
+  /**
+   * Deletes one of the `fullDisk` folders, as the user confirmed, and wakes the VM. The delete is part of the wake this
+   * starts, the only way into the VM, and is dropped with it: no later wake may delete anything.
+   */
+  deleteFolder(vmId: string, path: string) {
+    if (this.backend(vmId) || this.connecting.has(vmId) || !this.fullDisk(vmId)?.some((folder) => folder.path === path)) {
+      throw new FolderNotListed("That folder is no longer listed. Look at the VM again.");
+    }
+    this.deleting.set(vmId, path);
+    return this.ensure(vmId).finally(() => this.deleting.delete(vmId));
   }
 
   /** Tells the user when a VM's disk runs low, once until it has had clear room again. */
