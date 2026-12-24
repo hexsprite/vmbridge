@@ -186,6 +186,8 @@ pub struct State {
     pub permission: Permission,
     asked: bool,
     pub opens_at_login: bool,
+    /// Whether the panel shows.
+    pub open: bool,
     pub images: Option<ImageCache>,
     pub logos: HashMap<&'static str, Image>,
     /// Projects' logos, by URL.
@@ -217,6 +219,7 @@ impl State {
             permission: Permission::NotDetermined,
             asked: false,
             opens_at_login: false,
+            open: false,
             images: None,
             logos: HashMap::new(),
             icons: HashMap::new(),
@@ -441,6 +444,7 @@ impl State {
 
     /// The panel opened: shows what is true now rather than when the stream last spoke.
     pub fn opened(&mut self) {
+        self.open = true;
         for link in self.servers.iter().filter_map(|server| server.link.as_ref()) {
             link.refresh();
         }

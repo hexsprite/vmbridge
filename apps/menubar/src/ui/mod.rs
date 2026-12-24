@@ -38,7 +38,10 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     if let Some(toast) = &state.toast {
         wake = wake.min(toast.until);
     }
-    cx.wake_at_unix(wake);
+    // Rune also draws the closed panel when it changes, to open it at once. Times there can wait until it opens.
+    if state.open {
+        cx.wake_at_unix(wake);
+    }
     // When a page goes, its focus would move to whatever comes next, such as Quit, where a second Enter would press it.
     cx.no_focus_rescue();
 
@@ -371,6 +374,16 @@ mod tests {
         panel.key(KeyEvent { key, mods: Default::default() });
         panel.frame(0.0);
         panel
+    }
+
+    #[test]
+    fn a_closed_panel_does_not_keep_time() {
+        let mut panel = Runtime::new(State::new(None), view, SIZE, Env::new(true, 2.0));
+        panel.frame(0.0);
+        assert!(panel.next_wake().is_none());
+        panel.update(|state, _| state.opened());
+        panel.frame(0.0);
+        assert!(panel.next_wake().is_some());
     }
 
     #[test]

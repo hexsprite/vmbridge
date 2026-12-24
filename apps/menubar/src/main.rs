@@ -75,6 +75,7 @@ fn main() {
         })
         .on_close(|state, _| {
             CLOSED_AT.store(now_ms(), Ordering::Relaxed);
+            state.open = false;
             state.menu = None;
             state.confirm = None;
         })
@@ -129,8 +130,8 @@ fn open(app: &AppHandle<State>, tray: &SharedTray) {
     if let Some(placement) = lock(tray).as_ref().and_then(Tray::rect).and_then(under) {
         app.place(DisplayTarget::Primary, placement);
     }
-    app.open();
     app.update(|state, _| state.opened());
+    app.open();
     read_permission(app);
 }
 
