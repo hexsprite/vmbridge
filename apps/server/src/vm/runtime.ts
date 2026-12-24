@@ -528,6 +528,15 @@ if [ -f "$VMBRIDGE_RUNTIME" ]; then
   if [ -z "$VMBRIDGE_PID" ] || ! tr '\\0' ' ' < "/proc/$VMBRIDGE_PID/cmdline" 2>/dev/null | grep -q -- ${t3DataDir}; then rm -f "$VMBRIDGE_RUNTIME"; fi
 fi
 cd ${checkoutRoot}
+# T3 takes its agents' PATH from the login shell, where a version manager may put a Node first that does not run, such
+# as Node 26 on an image without libatomic. Codex starts with that Node, so the profile then puts this script's first.
+if ! setsid -w timeout -k 1 10 bash -ilc 'node --version' < /dev/null > /dev/null 2>&1; then
+  for VMBRIDGE_PROFILE in "$HOME/.bash_profile" "$HOME/.bash_login" "$HOME/.profile"; do [ ! -f "$VMBRIDGE_PROFILE" ] || break; done
+  VMBRIDGE_NODE="$(command -v node)"
+  VMBRIDGE_LINE="node --version >/dev/null 2>&1 || PATH=\\"\${VMBRIDGE_NODE%/*}:\\$PATH\\" # Added by VM Bridge: agents need a Node that runs"
+  # Last, as installers add their own lines at the end.
+  [ "$(tail -n 1 "$VMBRIDGE_PROFILE" 2>/dev/null)" = "$VMBRIDGE_LINE" ] || printf '\\n%s\\n' "$VMBRIDGE_LINE" >> "$VMBRIDGE_PROFILE"
+fi
 exec t3 --base-dir ${t3DataDir} --host 0.0.0.0 --port ${t3Port} --no-browser
 `;
 

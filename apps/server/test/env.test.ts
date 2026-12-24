@@ -100,7 +100,7 @@ describe("environment variables", () => {
       }
       writeFileSync(join(dir, ".vmbridge/npm/bin/t3"), `#!/bin/sh\nprintf '%s\\n' "$*" "$data" "$root" "$runtime" "$pid" "$API_URL"\n`);
       chmodSync(join(dir, ".vmbridge/npm/bin/t3"), 0o755);
-      const run = Bun.spawnSync(["bash", join(dir, ".vmbridge/start-t3.sh")]);
+      const run = Bun.spawnSync(["bash", join(dir, ".vmbridge/start-t3.sh")], { env: { ...process.env, HOME: dir } });
       expect(run.stderr.toString()).toBe("");
       const [args, ...vars] = run.stdout.toString().trimEnd().split("\n");
       expect(args).toStartWith(`--base-dir ${dir}/.vmbridge/t3 `);
@@ -122,7 +122,7 @@ describe("environment variables", () => {
       }
       writeFileSync(join(dir, ".vmbridge/npm/bin/t3"), "#!/bin/sh\n");
       chmodSync(join(dir, ".vmbridge/npm/bin/t3"), 0o755);
-      const start = () => Bun.spawnSync(["bash", join(dir, ".vmbridge/start-t3.sh")]);
+      const start = () => Bun.spawnSync(["bash", join(dir, ".vmbridge/start-t3.sh")], { env: { ...process.env, HOME: dir } });
 
       expect(start().exitCode).toBe(0);
       expect(existsSync(join(dir, ".vmbridge/t3/version"))).toBe(false);
@@ -131,6 +131,52 @@ describe("environment variables", () => {
       writeFileSync(join(dir, ".vmbridge/npm/lib/node_modules/t3/package.json"), '{"name":"t3","version":"0.1.18"}');
       expect(start().exitCode).toBe(0);
       expect(readFileSync(join(dir, ".vmbridge/t3/version"), "utf8").trim()).toBe("0.1.18");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("agents get a Node that runs when one a version manager put first in the login shell does not", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "vmbridge-env-"));
+    try {
+      const vm = (text: string) => text.replaceAll("/workspace", dir);
+      const script = (path: string, text: string) => {
+        mkdirSync(dirname(join(dir, path)), { recursive: true });
+        writeFileSync(join(dir, path), text);
+        chmodSync(join(dir, path), 0o755);
+      };
+      for (const [path, text] of Object.entries(await vmFiles({}))) {
+        mkdirSync(dirname(vm(path)), { recursive: true });
+        writeFileSync(vm(path), vm(text));
+      }
+      script(".vmbridge/node/bin/node", "#!/bin/sh\necho v22.0.0\n");
+      // As T3 does: PATH comes from the login shell, past what its startup files print, and Codex starts with its first Node.
+      script(".vmbridge/npm/bin/t3", `#!/bin/sh\nPATH="$(setsid -w bash -ilc 'printf %s "$PATH"' 2>/dev/null </dev/null | tail -n 1)"\nnode --version\n`);
+      script("manager/node", "#!/bin/sh\nexit 127\n");
+      const profile = join(dir, ".profile");
+      const manager = `PATH="${dir}/manager:$PATH"\n`;
+      const start = () => {
+        const run = Bun.spawnSync(["bash", join(dir, ".vmbridge/start-t3.sh")], { env: { HOME: dir, PATH: "/usr/bin:/bin" } });
+        return run.stdout.toString().trim();
+      };
+
+      writeFileSync(profile, manager);
+      expect(start()).toBe("v22.0.0");
+      const repaired = readFileSync(profile, "utf8");
+      expect(repaired).toStartWith(manager);
+      expect(start()).toBe("v22.0.0");
+      expect(readFileSync(profile, "utf8")).toBe(repaired);
+
+      // An installer that adds its line after VM Bridge's.
+      writeFileSync(profile, repaired + manager);
+      expect(start()).toBe("v22.0.0");
+
+      // The user's own Node stays first once it runs, and a profile where it does is left alone.
+      script("manager/node", "#!/bin/sh\necho v26.0.0\n");
+      expect(start()).toBe("v26.0.0");
+      writeFileSync(profile, manager);
+      expect(start()).toBe("v26.0.0");
+      expect(readFileSync(profile, "utf8")).toBe(manager);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
