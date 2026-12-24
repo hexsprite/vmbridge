@@ -11,6 +11,8 @@ import { saveCheckout, warmCheckout, warmFileName } from "./saved-checkout.ts";
 export const baseMaxAgeMs = 7 * 24 * 60 * 60_000;
 /** How long to wait after a failed build before trying again, when an older snapshot is still on record. */
 export const baseRetryMs = 10 * 60_000;
+/** The same after a build that was to replace a snapshot's outdated checkout: new VMs manage without, and most such failures last until someone commits a fix. */
+export const renewRetryMs = 24 * 60 * 60_000;
 /**
  * A build running longer than this is given up: its VM is deleted and it counts as failed, so a hung provider call
  * cannot hold its provider back, and Retry or a new key can start another.
@@ -37,6 +39,8 @@ interface Failure {
   script?: string;
   /** The script itself failed, so only a changed one or a person asks for another build. */
   broken: boolean;
+  /** It was only to replace an outdated checkout. */
+  renew: boolean;
 }
 
 /**
@@ -262,7 +266,7 @@ export class Bases {
    * no VM to spare) does not keep holding its provider back. With an older snapshot on record it is tried again later,
    * except when a repository's script failed, which it would again. A changed script always gets a try, and stops a
    * build of the one it replaces. `renew` replaces a snapshot only for its outdated checkout, so one without a checkout
-   * counts as failed.
+   * counts as failed, and waits longer for its next try.
    */
   rebuild(provider: ProviderId, size: VmSize, t3Version: string | Promise<string>, retry = false, init?: InitScript, renew = false) {
     // A lookup that fails after this returns early must not count as unhandled. A build awaits it itself.
@@ -278,7 +282,8 @@ export class Bases {
     }
     const failure = this.failures.get(key);
     if (failure && !retry && failure.script === init?.script) {
-      if (failure.broken || !this.store.base(provider, size, init && snapshotOwner(init))?.snapshot || Date.now() - failure.at < baseRetryMs) return;
+      const waitMs = renew && failure.renew ? renewRetryMs : baseRetryMs;
+      if (failure.broken || !this.store.base(provider, size, init && snapshotOwner(init))?.snapshot || Date.now() - failure.at < waitMs) return;
     }
     // Logged so a failing provider shows on the console too, not only in the dashboard. Reasons are an error's first
     // line, and a build VM holds none of anyone's sign-ins.
@@ -287,7 +292,7 @@ export class Bases {
     console.log(`[base ${key}] build started`);
     const abort = new AbortController();
     const limitMs = init ? repoSetupLimitMs : baseSetupLimitMs;
-    const limit = setTimeout(() => this.giveUp(provider, size, abort, limitMs, init), limitMs);
+    const limit = setTimeout(() => this.giveUp(provider, size, abort, limitMs, init, renew), limitMs);
     const done = this.build(provider, size, t3Version, abort.signal, init, renew)
       .then(
         (built) => {
@@ -298,7 +303,7 @@ export class Bases {
           // Given up already, and a newer build may run under the same key.
           if (abort.signal.aborted) return;
           const reason = failureReason(provider, error);
-          this.failures.set(key, { at: Date.now(), reason, script: init?.script, broken: error instanceof InitScriptFailed });
+          this.failures.set(key, { at: Date.now(), reason, script: init?.script, broken: error instanceof InitScriptFailed, renew });
           console.error(`[base ${key}] build failed after ${took()}: ${reason}`);
         },
       )
@@ -318,13 +323,13 @@ export class Bases {
    * Stops waiting for a build stuck past its limit: it counts as failed and its VM is deleted. The stuck call
    * may still return later; the build then stops at its next step and deletes whatever it made.
    */
-  private giveUp(provider: ProviderId, size: VmSize, abort: AbortController, limitMs: number, init?: InitScript) {
+  private giveUp(provider: ProviderId, size: VmSize, abort: AbortController, limitMs: number, init?: InitScript, renew = false) {
     const key = baseKey(provider, size, init && snapshotOwner(init));
     const reason = tookTooLong(limitMs);
     if (this.building.get(key)?.abort !== abort) return;
     abort.abort();
     this.building.delete(key);
-    this.failures.set(key, { at: Date.now(), reason, script: init?.script, broken: false });
+    this.failures.set(key, { at: Date.now(), reason, script: init?.script, broken: false, renew });
     console.error(`[base ${key}] build given up after ${limitMs / 60_000} minutes`);
     this.record(provider, buildOperation(size, init), "error", undefined, reason);
     this.changed();

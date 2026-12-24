@@ -3,8 +3,9 @@ import { runInitScript, type InitScript } from "./init-script.ts";
 import { checkoutRoot, quote, root, runProgram } from "./runtime.ts";
 
 /**
- * Names the checkout a repository's snapshot holds, as `owner/name path`, until a VM made from it takes it over. While
- * this file is there nobody has worked in that checkout, so it can be reset or deleted. Without it a checkout is left alone.
+ * Names the checkout a repository's snapshot holds, as `owner/name path`, and on the next line the commit its packages
+ * were installed at, until a VM made from it takes it over. While this file is there nobody has worked in that checkout,
+ * so it can be reset or deleted. Without it a checkout is left alone.
  */
 const notePath = `${root}/saved-checkout`;
 
@@ -63,7 +64,7 @@ export async function saveCheckout(box: Box, { repo, name }: InitScript, token: 
       `branch="$(git symbolic-ref --short HEAD)"`,
       "git -c core.hooksPath=/dev/null checkout --quiet --detach",
       `git branch --quiet -D "$branch"`,
-      `echo ${quote(`${repo} ${path}`)} > ${notePath}`,
+      `{ echo ${quote(`${repo} ${path}`)} && git rev-parse HEAD; } > ${notePath}`,
     ];
     await runProgram(box, finish.join("\n"), "Saving the checkout", 60_000, signal);
     return null;
@@ -77,23 +78,24 @@ export async function saveCheckout(box: Box, { repo, name }: InitScript, token: 
 
 /**
  * Runs the `vb-warm.sh` of the checkout `saveCheckout` made, if it has one, as the install ran: without sign-ins. Returns
- * why it failed. The checkout and its packages are saved by then, so they stay either way.
+ * why it failed. The checkout and its packages are saved by then, so they stay either way, unless the script left files
+ * a new VM could not delete. Throws when it could not clear those up.
  */
 export async function warmCheckout(box: Box, { repo, name }: InitScript, signal?: AbortSignal): Promise<string | null> {
-  const script = [
-    `cd ${quote(`${checkoutRoot}/${name.split("/")[1]}`)}`,
-    `[ -f ${warmFileName} ] || exit 0`,
-    // A new VM has to be able to delete what it made, such as with sudo.
-    `trap '{ sudo chown -Rh "$(id -u):$(id -g)" . && chmod -R u+rwX .; } >/dev/null 2>&1 || true' EXIT`,
-    `bash -e ${warmFileName}`,
-  ];
+  const path = quote(`${checkoutRoot}/${name.split("/")[1]}`);
+  if ((await runProgram(box, `if [ -f ${path}/${warmFileName} ]; then echo yes; fi`, `Looking for ${warmFileName}`, 60_000, signal)).trim() !== "yes") return null;
+  let problem: string | null = null;
   try {
-    await runInitScript(box, { repo: `${repo} warm-up`, script: script.join("\n"), what: "warm-up script" }, undefined, signal, warmLimitMs);
-    return null;
+    await runInitScript(box, { repo: `${repo} warm-up`, script: `cd ${path}\nbash -e ${warmFileName}`, what: "warm-up script" }, undefined, signal, warmLimitMs);
   } catch (error) {
     signal?.throwIfAborted();
-    return error instanceof Error ? error.message : String(error);
+    problem = error instanceof Error ? error.message : String(error);
   }
+  // On its own, as nothing of a script that was killed runs any more. Without sudo it can have made no one else's files.
+  const own = `{ sudo -n chown -Rh "$(id -u):$(id -g)" ${path} 2>/dev/null || chown -Rh "$(id -u):$(id -g)" ${path}; } && chmod -R u+rwX ${path}`;
+  const remove = `sudo -n rm -rf -- ${path} ${notePath} 2>/dev/null || rm -rf -- ${path} ${notePath}`;
+  await runProgram(box, `{ ${own}; } || { ${remove}; }`, "Clearing up after the warm-up script", 5 * 60_000, signal);
+  return problem;
 }
 
 /**
@@ -114,9 +116,9 @@ export function takeCheckout(repo: string, url: string, path: string, branch: st
   # Another repository's clone on this VM waits here instead of deleting a checkout being brought up to date.
   if command -v flock >/dev/null; then flock 9; fi
   [ -f ${notePath} ] || exit 0
-  read -r repo saved < ${notePath}
+  { read -r repo saved; read -r old || old=; } < ${notePath}
   update() {
-    cd "$saved" && old="$(git rev-parse HEAD)" && git remote set-url origin ${quote(url)} &&
+    cd "$saved" && old="\${old:-$(git rev-parse HEAD)}" && git remote set-url origin ${quote(url)} &&
       git fetch --quiet --prune --tags --force origin && ${wanted} &&
       git -c core.hooksPath=/dev/null checkout --quiet --force -B "$branch" --track "origin/$branch" &&
       { git diff --quiet "$old" refs/remotes/origin/HEAD -- ${lockfiles} ${warmFileName}; [ $? != 1 ] || echo ${quote(outdatedNote)}; } &&

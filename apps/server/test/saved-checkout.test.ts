@@ -208,6 +208,28 @@ onLinux("a vb-warm.sh that fails says why, and the code and packages are still s
   expect(await git("status --porcelain --branch")).toBe("## main...origin/main");
 });
 
+// Its files blocked `git clean` and `rm`, so every new VM failed to clone.
+onLinux("a vb-warm.sh that is killed leaves nothing a new VM cannot delete", async () => {
+  await push({ ".gitignore": "node_modules\nlocked\n", "vb-warm.sh": "mkdir locked && touch locked/file && chmod 500 locked\nkill -KILL $PPID\n" });
+  expect(await saveCheckout(box, init, token)).toBeNull();
+  expect(await warmCheckout(box, init)).toContain("The warm-up script failed (exit 137)");
+  await push({ "bun.lock": "2\n" });
+  expect(await place()).toContain(outdatedNote);
+  expect(existsSync(app("locked"))).toBe(false);
+  expect(await git("status --porcelain --branch")).toBe("## main...origin/main");
+});
+
+// Each new VM found the snapshot outdated, so each one had another built.
+onLinux("a vb-warm.sh that checks out another commit does not make its snapshot look outdated", async () => {
+  await push({ "bun.lock": "0\n" });
+  await push({ "bun.lock": "1\n", "vb-warm.sh": "git -c core.hooksPath=/dev/null checkout -q HEAD~1\n" });
+  expect(await saveCheckout(box, init, token)).toBeNull();
+  expect(await warmCheckout(box, init)).toBeNull();
+  expect(await place()).not.toContain(outdatedNote);
+  expect(existsSync(app("node_modules/pkg/index.js"))).toBe(true);
+  expect(await git("status --porcelain --branch")).toBe("## main...origin/main");
+});
+
 onLinux("a new VM says its snapshot is outdated once the default branch has another lockfile or vb-warm.sh, not for its own branch", async () => {
   await push({ "bun.lock": "2\n" }, { branch: "feature" });
   await sh(`git -C ${dir}/work/acme/app checkout -q main`);
