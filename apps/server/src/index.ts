@@ -6,6 +6,7 @@ import { join } from "node:path";
 import type { ServerWebSocket, WebSocketHandler } from "bun";
 import { version } from "../../../package.json" with { type: "json" };
 import { Admin } from "./admin.ts";
+import { recordAccess } from "./auth/access-log.ts";
 import { Clients } from "./auth/clients.ts";
 import { DashboardAuth } from "./auth/dashboard.ts";
 import { importAuthFiles } from "./bun/auth-files.ts";
@@ -79,6 +80,9 @@ function plaintext(db: Sql, dir: string, migrated: boolean, tables: { plaintext(
   }
 }
 
+/** How the record of sign-ins and changes names the machine VM Bridge runs on, whose terminal needs no password. */
+const terminal = { device: "Terminal on this machine" };
+
 /**
  * Signs this machine's `vmbridge` CLI in as a paired device, without the dashboard: whoever can read the data folder
  * can run VM Bridge itself. It shows in the dashboard's devices, where it can be removed. Returns its bearer token.
@@ -89,6 +93,7 @@ export function pairThisMachine(name: string, dir = dataDir()) {
     const clients = new Clients(db);
     const token = clients.exchange(clients.createLink(name).token);
     if (!token) throw new Error("VM Bridge could not pair this machine.");
+    recordAccess(db, "device-paired", terminal, name);
     return token;
   } finally {
     db.close();
@@ -107,6 +112,7 @@ export function linkManager(action?: string, name?: string) {
       const device = matches[0]!;
       device.manageLinks = action === "allow";
       if (!paired.setManageLinks(device.id, device.manageLinks)) throw new Error("This device is no longer paired.");
+      recordAccess(db, "device-changed", terminal, device.name);
     }
     const clients = devices.map(({ id, name, manageLinks }) => [name, id, manageLinks ? "can manage links" : "read only"].join("\t"));
     const machines = db.all<{ name: string; id: string }>("SELECT name, id FROM vms WHERE state != 'gone'");
@@ -152,7 +158,11 @@ export function dashboardKey(dir = dataDir()) {
   return {
     encryptionKey: { location: key.location, created: key.created },
     isSet: () => auth.hasKey(),
-    set: (key: string) => auth.setKey(key),
+    async set(key: string) {
+      const change = auth.hasKey();
+      await auth.setKey(key);
+      if (change) recordAccess(db, "password-changed", terminal);
+    },
     close: () => db.close(),
   };
 }

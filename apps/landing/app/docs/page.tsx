@@ -288,6 +288,7 @@ bun run compile        # dist/vmbridge
                   "Each link works once and expires after 15 minutes.",
                   "Pairing swaps the link for a token that only that device holds. VM Bridge stores a hash of it.",
                   "Remove a device under Settings, Devices to sign it out right away.",
+                  "Devices also lists the browsers signed in to the dashboard, each with a button to end it, and 90 days of sign-ins, failed sign-ins and changes to devices and secrets.",
                 ]}
               />
             </Section>

@@ -147,8 +147,8 @@ export class AgentAuth {
     });
   }
 
-  /** Starts a Codex device sign-in. The person enters the code at OpenAI; the sign-in saves itself once approved. */
-  async startCodexLogin(name: string): Promise<CodexLogin> {
+  /** Starts a Codex device sign-in. The person enters the code at OpenAI; the sign-in saves itself once approved, then calls `saved`. */
+  async startCodexLogin(name: string, saved?: () => void): Promise<CodexLogin> {
     const code = await requestDeviceCode();
     const login = {
       id: crypto.randomUUID(),
@@ -164,6 +164,7 @@ export class AgentAuth {
       .then((file) => {
         this.saveCodex(file, name);
         login.status = "done";
+        saved?.();
       })
       .catch((error: unknown) => {
         login.status = "failed";

@@ -20,9 +20,13 @@ import {
   type BridgeUpdate,
   type OpenCodeConnection,
   type BoatOutcome,
+  type AccessAction,
+  type AccessReport,
+  type AgentProfile,
 } from "@vmbridge/contracts";
 import { analyticsReport } from "./analytics.ts";
 import { InvalidSignIn, type AgentAuth, type TokenInput } from "./agent-auth/profiles.ts";
+import { accessEvents, browserName, recordAccess } from "./auth/access-log.ts";
 import { InvalidPassword, TooManyAttempts, type DashboardAuth } from "./auth/dashboard.ts";
 import { testAddress } from "./connection-test.ts";
 import { fetchGitHubAccount, fetchGitHubRepos, GitHubRejected, type PullRequests } from "./github.ts";
@@ -118,6 +122,9 @@ const loggedIn = (cookie: string) => new Response(JSON.stringify({ ok: true }), 
 /** The addresses other devices can use, the one most can reach first. */
 const addressPreference: AddressKind[] = ["public", "cloudflare", "worker", "tailscale-https", "tailscale-dns", "tailscale", "lan"];
 
+/** An agent sign-in as the record of changes names it. */
+const signInName = ({ agent, name }: AgentProfile) => `${{ claude: "Claude", codex: "Codex", opencode: "OpenCode" }[agent]} sign-in "${name}"`;
+
 /** Whether a browser sent this from a page on the address it was sent to. Browsers send Origin with every POST. */
 function sameOrigin(request: Request) {
   const origin = request.headers.get("origin");
@@ -186,22 +193,26 @@ export class Admin {
         return json({ authenticated: auth.authenticated(request), hasPassword: auth.hasKey(), onboarded: this.deps.settings.get("onboarded") });
       }
       const { address, secure } = origin;
+      const place = { device: browserName(request), address };
+      const { db } = this.deps.store;
       if (path === "/login" && request.method === "POST") {
         const { key } = await body(request);
-        const cookie = await auth.login(typeof key === "string" ? key : "", address, secure);
+        const cookie = await auth.login(typeof key === "string" ? key : "", address, secure, place);
+        recordAccess(db, cookie ? "signed-in" : "sign-in-failed", place);
         if (!cookie) return json({ error: "That key is not right." }, 401);
         return loggedIn(cookie);
       }
       // The first password, set in onboarding with the code only the terminal that started VM Bridge printed.
       if (path === "/setup" && request.method === "POST") {
         const { code, key } = await body(request);
-        const cookie = await auth.claim(typeof code === "string" ? code : "", typeof key === "string" ? key : "", address, secure);
+        const cookie = await auth.claim(typeof code === "string" ? code : "", typeof key === "string" ? key : "", address, secure, place);
+        recordAccess(db, cookie ? "signed-in" : "sign-in-failed", place);
         if (!cookie) return json({ error: "This setup link does not work. Open the link printed in the terminal where VM Bridge is running." }, 401);
         return loggedIn(cookie);
       }
       // Before the session check: Boat's page sends the browser here from another site, which never brings the
       // dashboard's SameSite=Strict cookie. The sign-in's state is what proves the person started it (see BoatSignIn).
-      if (path === "/providers/boat/callback" && request.method === "GET") return await this.boatCallback(request);
+      if (path === "/providers/boat/callback" && request.method === "GET") return await this.boatCallback(request, address);
       if (!auth.authenticated(request)) return json({ error: "Log in first." }, 401);
       return await this.route(request, path, address);
     } catch (error) {
@@ -215,8 +226,20 @@ export class Admin {
     const { settings, secrets, store, fleet, hub, clients, auth, gateway, agents, skills } = this.deps;
     const method = request.method;
     const [, section, id, action, item] = path.split("/");
+    const place = { device: browserName(request), address };
+    const note = (what: AccessAction, subject?: string | null) => recordAccess(store.db, what, place, subject);
 
+    if (path === "/access" && method === "GET") {
+      return json({ browsers: auth.browsers(request), events: accessEvents(store.db) } satisfies AccessReport);
+    }
+    if (section === "browsers" && id && !action && method === "DELETE") {
+      const browser = auth.browsers(request).find((entry) => entry.id === id);
+      if (!browser || !auth.end(id)) return json({ error: "This browser is no longer signed in." }, 404);
+      note("browser-ended", browser.name ?? browser.address);
+      return json({ ok: true });
+    }
     if (path === "/logout" && method === "POST") {
+      note("signed-out");
       const headers = new Headers({ "content-type": "application/json" });
       for (const cookie of auth.logout(request)) headers.append("set-cookie", cookie);
       return new Response(JSON.stringify({ ok: true }), { headers });
@@ -227,7 +250,9 @@ export class Admin {
       const current = typeof input.current === "string" ? input.current : "";
       const next = text(input.key, "The password");
       // Not 401: the session is still fine, and the dashboard treats 401 as logged out.
-      if (!(await auth.changeKey(current, next, address))) return json({ error: "The current password is not right." }, 403);
+      const changed = await auth.changeKey(current, next, address);
+      note(changed ? "password-changed" : "sign-in-failed");
+      if (!changed) return json({ error: "The current password is not right." }, 403);
       return json({ ok: true });
     }
     if (path === "/onboarding" && method === "POST") {
@@ -314,13 +339,15 @@ export class Admin {
     // A project's OpenCode address and password, made the first time, and a new pairing code for a QR code. `renew`
     // makes a new password and ends the connections and pairing codes that used the old one.
     if (section === "projects" && id && action === "opencode" && method === "POST") {
-      if (!store.project(id)) return json({ error: "Not found." }, 404);
+      const project = store.project(id);
+      if (!project) return json({ error: "Not found." }, 404);
       const renew = (await body(request)).renew === true;
       let password = store.openCodePassword(id);
       if (!password || renew) {
         password = newToken();
         store.setOpenCodePassword(id, password);
       }
+      note(renew ? "project-password-changed" : "project-password-shown", project.title);
       const { addresses } = await this.deps.network.info(request);
       const urls = addresses.map((address) => ({ ...address, url: `${address.url}${openCodePrefix}${id}` }));
       // OpenCode's phone app takes only an address without a path, so the QR code carries VM Bridge's own: the code says
@@ -336,7 +363,9 @@ export class Admin {
       return json({ urls, password, pairing } satisfies OpenCodeConnection);
     }
     if (section === "network" && id && !action && method === "POST") {
-      const changed = await this.deps.network.change(id, await body(request));
+      const input = await body(request);
+      const changed = await this.deps.network.change(id, input);
+      if (changed && id === "cloudflare" && (input.token === null || input.token)) note(input.token ? "secret-changed" : "secret-removed", "Cloudflare Tunnel token");
       return changed ? json(changed) : json({ error: "Not found." }, 404);
     }
 
@@ -365,7 +394,10 @@ export class Admin {
           const trimmed = value?.trim() ?? "";
           if (field.kind === "secret") {
             // An empty secret field means "leave it as it is"; null clears it.
-            if (value === null || trimmed) secrets.set(`provider.${id}.${field.key}`, value === null ? null : trimmed);
+            if (value === null || trimmed) {
+              secrets.set(`provider.${id}.${field.key}`, value === null ? null : trimmed);
+              note(value === null ? "secret-removed" : "secret-changed", `${definition.label} ${field.label}`);
+            }
           } else if (trimmed) options[field.key] = trimmed;
           else delete options[field.key];
         }
@@ -407,6 +439,7 @@ export class Admin {
       }
       if (id === "boat" && action === "disconnect" && method === "POST") {
         const revoked = await this.deps.boat.disconnect();
+        note("secret-removed", "Boat sign-in");
         this.signInChanged(id);
         return json({ provider: this.providerInfo(id), revoked });
       }
@@ -433,6 +466,7 @@ export class Admin {
         // A removed provider's sign-in is not kept alive on Boat by the daily refresh.
         if (id === "boat" && this.deps.boat.status().connected) {
           await this.deps.boat.disconnect();
+          note("secret-removed", "Boat sign-in");
           this.signInChanged(id);
         }
         this.providersChanged();
@@ -471,6 +505,7 @@ export class Admin {
       if (!token) throw new BadRequest("Paste a personal access token.");
       const account = await fetchGitHubAccount(token);
       secrets.set("github.token", token);
+      note("secret-changed", "GitHub token");
       settings.set("github", account);
       fleet.emit("changed");
       void hub.credentialsChanged().catch(() => {});
@@ -489,6 +524,7 @@ export class Admin {
     }
     if (path === "/github" && method === "DELETE") {
       secrets.set("github.token", null);
+      note("secret-removed", "GitHub token");
       settings.set("github", null);
       fleet.emit("changed");
       void hub.credentialsChanged().catch(() => {});
@@ -508,7 +544,10 @@ export class Admin {
         added[name] = value as string;
       }
       saveEnvVars(secrets, { ...envVars(secrets), ...added });
-      for (const name of Object.keys(added)) this.removedEnv.delete(name);
+      for (const name of Object.keys(added)) {
+        this.removedEnv.delete(name);
+        note("secret-changed", name);
+      }
       fleet.emit("changed");
       void hub.credentialsChanged().catch(() => {});
       return json(Object.keys(envVars(secrets)));
@@ -527,16 +566,21 @@ export class Admin {
         if (invalid) throw new BadRequest(invalid);
         saveEnvVars(secrets, { ...envVars(secrets), [name]: value });
         this.removedEnv.delete(name);
+        note("secret-changed", name);
       } else if (!action && method === "DELETE") {
         const saved = envVars(secrets);
         const { [name]: value, ...rest } = saved;
         saveEnvVars(secrets, rest);
-        if (Object.hasOwn(saved, name)) this.holdRemovedEnv(name, value!);
+        if (Object.hasOwn(saved, name)) {
+          this.holdRemovedEnv(name, value!);
+          note("secret-removed", name);
+        }
       } else if (action === "undo" && method === "POST") {
         const removed = this.removedEnv.get(name);
         if (!removed) throw new BadRequest(`It is too late to undo. Add ${name} again if you need it.`);
         saveEnvVars(secrets, { ...envVars(secrets), [name]: removed.value });
         this.removedEnv.delete(name);
+        note("secret-changed", name);
       } else return json({ error: "Not found." }, 404);
       fleet.emit("changed");
       void hub.credentialsChanged().catch(() => {});
@@ -555,25 +599,31 @@ export class Admin {
         profile = { agent: "claude", method: "auth-token", name, token, baseUrl: baseUrl || null };
       } else if (input.agent === "opencode" && input.method === "api-key") profile = { agent: "opencode", method: "api-key", name, token };
       else throw new BadRequest("Unknown sign-in method.");
-      return json(await agents.addToken(profile));
+      const added = await agents.addToken(profile);
+      note("secret-changed", signInName(added));
+      return json(added);
     }
     if (section === "agents" && id && action === "use" && method === "POST") {
       agents.use(id);
       return json({ ok: true });
     }
     if (section === "agents" && id && !action && method === "DELETE") {
+      const removed = agents.list().find((profile) => profile.id === id);
       agents.remove(id);
+      note("secret-removed", removed && signInName(removed));
       return json({ ok: true });
     }
     if (path === "/claude-login" && method === "POST") return json(agents.startClaudeLogin());
     if (section === "claude-login" && id && method === "POST") {
       const input = await body(request);
       const name = input.name === undefined ? "" : text(input.name, "The name");
-      return json(await agents.finishClaudeLogin(id, text(input.code, "The code"), name));
+      const added = await agents.finishClaudeLogin(id, text(input.code, "The code"), name);
+      note("secret-changed", signInName(added));
+      return json(added);
     }
     if (path === "/codex-login" && method === "POST") {
       const { name } = await body(request);
-      return json(await agents.startCodexLogin(name === undefined ? "" : text(name, "The name")));
+      return json(await agents.startCodexLogin(name === undefined ? "" : text(name, "The name"), () => note("secret-changed", "Codex sign-in")));
     }
     if (section === "codex-login" && id) {
       if (method === "GET") {
@@ -635,13 +685,16 @@ export class Admin {
 
     if (path === "/notifications" && (method === "PUT" || method === "DELETE")) {
       const { notifications } = this.deps;
-      if (method === "DELETE") notifications.remove();
-      else {
+      if (method === "DELETE") {
+        notifications.remove();
+        note("secret-removed", "Notifications address");
+      } else {
         const input = await body(request);
         const kind = notificationKinds.find((entry) => entry === input.kind);
         if (!kind) throw new BadRequest("Pick ntfy, Slack or a webhook.");
         try {
           notifications.save(kind, text(input.url, "The address"));
+          note("secret-changed", "Notifications address");
         } catch (error) {
           throw new BadRequest(message(error));
         }
@@ -667,6 +720,7 @@ export class Admin {
         } catch (error) {
           throw new BadRequest(message(error));
         }
+        note("link-created", link.link.name);
         const network = await this.deps.network.info(request);
         const urls = network.addresses.map((address) => {
           const url = `${address.url}/pair#token=${link.token}`;
@@ -675,7 +729,9 @@ export class Admin {
         return json({ link: link.link, urls });
       }
       if (id && method === "DELETE") {
+        const removed = clients.links().find((link) => link.id === id);
         clients.deleteLink(id);
+        note("link-removed", removed?.name);
         return json({ ok: true });
       }
     }
@@ -683,11 +739,13 @@ export class Admin {
       const { manageLinks } = await body(request);
       if (typeof manageLinks !== "boolean") throw new BadRequest("Choose whether this device can manage links.");
       if (!clients.setManageLinks(id, manageLinks)) return json({ error: "This device is no longer paired." }, 404);
+      note("device-changed", clients.name(id));
       fleet.emit("changed");
       return json({ ok: true });
     }
     if (section === "clients" && id && !action && method === "DELETE") {
       clients.revoke(id);
+      note("device-removed", clients.name(id));
       gateway.disconnect(id);
       fleet.emit("changed");
       return json({ ok: true });
@@ -889,7 +947,7 @@ export class Admin {
    * back to the dashboard page the connect started on, adding Boat when it is not added yet, with `boat=` and how it
    * ended. Details go to the traffic log, not the address.
    */
-  private async boatCallback(request: Request): Promise<Response> {
+  private async boatCallback(request: Request, address: string): Promise<Response> {
     const go = (back: string, outcome: BoatOutcome) => {
       const url = new URL(back, "http://bridge");
       url.searchParams.set("boat", outcome);
@@ -909,6 +967,7 @@ export class Admin {
     }
     // Puts right an earlier failed connect, which would otherwise flag Boat for a day.
     this.deps.traffic.record({ kind: "provider", operation: "connect Boat", provider: "boat", status: "ok" });
+    recordAccess(this.deps.store.db, "secret-changed", { device: browserName(request), address }, "Boat sign-in");
     this.signInChanged("boat");
     if (!this.deps.settings.get("providers").includes("boat")) {
       try {

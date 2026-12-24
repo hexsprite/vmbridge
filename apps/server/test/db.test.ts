@@ -131,15 +131,10 @@ test("the upgrade enables existing devices and pending links once, then preserve
   const clients = new Clients(db);
   const device = clients.exchange(clients.createLink("Laptop").token)!;
   const pending = clients.createLink("Phone");
-  // Roll back the device permissions and every column added since before replaying their migrations.
-  db.exec(
-    `ALTER TABLE vm_snapshots DROP COLUMN opencode_due; ALTER TABLE clients DROP COLUMN manage_links; ALTER TABLE pairing_links DROP COLUMN manage_links;
-     ALTER TABLE vm_events DROP COLUMN steps; ALTER TABLE vm_events DROP COLUMN error; ALTER TABLE errors DROP COLUMN vm_name;
-     DROP TABLE webhook_requests; ALTER TABLE vms DROP COLUMN sleep_when_done; ALTER TABLE vms DROP COLUMN named;`,
-  );
-  db.run("DELETE FROM migrations WHERE version > ?", migrations.findIndex((sql) => sql.includes("ADD COLUMN manage_links")));
+  db.exec("ALTER TABLE clients DROP COLUMN manage_links; ALTER TABLE pairing_links DROP COLUMN manage_links;");
   db.run("INSERT INTO settings (key, value) VALUES ('linkManagers', '[]')");
-  migrate(db);
+  // Only this one: the database already has what later ones add.
+  db.exec(migrations.find((sql) => sql.includes("ADD COLUMN manage_links"))!);
   const id = clients.authenticate(device)!.id;
   expect(clients.links().find((link) => link.id === pending.link.id)?.manageLinks).toBe(true);
   expect(clients.exchange(pending.token)).toBeString();

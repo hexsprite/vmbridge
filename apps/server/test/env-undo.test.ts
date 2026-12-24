@@ -10,12 +10,14 @@ let admin: Admin;
 
 beforeEach(() => {
   jest.useFakeTimers();
-  secrets = new Secrets(openDatabase(":memory:"), testEncryption);
+  const db = openDatabase(":memory:");
+  secrets = new Secrets(db, testEncryption);
   saveEnvVars(secrets, { API_URL: "https://example.com", TOKEN: "s3cret value" });
   admin = new Admin({
     network: { allows: async () => true },
     auth: { authenticated: () => true },
     secrets,
+    store: { db },
     fleet: { emit() {} },
     hub: { credentialsChanged: async () => {} },
   } as unknown as AdminDeps);

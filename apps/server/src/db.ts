@@ -551,6 +551,25 @@ export const migrations = [
   `ALTER TABLE vms ADD COLUMN sleep_when_done INTEGER NOT NULL DEFAULT 0;`,
   // Whether the user gave a VM its name, which its repositories and AWS then leave alone.
   `ALTER TABLE vms ADD COLUMN named INTEGER NOT NULL DEFAULT 0;`,
+  // The lasting record of sign-ins, devices and secrets (see auth/access-log.ts), and which browser each dashboard
+  // session is, so one can be ended by its ID. No secrets, and no foreign keys: it outlives what it names.
+  `
+  CREATE TABLE access_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at INTEGER NOT NULL,
+    action TEXT NOT NULL,
+    subject TEXT,
+    device TEXT,
+    address TEXT,
+    count INTEGER NOT NULL DEFAULT 1
+  );
+  CREATE INDEX access_log_at ON access_log (at);
+  ALTER TABLE admin_sessions ADD COLUMN id TEXT;
+  ALTER TABLE admin_sessions ADD COLUMN browser TEXT;
+  ALTER TABLE admin_sessions ADD COLUMN address TEXT;
+  ALTER TABLE admin_sessions ADD COLUMN last_used_at INTEGER;
+  UPDATE admin_sessions SET id = lower(hex(randomblob(16)));
+  `,
 ];
 
 /**

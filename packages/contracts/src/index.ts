@@ -1112,3 +1112,51 @@ export interface OpenCodeWorktrees {
 export interface ApiError {
   error: string;
 }
+
+/** What the record of sign-ins, devices and secrets says happened. */
+export type AccessAction =
+  | "signed-in"
+  | "sign-in-failed"
+  | "signed-out"
+  | "browser-ended"
+  | "password-changed"
+  | "link-created"
+  | "link-removed"
+  | "device-paired"
+  | "device-changed"
+  | "device-removed"
+  | "project-password-shown"
+  | "project-password-changed"
+  | "secret-changed"
+  | "secret-removed";
+
+export interface AccessEvent {
+  id: number;
+  at: number;
+  action: AccessAction;
+  /** What it was about, by name: a device, a project or a secret. Never the secret itself. */
+  subject: string | null;
+  /** The browser or terminal it came from. */
+  device: string | null;
+  address: string | null;
+  /** Failed sign-ins close together from one address are one event, with how many there were. */
+  count: number;
+}
+
+/** A browser signed in to the dashboard. */
+export interface SignedInBrowser {
+  id: string;
+  /** Such as "Chrome on Mac". Null for one signed in before VM Bridge noted it. */
+  name: string | null;
+  address: string | null;
+  signedInAt: number;
+  lastUsedAt: number | null;
+  /** The browser asking. */
+  current: boolean;
+}
+
+export interface AccessReport {
+  browsers: SignedInBrowser[];
+  /** The newest first. */
+  events: AccessEvent[];
+}

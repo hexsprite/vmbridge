@@ -103,6 +103,11 @@ export class Clients {
     return { reason: `session of "${row.name}" expired`, clientId: row.id };
   }
 
+  /** A device's name, also once it was removed. */
+  name(clientId: string): string | null {
+    return this.db.one<{ name: string }>("SELECT name FROM clients WHERE id = ?", clientId)?.name ?? null;
+  }
+
   valid(clientId: string): boolean {
     return (
       this.db.one("SELECT 1 FROM clients WHERE id = ? AND revoked_at IS NULL AND expires_at > ?", clientId, Date.now()) !== undefined

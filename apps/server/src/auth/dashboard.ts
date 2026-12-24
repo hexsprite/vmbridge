@@ -1,6 +1,8 @@
+import type { SignedInBrowser } from "@vmbridge/contracts";
 import type { Sql } from "../sql.ts";
 import { timingSafeEqual } from "node:crypto";
 import { passwordHashSecret, type Secrets } from "../settings.ts";
+import type { Place } from "./access-log.ts";
 import type { Passwords } from "./password.ts";
 import { hashToken, newToken } from "./tokens.ts";
 
@@ -21,6 +23,8 @@ const maxGlobalFailures = 20;
 const failureWindowMs = 60_000;
 // How often a watched session is checked, which catches one that simply expired.
 const watchEveryMs = 30_000;
+/** How often a session in use writes when it was last used. */
+const usedEveryMs = 5 * 60_000;
 
 /**
  * The dashboard has one secret key, chosen in onboarding or from the terminal. Logging in with it
@@ -78,7 +82,7 @@ export class DashboardAuth {
    * null when the code is wrong, used, or a password already exists. Throws when the address is throttled or the
    * password is too short; a short password leaves the code usable.
    */
-  async claim(code: string, key: string, address: string, secure: boolean): Promise<string | null> {
+  async claim(code: string, key: string, address: string, secure: boolean, place: Place = {}): Promise<string | null> {
     const succeeded = this.throttle(address);
     const expected = this.setupCode;
     if (!expected || this.hasKey() || !timingSafeEqual(Buffer.from(hashToken(code)), Buffer.from(hashToken(expected)))) return null;
@@ -88,19 +92,22 @@ export class DashboardAuth {
     // Spent before hashing the password, so a second request racing this one cannot use it too.
     this.setupCode = null;
     await this.setKey(key);
-    return this.session(secure);
+    return this.session(secure, place);
   }
 
   /** Returns a Set-Cookie value, or null when the key is wrong. Throws when the address is throttled. */
-  async login(key: string, address: string, secure: boolean): Promise<string | null> {
+  async login(key: string, address: string, secure: boolean, place: Place = {}): Promise<string | null> {
     if (!(await this.verify(key, address))) return null;
-    return this.session(secure);
+    return this.session(secure, place);
   }
 
-  private session(secure: boolean): string {
+  private session(secure: boolean, { device = null, address = null }: Place): string {
     const now = Date.now();
     const token = newToken();
-    this.db.run("INSERT INTO admin_sessions (token_hash, created_at, expires_at) VALUES (?, ?, ?)", hashToken(token), now, now + sessionMs);
+    this.db.run(
+      "INSERT INTO admin_sessions (token_hash, id, browser, address, created_at, last_used_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      hashToken(token), crypto.randomUUID(), device, address, now, now, now + sessionMs,
+    );
     this.db.run("DELETE FROM admin_sessions WHERE expires_at < ?", now);
     return cookie(token, sessionMs / 1000, secure);
   }
@@ -108,9 +115,31 @@ export class DashboardAuth {
   authenticated(request: Request): boolean {
     const now = Date.now();
     return sessionTokens(request).some((token) => {
-      const row = this.db.one<{ expires_at: number }>("SELECT expires_at FROM admin_sessions WHERE token_hash = ?", hashToken(token));
-      return row !== undefined && row.expires_at > now;
+      const row = this.db.one<{ id: string; expires_at: number; last_used_at: number | null }>(
+        "SELECT id, expires_at, last_used_at FROM admin_sessions WHERE token_hash = ?", hashToken(token),
+      );
+      if (!row || row.expires_at <= now) return false;
+      if (now - (row.last_used_at ?? 0) >= usedEveryMs) this.db.run("UPDATE admin_sessions SET last_used_at = ? WHERE id = ?", now, row.id);
+      return true;
     });
+  }
+
+  /** The browsers signed in now, the last used first. `request` is from the one asking. */
+  browsers(request: Request): SignedInBrowser[] {
+    const own = new Set(sessionTokens(request).map(hashToken));
+    return this.db
+      .all<Omit<SignedInBrowser, "current"> & { hash: string }>(
+        "SELECT token_hash AS hash, id, browser AS name, address, created_at AS signedInAt, last_used_at AS lastUsedAt FROM admin_sessions WHERE expires_at > ? ORDER BY COALESCE(last_used_at, created_at) DESC",
+        Date.now(),
+      )
+      .map(({ hash, ...browser }) => ({ ...browser, current: own.has(hash) }));
+  }
+
+  /** Signs one browser out. Returns false when it is not signed in. */
+  end(id: string): boolean {
+    const ended = this.db.run("DELETE FROM admin_sessions WHERE id = ?", id) > 0;
+    this.checkWatched();
+    return ended;
   }
 
   /** Returns Set-Cookie values that clear the cookie under both names. */

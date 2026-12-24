@@ -25,6 +25,7 @@ import { Switch } from "@/components/ui/switch";
 import { Item, ItemActions, ItemContent, ItemDescription, ItemGroup, ItemMedia, ItemTitle } from "@/components/ui/item";
 import { useAction } from "@/hooks/use-action";
 import { failingReason, sinceText } from "@/lib/devices";
+import { Access } from "./Access.tsx";
 import { ago, api, useTick } from "./api.ts";
 import { CopyButton } from "./CopyButton.tsx";
 import { Section } from "./Page.tsx";
@@ -94,6 +95,8 @@ export function Devices({ overview, traffic }: { overview: Overview; traffic: Tr
           </ItemGroup>
         </Section>
       )}
+
+      <Access clients={overview.clients} now={now} />
     </>
   );
 }

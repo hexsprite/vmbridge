@@ -1,4 +1,5 @@
 import type { Clients, Refusal } from "../auth/clients.ts";
+import { browserName, recordAccess } from "../auth/access-log.ts";
 import { clientSessionMs } from "../auth/clients.ts";
 import { message } from "../fleet.ts";
 import type { Frame } from "../vm/backend.ts";
@@ -269,7 +270,7 @@ export class T3Gateway {
     if (peerPath(path)) return this.peers.handle(request, url).catch(() => json({ error: "peer_unavailable" }, 502));
     // Before anything reads a sign-in: a webhook's sender can use the Authorization header for its own.
     if (path.startsWith(hookPrefix)) return this.hub.webhooks.receive(request, path, seen);
-    if (path === "/oauth/token" && request.method === "POST") return this.exchange(request, seen);
+    if (path === "/oauth/token" && request.method === "POST") return this.exchange(request, seen, from.address);
     if (path === "/ws") {
       if (url.searchParams.get("orchestrationProtocol") !== "2") {
         seen.refusal = { reason: `T3 protocol ${url.searchParams.get("orchestrationProtocol") ?? "missing"}, not 2` };
@@ -607,7 +608,7 @@ export class T3Gateway {
       : bridgeScopes.filter((scope) => scope !== "access:read");
   }
 
-  private async exchange(request: Request, seen: Seen) {
+  private async exchange(request: Request, seen: Seen, address?: string) {
     const body = new URLSearchParams(await request.text());
     if (
       body.get("grant_type") !== tokenExchange.grant ||
@@ -624,6 +625,7 @@ export class T3Gateway {
       return json({ error: "invalid_grant" }, 400);
     }
     this.hub.traffic.record({ kind: "system", operation: "Device paired" });
+    recordAccess(this.hub.store.db, "device-paired", { device: browserName(request), address }, client.name);
     // The dashboard's device list follows fleet changes.
     this.hub.fleet.emit("changed");
     return json({
