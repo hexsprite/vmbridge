@@ -26,16 +26,19 @@ export function ruleFor(rules: readonly RepoRule[], url: string): RepoRule | und
 /** What a new VM for a repository is kept to, by its rule now. Null for one that others may join, or for no repository. */
 export function ownVm(rules: readonly RepoRule[], url: string | undefined): OwnVm | null {
   const rule = url === undefined ? undefined : ruleFor(rules, url);
-  return rule?.separate ? { repo: rule.repo.toLowerCase(), separate: rule.separate } : null;
+  if (!rule?.separate && !rule?.env?.length) return null;
+  return { repo: rule.repo.toLowerCase(), ...(rule.separate && { separate: rule.separate }) };
 }
 
 /**
- * Whether new work of a repository, or of none, may go on a VM kept to `own`. A repository kept separate goes only on VMs
- * made for it while it was, as an older one held others' files and sign-ins, and nothing else ever goes on those.
+ * Whether new work of a repository, or of none, may go on a VM kept to `own`. Only its repository goes on such a VM, and one
+ * that needs VMs of its own goes on no other. One kept separate needs a VM made while it was, as an older one held files and
+ * sign-ins it may not have, and does not go back to it once it no longer is.
  */
 export function mayHold(rules: readonly RepoRule[], url: string | undefined, own: OwnVm | null) {
   const wanted = ownVm(rules, url);
-  return wanted?.repo === own?.repo && !wanted?.separate === !own?.separate;
+  if (!own) return !wanted;
+  return url !== undefined && githubName(url)?.toLowerCase() === own.repo && !wanted?.separate === !own.separate;
 }
 
 /** Whether agents on one VM may be linked to another. A VM kept separate links only with its repository's others. */

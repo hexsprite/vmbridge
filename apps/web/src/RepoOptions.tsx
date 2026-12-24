@@ -1,13 +1,17 @@
 import { useId, type ReactNode } from "react";
 import { agentKinds, type AgentKind, type Overview, type RepoRule } from "@vmbridge/contracts";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { Field, FieldContent, FieldDescription, FieldError, FieldLabel } from "@/components/ui/field";
+import { Field, FieldContent, FieldDescription, FieldError, FieldLabel, FieldTitle } from "@/components/ui/field";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { agentNames } from "./Accounts.tsx";
+import { RepoVariables } from "./Environment.tsx";
 
 /** What a repository's row says about its options, in a few words each. */
-export const optionNotes = (rule: RepoRule) => (rule.separate ? ["Kept separate"] : []);
+export const optionNotes = ({ separate, env }: RepoRule) => [
+  ...(separate ? ["Kept separate"] : []),
+  ...(env?.length ? [`${env.length} ${env.length === 1 ? "variable" : "variables"} of its own`] : []),
+];
 
 function Option({
   label,
@@ -43,6 +47,7 @@ export function RepoOptionsDialog({
   busy,
   error,
   onChange,
+  onRules,
   onClose,
 }: {
   overview: Overview;
@@ -50,6 +55,8 @@ export function RepoOptionsDialog({
   busy: boolean;
   error: string | null;
   onChange: (change: Partial<RepoRule>) => void;
+  /** Every rule, as the server saved them with a changed variable. */
+  onRules: (rules: RepoRule[]) => void;
   onClose: () => void;
 }) {
   const { separate } = rule;
@@ -69,7 +76,7 @@ export function RepoOptionsDialog({
             description={
               reused && !separate
                 ? `Not available on ${provider.label}, which reuses your own machines.`
-                : "New threads get a VM no other repository uses, without your environment variables."
+                : "New threads get a VM no other repository uses, without the environment variables every VM gets."
             }
             checked={separate !== undefined}
             disabled={busy || (reused && !separate)}
@@ -100,6 +107,11 @@ export function RepoOptionsDialog({
             </div>
           )}
           {error && <FieldError>{error}</FieldError>}
+          <Field>
+            <FieldTitle>Environment variables</FieldTitle>
+            <FieldDescription className="text-[13px]">Only its own VMs get these, which other repositories then do not use.</FieldDescription>
+            <RepoVariables rule={rule} onChange={onRules} />
+          </Field>
         </div>
       </DialogContent>
     </Dialog>

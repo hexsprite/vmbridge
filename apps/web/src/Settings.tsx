@@ -306,12 +306,14 @@ function RepoRules({ overview }: { overview: Overview }) {
     );
     return queue.current;
   };
+  const show = (next: RepoRule[]) => {
+    saved.current = next;
+    setRules(next);
+  };
   // Rules changed elsewhere, such as in another tab, or a save from here would undo them.
   const live = JSON.stringify(overview.repoRules);
   useEffect(() => {
-    if (action.busy) return;
-    saved.current = overview.repoRules;
-    setRules(overview.repoRules);
+    if (!action.busy) show(overview.repoRules);
   }, [live]);
   const same = (one: string, other: string) => one.toLowerCase() === other.toLowerCase();
   const listed = new Set(rules.map((rule) => rule.repo.toLowerCase()));
@@ -416,6 +418,7 @@ function RepoRules({ overview }: { overview: Overview }) {
           busy={action.busy}
           error={action.error}
           onChange={(update) => void change(chosen.repo, update)}
+          onRules={show}
           onClose={() => setChoosing(null)}
         />
       )}

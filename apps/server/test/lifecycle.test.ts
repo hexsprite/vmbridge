@@ -20,7 +20,7 @@ import { SandboxError } from "@opencoredev/sandbox-sdk";
 import type { SandboxInfo } from "@opencoredev/sandbox-sdk/provider";
 import { providers, type Box, type Driver } from "../src/providers/index.ts";
 import { noCapacity } from "../src/providers/types.ts";
-import { saveEnvVars, Secrets, Settings } from "../src/settings.ts";
+import { saveEnvVars, saveRepoEnvVars, Secrets, Settings } from "../src/settings.ts";
 import { Skills } from "../src/skills.ts";
 import type { VmLoad } from "../src/placement.ts";
 import { Store } from "../src/store.ts";
@@ -1539,6 +1539,50 @@ describe("placing new threads", () => {
     } finally {
       delete definition.existingMachines;
     }
+  });
+
+  test("a repository with variables of its own gets its own VMs, which alone have them, over the shared ones", async () => {
+    const { primary, turns, fleet, store, settings, secrets, files, given, keep, placeThread } = await separated();
+    keep();
+    saveRepoEnvVars(settings, secrets, "acme/app", { DATABASE_URL: "postgres://side" });
+    const own = (await placeThread()).vmId;
+    expect(own).not.toBe(primary);
+    expect(store.vm(own)?.own).toEqual({ repo: "acme/app" });
+    expect(files[envPath]).toContain("export DATABASE_URL='postgres://side'");
+    expect(given()).toEqual(["ghp_secret", "claude-token", "opencode-key"]);
+
+    // Another repository does not join it, and its VM does not get them.
+    turns.set(primary, 4);
+    store.insertProject({ id: "p2", url: "https://github.com/acme/web.git", branch: null, title: "web", createdAt: 0 });
+    expect([primary, own]).not.toContain(await fleet.place("p2"));
+    expect(files[envPath]).toContain("export DATABASE_URL='postgres://main'");
+
+    // Kept separate too, it moves to a clean VM, with only its own variables.
+    keep({ github: false, agent: "claude" });
+    saveRepoEnvVars(settings, secrets, "acme/app", { API_KEY: "side-key" });
+    const separate = (await placeThread()).vmId;
+    expect(separate).not.toBe(own);
+    expect(files[envPath]).toContain("export API_KEY='side-key'");
+    expect(given()).toEqual(["claude-token"]);
+
+    // Without any, it goes on using the VM it has.
+    keep();
+    saveRepoEnvVars(settings, secrets, "acme/app", {});
+    expect((await placeThread()).vmId).toBe(own);
+  });
+
+  test("a changed variable of one repository marks only its VMs as behind", async () => {
+    const { primary, fleet, store, settings, secrets, keep, placeThread } = await separated();
+    keep();
+    saveRepoEnvVars(settings, secrets, "acme/app", { API_KEY: "one" });
+    const own = (await placeThread()).vmId;
+    await fleet.shareCredentials();
+    for (const id of [primary, own]) await fleet.sleep(id);
+    saveRepoEnvVars(settings, secrets, "acme/app", { API_KEY: "two" });
+    const before = fleet.behind(store.vm(primary)!);
+    await fleet.shareCredentials();
+    expect(fleet.behind(store.vm(own)!)).toBe(true);
+    expect(fleet.behind(store.vm(primary)!)).toBe(before);
   });
 
   test("a Codex sign-in that refreshes does not reach a VM limited to another agent", async () => {

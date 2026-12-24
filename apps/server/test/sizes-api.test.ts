@@ -61,6 +61,27 @@ test("a repository is kept separate with the sign-ins it is allowed, and nothing
   expect((await rules(null)).status).toBe(400);
 });
 
+test("a repository's own variables are saved with its rule, show only their names, and are not lost with it", async () => {
+  const send = async (method: string, path: string, body?: unknown) => {
+    const origin = `http://127.0.0.1:${bridge.port}`;
+    const response = await fetch(`${origin}/admin/api${path}`, { method, headers: { origin, cookie, "content-type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body) });
+    return { status: response.status, body: (await response.json()) as unknown };
+  };
+  const rule = { repo: "acme/api", provider: null, size: null };
+  await put("/repo-rules", { rules: [] });
+  expect(await put("/repo-env", { repo: "acme/api", vars: { DATABASE_URL: "postgres://side", TOKEN: "t" } })).toEqual({ status: 200, body: [{ ...rule, env: ["DATABASE_URL", "TOKEN"] }] as never });
+  expect((await put("/repo-env", { repo: "acme/api", vars: { PATH: "/tmp" } })).status).toBe(400);
+  expect((await put("/repo-env", { repo: "nonsense", vars: { A: "1" } })).status).toBe(400);
+  // A page that sends other names, or no rule, changes none of them.
+  expect((await put("/repo-rules", { rules: [{ ...rule, size: "4x16", env: ["OTHER"] }] })).body).toEqual([{ ...rule, size: "4x16", env: ["DATABASE_URL", "TOKEN"] }] as never);
+  expect(await put("/repo-rules", { rules: [] })).toEqual({ status: 400, body: { error: "acme/api has environment variables of its own. Remove them first." } });
+  expect(JSON.stringify((await send("GET", "/overview")).body)).not.toContain("postgres://side");
+  await send("DELETE", "/repo-env/TOKEN?repo=Acme%2FAPI");
+  expect((await send("DELETE", "/repo-env/DATABASE_URL?repo=acme%2Fapi")).body).toEqual([{ ...rule, size: "4x16" }]);
+  expect((await send("DELETE", "/repo-env/ANY?repo=acme%2Fother")).body).toEqual([{ ...rule, size: "4x16" }]);
+  expect((await put("/repo-rules", { rules: [] })).body).toEqual([] as never);
+});
+
 test("a repository's setup script is saved with its rule and listed, and a blank one is left out", async () => {
   const rules = (setupScript?: unknown) => put("/repo-rules", { rules: [{ repo: "acme/api", provider: null, size: null, setupScript }] });
   expect((await rules("sudo apt-get install -y jq\r\nmeteor --version\n")).body).toEqual([

@@ -33,7 +33,7 @@ import { agentKind, agentName } from "./gateway/agents.ts";
 import { str, threadActivity } from "./gateway/types.ts";
 import { BoatSignInError, type BoatSignIn } from "./providers/boat-sign-in.ts";
 import { hasScreen, hasSize, providerEnabled, providers, sizeOf } from "./providers/index.ts";
-import { envVars, machineName, saveEnvVars, type Secrets, type Settings } from "./settings.ts";
+import { envVars, machineName, repoEnvVars, saveEnvVars, saveRepoEnvVars, type Secrets, type Settings } from "./settings.ts";
 import { InstructionsError, isInstructionName } from "./instructions.ts";
 import { SkillError, type Skills } from "./skills.ts";
 import type { Store, VmRow } from "./store.ts";
@@ -125,6 +125,19 @@ const text = (value: unknown, label: string) => {
   if (typeof value !== "string") throw new BadRequest(`${label} must be text.`);
   return value.trim();
 };
+
+/** Environment variables as sent, each with a name and value VMs can have. */
+function checkedVars(vars: unknown): Record<string, string> {
+  if (!vars || typeof vars !== "object" || Array.isArray(vars)) throw new BadRequest("Send the variables.");
+  const checked: Record<string, string> = {};
+  for (const [name, value] of Object.entries(vars)) {
+    const problem = envNameProblem(name) ?? (typeof value === "string" ? envValueProblem(value) : "The value must be text.");
+    // Reserved-name problems already say the name.
+    if (problem) throw new BadRequest(problem.startsWith(name) ? problem : `${name}: ${problem}`);
+    checked[name] = value as string;
+  }
+  return checked;
+}
 
 /** The dashboard sends its own range, such as the start of the month in its time zone. */
 function timeRange(request: Request) {
@@ -442,8 +455,16 @@ export class Admin {
           ...(separate ? { separate: { github: separate.github, agent: separate.agent } } : {}),
         };
       });
-      const signIns = (list: RepoRule[]) => JSON.stringify(list.flatMap((rule) => (rule.separate ? [[rule.repo.toLowerCase(), rule.separate]] : [])).sort());
-      const changed = signIns(settings.get("repoRules")) !== signIns(parsed);
+      const before = settings.get("repoRules");
+      for (const rule of parsed) {
+        const names = Object.keys(repoEnvVars(secrets, rule.repo));
+        if (names.length) rule.env = names;
+      }
+      // Their values cannot be read back, and a page open since before they were added sends a list without the rule.
+      const kept = before.find((rule) => rule.env && !seen.has(rule.repo.toLowerCase()));
+      if (kept) throw new BadRequest(`${kept.repo} has environment variables of its own. Remove them first.`);
+      const signIns = (list: RepoRule[]) => JSON.stringify(list.flatMap((rule) => (rule.separate || rule.env ? [[rule.repo.toLowerCase(), rule.separate, rule.env]] : [])).sort());
+      const changed = signIns(before) !== signIns(parsed);
       settings.set("repoRules", parsed);
       fleet.emit("changed");
       if (changed) void hub.credentialsChanged().catch(() => {});
@@ -494,17 +515,22 @@ export class Admin {
       return json({ ok: true });
     }
 
+    // Variables only one repository's VMs get. As below, values go in and never come out.
+    if (section === "repo-env" && ((!id && method === "PUT") || (id && !action && method === "DELETE"))) {
+      const input = id ? null : await body(request);
+      const added = input ? checkedVars(input.vars) : {};
+      const repo = githubName(input ? text(input.repo, "The repository") : (new URL(request.url).searchParams.get("repo") ?? ""));
+      if (!repo) throw new BadRequest("Name the repository as owner/name.");
+      const { [id ? decodeURIComponent(id) : ""]: _removed, ...rest } = repoEnvVars(secrets, repo);
+      saveRepoEnvVars(settings, secrets, repo, { ...rest, ...added });
+      fleet.emit("changed");
+      void hub.credentialsChanged().catch(() => {});
+      return json(settings.get("repoRules"));
+    }
+
     // Several at once, as pasted: every one is checked before any is saved, so VMs get them in a single update.
     if (path === "/env" && method === "PUT") {
-      const { vars } = await body(request);
-      if (!vars || typeof vars !== "object" || Array.isArray(vars)) throw new BadRequest("Send the variables.");
-      const added: Record<string, string> = {};
-      for (const [name, value] of Object.entries(vars)) {
-        const problem = envNameProblem(name) ?? (typeof value === "string" ? envValueProblem(value) : "The value must be text.");
-        // Reserved-name problems already say the name.
-        if (problem) throw new BadRequest(problem.startsWith(name) ? problem : `${name}: ${problem}`);
-        added[name] = value as string;
-      }
+      const added = checkedVars((await body(request)).vars);
       saveEnvVars(secrets, { ...envVars(secrets), ...added });
       fleet.emit("changed");
       void hub.credentialsChanged().catch(() => {});

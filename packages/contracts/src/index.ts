@@ -120,6 +120,11 @@ export interface RepoRule {
   setupScript?: string;
   /** Its new threads get VMs of its own, which no other repository joins. Missing: it shares VMs. */
   separate?: SeparateRepo;
+  /**
+   * Names of the variables only its VMs get, over those of every VM. It has VMs of its own while it has any, as everything
+   * on a VM starts with the same ones. Set through `/repo-env`: the values never leave VM Bridge's server.
+   */
+  env?: string[];
 }
 
 /** The sign-ins the VMs of a repository kept separate get. They never get the environment variables of every VM. */

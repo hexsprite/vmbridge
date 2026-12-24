@@ -5,7 +5,7 @@ import type { ProviderId, ProviderSetup, RepoSetup, SeparateRepo, VmSize, VmStat
 import { hasScreen, hasSize, providers, sizeOf, type Box, type Driver } from "./providers/index.ts";
 import { isNoCapacity, isTakenBack, type CreateVm, type SignIn } from "./providers/types.ts";
 import { BudgetReached } from "./budget.ts";
-import { envVars, type Settings, type Secrets } from "./settings.ts";
+import { envVars, repoEnvVars, type Settings, type Secrets } from "./settings.ts";
 import { busyNotice, choose, maxVmsPerProject, mayHold, overflowRetryMs, ownVm, roomiest, ruleFor, type VmLoad } from "./placement.ts";
 import type { ProjectRow, Store, VmRow } from "./store.ts";
 import { sleep, type OpenSocket } from "./runtime.ts";
@@ -1727,8 +1727,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
    * Gives a project another VM: one of the provider and size it asks for that has room (see `roomiest`), whichever
    * repositories it already holds, else a new one. Repositories share VMs so a VM's memory and CPUs are not left idle.
    * One with a setup script keeps its VMs to itself (see `mayShare`), as two scripts may want different versions of a tool.
-   * When no new VM can be made, such as when every AWS instance picked is in use, it shares one of them anyway. One kept
-   * separate never shares: it fails instead.
+   * When no new VM can be made, such as when every AWS instance picked is in use, it shares one of them anyway. One that
+   * needs VMs of its own (see `ownVm`) never shares: it fails instead.
    */
   private async addVm(
     project: ProjectRow,
@@ -2247,7 +2247,7 @@ printf '%s' "$base"`,
 
   /** VMs of one kind get the same sign-ins and variables. */
   private credentialsKind(vm: Pick<VmRow, "provider" | "own">) {
-    return JSON.stringify([vm.provider, this.limits(vm) ?? null]);
+    return JSON.stringify([vm.provider, vm.own?.repo ?? null, this.limits(vm) ?? null]);
   }
 
   /** What VM Bridge gives a VM. Kubi VMs also get the agents' screen tools, and Kubi's key for agents when set. */
@@ -2257,7 +2257,7 @@ printf '%s' "$base"`,
     const token = this.secrets.get("github.token");
     const account = this.settings.get("github");
     const github = token && account && limits?.github !== false ? { token, login: account.login, name: account.name ?? account.login, email: account.email } : undefined;
-    const env = limits ? {} : envVars(this.secrets);
+    const env = { ...(limits ? {} : envVars(this.secrets)), ...(vm.own ? repoEnvVars(this.secrets, vm.own.repo) : {}) };
     const kubiKey = provider === "kubi" && !limits ? providerValues(this.settings, this.secrets, provider).agentKey : undefined;
     const signIns = await this.agents.vmSecrets();
     const credentials: VmCredentials = {
