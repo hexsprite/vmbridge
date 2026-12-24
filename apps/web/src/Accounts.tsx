@@ -3,7 +3,7 @@ import { parseAsStringLiteral, useQueryState } from "nuqs";
 import { toast } from "sonner";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { GithubIcon, LinkSquare02Icon, Plug01Icon, Robot01Icon } from "@hugeicons/core-free-icons";
-import { agentKinds, boatOutcomes, type AgentAuthMethod, type AgentKind, type AgentProfile, type ClaudeLogin, type CodexLogin, type GitHubAccount, type Overview, type ProviderField, type ProviderId, type ProviderInfo, type SelectOption, type VmInfo } from "@vmbridge/contracts";
+import { agentKinds, boatOutcomes, type AgentAuthMethod, type AgentKind, type AgentProfile, type ClaudeLogin, type CodexLogin, type GitHubAccount, type Overview, type ProviderField, type ProviderId, type ProviderInfo, type SelectOption } from "@vmbridge/contracts";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -24,11 +24,13 @@ import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { useAction } from "@/hooks/use-action";
 import { cn } from "@/lib/utils";
+import { interrupts } from "@/lib/vm-status";
 import { ago, api, elapsed, useTick } from "./api.ts";
 import { AgentLogo, ProviderLogo } from "./brand.tsx";
 import { CopyButton } from "./CopyButton.tsx";
 import { Page, Section, type Tab } from "./Page.tsx";
 import { Private } from "./Private.tsx";
+import { sendEach } from "./Vms.tsx";
 
 type AccountsTab = "provider" | "github" | "agents";
 
@@ -341,16 +343,6 @@ function removalWarning(provider: ProviderInfo, vms: number) {
   return `${stay} VM Bridge signs out of ${provider.label}, so it can no longer put ${vms === 1 ? "it" : "them"} to sleep or delete ${vms === 1 ? "it" : "them"}.`;
 }
 
-/** The work deleting a VM would cut short, one line each. */
-function unfinished(vm: VmInfo) {
-  if (vm.state !== "ready" && vm.state !== "busy") return [];
-  const lines = [...vm.sessions, ...vm.openCodeSessions].flatMap(({ title, activity: { state } }) => {
-    if (state === "approval" || state === "input") return [`“${title}” is waiting for your answer`];
-    return state === "working" || state === "starting" || state === "waiting" ? [`“${title}” is still running`] : [];
-  });
-  return lines.length === 0 && vm.state === "busy" ? ["Something is still running"] : lines;
-}
-
 /** Removes a provider. Deleting its VMs too is a second step, which names them and the work on them. */
 function RemoveProvider({ provider, overview, disabled, onRemoved }: { provider: ProviderInfo; overview: Overview; disabled: boolean; onRemoved: (provider: ProviderInfo) => void }) {
   const [open, setOpen] = useState(false);
@@ -374,12 +366,11 @@ function RemoveProvider({ provider, overview, disabled, onRemoved }: { provider:
   // The VMs go first: removing the provider can end the sign-in that deletes them. It stays until all of them are gone.
   const removeWithVms = () =>
     action.run(async () => {
-      const reasons = new Map<string, string>();
-      await Promise.all(vms.map((vm) => api(`/vms/${vm.id}`, { method: "DELETE" }).catch((error: Error) => reasons.set(vm.id, error.message))));
+      const failed = await sendEach("delete", vms);
       // Asked again, as the live list can be a moment behind, and a new VM may have started there meanwhile.
       const left = on(await api<Overview>("/overview"));
       if (left.length > 0) {
-        const lines = left.map((vm) => `${vm.name}: ${reasons.get(vm.id) ?? "started just now."}`);
+        const lines = left.map((vm) => `${vm.name}: ${failed.find((entry) => entry.vm.id === vm.id)?.reason ?? "started just now."}`);
         throw new Error([`${provider.label} was not removed, as ${left.length === 1 ? "1 VM is" : `${left.length} VMs are`} still on it.`, ...lines].join("\n"));
       }
       await remove(`${provider.label} and its VMs removed.`);
@@ -408,7 +399,7 @@ function RemoveProvider({ provider, overview, disabled, onRemoved }: { provider:
             {!withVms
               ? removalWarning(provider, vms.length)
               : provider.existingMachines
-                ? "VM Bridge stops the instances and frees them. Their disks are kept."
+                ? "VM Bridge stops the instances and frees them for other VMs. Their disks are kept, but their T3 threads are cleared when a VM uses them again."
                 : "Their disks and any work that is not pushed are lost."}
           </AlertDialogDescription>
         </AlertDialogHeader>
@@ -429,7 +420,7 @@ function RemoveProvider({ provider, overview, disabled, onRemoved }: { provider:
                     </span>
                   )}
                 </span>
-                {unfinished(vm).map((line, index) => (
+                {interrupts(vm, vm.name).map((line, index) => (
                   <span key={index} className="text-warning">
                     {line}
                   </span>

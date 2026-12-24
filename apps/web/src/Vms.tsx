@@ -53,7 +53,7 @@ const requests: Record<VmAction, (id: string) => Promise<unknown>> = {
 };
 
 /** One request per VM, and those that failed. Four at a time: browsers allow six to a server, and the live updates hold one. */
-async function sendEach(action: VmAction, vms: VmInfo[]) {
+export async function sendEach(action: VmAction, vms: VmInfo[]) {
   const queue = [...vms];
   const failed: { vm: VmInfo; reason: string }[] = [];
   const worker = async () => {
