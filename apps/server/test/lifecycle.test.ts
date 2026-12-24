@@ -17,14 +17,17 @@ import { Rpc, type RpcClient } from "../src/gateway/rpc.ts";
 import { threadStamp } from "../src/gateway/saved.ts";
 import type { Projection, Shell, Wire } from "../src/gateway/types.ts";
 import type { SandboxInfo } from "@opencoredev/sandbox-sdk/provider";
+import type { ProviderId } from "@vmbridge/contracts";
 import { providers, type Box, type Driver } from "../src/providers/index.ts";
-import { noCapacity } from "../src/providers/types.ts";
+import { noCapacity, type CreateVm, type WakeVm } from "../src/providers/types.ts";
 import { saveEnvVars, Secrets, Settings } from "../src/settings.ts";
 import { Skills } from "../src/skills.ts";
 import type { VmLoad } from "../src/placement.ts";
 import { Store } from "../src/store.ts";
 import type { Traffic } from "../src/traffic.ts";
 import { T3Rejected } from "../src/vm/backend.ts";
+import { needMemoryPath } from "../src/vm/memory-skill.ts";
+import type { Stats } from "../src/vm/stats.ts";
 import { programFiles } from "./vm-program.ts";
 import { testEncryption } from "./key.ts";
 
@@ -1484,6 +1487,207 @@ describe("placing new threads", () => {
     expect(store.vms().map((vm) => vm.id)).toEqual([primary]);
     expect((await placeThread()).vmId).toBe(primary);
     expect(events).toEqual(["create"]);
+  });
+});
+
+describe("picking the VM for a project", () => {
+  const gb = 2 ** 30;
+  const prices = { "2x4": 0.015, "4x8": 0.03, "8x16": 0.06, "16x32": 0.12 };
+  const market = {
+    providers: [
+      { id: "modal", name: "Modal", hourly: { "4x8": 0.2, "8x16": 0.4 } },
+      { id: "orble", name: "Orble", hourly: prices },
+    ],
+    builds: {},
+  };
+  /** E2B by default, with Daytona, and Orble and Modal behind ComputeSDK. By price and speed: Orble, Modal, Daytona, E2B. */
+  function picking() {
+    const context = setup();
+    const { settings, store, fleet, driver, box, events } = context;
+    settings.set("providers", ["e2b", "daytona", "computesdk"]);
+    settings.set("defaultProvider", "e2b");
+    settings.set("pickVms", true);
+    fleet.onConnect = async () => {};
+    store.insertProject({ id: "p1", url: "https://github.com/acme/app.git", branch: null, title: "app", createdAt: 0 });
+    store.insertProject({ id: "p2", url: "https://github.com/acme/web.git", branch: null, title: "web", createdAt: 0 });
+    /** Where creates and wakes fail, as "create Orble" and "wake 8x16". */
+    const broken = new Set<string>();
+    let restored = 1;
+    const act = async (action: string, where: string, size: string, checkpoint?: string | null) => {
+      events.push(`${action} ${where} ${size}`);
+      if (broken.has(`${action} ${where}`) || broken.has(`${action} ${size}`)) throw new Error("No room.");
+      // A VM restored from a snapshot is a new sandbox.
+      return checkpoint ? (Object.create(box, { id: { value: `sb${++restored}` } }) as Box) : box;
+    };
+    fleet.driver = ((provider: ProviderId) => ({
+      ...driver,
+      id: provider,
+      create: ({ at, size }: CreateVm) => act("create", at ?? provider, size.id),
+      wake: ({ size, checkpoint }: WakeVm) => act("wake", provider, size.id, checkpoint),
+      ...(provider === "computesdk" && { market: async () => market, resizes: () => true }),
+    })) as unknown as Fleet["driver"];
+    const placeThread = async (message?: string) => {
+      const placed = await fleet.placeThread("p1", { message, placed: () => {}, progress: () => {} });
+      return { ...placed, vm: store.vm(placed.vmId)! };
+    };
+    return { ...context, broken, placeThread };
+  }
+
+  test("off, the default provider and size are used", async () => {
+    const { settings, fleet, store, events } = picking();
+    settings.set("pickVms", false);
+    const vm = store.vm(await fleet.place("p1"));
+    expect(events).toEqual(["create e2b 4x4", "wake e2b 4x4"]);
+    expect(vm).toMatchObject({ machine: null, reason: null });
+  });
+
+  test("on, the best of every provider is used, and the VM says why", async () => {
+    const { fleet, store, events } = picking();
+    const vm = store.vm(await fleet.place("p1"));
+    expect(events).toEqual(["create orble 4x8", "wake computesdk 4x8"]);
+    expect(vm).toMatchObject({ provider: "computesdk", machine: "Orble", size: "4x8", reason: "Best mix of price and speed of 4 providers, at $0.030 an hour." });
+  });
+
+  test("when the best cannot start a VM the next one is used, and it is not asked first again after two failures", async () => {
+    const { fleet, store, broken, events } = picking();
+    broken.add("create orble");
+    const first = store.vm(await fleet.place("p1"))!;
+    expect(first).toMatchObject({ machine: "Modal", reason: "Next best mix of price and speed of 4 providers, at $0.20 an hour." });
+    expect(store.vms()).toHaveLength(1);
+
+    await fleet.createAny("p1");
+    events.length = 0;
+    await fleet.createAny("p1");
+    expect(events[0]).toBe("create modal 4x8");
+  });
+
+  test("a VM that does not come up is deleted, and the next provider is used", async () => {
+    const { fleet, store, broken, events } = picking();
+    broken.add("wake computesdk");
+    const vm = store.vm(await fleet.place("p1"));
+    expect(vm).toMatchObject({ provider: "daytona", state: "ready" });
+    expect(events).toEqual(["create orble 4x8", "wake computesdk 4x8", "destroy sb1", "create modal 4x8", "wake computesdk 4x8", "destroy sb1", "create daytona 2x4", "wake daytona 2x4"]);
+    expect(store.vms()).toHaveLength(1);
+  });
+
+  test("when ComputeSDK's prices cannot be read, the others are compared without it", async () => {
+    const { fleet, events } = picking();
+    const { driver } = fleet;
+    fleet.driver = (provider) => ({ ...driver(provider), ...(provider === "computesdk" && { market: () => Promise.reject(new Error("Down.")) }) });
+    await fleet.place("p1");
+    expect(events[0]).toBe("create daytona 2x4");
+  });
+
+  test("a repository rule wins", async () => {
+    const { fleet, settings, events } = picking();
+    settings.set("repoRules", [
+      { repo: "acme/app", provider: "e2b", size: null },
+      { repo: "acme/web", provider: null, size: "16x32" },
+    ]);
+    await fleet.place("p1");
+    await fleet.place("p2");
+    expect(events.filter((event) => event.startsWith("create"))).toEqual(["create e2b 4x4", "create orble 16x32"]);
+  });
+
+  test("a project seen using more memory gets a bigger VM", async () => {
+    const { fleet, store, events } = picking();
+    store.recordMemory("p1", 7 * gb);
+    const vm = store.vm(await fleet.place("p1"));
+    expect(events[0]).toBe("create orble 8x16");
+    expect(vm?.reason).toBe("Best mix of price and speed of 4 providers, at $0.060 an hour. This project has used up to 7.0 GB of memory.");
+  });
+
+  test("a VM another project is on is shared when it has the memory, wherever it is", async () => {
+    const { fleet, store } = picking();
+    const small = (await fleet.create({ provider: "e2b", size: "2x2" })).id;
+    const big = (await fleet.create({ provider: "daytona", size: "4x8" })).id;
+    expect(await fleet.place("p1")).toBe(big);
+    store.recordMemory("p2", 10 * gb);
+    expect([small, big]).not.toContain(await fleet.place("p2"));
+  });
+
+  test("a message can ask for a machine, which the project's other VMs do not count as", async () => {
+    const { placeThread, events } = picking();
+    const usual = await placeThread("Fix the login page");
+    expect(usual.vm.machine).toBe("Orble");
+
+    const modal = await placeThread("Run this on Modal. Fix the login page.");
+    expect(modal).toMatchObject({ notice: null, vm: { machine: "Modal", size: "4x8", reason: "You asked for this machine." } });
+    const big = await placeThread("Use 16 GB");
+    expect(big).toMatchObject({ notice: null, vm: { machine: "Orble", size: "8x16" } });
+    expect((await placeThread("Run this on Modal")).vmId).toBe(modal.vmId);
+    expect(events.filter((event) => event.startsWith("create"))).toHaveLength(3);
+  });
+
+  test("a machine nobody has, or that cannot start, gives a usual one, and the thread says so", async () => {
+    const { placeThread, broken, store } = picking();
+    const notice = "The machine you asked for was not available, so this thread runs on a usual one.";
+    broken.add("wake daytona");
+    // Before the project has a VM, and after.
+    const first = await placeThread("Run this on Daytona");
+    expect(first).toMatchObject({ notice, vm: { machine: "Orble" } });
+    expect(store.vms()).toHaveLength(1);
+    broken.add("create modal");
+    expect(await placeThread("Run this on Modal")).toMatchObject({ notice, vmId: first.vmId });
+    expect(await placeThread("Use 512 GB")).toMatchObject({ notice, vmId: first.vmId });
+    expect(store.vms()).toHaveLength(1);
+  });
+
+  test("a sleeping VM wakes with more memory once its project needs it, and at its own size when that fails", async () => {
+    const { fleet, store, driver, events, broken } = picking();
+    driver.sleep = async () => ({ checkpoint: "cp1" });
+    const vmId = await fleet.place("p1");
+    const wake = async () => {
+      await fleet.sleep(vmId);
+      events.length = 0;
+      await fleet.ensure(vmId);
+      return [store.vm(vmId)?.size, ...events.filter((event) => event.startsWith("wake"))];
+    };
+    expect(await wake()).toEqual(["4x8", "wake computesdk 4x8"]);
+
+    store.recordMemory("p1", 7.5 * gb);
+    broken.add("wake 8x16");
+    expect(await wake()).toEqual(["4x8", "wake computesdk 8x16", "wake computesdk 4x8"]);
+    // Not tried on every wake.
+    expect(await wake()).toEqual(["4x8", "wake computesdk 4x8"]);
+  });
+
+  test("a VM never wakes smaller", async () => {
+    const { fleet, store, driver } = picking();
+    driver.sleep = async () => ({ checkpoint: "cp1" });
+    store.recordMemory("p1", 10 * gb);
+    const vmId = await fleet.place("p1");
+    expect(store.vm(vmId)?.size).toBe("8x16");
+    store.db.run("UPDATE project_memory SET peak_bytes = ?", gb);
+    await fleet.sleep(vmId);
+    await fleet.ensure(vmId);
+    expect(store.vm(vmId)?.size).toBe("8x16");
+  });
+
+  test("an agent that asks for more memory goes on with more of it, once per request", async () => {
+    const { fleet, store, settings, traffic, driver, box, events } = picking();
+    const total = 7.7 * gb;
+    const stats = { get: () => ({ memory: { used: gb, total } }), lastDisk: () => null } as unknown as Stats;
+    const hub = new Hub(store, settings, fleet, traffic, stats);
+    fleet.onConnect = async () => {};
+    driver.sleep = async () => ({ checkpoint: "cp1" });
+    const vmId = await fleet.place("p1");
+    expect(fleet.skillState(store.vm(vmId)!).skills.map((skill) => skill.name)).toContain("vmbridge-memory");
+
+    const { run } = box;
+    let asked = true;
+    box.run = ((command, options) => {
+      if (command !== `rm ${needMemoryPath}`) return run(command, options);
+      const removed = asked;
+      asked = false;
+      return Promise.resolve(removed ? ok() : failed);
+    }) as typeof box.run;
+    events.length = 0;
+    fleet.emit("wantsMemory", vmId);
+    fleet.emit("wantsMemory", vmId);
+    await until(() => store.vm(vmId)?.size === "8x16" && Boolean(fleet.backend(vmId)));
+    expect(events.filter((event) => event.startsWith("wake"))).toEqual(["wake computesdk 8x16"]);
+    hub.close();
   });
 });
 

@@ -374,8 +374,13 @@ export interface VmInfo {
   providerLabel: string;
   sandboxId: string | null;
   size: VmSize;
-  /** The size, or the VM's own machine where it has one, such as "t3.large, spot". */
+  /**
+   * The size, after the provider behind ComputeSDK where there is one, or the machine for the user's own, such as
+   * "t3.large, spot".
+   */
   sizeLabel: string;
+  /** Why VM Bridge picked its provider and size. Null when it did not. */
+  reason: string | null;
   /** It runs on a machine the user already has (AWS): it starts rather than being created, and is freed, not deleted. */
   existingMachine: boolean;
   state: VmState;
@@ -591,6 +596,8 @@ export interface BridgeSettings {
   machineName: string;
   /** The size new VMs on each provider get unless a repository rule picks one. Missing: the provider's default size. */
   vmSizes: Partial<Record<ProviderId, VmSize>>;
+  /** VM Bridge picks the provider and size of new VMs. Repository rules still win. */
+  pickVms: boolean;
   idleMinutes: number;
   t3Version: string | null;
   /** Set in T3 on every VM. */

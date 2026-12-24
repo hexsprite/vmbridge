@@ -146,13 +146,14 @@ export class PeerLinks {
     }
     const key = JSON.stringify([source, threadId, itemId]);
     const { settings, fleet, store } = this.hub;
+    const projectId = str(this.hub.vmThreads(source).find((row) => row.id === threadId)?.projectId);
     const reservations = settings.get("provisionedLinks");
     if (reservations[key] === "pending") throw new Error();
     let target = reservations[key];
     if (!target) {
       settings.set("provisionedLinks", { ...reservations, [key]: "pending" });
       try {
-        target = (await fleet.create({ discardOnError: true })).id;
+        target = await fleet.createAny(projectId, { discardOnError: true });
       } finally {
         const next = settings.get("provisionedLinks");
         if (target) next[key] = target;
@@ -161,7 +162,6 @@ export class PeerLinks {
       }
     }
     signal.throwIfAborted();
-    const projectId = str(this.hub.vmThreads(source).find((row) => row.id === threadId)?.projectId);
     if (projectId && store.project(projectId)?.vms.some((row) => row.vmId === source)) await fleet.prepareLinkedProject(target, projectId);
     return target;
   }

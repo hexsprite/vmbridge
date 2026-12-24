@@ -11,10 +11,10 @@ import {
   type Provider,
   type SandboxInfo,
 } from "@opencoredev/sandbox-sdk/provider";
-import type { SelectOption } from "@vmbridge/contracts";
+import type { SelectOption, VmSize } from "@vmbridge/contracts";
 import { openCodeDir, root, setupStampPath, t3DataDir } from "../vm/runtime.ts";
 import { execLine } from "./boxd-web.ts";
-import { shape } from "./types.ts";
+import { shape, type Market } from "./types.ts";
 
 /**
  * ComputeSDK (computesdk.com) over its HTTP API, as a sandbox-sdk provider. ComputeSDK is a router: one key and one
@@ -63,6 +63,18 @@ interface Snapshot {
   provider: string;
   status: "creating" | "ready" | "failed" | "deleted" | "cleanup_pending";
   paths: string[] | null;
+}
+
+/** One of ComputeSDK's own accounts, with what it charges for each size. No rate: it does not have that size. */
+interface ManagedOption {
+  account: string;
+  provider: string;
+  sizes: { name: string; rate: { usd: number; per: string } | null }[];
+}
+
+function hourlyRate(sizes: ManagedOption["sizes"], name: string) {
+  const rate = sizes.find((size) => size.name === name)?.rate;
+  return rate?.per === "hour" ? rate.usd : undefined;
 }
 
 export const computeSdkSizes = [
@@ -134,6 +146,10 @@ const urlMs = 3 * 60_000;
 /** ComputeSDK gives up after about 4 minutes. With the 5 its script may take, a VM moved before its end can still be paused after. */
 const snapshotMs = 5 * 60_000;
 const deleteMs = 5 * 60_000;
+/** How far back build tests count: about four runs. */
+const buildTestMs = 28 * 24 * 60 * 60_000;
+/** A new VM waits for the tests, so a slow answer is not worth it. */
+const marketTimeoutMs = 10_000;
 
 const quote = (value: string) => `'${value.replaceAll("'", `'\\''`)}'`;
 const fail = (message: string, code: ErrorCode, sandboxId?: string) => new SandboxError(message, { code, provider: "computesdk", sandboxId });
@@ -270,6 +286,8 @@ export type ComputeSdkProvider = Provider<{ client: HttpClient<"api"> }, "size" 
   verify(): Promise<void>;
   /** Every managed provider, in the order ComputeSDK prefers them, with its price at the usual size, or what is wrong there. */
   managed(): Promise<SelectOption[]>;
+  /** The managed providers the settings allow, with their prices, and how fast each was in ComputeSDK's build tests. */
+  market(): Promise<Market>;
   sandbox(id: string): Promise<Sandbox>;
   /** Lets a sandbox run for `runningMs` in total, not counting time paused. */
   extend(id: string, runningMs: number): Promise<Sandbox>;
@@ -558,6 +576,32 @@ export function computeSdk(apiKey: () => string, settings: () => ComputeSdkSetti
     };
   }
 
+  const managedOptions = async () => {
+    const { options } = await json<{ options: ManagedOption[] }>("GET", "/sandboxes/options", { timeoutMs: marketTimeoutMs });
+    return options.filter((option) => option.account === "managed");
+  };
+
+  /**
+   * ComputeSDK runs a build on every provider about once a week. The middle of the runs in the last weeks, in seconds,
+   * or null for a provider that failed most of two or more.
+   */
+  async function builds(): Promise<Market["builds"]> {
+    const since = new Date(Date.now() - buildTestMs).toISOString();
+    const { items } = await json<{ items: { participants: { provider: string; taskCount: number; successCount: number; latencyMs: { p50: number | null } | null }[] }[] }>(
+      "GET",
+      "/benchmarks/~/computesdk/sandbox-dax/results",
+      { query: { since }, timeoutMs: marketTimeoutMs },
+    );
+    const runs = Map.groupBy(items.flatMap((item) => item.participants).filter((run) => run.taskCount > 0), (run) => run.provider);
+    const result: Market["builds"] = {};
+    for (const [provider, all] of runs) {
+      const seconds = all.flatMap((run) => (run.successCount > 0 && run.latencyMs?.p50 ? [run.latencyMs.p50 / 1000] : [])).toSorted((a, b) => a - b);
+      if (seconds.length * 2 >= all.length) result[provider] = seconds[Math.floor(seconds.length / 2)]!;
+      else if (all.length > 1) result[provider] = null;
+    }
+    return result;
+  }
+
   /** Deletes a sandbox. CodeSandbox takes up to 70 s, and when that is too long ComputeSDK refuses the next tries for a while. */
   async function destroy(id: string) {
     const deadline = Date.now() + deleteMs;
@@ -654,14 +698,30 @@ export function computeSdk(apiKey: () => string, settings: () => ComputeSdkSetti
 
     managed: () =>
       call(async () => {
-        const { options } = await json<{ options: { account: string; provider: string; sizes: { name: string; rate: { usd: number; per: string } | null }[] }[] }>("GET", "/sandboxes/options");
-        return options
-          .filter((option) => option.account === "managed")
-          .map(({ provider, sizes }) => {
-            const rate = sizes.find((size) => size.name === usualSize.name)?.rate;
-            const price = rate?.per === "hour" ? `$${rate.usd.toFixed(rate.usd < 0.1 ? 3 : 2)}/h` : `No ${usualSize.size.label}`;
-            return { value: provider, label: providerName(provider), detail: troubled.get(provider) ?? price };
-          });
+        return (await managedOptions()).map(({ provider, sizes }) => {
+          const usd = hourlyRate(sizes, usualSize.name);
+          const price = usd === undefined ? `No ${usualSize.size.label}` : `$${usd.toFixed(usd < 0.1 ? 3 : 2)}/h`;
+          return { value: provider, label: providerName(provider), detail: troubled.get(provider) ?? price };
+        });
+      }),
+
+    market: () =>
+      call(async () => {
+        // Prices are needed to pick. Without the tests, the ones built into VM Bridge do.
+        const [options, tested] = await Promise.all([managedOptions(), builds().catch(() => ({}))]);
+        const { providers } = settings();
+        const allowed = options.filter(({ provider }) => (providers.length ? providers.includes(provider) : !troubled.has(provider)));
+        return {
+          providers: allowed.map(({ provider, sizes }) => {
+            const hourly: Partial<Record<VmSize, number>> = {};
+            for (const { size, name } of computeSdkSizes) {
+              const usd = hourlyRate(sizes, name);
+              if (usd !== undefined) hourly[size.id] = usd;
+            }
+            return { id: provider, name: providerName(provider), hourly };
+          }),
+          builds: tested,
+        };
       }),
 
     sandbox: (id) => call(() => sandbox(id)),

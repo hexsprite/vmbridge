@@ -11,6 +11,7 @@ import { sleep } from "../runtime.ts";
 import { primaryVm, type ProjectRow, type Store, type VmRow } from "../store.ts";
 import type { Traffic } from "../traffic.ts";
 import { T3Rejected, type Backend, type Frame } from "../vm/backend.ts";
+import { needMemoryPath } from "../vm/memory-skill.ts";
 import type { Stats } from "../vm/stats.ts";
 import { defaultAgents, pendingAgent, presentAgent, type AgentReport } from "./agents.ts";
 import { Attachments, maxUploadBytes } from "./attachments.ts";
@@ -234,6 +235,7 @@ export class Hub extends EventEmitter<HubEvents> {
       void this.replayHeld(vmId);
     });
     fleet.on("reclaiming", (vmId) => void this.saveBeforeReclaim(vmId));
+    fleet.on("wantsMemory", (vmId) => void this.addMemory(vmId));
     fleet.on("offline", (vmId) => {
       if (!store.vm(vmId)) this.forget(vmId);
       this.emit("offline", vmId);
@@ -1531,6 +1533,7 @@ export class Hub extends EventEmitter<HubEvents> {
           signal?.throwIfAborted();
           const placed = await this.fleet.placeThread(project.id, {
             only,
+            message: str((payload.initialMessage as Wire | undefined)?.text),
             signal,
             placed: (id) => reserve(threadId!, id),
             progress: report,
@@ -2076,21 +2079,54 @@ export class Hub extends EventEmitter<HubEvents> {
     this.traffic.record({ kind: "system", operation: "Save threads before the VM is taken back", vmId, status, durationMs: Math.round(performance.now() - started) });
   }
 
+  /** Notes the memory each awake VM uses, for how much its project needs (see picker.ts), when one project alone uses it. */
+  recordMemory() {
+    for (const vmId of this.fleet.connected()) {
+      const memory = this.stats.get(vmId)?.memory;
+      const vm = this.store.vm(vmId);
+      // Some containers show their host's memory, which says nothing about the project.
+      if (!memory || !vm || (!providers[vm.provider].existingMachines && memory.total > sizeOf(vm.provider, vm.size).memoryGb * 1.25 * 2 ** 30)) continue;
+      const [project, another] = this.workingProjects(vmId);
+      if (project && !another) this.store.recordMemory(project, memory.used);
+    }
+  }
+
+  /** The projects whose threads work on a VM now, or the only one it has. */
+  private workingProjects(vmId: string) {
+    const here = this.store.projects().flatMap((project) => (project.vms.some((entry) => entry.vmId === vmId) ? [project.id] : []));
+    const working = new Set(this.vmThreads(vmId).filter(isWorking).map((thread) => thread.projectId));
+    return here.length > 1 ? here.filter((id) => working.has(id)) : here;
+  }
+
+  /** An agent asked for more memory: its project needs more than all of the VM's, so the VM wakes with more. */
+  private async addMemory(vmId: string) {
+    const vm = this.store.vm(vmId);
+    const box = this.fleet.box(vmId);
+    const total = this.stats.get(vmId)?.memory?.total;
+    if (!vm || !box || !total || this.moving.has(vmId) || !this.fleet.canGrow(vm)) return;
+    // Before the move, so that one request never moves the VM twice.
+    const removed = await box.run(`rm ${needMemoryPath}`).catch(() => null);
+    if (!removed?.ok) return;
+    for (const projectId of this.workingProjects(vmId)) this.store.recordMemory(projectId, total);
+    await this.moveVm(vmId, "memory");
+  }
+
   /**
-   * Puts a VM its provider soon deletes to sleep, busy or not, and wakes it on a new machine, where T3 goes on with the
-   * interrupted turns. One that could only be paused stays asleep: awake again, it would be as close to its end.
+   * Puts a VM its provider soon deletes, or one that needs more memory, to sleep, busy or not, and wakes it on a new
+   * machine, where T3 goes on with the interrupted turns. One near its end that could only be paused stays asleep: awake
+   * again, it would be as close to it.
    */
-  private async moveVm(vmId: string) {
+  private async moveVm(vmId: string, why: "ending" | "memory" = "ending") {
     const vm = this.store.vm(vmId);
     if (!vm) return;
     const { label } = providers[vm.provider];
     this.moving.add(vmId);
-    this.traffic.record({ kind: "system", operation: "Longest run reached, moving the VM to a new machine", vmId });
+    this.traffic.record({ kind: "system", operation: why === "memory" ? "An agent asked for more memory, moving the VM to a bigger machine" : "Longest run reached, moving the VM to a new machine", vmId });
     try {
       await Promise.all([this.saveBeforeSleep(vmId), this.keepFiles(vmId)]);
       // Put to sleep from the dashboard meanwhile, it stays asleep.
       if (!(await this.fleet.sleep(vmId))) return;
-      if (this.store.vm(vmId)?.checkpoint) {
+      if (why === "memory" || this.store.vm(vmId)?.checkpoint) {
         // A failed wake is on record, and the files are safe: the next request tries again.
         await this.fleet.ensure(vmId).catch(() => {});
         return;
@@ -2102,7 +2138,7 @@ export class Hub extends EventEmitter<HubEvents> {
       // It runs until its end, so its work goes on and can be pushed.
       await this.fleet.ensure(vmId).catch(() => {});
       // Still due to be moved: the next sweep tries again.
-      if (await this.fleet.ending(vmId)) return;
+      if (why === "memory" || (await this.fleet.ending(vmId))) return;
       this.fleet.emit("notice", { tag: vmId, title: `${label} deletes ${vm.name} in a few minutes`, body: "Its files could not be saved. Push the work you want to keep." });
     } finally {
       this.moving.delete(vmId);

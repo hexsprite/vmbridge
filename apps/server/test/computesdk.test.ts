@@ -113,6 +113,56 @@ describe("ComputeSDK creates", () => {
   });
 });
 
+describe("ComputeSDK's market, for picking a provider", () => {
+  const rate = (usd: number) => ({ usd, per: "hour" });
+  const option = (provider: string, usd: number, account = "managed") => ({
+    account,
+    provider,
+    sizes: [{ name: "large", rate: rate(usd) }, { name: "xlarge", rate: usd < 0.1 ? rate(usd * 2) : null }],
+    maxTimeoutMs: null,
+  });
+  const options = [option("orble", 0.03), option("modal", 0.2), option("railway", 0.4), option("e2b", 0.1, "byok")];
+  const run = (provider: string, p50: number | null) => ({ provider, taskCount: 1, successCount: p50 === null ? 0 : 1, latencyMs: p50 === null ? null : { p50 } });
+  const market = (values: Record<string, string> = {}, tests: Answer = { json: { items: [] } }) =>
+    fake(values, ({ path }) => {
+      if (path === "/sandboxes/options") return { json: { options } };
+      if (path.startsWith("/benchmarks/")) return tests;
+    });
+
+  test("has the managed providers that work, or the ones picked, with a price for each size they have", async () => {
+    const { providers } = await market().driver.market!();
+    expect(providers).toEqual([
+      { id: "orble", name: "Orble", hourly: { "4x8": 0.03, "8x16": 0.06 } },
+      { id: "modal", name: "Modal", hourly: { "4x8": 0.2 } },
+    ]);
+    const picked = await market({ providers: "railway,modal" }).driver.market!();
+    expect(picked.providers.map(({ id }) => id)).toEqual(["modal", "railway"]);
+  });
+
+  test("has the middle of the latest build tests, and null for a provider that keeps failing them", async () => {
+    const items = [
+      { participants: [run("orble", 50_000), run("modal", null), run("uno", null)] },
+      { participants: [run("orble", 90_000), run("modal", null)] },
+      { participants: [run("orble", 40_000), run("modal", 60_000)] },
+    ];
+    // One failed run says too little about Uno.
+    expect((await market({}, { json: { items } }).driver.market!()).builds).toEqual({ orble: 50, modal: null });
+  });
+
+  test("goes on without the build tests, and is asked for once", async () => {
+    const { driver, sent } = market({}, { status: 404, json: { error: "Gone.", code: "not_found", message: "Gone." } });
+    expect(await driver.market!()).toMatchObject({ builds: {} });
+    await driver.market!();
+    expect(sent("GET", "/sandboxes/options")).toHaveLength(1);
+  });
+
+  test("a VM for one provider is created only there, whatever is picked in the settings", async () => {
+    const { driver, sent } = fake({ providers: "e2b", minDisk: "20" });
+    await driver.create({ ...input, at: "modal" });
+    expect(sent("POST", "/sandboxes")[0]!.body).toMatchObject({ only: ["modal"], minDiskGib: 20 });
+  });
+});
+
 describe("ComputeSDK addresses", () => {
   const own = "https://3773-box.example/";
   const tunnel = "https://box.compute.ngrok.dev/";

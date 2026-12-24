@@ -360,5 +360,12 @@ export function sizeOf(provider: ProviderId, size: VmSize): VmShape {
   return found;
 }
 
+/** What a VM runs on: its size, or its own machine where it has one. ComputeSDK's only names the provider behind it. */
+export function machineLabel({ provider, size, machine }: { provider: ProviderId; size: VmSize; machine: string | null }) {
+  if (machine && provider !== "computesdk") return machine;
+  const { label } = sizeOf(provider, size);
+  return machine ? `${machine}, ${label}` : label;
+}
+
 /** Whether VMs on this provider have a screen to watch (see watch/). */
 export const hasScreen = (provider: ProviderId) => providers[provider].screen === true;

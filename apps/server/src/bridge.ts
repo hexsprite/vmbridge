@@ -76,6 +76,7 @@ export function openBridge(runtime: BridgeRuntime) {
   for (const event of ["changed", "awake", "offline"] as const) fleet.on(event, () => usage.sync());
   const branches = new RemoteBranches(() => secrets.get("github.token"), runtime.resolve);
   const files = new FileTrees(db, () => secrets.get("github.token"), branches);
+  fleet.paths = (project) => files.paths(project);
   const budget = new Budget(settings, usage);
   fleet.refusal = () => budget.refusal();
   const hub = new Hub(store, settings, fleet, traffic, stats, budget, files);

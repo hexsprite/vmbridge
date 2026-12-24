@@ -32,7 +32,7 @@ import { githubName } from "./gateway/repos.ts";
 import { agentKind, agentName } from "./gateway/agents.ts";
 import { str, threadActivity } from "./gateway/types.ts";
 import { BoatSignInError, type BoatSignIn } from "./providers/boat-sign-in.ts";
-import { hasScreen, hasSize, providerEnabled, providers, sizeOf } from "./providers/index.ts";
+import { hasScreen, hasSize, machineLabel, providerEnabled, providers, sizeOf } from "./providers/index.ts";
 import { envVars, machineName, saveEnvVars, type Secrets, type Settings } from "./settings.ts";
 import { InstructionsError, isInstructionName } from "./instructions.ts";
 import { SkillError, type Skills } from "./skills.ts";
@@ -555,6 +555,12 @@ export class Admin {
         }
         settings.set("vmSizes", sizes);
       }
+      if (input.pickVms !== undefined) {
+        if (typeof input.pickVms !== "boolean") throw new BadRequest("Turn picking VMs on or off.");
+        settings.set("pickVms", input.pickVms);
+        // Agents can ask for more memory only while it is on.
+        void fleet.shareSkills();
+      }
       if (input.idleMinutes !== undefined) {
         const minutes = Number(input.idleMinutes);
         if (!Number.isInteger(minutes) || minutes < 1 || minutes > 240) throw new BadRequest("Idle minutes must be 1 to 240.");
@@ -812,8 +818,6 @@ export class Admin {
     const agents = this.deps.agents.list();
     const projects = store.projects();
     const idleMs = settings.get("idleMinutes") * 60_000;
-    const skills = this.deps.skills.state();
-    const screenSkills = this.deps.skills.state(true);
     const problems = this.deps.traffic.problems();
     // What T3 lists for each agent, from the VMs' last reports: its name and its models' names.
     const agentReports = new Map(hub.agents().map((report) => [report.instanceId, report]));
@@ -848,7 +852,8 @@ export class Admin {
           providerLabel: providers[vm.provider].label,
           sandboxId: vm.sandboxId,
           size: vm.size,
-          sizeLabel: vm.machine ?? sizeOf(vm.provider, vm.size).label,
+          sizeLabel: machineLabel(vm),
+          reason: vm.reason,
           existingMachine: providers[vm.provider].existingMachines === true,
           state: vm.state === "ready" && openCodeWorking ? "busy" : vm.state,
           error: vm.error,
@@ -881,7 +886,7 @@ export class Admin {
           updatePending: fleet.behind(vm),
           t3Update: fleet.t3Update(vm),
           stats: vm.state === "ready" || vm.state === "busy" ? this.deps.stats.get(vm.id) : null,
-          skillsPending: this.skillsPending(vm, hasScreen(vm.provider) ? screenSkills : skills),
+          skillsPending: this.skillsPending(vm, fleet.skillState(vm)),
           problem: problems.vms.get(vm.id) ?? null,
           watchLink: this.deps.watch.info(vm),
           spotRisk: spotRisk(
@@ -911,6 +916,7 @@ export class Admin {
       settings: {
         machineName: settings.get("machineName"),
         vmSizes: settings.get("vmSizes"),
+        pickVms: settings.get("pickVms"),
         idleMinutes: settings.get("idleMinutes"),
         t3Version: settings.get("t3Version"),
         agentFeedback: settings.get("agentFeedback"),

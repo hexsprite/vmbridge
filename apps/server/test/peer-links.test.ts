@@ -77,6 +77,7 @@ function setup() {
       store.updateVm(target, { state: "ready" });
       return { id: target };
     },
+    createAny: async () => (await fleet.create({})).id,
     driver: () => ({ reverse: async (_id: string, _remote: number, local: number) => { port = local; return () => closed++; } }),
   }) as unknown as Fleet;
   const traffic = { record() {} } as unknown as Traffic;

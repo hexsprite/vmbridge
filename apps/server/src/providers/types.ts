@@ -37,6 +37,16 @@ export interface CreateVm {
   labels: Record<string, string>;
   /** Ports VM Bridge needs reachable: T3's and OpenCode's. */
   ports: number[];
+  /** For a router (ComputeSDK), the provider behind it to use, one of `Market.providers`. Absent: the router picks. */
+  at?: string;
+}
+
+/** What a router (ComputeSDK) can offer a new VM now. */
+export interface Market {
+  /** The providers behind it that its settings allow, with their prices in US dollars an hour. */
+  providers: { id: string; name: string; hourly: Partial<Record<VmSize, number>> }[];
+  /** Its newest build test, in seconds, as `buildSeconds` in benchmarks.ts. */
+  builds: Record<string, number | null>;
 }
 
 export interface SleepResult {
@@ -78,6 +88,10 @@ export interface Driver {
   verify(): Promise<void>;
   /** Choices for a `select` field, such as Boat environments. */
   options(field: string): Promise<SelectOption[]>;
+  /** For a router: what new VMs can choose from. */
+  market?(): Promise<Market>;
+  /** Whether a VM it puts to sleep now can wake at another size. Absent: a VM keeps its size. */
+  resizes?(): boolean;
   /** With `from`, starts from a base snapshot `snapshot` made, which fixes the machine size. */
   create(input: CreateVm, from?: string): Promise<Box>;
   /** Saves a VM's disk as a base snapshot new VMs can start from. Absent when the provider cannot. */

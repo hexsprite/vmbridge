@@ -233,8 +233,7 @@ const published: Record<ProviderId, Published> = {
   },
 };
 
-function runningHourly(provider: ProviderId, size: VmShape) {
-  const { running } = published[provider];
+function runningHourly(provider: ProviderId, size: VmShape, running = published[provider].running) {
   if (running === null) return null;
   if ("perSize" in running) return running.perSize[size.id] ?? null;
   return size.vcpus * running.vcpuHour + size.memoryGb * running.gibHour + (running.diskGibHour ?? 0) * (size.diskGb ?? 0);
@@ -246,6 +245,20 @@ function asleepHourly(provider: ProviderId, size: VmShape) {
   if ("perHour" in asleep) return asleep.perHour;
   if ("gibHour" in asleep) return size.memoryGb * asleep.gibHour;
   return asleep.diskGibHour * (size.diskGb ?? 0);
+}
+
+const usdRate = (provider: ProviderId) => (published[provider].currency === "EUR" ? eurUsd.rate : 1);
+
+/**
+ * US dollars an hour, awake and asleep, or null when the provider does not publish what a running VM costs. An
+ * unknown price asleep counts as nothing: where providers publish one, it is a small part of running. `options` are
+ * the provider's settings.
+ */
+export function hourlyUsd(provider: ProviderId, size: VmShape, options: Record<string, string> = {}) {
+  const dedicated = provider === "microsandbox" && options.computeType === "performance";
+  const running = runningHourly(provider, size, dedicated ? microsandboxRates.performance : undefined);
+  if (running === null) return null;
+  return { running: running * usdRate(provider), asleep: (asleepHourly(provider, size) ?? 0) * usdRate(provider) };
 }
 
 export function pricing(provider: ProviderId): ProviderPricing {
@@ -277,9 +290,8 @@ export function estimate(provider: ProviderId, size: VmSize, awakeMs: number, as
 
 /** Time awake and asleep at the given rates, in US dollars. `partial` when time passed at a rate that is unknown. */
 export function cost(provider: ProviderId, awakeMs: number, running: number | null, asleepMs: number, asleep: number | null): Estimate {
-  const toUsd = published[provider].currency === "EUR" ? eurUsd.rate : 1;
   return {
-    amount: ((awakeMs / hourMs) * (running ?? 0) + (asleepMs / hourMs) * (asleep ?? 0)) * toUsd,
+    amount: ((awakeMs / hourMs) * (running ?? 0) + (asleepMs / hourMs) * (asleep ?? 0)) * usdRate(provider),
     partial: (running === null && awakeMs > 0) || (asleep === null && asleepMs > 0),
   };
 }

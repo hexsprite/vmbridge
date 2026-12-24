@@ -389,9 +389,9 @@ describe("the VM's copy of its link", () => {
 describe("the screen skill", () => {
   test("VMs with a screen get it, others do not, and the skills list never shows it", () => {
     const skills = new Skills(openDatabase(":memory:"), testEncryption);
-    expect(skills.state(true).skills).toEqual([{ name: screenSkill.name, hash: screenSkill.hash }]);
-    expect(skills.state(false).skills).toEqual([]);
-    expect(skills.state(true).fingerprint).not.toBe(skills.state(false).fingerprint);
+    expect(skills.state({ screen: true }).skills).toEqual([{ name: screenSkill.name, hash: screenSkill.hash }]);
+    expect(skills.state().skills).toEqual([]);
+    expect(skills.state({ screen: true }).fingerprint).not.toBe(skills.state().fingerprint);
     expect(skills.list()).toEqual([]);
     const skillMd = Buffer.from(skills.files(screenSkill.name)[0]!.data, "base64").toString();
     expect(skillMd).toContain(watchUrlPath);

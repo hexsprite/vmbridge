@@ -271,6 +271,12 @@ export class FileTrees {
     return tree;
   }
 
+  /** Every file GitHub has on the project's branch, or none when it cannot be read. */
+  async paths(project: ProjectRow) {
+    const tree = await this.pushed(project, null);
+    return (tree?.entries ?? []).flatMap(({ path, kind }) => (kind === "file" ? [path] : []));
+  }
+
   /** The files GitHub has for the thread's branch, or for the branch it started from. */
   private async pushed(project: ProjectRow, branch: string | null) {
     const ref = await this.ref(project, branch).catch(() => null);

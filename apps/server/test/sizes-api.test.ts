@@ -50,3 +50,9 @@ test("a rule's size must be its provider's, or any provider's when the rule name
   // boxd's, kept whichever provider is the default.
   expect(await put("/repo-rules", { rules: [{ repo: "acme/api", provider: null, size: "4x16" }] })).toMatchObject({ status: 200 });
 });
+
+test("picking VMs is off until it is turned on", async () => {
+  expect(await put("/settings", { pickVms: "yes" })).toEqual({ status: 400, body: { error: "Turn picking VMs on or off." } });
+  expect(await put("/settings", {})).toMatchObject({ body: { pickVms: false } });
+  expect(await put("/settings", { pickVms: true })).toMatchObject({ status: 200, body: { pickVms: true } });
+});

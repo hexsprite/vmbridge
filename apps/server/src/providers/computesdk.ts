@@ -1,7 +1,7 @@
 import type { Fetch } from "@opencoredev/sandbox-sdk/provider";
 import { computeSdk, computeSdkSizes, providerName, type ComputeSdkSettings, type Sandbox } from "./computesdk-native.ts";
 import { sdkDriver } from "./sdk.ts";
-import { required, type Driver, type ProviderConfig, type ProviderDefinition } from "./types.ts";
+import { required, type Driver, type Market, type ProviderConfig, type ProviderDefinition } from "./types.ts";
 
 const hour = 60 * 60_000;
 /** How long before ComputeSDK deletes a VM it is moved to a new one: saving a big VM can take minutes. */
@@ -11,6 +11,8 @@ const secondTryMs = 10 * 60_000;
 /** How long after a refused extend the next one is asked for. */
 const extendAgainMs = 10 * 60_000;
 const deleteWaitMs = 15_000;
+/** Prices and build tests change by the week. */
+const marketMs = 6 * hour;
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
 /** Pausing there costs $0.80 an hour, more than running (seen live in December 2026), so its VMs always sleep as snapshots. */
@@ -35,8 +37,11 @@ export function computeSdkDriver(config: ProviderConfig, fetch?: Fetch): Driver 
   // VMs already awake read the key and settings saved now, as Cubicle's do.
   const values = () => config.latest?.() ?? config.values;
   const settings = () => settingsOf(values());
-  const provider = computeSdk(() => required({ values: values() }, "apiKey", "ComputeSDK API key"), settings, fetch);
-  const base = sdkDriver({ id: "computesdk", provider, sleep: "pause", sizeOnRestore: true });
+  const apiKey = () => required({ values: values() }, "apiKey", "ComputeSDK API key");
+  const provider = computeSdk(apiKey, settings, fetch);
+  const driverFor = (behind: typeof provider) => sdkDriver({ id: "computesdk", provider: behind, sleep: "pause", sizeOnRestore: true });
+  const base = driverFor(provider);
+  let market: { at: number; found: Promise<Market> } | undefined;
 
   // When each awake VM ends, so that the idle sweep, every 15 seconds, does not ask ComputeSDK each time.
   const limits = new Map<string, { sandbox: Sandbox; extendAt?: number }>();
@@ -61,6 +66,20 @@ export function computeSdkDriver(config: ProviderConfig, fetch?: Fetch): Driver 
     // A pause keeps programs at some providers, whatever was asked for. A new VM made from a snapshot has none.
     keepsMemory: (checkpoint) => checkpoint === null,
     verify: provider.verify,
+    // As picking one provider in the settings does, for this VM only.
+    create: ({ at, ...input }) => (at ? driverFor(computeSdk(apiKey, () => ({ ...settings(), providers: [at] }), fetch)) : base).create(input),
+    market() {
+      if (!market || Date.now() - market.at > marketMs) {
+        const asked = { at: Date.now(), found: provider.market() };
+        market = asked;
+        asked.found.catch(() => {
+          if (market === asked) market = undefined;
+        });
+      }
+      return market.found;
+    },
+    // A snapshot starts a new machine. A paused VM keeps the one it has.
+    resizes: () => settings().pause === null,
     options: async (field) => (field === "providers" ? provider.managed() : []),
 
     async sleep(box, saved, saving) {

@@ -61,6 +61,9 @@ test("the database file gives back the space deleted rows left, at most every 3 
   }
 });
 
+/** Takes back the newest migration, so that replaying older ones ends with it. */
+const undoPicking = "DROP TABLE project_memory; ALTER TABLE vms DROP COLUMN reason; ALTER TABLE vm_events DROP COLUMN machine;";
+
 test("the upgrade enables existing devices and pending links once, then preserves opt-outs", () => {
   const db = openDatabase(":memory:");
   const clients = new Clients(db);
@@ -68,7 +71,7 @@ test("the upgrade enables existing devices and pending links once, then preserve
   const pending = clients.createLink("Phone");
   // Roll back device permissions and the columns added after them before replaying those migrations.
   db.exec(
-    "ALTER TABLE vm_snapshots DROP COLUMN unfinished_checkpoint; ALTER TABLE vm_snapshots DROP COLUMN opencode_due; ALTER TABLE clients DROP COLUMN manage_links; ALTER TABLE pairing_links DROP COLUMN manage_links;",
+    `${undoPicking} ALTER TABLE vm_snapshots DROP COLUMN unfinished_checkpoint; ALTER TABLE vm_snapshots DROP COLUMN opencode_due; ALTER TABLE clients DROP COLUMN manage_links; ALTER TABLE pairing_links DROP COLUMN manage_links;`,
   );
   db.run(
     "DELETE FROM migrations WHERE version > ?",
@@ -100,6 +103,7 @@ test("the move to each provider's own sizes keeps every VM's machine, and one ba
   store.saveBase("freestyle", "medium", { builder: "build-vm" });
   store.saveBase("freestyle", "large", { snapshot: "newest", createdAt: 2 });
 
+  db.exec(undoPicking);
   migrate(db);
 
   expect([store.vm("a")?.size, store.vm("b")?.size]).toEqual(["4x16", "4x8"]);

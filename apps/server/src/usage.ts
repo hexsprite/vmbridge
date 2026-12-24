@@ -3,7 +3,7 @@ import { providerIds, type Estimate, type ProviderId, type SnapshotUsage, type U
 import { githubName } from "./gateway/repos.ts";
 import { mayBeAwake } from "./fleet.ts";
 import { cost, estimate, eurUsd, pricing } from "./pricing.ts";
-import { sizeOf } from "./providers/index.ts";
+import { machineLabel } from "./providers/index.ts";
 import type { Store } from "./store.ts";
 
 /**
@@ -220,6 +220,8 @@ export class Usage {
       vms.set(interval.vmId, vm);
       // The latest machine, as an AWS VM can claim another instance after its first is released.
       vm.machine = interval.machine ?? vm.machine;
+      // And the latest size, as a VM can wake with more memory (see Fleet.wakeSize).
+      vm.size = interval.size;
       const asleep = interval.state === "asleep";
       vm.estimates.push(intervalCost(interval, asleep ? 0 : length, asleep ? length : 0));
       if (asleep) {
@@ -239,7 +241,7 @@ export class Usage {
     const vmUsage = [...vms].map(([vmId, { estimates, ...vm }]) => ({
       vmId,
       ...vm,
-      sizeLabel: vm.machine ?? sizeOf(vm.provider, vm.size).label,
+      sizeLabel: machineLabel(vm),
       deleted: !this.store.vm(vmId),
       estimate: combine(estimates),
     }));

@@ -2,6 +2,7 @@ import { EventEmitter } from "node:events";
 import type { Sql } from "./sql.ts";
 import type { ProviderId, SpotCapacity, VmSize, VmState } from "@vmbridge/contracts";
 import { Encryption, EncryptionKeyError } from "./encryption.ts";
+import type { MemorySeen } from "./picker.ts";
 import type { Plaintext } from "./settings.ts";
 
 export interface VmRow {
@@ -31,6 +32,8 @@ export interface VmRow {
   asleepHourly: number | null;
   /** For VMs on spot machines, the provider's spot capacity for the machine (see `MachineInfo.spotCapacity`). */
   spotCapacity: SpotCapacity | null;
+  /** Why VM Bridge picked its provider and size. Null: the user or their settings did. */
+  reason: string | null;
 }
 
 /** A VM as its row holds it: the spot capacity as JSON. */
@@ -68,13 +71,19 @@ export interface OpenCodeWorktreeRow {
   lastUsedAt: number;
 }
 
+const dayMs = 24 * 60 * 60_000;
+const monthMs = 30 * dayMs;
+/** How long a project must have been seen before a low memory peak counts. */
+const settledMs = 14 * dayMs;
+const dayOf = (at: number) => new Date(at).toISOString().slice(0, 10);
+
 /** The VM a project's root path and new automations go to. */
 export const primaryVm = (project: ProjectRow): ProjectVm | undefined => project.vms[0];
 
 const vmColumns = `id, provider, sandbox_id AS sandboxId, name, size, state, error, t3_token AS t3Token, opencode_password AS opencodePassword,
   t3_version AS t3Version, t3_credentials AS t3Credentials, skills, checkpoint, created_at AS createdAt, last_activity_at AS lastActivityAt,
   last_connected_at AS lastConnectedAt, last_slept_at AS lastSleptAt, machine, running_hourly AS runningHourly, asleep_hourly AS asleepHourly,
-  spot_capacity AS spotCapacity`;
+  spot_capacity AS spotCapacity, reason`;
 
 const projectColumns = `id, url, branch, title, created_at AS createdAt`;
 
@@ -96,6 +105,7 @@ const vmFields = {
   runningHourly: "running_hourly",
   asleepHourly: "asleep_hourly",
   spotCapacity: "spot_capacity",
+  size: "size",
 } as const satisfies Partial<Record<keyof VmRow, string>>;
 
 type VmUpdate = Partial<Pick<VmRow, keyof typeof vmFields>>;
@@ -117,7 +127,16 @@ export interface BaseSnapshot {
 const baseFields = { snapshot: "snapshot", stamp: "stamp", createdAt: "created_at", builder: "builder" } as const;
 
 /** `start` is a new VM's first start, `wake` a start from sleep. */
-export type VmEventKind = "create" | "start" | "wake" | "sleep" | "delete" | "reclaim" | "no_capacity";
+export type VmEventKind = "create" | "start" | "wake" | "sleep" | "delete" | "reclaim" | "no_capacity" | "failed";
+
+/** How a start, wake or sleep went. `failed` is any of them, or a create, that did not work. */
+export interface VmResult {
+  at: number;
+  provider: ProviderId;
+  machine: string | null;
+  kind: "start" | "wake" | "sleep" | "failed";
+  durationMs: number | null;
+}
 
 export interface VmEvent {
   at: number;
@@ -245,10 +264,10 @@ export class Store extends EventEmitter<{ openCodeRevoked: [projectId: string] }
     ];
   }
 
-  insertVm(vm: Pick<VmRow, "id" | "provider" | "name" | "size" | "state" | "createdAt">) {
+  insertVm(vm: Pick<VmRow, "id" | "provider" | "name" | "size" | "state" | "createdAt"> & Partial<Pick<VmRow, "machine" | "reason">>) {
     this.db.run(
-      "INSERT INTO vms (id, provider, name, size, state, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-      vm.id, vm.provider, vm.name, vm.size, vm.state, vm.createdAt,
+      "INSERT INTO vms (id, provider, name, size, state, created_at, machine, reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      vm.id, vm.provider, vm.name, vm.size, vm.state, vm.createdAt, vm.machine ?? null, vm.reason ?? null,
     );
   }
 
@@ -609,11 +628,38 @@ export class Store extends EventEmitter<{ openCodeRevoked: [projectId: string] }
     );
   }
 
-  recordVmEvent(vm: Pick<VmRow, "id" | "provider" | "size">, kind: VmEventKind, durationMs: number | null = null, at = Date.now()) {
+  recordVmEvent(vm: Pick<VmRow, "id" | "provider" | "size" | "machine">, kind: VmEventKind, durationMs: number | null = null, at = Date.now()) {
     this.db.run(
-      "INSERT INTO vm_events (at, vm_id, provider, size, kind, duration_ms) VALUES (?, ?, ?, ?, ?, ?)",
-      at, vm.id, vm.provider, vm.size, kind, durationMs,
+      "INSERT INTO vm_events (at, vm_id, provider, size, machine, kind, duration_ms) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      at, vm.id, vm.provider, vm.size, vm.machine, kind, durationMs,
     );
+  }
+
+  /** How VMs did in the last month, newest first. */
+  vmResults(now = Date.now()): VmResult[] {
+    return this.db.all<VmResult>(
+      "SELECT at, provider, machine, kind, duration_ms AS durationMs FROM vm_events WHERE at >= ? AND kind IN ('start', 'wake', 'sleep', 'failed') ORDER BY at DESC, id DESC",
+      now - monthMs,
+    );
+  }
+
+  /** Notes how much memory a VM uses while only this project's threads work on it. Kept for a month. */
+  recordMemory(projectId: string, bytes: number, now = Date.now()) {
+    const changed = this.db.run(
+      `INSERT INTO project_memory (project_id, day, peak_bytes) VALUES (?, ?, ?)
+         ON CONFLICT (project_id, day) DO UPDATE SET peak_bytes = excluded.peak_bytes WHERE excluded.peak_bytes > peak_bytes`,
+      projectId, dayOf(now), Math.round(bytes),
+    );
+    if (changed) this.db.run("DELETE FROM project_memory WHERE day < ?", dayOf(now - monthMs));
+  }
+
+  /** The most memory the project was seen to use in the last month, or null when it was not seen. */
+  projectMemory(projectId: string, now = Date.now()): MemorySeen | null {
+    const seen = this.db.one<{ peakBytes: number | null; since: string | null }>(
+      "SELECT MAX(peak_bytes) AS peakBytes, MIN(day) AS since FROM project_memory WHERE project_id = ? AND day >= ?",
+      projectId, dayOf(now - monthMs),
+    );
+    return seen?.peakBytes && seen.since ? { peakBytes: seen.peakBytes, settled: seen.since <= dayOf(now - settledMs) } : null;
   }
 
   /** How long the provider's latest wakes from sleep took, newest first. */

@@ -72,7 +72,14 @@ export function bridgeJobs(deps: { hub: Hub; fleet: Fleet; boat: BoatSignIn; sta
         }),
     },
     // Often enough for the dashboard's high memory warning; opening a VM's details reads it right away.
-    { name: "VM stats", everyMs: 30_000, run: () => stats.sampleAll().catch(() => {}) },
+    {
+      name: "VM stats",
+      everyMs: 30_000,
+      run: async () => {
+        await stats.sampleAll().catch(() => {});
+        hub.recordMemory();
+      },
+    },
     { name: "OpenCode sessions", everyMs: 15_000, run: () => openCodeSessions.refreshAll().catch(() => {}) },
     {
       name: "usage heartbeat",

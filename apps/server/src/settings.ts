@@ -29,6 +29,8 @@ interface SettingValues {
   providerOptions: Partial<Record<ProviderId, Record<string, string>>>;
   /** The size new VMs on each provider get unless a repository rule picks one. Missing: `ProviderDefinition.defaultSize`. */
   vmSizes: Partial<Record<ProviderId, VmSize>>;
+  /** VM Bridge picks the provider and size of new VMs (see picker.ts). Off until the user turns it on. */
+  pickVms: boolean;
   idleMinutes: number;
   /** Exact npm `t3` version for new VMs; null resolves the latest release when a VM is created. */
   t3Version: string | null;
@@ -102,6 +104,7 @@ const defaults: { [K in keyof SettingValues]: () => SettingValues[K] } = {
   repoRules: () => [],
   providerOptions: () => ({}),
   vmSizes: () => ({}),
+  pickVms: () => false,
   idleMinutes: () => 5,
   t3Version: () => null,
   github: () => null,
