@@ -20,6 +20,8 @@ On a budget? Agent37 is the cheapest provider VM Bridge supports.
   Superserve, Kubi, Vast.ai, microsandbox, Cubicle, bead and ComputeSDK (one key for 34 more), several at once.
 - VMs sleep when idle and wake when you send a message, so you only pay for what runs.
 - Repositories share VMs with room, and VM Bridge makes a new one only when none has room.
+- VM Bridge can [pick each VM's provider and size](docs/PROVIDERS.md#pick-the-vm-for-me) by price, speed and what the
+  project needs. Off until you turn it on in Settings.
 - One dashboard for providers, GitHub, agent sign-ins, devices and your VMs.
 - Environment variables, skills and your `AGENTS.md` / `CLAUDE.md` reach every VM.
 - Monthly spending budget with a warning at 80%.
