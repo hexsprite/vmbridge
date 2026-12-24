@@ -3,7 +3,11 @@ import type { Store } from "../store.ts";
 import { worktreeName } from "../vm/opencode.ts";
 
 export type Worktree = { vmId: string; name: string };
-export const sessionSeconds = 400 * 24 * 60 * 60;
+const daySeconds = 24 * 60 * 60;
+/** For clients that keep the token they were given, such as OpenCode's phone app and `vb opencode`: they cannot be sent a new one. */
+export const sessionSeconds = 400 * daySeconds;
+/** A browser's session starts again as it is used (see `renewedSession`), so one left unused ends sooner. */
+export const browserSessionSeconds = 30 * daySeconds;
 
 const digest = (text: string) => createHash("sha256").update(text).digest();
 const same = (given: string, expected: string) => timingSafeEqual(digest(given), digest(expected));
@@ -16,9 +20,21 @@ function sign(password: string, payload: string) {
 
 // A stock client can lose the entire path when it builds an absolute API URL. Keep its target in the
 // credential, including across bridge restarts. Rotating the project password invalidates all sessions.
-export function issueSession(password: string, projectId: string, worktree: Worktree | null) {
-  const expires = Date.now() + sessionSeconds * 1000;
+export function issueSession(password: string, projectId: string, worktree: Worktree | null, seconds = sessionSeconds) {
+  const expires = Date.now() + seconds * 1000;
   const payload = Buffer.from(JSON.stringify({ projectId, worktree, expires })).toString("base64url");
+  return `vmb1.${payload}.${sign(password, payload)}`;
+}
+
+/**
+ * The valid browser session `token` with its time started again, and all else it says kept. Null when that was done within
+ * the last day. One from when they lasted 400 days gets the shorter time.
+ */
+export function renewedSession(password: string, token: string) {
+  const data = JSON.parse(Buffer.from(token.split(".")[1]!, "base64url").toString()) as { expires: number };
+  const left = (data.expires - Date.now()) / 1000;
+  if (left > browserSessionSeconds - daySeconds && left <= browserSessionSeconds) return null;
+  const payload = Buffer.from(JSON.stringify({ ...data, expires: Date.now() + browserSessionSeconds * 1000 })).toString("base64url");
   return `vmb1.${payload}.${sign(password, payload)}`;
 }
 

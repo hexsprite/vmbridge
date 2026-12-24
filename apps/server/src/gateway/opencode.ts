@@ -16,13 +16,14 @@ import {
   authenticate,
   cookieName,
   dedicatedHost,
+  browserSessionSeconds,
   issueSession,
   openCodeDomain,
   projectHost,
   projectLabel,
   projectOrigin,
   sessionCookie,
-  sessionSeconds,
+  renewedSession,
   type Worktree,
 } from "./opencode-auth.ts";
 import { EventFeed, splitFeed, type Subscriber } from "./opencode-events.ts";
@@ -362,6 +363,8 @@ interface Seen {
   vmId?: string;
   refusal?: string;
   failure?: string;
+  /** Starts a browser's session again. */
+  cookie?: string;
   /** Answered by a dev server on the VM, for the sidebar. */
   devServer?: boolean;
 }
@@ -481,12 +484,15 @@ export class OpenCodeGateway {
     return { code, expiresInSeconds: pairingMs / 1000 };
   }
 
+  private cookie(url: URL, token: string) {
+    return `${cookieName(url)}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${browserSessionSeconds}${url.protocol === "https:" ? "; Secure" : ""}`;
+  }
+
   private browserSession(url: URL, token: string) {
-    const secure = url.protocol === "https:" ? "; Secure" : "";
     return new Response(null, {
       status: 302,
       headers: {
-        "set-cookie": `${cookieName(url)}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${sessionSeconds}${secure}`,
+        "set-cookie": this.cookie(url, token),
         "cache-control": "no-store",
         "referrer-policy": "no-referrer",
         location: "/",
@@ -504,9 +510,9 @@ export class OpenCodeGateway {
       return Response.json({ _tag: "UnauthorizedError", message: "Pairing link expired or already used" }, { status: 401, headers });
     }
     this.pairings.delete(code);
-    const token = issueSession(password, pairing.projectId, pairing.worktree);
-    if (request.headers.get("accept")?.includes("text/html")) return this.browserSession(url, token);
-    return Response.json({ token }, { headers });
+    const browser = request.headers.get("accept")?.includes("text/html");
+    const token = issueSession(password, pairing.projectId, pairing.worktree, browser ? browserSessionSeconds : undefined);
+    return browser ? this.browserSession(url, token) : Response.json({ token }, { headers });
   }
 
   /** Exact repeat GETs already have a prepared route. For different paths on one Bun connection,
@@ -619,6 +625,7 @@ export class OpenCodeGateway {
     const seen: Seen = {};
     const response = await this.route(request, relay, seen, started, matched, listener).catch((error: unknown) => this.failure(error, seen));
     this.record(request, seen, started, response);
+    if (seen.cookie) response?.headers.append("set-cookie", seen.cookie);
     if (!response || seen.devServer || dedicatedHost(matched?.url ?? new URL(request.url), this.domain)) return response;
     return isolated(response);
   }
@@ -752,6 +759,11 @@ export class OpenCodeGateway {
       : listener && explicit && request.headers.has("authorization")
         ? this.identifyPeer(request, listener, target.projectId, password)
         : this.identify(target.projectId, password);
+    // Not with the app's files, which are cached.
+    if (identity && identity.expires !== Infinity && password === cookie && explicit === null && !upgrade && (navigation || pathname.startsWith("/api/"))) {
+      const renewed = renewedSession(this.store.openCodePassword(identity.projectId)!, cookie!);
+      if (renewed) seen.cookie = this.cookie(url, renewed);
+    }
     const ticket = url.search ? url.searchParams.get("ticket") : null;
     const read = pathname === machineFile && (request.method === "GET" || request.method === "HEAD");
     const ticketedRequest = !!ticket && url.searchParams.getAll("ticket").length === 1 && ticketRoute(pathname) && (read || upgrade);
@@ -814,7 +826,7 @@ export class OpenCodeGateway {
       request.headers.get("accept")?.includes("text/html") &&
       (url.pathname !== "/" || !cookie)
     ) {
-      return this.browserSession(url, issueSession(this.store.openCodePassword(project.id)!, project.id, target.worktree));
+      return this.browserSession(url, issueSession(this.store.openCodePassword(project.id)!, project.id, target.worktree, browserSessionSeconds));
     }
     if (signedIn && request.method === "GET" && pathname === statusPath) {
       if (!target.worktree) return notFound();

@@ -122,7 +122,7 @@ VM Bridge starts with `--enable-aws-provider` (on `run` or `service install`) or
 
 Open a project's OpenCode address from the dashboard and sign in as `opencode` with the project
 password. An authenticated `POST /api/pair` also creates a single-use code valid for five minutes.
-Opening `/auth/connect/<code>` in a browser signs it in. An API client receives a session token instead.
+Opening `/auth/connect/<code>` in a browser signs it in, until it goes unused for 30 days. An API client receives a session token instead.
 Changing the project password revokes those sessions. Projects on one VM share the same OpenCode
 server and filesystem. The project and worktree select the default directory.
 

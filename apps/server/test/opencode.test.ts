@@ -4,7 +4,7 @@ import { openDatabase } from "../src/bun/sqlite.ts";
 import { openSocket } from "../src/bun/socket.ts";
 import type { Fleet } from "../src/fleet.ts";
 import { matchOpenCodeRequest, OpenCodeGateway, promptText } from "../src/gateway/opencode.ts";
-import { issueSession, projectHost, projectLabel, sessionSeconds } from "../src/gateway/opencode-auth.ts";
+import { issueSession, projectHost, projectLabel, renewedSession, sessionSeconds } from "../src/gateway/opencode-auth.ts";
 import { Store } from "../src/store.ts";
 import { Traffic } from "../src/traffic.ts";
 import { OpenCodeServer } from "../src/vm/opencode.ts";
@@ -1114,6 +1114,51 @@ describe("OpenCode gateway", () => {
     expect((await open(own + "/api/info", { headers: { cookie, origin: "https://app.opencode.ai" } })).status).toBe(401);
     store.setOpenCodePassword("p1", "changed");
     expect((await open(own + "/api/info", { headers: { cookie } })).status).toBe(401);
+  });
+
+  test("a browser's session lasts 30 days from its last use, and a client that keeps its token has it longer", async () => {
+    const { gateway } = setup();
+    const own = `http://${projectLabel("p1")}.localhost:3774`;
+    const day = 86_400_000;
+    const signedIn = Date.now();
+    const clock = spyOn(Date, "now").mockReturnValue(signedIn);
+    const open = (path: string, headers: Record<string, string>) => gateway.fetch(new Request(own + path, { headers }), noUpgrade) as Promise<Response>;
+    const at = async (days: number, cookie: string, path = "/api/info", headers = {}) => {
+      clock.mockReturnValue(signedIn + days * day);
+      const response = await open(path, { cookie, ...headers });
+      const set = response.headers.get("set-cookie");
+      if (set) expect(set).toContain(`Max-Age=${30 * 86_400}`);
+      return { status: response.status, cookie: set?.split(";")[0] };
+    };
+    try {
+      const redeem = (accept: string) => open("/auth/connect/" + gateway.pairingCode("p1").code, { accept });
+      const first = (await redeem("text/html")).headers.get("set-cookie")!.split(";")[0]!;
+      const { token } = (await (await redeem("application/json")).json()) as { token: string };
+      expect(await at(0.9, first)).toEqual({ status: 200, cookie: undefined });
+      // The app's own files are cached, so they never carry one.
+      expect(await at(20, first, "/assets/Inter.ttf")).toEqual({ status: 200, cookie: undefined });
+      const second = (await at(20, first)).cookie!;
+      expect(second).toBeString();
+      expect(second).not.toBe(first);
+      // The one it replaced ends when it always would have.
+      expect((await at(45, second)).status).toBe(200);
+      expect((await at(31, first)).status).toBe(401);
+      expect((await at(51, second)).status).toBe(401);
+      expect((await open("/api/info", { authorization: basic(token) })).status).toBe(200);
+
+      // A cookie from when they lasted 400 days gets the shorter time once used.
+      clock.mockReturnValue(signedIn);
+      const old = first.split("=")[0] + "=" + issueSession(projectPassword, "p1", null);
+      const shorter = (await at(1, old, "/", { "sec-fetch-mode": "navigate" })).cookie!;
+      expect((await at(32, shorter)).status).toBe(401);
+
+      // What else a session says stays, such as the one worktree it is for.
+      clock.mockReturnValue(signedIn);
+      const renewed = renewedSession(projectPassword, issueSession(projectPassword, "p1", { vmId: "vm1", name: "ab12cd34" }))!;
+      expect(JSON.parse(atob(renewed.split(".")[1]!))).toEqual({ projectId: "p1", worktree: { vmId: "vm1", name: "ab12cd34" }, expires: signedIn + 30 * day });
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   test("custom Basic usernames still work on project URLs without claiming shared root requests", async () => {
