@@ -51,8 +51,15 @@ export async function installApp(zipped: Uint8Array, app = installedApp()) {
     if (source && source === sourceOf(app)) return false;
 
     const running = processesOf(app);
-    if (existsSync(app)) renameSync(app, join(work, "old.app"));
-    renameSync(next, app);
+    const old = join(work, "old.app");
+    const replaces = existsSync(app);
+    if (replaces) renameSync(app, old);
+    try {
+      renameSync(next, app);
+    } catch (error) {
+      if (replaces) renameSync(old, app);
+      throw error;
+    }
     for (const pid of running) await stopProcess(pid, "SIGTERM", 5_000);
     if (running.length) run(["open", app]);
     return true;
