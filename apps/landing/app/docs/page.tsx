@@ -360,7 +360,8 @@ sudo apt-get install -y ffmpeg
 npm install -g --prefix ~/.local vercel`}</Block>
               <p>
                 Or write one under <strong>Settings</strong>, <strong>Repositories</strong>, which is then used instead of the file. Only
-                repositories on GitHub can have one.
+                repositories on GitHub can have one. <strong>Copy prompt</strong> there gives you a prompt for an agent working on the
+                repository: it writes the file, tests it, tells later agents to add the tools they miss, and opens a pull request.
               </p>
               <List
                 items={[
