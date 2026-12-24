@@ -118,7 +118,7 @@ function Held({ vm, held, agents, onClose }: { vm: VmInfo; held: HeldCredential[
           </p>
         ) : (
           <DialogDescription>
-            {ssh ? "T3 and OpenCode are stopped there. The machine stays on, and other programs an agent started can still run." : "The VM is stopped."}{" "}
+            {!["sleeping", "gone"].includes(vm.state) ? "VM Bridge is stopping it." : ssh ? "T3 and OpenCode are stopped there. The machine stays on, and other programs an agent started can still run." : "The VM is stopped."}{" "}
             {held.length > 0
               ? "Copies of these still work until you revoke them. VM Bridge already replaced the passwords it made for this VM."
               : "It held no sign-ins or variables, and VM Bridge replaced the passwords it made for it."}

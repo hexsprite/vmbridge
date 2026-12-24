@@ -1458,7 +1458,12 @@ export class Fleet extends EventEmitter<FleetEvents> {
       if (!vm?.sandboxId || vm.checkpoint || vm.state === "sleeping" || vm.state === "gone") return;
       const started = performance.now();
       const driver = this.driver(vm.provider);
-      const box = this.boxes.get(vmId) ?? (await driver.connect(vm.sandboxId));
+      const connecting = this.boxes.get(vmId) ?? driver.connect(vm.sandboxId);
+      const box = await Promise.resolve(connecting).catch((error: unknown) => {
+        // Nobody may take it for stopped while its machine is out of reach.
+        if (vm.distrustedAt !== null) this.setState(vmId, "error", message(error));
+        throw error;
+      });
       if (idle && backend?.open && !(await idle(backend))) return;
       // Nothing may wait between this check and taking the backend away, or new work could start on a closing socket.
       if (idle && this.leased(vmId)) return;

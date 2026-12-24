@@ -3756,6 +3756,23 @@ describe("a VM the user does not trust", () => {
     hub.close();
   });
 
+  test("whose machine cannot be reached does not count as stopped, and is stopped once it can", async () => {
+    const { driver, store, fleet, hub, events } = idleFleet();
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    const { connect } = driver;
+    driver.connect = async () => Promise.reject(new Error("The machine does not answer."));
+    await expect(fleet.distrust(vm.id)).rejects.toThrow("The machine does not answer.");
+    expect(store.vm(vm.id)).toMatchObject({ state: "error", error: "The machine does not answer." });
+    await hub.sweep();
+    expect([store.vm(vm.id)?.state, events.at(-1)]).toEqual(["error", "wake"]);
+    driver.connect = connect;
+    await hub.sweep();
+    await until(() => store.vm(vm.id)?.state === "sleeping");
+    expect(events.at(-1)).toBe("sleep");
+    hub.close();
+  });
+
   test("is stopped after a restart that came before its provider was asked", async () => {
     const { newFleet, store, settings, traffic, events, fleet, calls } = idleFleet();
     const vm = await fleet.create();
