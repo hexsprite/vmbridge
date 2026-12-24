@@ -760,6 +760,8 @@ test("a key let go does not wake the VM and is not sent once it is back", async 
   client.vm.answer = () => "";
   client.cut();
   await client.attach({ pid: 7, history: "", incremental: true, sequence: 2 });
+  client.event({ type: "output", data: "Back again", sequence: 3 });
+  await client.sees("Back again");
   client.type("c\x1b[99;1:3u");
   await until("the next key", () => client.typed().length === 3);
   expect(client.typed().slice(1)).toEqual(["\x1b[97;1:3u", "c\x1b[99;1:3u"]);
