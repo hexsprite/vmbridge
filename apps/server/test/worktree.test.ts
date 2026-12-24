@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { networkInterfaces, tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { devRelayHeaders, devRelayScript, findWorktreeProgram, fixWorktreeLinks, listWorktreesProgram, readWorktreeState, removeWorktreeProgram, worktreePath, worktreeStateProgram } from "../src/vm/opencode.ts";
 import { cloneProgram, fetchRefProgram, fetchRestProgram, partialClone, quote } from "../src/vm/runtime.ts";
 import { openDatabase } from "../src/bun/sqlite.ts";
@@ -219,6 +219,18 @@ git switch -q --detach main && git commit -q --allow-empty -m pull && git update
     expect(() => fetchRef("origin/feat/login")).toThrow();
     expect(() => sh(fetchRestProgram(app))).toThrow();
     expect(existsSync(join(app, partialClone))).toBe(true);
+  });
+
+  test("an agent's fetch waits for a branch the fetch of the rest is writing", async () => {
+    const { app, at } = cloned();
+    const lock = join(app, ".git/refs/remotes/origin/feat/login.lock");
+    mkdirSync(dirname(lock), { recursive: true });
+    writeFileSync(lock, "");
+    const fetching = Bun.spawn(["git", "fetch", "--quiet", "origin", "feat/login"], { cwd: app, stderr: "pipe" });
+    await Bun.sleep(500);
+    rmSync(lock);
+    expect([await fetching.exited, await new Response(fetching.stderr).text()]).toEqual([0, ""]);
+    expect(sh("git rev-parse origin/feat/login", app).trim()).toBe(at("feat/login"));
   });
 
   test("an agent's own fetch or push gets on with the one of the rest", async () => {

@@ -54,6 +54,8 @@ else
   trap 'rm -rf "$staging"' EXIT
   GIT_TERMINAL_PROMPT=0 git clone --single-branch ${branch ? `--branch ${quote(branch)} ` : ""}-- ${quote(url)} "$staging/repository"
   git -C "$staging/repository" config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'
+  # An agent may fetch or push while the rest comes in. Git gives up on a branch another git holds after 0.1 seconds.
+  git -C "$staging/repository" config core.filesRefLockTimeout 10000
   touch "$staging/repository/${partialClone}"
   node -e 'require("node:fs").renameSync(process.argv[1], process.argv[2])' "$staging/repository" ${quote(path)}
 fi
