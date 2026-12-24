@@ -17,6 +17,7 @@ import { OpenCodeGateway } from "./gateway/opencode.ts";
 import { VmPorts } from "./gateway/vm-ports.ts";
 import { BoatSignIn } from "./providers/boat-sign-in.ts";
 import { Hub } from "./gateway/hub.ts";
+import { LinkedTasks } from "./gateway/linked-tasks.ts";
 import { RemoteBranches } from "./gateway/repos.ts";
 import type { PeerRoutes } from "./gateway/peer-links.ts";
 import { Rpc } from "./gateway/rpc.ts";
@@ -98,7 +99,10 @@ export function openBridge(runtime: BridgeRuntime) {
   fleet.on("offline", (vmId) => {
     if (store.vm(vmId)?.state === "sleeping") void files.refresh(store.projects().filter((project) => project.vms.some((entry) => entry.vmId === vmId)));
   });
-  const rpc = new Rpc(hub, clones, branches, traffic, () => secrets.has("github.token") || secrets.has("github.owners") || fleet.githubApps.active, files, new Terminals(hub), runtime.peers?.(hub));
+  const peers = runtime.peers?.(hub);
+  const linkedTasks = new LinkedTasks(hub, peers);
+  hub.awaitsLinked = (vmId, threads) => linkedTasks.holds(vmId, threads);
+  const rpc = new Rpc(hub, clones, branches, traffic, () => secrets.has("github.token") || secrets.has("github.owners") || fleet.githubApps.active, files, new Terminals(hub), peers);
   const codex = new CodexGateway(store, fleet, traffic, clients);
   const launcher = openCodeLauncher({ store, hub, clones, traffic, githubToken, agents: { ...terminalAgents(hub), codex } });
   const gateway = new T3Gateway(hub, rpc, clients, launcher, codex);
@@ -119,7 +123,7 @@ export function openBridge(runtime: BridgeRuntime) {
     if (fleet.moving(vmId)) void moves.dismiss(vmId).catch(() => {});
   });
   const auth = new DashboardAuth(db, secrets, runtime.passwords);
-  return { settings, encryption, key, secrets, store, traffic, agents, skills, fleet, boat, stats, openCodeSessions, pullRequests, usage, budget, facts, hub, moves, notifications, gateway, commands, opencode, ports, clients, auth };
+  return { settings, encryption, key, secrets, store, traffic, agents, skills, fleet, boat, stats, openCodeSessions, pullRequests, usage, budget, facts, hub, linkedTasks, moves, notifications, gateway, commands, opencode, ports, clients, auth };
 }
 
 export type Bridge = ReturnType<typeof openBridge>;

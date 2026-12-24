@@ -2,7 +2,8 @@ import { hashToken } from "../auth/tokens.ts";
 import { maxUploadBytes } from "../gateway/attachments.ts";
 import type { Hub } from "../gateway/hub.ts";
 import type { PeerRoutes } from "../gateway/peer-links.ts";
-import type { Wire } from "../gateway/types.ts";
+import { decode } from "../gateway/peer-mcp.ts";
+import { isSettled, type LinkedTask, type Wire } from "../gateway/types.ts";
 import { descriptor, isBundleUpload, peerRequestBytes, publicPosts, reads, posts, requestHeaders, responseHeaders, targetOrigin } from "../vm/peer-agent.ts";
 import { peerChannel, type PeerFetch } from "./peer-channel.ts";
 
@@ -46,6 +47,11 @@ export class PrivatePeers implements PeerRoutes {
     fetch: Promise<PeerFetch>;
   }>();
   private readonly tickets = new Map<string, { port: number; code: string; access: string }>();
+  /**
+   * The headers of T3's latest MCP call over each link to this computer, for `settled` to ask with while the VM is away.
+   * They hold the link's credential, which belongs to the VM, so they are only kept in memory.
+   */
+  private readonly sessions = new Map<number, Headers>();
 
   constructor(private readonly hub: Hub, private readonly localPort: () => Promise<number | undefined>) {
     // A pending sign-in cannot resume without its in-memory grant.
@@ -95,6 +101,7 @@ export class PrivatePeers implements PeerRoutes {
     this.hub.off("offline", this.offline);
     for (const entry of this.running.values()) entry.source.abort();
     this.tickets.clear();
+    this.sessions.clear();
     for (const timer of this.timers.keys()) clearTimeout(timer);
     this.timers.clear();
   }
@@ -123,6 +130,44 @@ export class PrivatePeers implements PeerRoutes {
   supported(source: string) {
     const vm = this.hub.store.vm(source);
     return !this.closed && Boolean(vm?.sandboxId && vm.state !== "gone" && vm.distrustedAt === null);
+  }
+
+  private linked(source: string, environmentId: string) {
+    return this.routes().find((route) => route.source === source && route.environmentId === environmentId && route.bearerHash);
+  }
+
+  relays(source: string, environmentId: string) {
+    return Boolean(this.linked(source, environmentId));
+  }
+
+  async settled(source: string, { environmentId, threadId, runId }: LinkedTask) {
+    const route = this.linked(source, environmentId);
+    if (!route) return false;
+    if (route.target !== "local") {
+      const thread = this.hub.vmThreads(route.target).find((row) => row.id === threadId);
+      return !thread || isSettled(thread);
+    }
+    const peer = await this.local();
+    if (peer?.environmentId !== environmentId) return false;
+    const headers = this.sessions.get(route.port);
+    // VM Bridge restarted since the VM last used the link. Awake, its T3 asks again itself.
+    if (!headers) return true;
+    // The same question T3 on the VM asks, answered at once.
+    const params = { name: "t3_thread_wait", arguments: { threadId, runId, timeoutMs: 1, untilDelegatedWorkSettled: true } };
+    const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params });
+    try {
+      const response = await direct(peer.url)("/mcp", "POST", headers, body, AbortSignal.timeout(5000));
+      // T3 on the VM keeps trying through these too: linked environments turned off there, or T3 failing.
+      if (response.status === 403 || response.status >= 500) return false;
+      // The link or its session ended there. T3 on the VM opens a new session, or fails the task.
+      if (!response.ok) return true;
+      const { result } = await decode(response);
+      const [content] = (result?.content ?? []) as { text?: string }[];
+      // A refusal, such as for a deleted thread, ends the task as well.
+      return result?.isError === true || (JSON.parse(content?.text ?? "{}") as Wire).timedOut === false;
+    } catch {
+      return false;
+    }
   }
 
   async local() {
@@ -187,6 +232,7 @@ export class PrivatePeers implements PeerRoutes {
     const keep = this.routes().filter((route) => {
       if (route.source !== source || route.environmentId !== environmentId) return true;
       this.clearGrants(route.port);
+      this.sessions.delete(route.port);
       this.running.get(route.port)?.source.abort();
       for (const [timer, port] of this.timers) {
         if (port !== route.port) continue;
@@ -316,6 +362,7 @@ export class PrivatePeers implements PeerRoutes {
     const destination = await this.destination(route, signal);
     if (!destination || signal.aborted) return denied();
     const headers = selected(request.headers, upload ? ["content-type"] : requestHeaders);
+    if (route.target === "local" && path === "/mcp" && headers.has("mcp-session-id")) this.sessions.set(route.port, headers);
     let body: string | ArrayBuffer | undefined = bytes;
     if (path === "/oauth/mcp/decision") {
       const data = JSON.parse(new TextDecoder().decode(bytes)) as { authorization: Wire; decision: Wire };

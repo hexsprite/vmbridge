@@ -2,6 +2,7 @@ import type { Budget } from "./budget.ts";
 import type { BoatSignIn } from "./providers/boat-sign-in.ts";
 import { watchRunningMs, type Fleet } from "./fleet.ts";
 import type { Hub } from "./gateway/hub.ts";
+import type { LinkedTasks } from "./gateway/linked-tasks.ts";
 import type { Traffic } from "./traffic.ts";
 import { heartbeatMs, type Usage } from "./usage.ts";
 import type { VmFacts } from "./vm/facts.ts";
@@ -16,8 +17,8 @@ export interface Job {
 }
 
 /** VM Bridge's periodic work. Each run handles its own failures. */
-export function bridgeJobs(deps: { hub: Hub; fleet: Fleet; boat: BoatSignIn; stats: Stats; openCodeSessions: OpenCodeSessions; usage: Usage; budget: Budget; facts: VmFacts; traffic: Traffic }): Job[] {
-  const { hub, fleet, boat, stats, openCodeSessions, usage, budget, facts, traffic } = deps;
+export function bridgeJobs(deps: { hub: Hub; linkedTasks: LinkedTasks; fleet: Fleet; boat: BoatSignIn; stats: Stats; openCodeSessions: OpenCodeSessions; usage: Usage; budget: Budget; facts: VmFacts; traffic: Traffic }): Job[] {
+  const { hub, linkedTasks, fleet, boat, stats, openCodeSessions, usage, budget, facts, traffic } = deps;
   let budgetLevel = budget.status().level;
   return [
     {
@@ -31,6 +32,7 @@ export function bridgeJobs(deps: { hub: Hub; fleet: Fleet; boat: BoatSignIn; sta
     { name: "delete temporary VMs", everyMs: 15_000, run: async () => fleet.deleteExpired() },
     // Requests kept for a VM that failed to wake or could not take them yet.
     { name: "webhook requests", everyMs: 15_000, run: () => hub.webhooks.deliverWaiting() },
+    { name: "linked tasks", everyMs: 15_000, run: () => linkedTasks.watch() },
     // Cheap unless a VM waits for a machine: each second, so the first tries come close to 5 seconds apart.
     { name: "retry waiting VMs", everyMs: 1_000, run: async () => fleet.retryWaiting() },
     // One small query once every saved thread is encrypted, which is after the first minutes on this version.

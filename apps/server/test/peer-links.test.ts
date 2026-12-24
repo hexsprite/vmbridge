@@ -88,6 +88,8 @@ function setup() {
     local: async () => ({ environmentId: "mac", label: "Mac" }),
     prepare: async (...args) => { prepared.push(args); return { url: "http://127.0.0.1:45678", ticket }; },
     remove() {},
+    relays: () => false,
+    settled: async () => false,
   };
   const rpc = new Rpc(hub, {} as never, {} as never, traffic, () => false, undefined, undefined, routes);
   const clients = new Clients(db);

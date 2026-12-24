@@ -250,7 +250,7 @@ async function serveBridge(options: StartOptions, publicUrl: string | null, dir:
       if (!migrated) markMigrated();
     },
   });
-  const { settings, key: encryptionKey, secrets, traffic, skills, fleet, boat, stats, openCodeSessions, usage, budget, facts, hub, moves, gateway, commands, opencode, ports, auth } = bridge;
+  const { settings, key: encryptionKey, secrets, traffic, skills, fleet, boat, stats, openCodeSessions, usage, budget, facts, hub, linkedTasks, moves, gateway, commands, opencode, ports, auth } = bridge;
   auth.isPublic = () => publicUrl !== null || settings.get("cloudflareTunnel").enabled;
   if (process.platform === "darwin") fleet.on("notice", notifyMac);
   clearOldThreads(db, settings, bridge.store);
@@ -421,7 +421,7 @@ async function serveBridge(options: StartOptions, publicUrl: string | null, dir:
   void compact.run();
   if (compiled) void release.job.run();
   const stopJobs = runJobs([
-    ...bridgeJobs({ hub, fleet, boat, stats, openCodeSessions, usage, budget, facts, traffic }),
+    ...bridgeJobs({ hub, linkedTasks, fleet, boat, stats, openCodeSessions, usage, budget, facts, traffic }),
     localSkills,
     compact,
     ...(host ? [] : [addresses]),

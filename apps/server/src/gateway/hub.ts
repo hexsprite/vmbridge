@@ -38,6 +38,7 @@ import {
   inBackground,
   mainThreads,
   isWorking,
+  pendingTasks,
   str,
   threadsOf,
   type Projection,
@@ -142,6 +143,8 @@ function launchBranch(strategy: unknown): string | undefined {
  * VM that owns it. Caches what every VM last reported so sleeping VMs keep their threads visible.
  */
 export class Hub extends EventEmitter<HubEvents> {
+  /** Whether an awake VM waits for a task on a linked machine that only it can follow (see `LinkedTasks`). */
+  awaitsLinked: (vmId: string, threads: Row[]) => boolean = () => false;
   inboundChannel?: (backend: Backend, environmentId: string) => Promise<import("../bun/peer-channel.ts").PeerFetch>;
   /** Each VM's shell as it last reported it. */
   private readonly reported: Map<string, Shell>;
@@ -2040,7 +2043,7 @@ export class Hub extends EventEmitter<HubEvents> {
   /**
    * Sleeps VMs idle longer than their provider's minutes. The VM's own shell decides: a running
    * turn, queued work, a pending approval, or an automation about to run keeps it awake, and so does an agent running
-   * in OpenCode. An idle VM still running with older sign-ins restarts T3 to take the new ones, and one about to sleep
+   * in OpenCode, or on a linked machine VM Bridge cannot ask. An idle VM still running with older sign-ins restarts T3 to take the new ones, and one about to sleep
    * first moves to a newer T3, as nobody waits for it then.
    * A VM the user asked to sleep when done does not wait out the minutes, but waits for its background tasks.
    */
@@ -2144,7 +2147,7 @@ export class Hub extends EventEmitter<HubEvents> {
     const due = this.fleet.stale(vmId) || idle || done;
     const openCode = due && !hasLiveWork(shell) && (await this.fleet.openCodeBusy(vmId));
     if (!openCode && (await this.updateCredentials(vmId, shell))) return;
-    if (hasLiveWork(shell) || openCode || this.runDue(vmId, now)) {
+    if (hasLiveWork(shell) || openCode || this.runDue(vmId, now) || (due && this.awaitsLinked(vmId, threadsOf(shell)))) {
       this.fleet.touch(vmId, now);
       this.setBusy(vmId, hasLiveWork(shell));
       await this.fleet.keepAlive(vmId).catch(() => {});
@@ -2220,7 +2223,7 @@ export class Hub extends EventEmitter<HubEvents> {
   private async unarchived(live: Backend) {
     const { threads } = await live.call<{ threads: Row[] }>("orchestration.getArchivedShellSnapshot", {}, 30_000);
     if (!mainThreads(threads).length) return "It has no archived thread.";
-    const waits = threads.some((thread) => Array.isArray(thread.pendingBackgroundTasks) && thread.pendingBackgroundTasks.length > 0);
+    const waits = threads.some((thread) => pendingTasks(thread).length > 0);
     return waits ? "Its thread still waits for a task." : null;
   }
 
@@ -2243,7 +2246,7 @@ export class Hub extends EventEmitter<HubEvents> {
       this.fleet.connected().map(async (vmId) => {
         if (this.fleet.leased(vmId) || this.runDue(vmId, now)) return;
         const shell = await this.fleet.backend(vmId)?.json<Shell>("/api/orchestration/shell").catch(() => null);
-        if (!shell || hasLiveWork(shell)) return;
+        if (!shell || hasLiveWork(shell) || this.awaitsLinked(vmId, threadsOf(shell))) return;
         this.traffic.record({ kind: "system", operation: "VM Bridge stopping, sleeping VM", vmId });
         await this.sleepVm(vmId, shell);
       }),

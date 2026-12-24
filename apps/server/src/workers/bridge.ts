@@ -84,7 +84,7 @@ export class BridgeObject extends DurableObject<Env> {
         if (!migrated) markMigrated();
       },
     });
-    const { secrets, encryption, auth, hub, fleet, boat, stats, openCodeSessions, usage, budget, facts, traffic, gateway, moves } = bridge;
+    const { secrets, encryption, auth, hub, linkedTasks, fleet, boat, stats, openCodeSessions, usage, budget, facts, traffic, gateway, moves } = bridge;
 
     // The password is a Worker secret. Its hash is made again only when it changes, which also ends every session.
     const password = env.VMBRIDGE_PASSWORD ?? "";
@@ -99,7 +99,7 @@ export class BridgeObject extends DurableObject<Env> {
     const update = { available: release.available, how: "cloudflare" as const, install: null };
     const admin = new Admin({ ...bridge, version: packageJson.version, startedAt: Date.now(), network: workerNetwork, passwordSource: `the Worker's ${passwordVariable} secret`, update });
     gateway.vms = vmRoutes({ ...bridge, overview: () => admin.overview() });
-    const jobs = new AlarmJobs(this.ctx.storage, [...bridgeJobs({ hub, fleet, boat, stats, openCodeSessions, usage, budget, facts, traffic }), release.job]);
+    const jobs = new AlarmJobs(this.ctx.storage, [...bridgeJobs({ hub, linkedTasks, fleet, boat, stats, openCodeSessions, usage, budget, facts, traffic }), release.job]);
     void fleet.resume();
     void moves.resume();
     traffic.record({ kind: "system", operation: "VM Bridge started" });

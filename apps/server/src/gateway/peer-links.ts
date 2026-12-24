@@ -4,7 +4,7 @@ import { preparePeerRun } from "./peer-runs.ts";
 import type { Backend } from "../vm/backend.ts";
 import type { ToolCall } from "./agent-tools.ts";
 import type { Hub } from "./hub.ts";
-import { str, type Wire } from "./types.ts";
+import { str, type LinkedTask, type Wire } from "./types.ts";
 
 interface PeerName {
   environmentId: string;
@@ -16,6 +16,10 @@ export interface PeerRoutes {
   local(): Promise<PeerName | undefined>;
   remove(source: string, environmentId: string): void;
   supported(source: string): boolean;
+  /** Whether VM Bridge carries the VM's link to this environment, so it can ask there while the VM is away. */
+  relays(source: string, environmentId: string): boolean;
+  /** Whether the VM should wake for a task on a link `relays` carries: it ended, or only the VM can tell. Wakes nothing. */
+  settled(source: string, task: LinkedTask): Promise<boolean>;
 }
 
 const read = new Set(["peerLinks.subscribeThread", "peerLinks.threadHistoryPage", "peerLinks.threadItem"]);
