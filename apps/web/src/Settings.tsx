@@ -387,7 +387,7 @@ function RepoRules({ overview }: { overview: Overview }) {
           </form>
         </div>
         {action.error && <FieldError>{action.error}</FieldError>}
-        <p className="text-[13px] text-muted-foreground">New VMs for a repository use its provider{sizedProviders(overview).length ? " and size" : ""}. When it is busy, its extra VMs match its first one. A repository with a setup script gets VMs of its own.</p>
+        <p className="text-[13px] text-muted-foreground">New threads use this provider{sizedProviders(overview).length ? " and size" : ""}. Older threads stay on their VM. A repository with a setup script gets VMs of its own.</p>
       </div>
       {editing && (
         <SetupScriptDialog

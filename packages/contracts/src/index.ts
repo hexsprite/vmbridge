@@ -110,7 +110,7 @@ export type ProviderSetup =
   | { state: "ready"; updatingSince: number | null }
   | { state: "failed"; reason: string };
 
-/** Where new VMs for one GitHub repository go. Null fields fall back to the defaults. */
+/** Where new threads of one GitHub repository go. Null fields fall back to the defaults. */
 export interface RepoRule {
   /** `owner/name` */
   repo: string;

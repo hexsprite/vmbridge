@@ -571,17 +571,11 @@ export class Fleet extends EventEmitter<FleetEvents> {
     await Promise.all(this.store.projects().map((project) => this.refreshInitFile(project.url)));
     const id = (provider: ProviderId, size: VmSize, repo: string) => `${provider}:${size}:${repo}`;
     const wanted = new Set<string>();
-    for (const { url, init, project } of this.scripted()) {
+    for (const { url, init } of this.scripted()) {
       const usual = this.usualPlacement(url);
-      if (usual) {
-        wanted.add(id(usual.provider, usual.size, init.repo));
-        if (this.bases.lacks(usual.provider, usual.size, init)) this.bases.rebuild(usual.provider, usual.size, this.t3Version(), false, init);
-      }
-      // Its extra VMs match its first one, whatever its rule says by now.
-      for (const { vmId } of project?.vms ?? []) {
-        const vm = this.store.vm(vmId);
-        if (vm && vm.state !== "gone") wanted.add(id(vm.provider, vm.size, init.repo));
-      }
+      if (!usual) continue;
+      wanted.add(id(usual.provider, usual.size, init.repo));
+      if (this.bases.lacks(usual.provider, usual.size, init)) this.bases.rebuild(usual.provider, usual.size, this.t3Version(), false, init);
     }
     for (const { provider, size, repo } of this.store.repoBases()) {
       if (!wanted.has(id(provider, size, repo))) void this.bases.dropRepo(provider, size, repo).catch(() => {});
@@ -590,15 +584,15 @@ export class Fleet extends EventEmitter<FleetEvents> {
 
   /** Every repository with a setup script: those opened, and those with one saved in the dashboard before that. */
   private scripted() {
-    const opened = this.store.projects().map((project) => ({ url: project.url, project }));
-    const known = new Set(opened.map(({ url }) => githubName(url)?.toLowerCase()));
+    const opened = this.store.projects().map((project) => project.url);
+    const known = new Set(opened.map((url) => githubName(url)?.toLowerCase()));
     const rules = this.settings
       .get("repoRules")
       .filter((rule) => rule.setupScript && !known.has(rule.repo.toLowerCase()))
-      .map((rule) => ({ url: `https://github.com/${rule.repo}`, project: undefined }));
-    return [...opened, ...rules].flatMap((entry) => {
-      const init = this.initScript(entry.url);
-      return init ? [{ ...entry, init }] : [];
+      .map((rule) => `https://github.com/${rule.repo}`);
+    return [...opened, ...rules].flatMap((url) => {
+      const init = this.initScript(url);
+      return init ? [{ url, init }] : [];
     });
   }
 
@@ -1559,8 +1553,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
 
   /**
    * The VM a new top-level thread of this project runs on (see `choose`): one of the project's VMs with
-   * room, waking it if it sleeps, else another VM like the primary (one with room, or a new one; see `addVm`), else the
-   * least loaded one with a notice.
+   * room, waking it if it sleeps, else another VM of the provider and size new ones get (one with room, or a new one; see
+   * `addVm`), else the least loaded one with a notice.
    * Threads already running never move. `placed` runs before the next placement for this project starts,
    * so it can count the thread toward that VM's load before T3 reports it.
    */
@@ -1581,14 +1575,12 @@ export class Fleet extends EventEmitter<FleetEvents> {
       for (;;) {
         signal?.throwIfAborted();
         const project = this.project(projectId);
-        const choice = this.threadChoice(project, primary, failed, only);
+        const choice = this.threadChoice(project, failed, only);
         if (!choice) throw new Error("None of this project's VMs could start, and VM Bridge could not add one.");
         if (choice.kind === "create") {
-          const like = this.store.vm(primary);
-          const target = like && !this.settingUp(like.provider) ? { provider: like.provider, size: like.size } : this.placement(project.url);
           let vmId: string | undefined;
           try {
-            vmId = await this.addVm(project, progress, { ...target, discardOnError: true }, signal);
+            vmId = await this.addVm(project, progress, { ...this.placement(project.url), discardOnError: true }, signal);
             await this.setUp(vmId, projectId, progress, options).finally(() => this.reserved.delete(vmId!));
             signal?.throwIfAborted();
             this.overflowFailedAt.delete(projectId);
@@ -1622,18 +1614,44 @@ export class Fleet extends EventEmitter<FleetEvents> {
     });
   }
 
-  /** Where `placeThread` puts a new thread now: one of the project's VMs (`failed` left out), or a new one. */
-  private threadChoice(project: ProjectRow, primary: string, failed: ReadonlySet<string>, only?: ReadonlySet<string>) {
-    const vms = project.vms.flatMap(({ vmId }) => {
+  /**
+   * Where `placeThread` puts a new thread now: one of the project's VMs (`failed` left out), or a new one. VMs of another
+   * provider or size than the repository's rule names now get no new threads, unless no VM like that can be added.
+   */
+  private threadChoice(project: ProjectRow, failed: ReadonlySet<string>, only?: ReadonlySet<string>) {
+    const all = project.vms.flatMap(({ vmId }) => {
       const vm = this.store.vm(vmId);
-      return vm && vm.state !== "gone" && !failed.has(vmId) ? [vm] : [];
+      return vm && vm.state !== "gone" ? [vm] : [];
     });
-    const holders = only ? vms.filter((vm) => only.has(vm.id)) : [];
-    const loads = (holders.length ? holders : vms).map(this.load);
-    const retryAt = (this.overflowFailedAt.get(project.id) ?? -Infinity) + overflowRetryMs;
+    const usable = (vms: VmRow[]) => vms.filter((vm) => !failed.has(vm.id));
+    const holders = only ? usable(all).filter((vm) => only.has(vm.id)) : [];
     // A new VM would not have the branch either.
-    const canCreate = !holders.length && project.vms.length < maxVmsPerProject && Date.now() >= retryAt && !this.full(this.store.vm(primary)?.provider);
-    return choose(loads, canCreate);
+    if (holders.length) return choose(holders.map(this.load), false);
+    const target = this.newVmTarget(project.url);
+    const suited = target ? all.filter((vm) => this.suits(project.url, vm, target)) : all;
+    const retryAt = (this.overflowFailedAt.get(project.id) ?? -Infinity) + overflowRetryMs;
+    const canCreate = target !== null && suited.length < maxVmsPerProject && Date.now() >= retryAt && !this.full(target.provider);
+    const candidates = usable(suited);
+    return choose((candidates.length || canCreate ? candidates : usable(all)).map(this.load), canCreate);
+  }
+
+  /** `placement`, or null while no provider can take a new VM. */
+  private newVmTarget(url: string) {
+    try {
+      return this.placement(url);
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Whether a VM has the provider and size the repository's rule names. What the rule leaves open, or `placement` could
+   * not follow, such as a provider removed since, any VM has.
+   */
+  private suits(url: string, vm: VmRow, target: { provider: ProviderId; size: VmSize }) {
+    const rule = this.ruleFor(url);
+    if (rule?.provider === target.provider && vm.provider !== target.provider) return false;
+    return rule?.size !== target.size || vm.size === target.size || providers[vm.provider].existingMachines === true;
   }
 
   /**
@@ -1645,7 +1663,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
     const primary = project && primaryVm(project);
     if (!project || !primary) return null;
     if (!primary.checkoutPath) return primary.vmId;
-    const choice = this.threadChoice(project, primary.vmId, new Set());
+    const choice = this.threadChoice(project, new Set());
     return choice?.kind === "use" ? choice.load.vmId : null;
   }
 

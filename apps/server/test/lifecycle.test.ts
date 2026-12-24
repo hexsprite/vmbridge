@@ -1218,17 +1218,51 @@ describe("placing new threads", () => {
     expect((await placeThread()).vmId).toBe(second);
   });
 
-  test("a full VM gets a second one like it, which holds the same project under the same ID", async () => {
-    const { primary, turns, store, settings, placeThread } = await placed();
-    // A rule changed since the primary was made: the new VM still matches the primary.
-    settings.set("repoRules", [{ repo: "acme/app", provider: null, size: "4x16" }]);
+  test("a full VM gets a second one, which holds the same project under the same ID", async () => {
+    const { primary, turns, store, placeThread } = await placed();
     turns.set(primary, 4);
     const second = await placeThread();
     expect(second.notice).toBeNull();
     expect(second.vmId).not.toBe(primary);
-    expect(store.vm(second.vmId)).toMatchObject({ provider: "boxd", size: store.vm(primary)!.size });
     expect(store.project("p1")?.vms.map((entry) => entry.vmId)).toEqual([primary, second.vmId]);
     expect(store.project("p1")?.vms[1]?.checkoutPath).toBe("/workspace/app");
+  });
+
+  test("a changed size or provider applies to new threads, which share the new VM, and leaves the old one as it is", async () => {
+    const { primary, fleet, store, settings, events, placeThread } = await placed();
+    settings.set("repoRules", [{ repo: "acme/app", provider: null, size: "4x16" }]);
+    expect(fleet.nextThreadVm("p1")).toBeNull();
+    const bigger = (await placeThread()).vmId;
+    expect(store.vm(bigger)).toMatchObject({ provider: "boxd", size: "4x16" });
+    expect((await placeThread()).vmId).toBe(bigger);
+
+    settings.set("providers", ["boxd", "e2b"]);
+    settings.set("repoRules", [{ repo: "acme/app", provider: "e2b", size: null }]);
+    const moved = (await placeThread()).vmId;
+    expect(store.vm(moved)?.provider).toBe("e2b");
+    expect((await placeThread()).vmId).toBe(moved);
+    expect(store.project("p1")?.vms.map((entry) => entry.vmId)).toEqual([primary, bigger, moved]);
+    expect(events.filter((event) => event !== "create" && event !== "wake")).toEqual([]);
+    // The project's own folder, and a branch only the old VM has, are still there.
+    expect(await fleet.place("p1")).toBe(primary);
+    expect((await placeThread(new Set([primary]))).vmId).toBe(primary);
+  });
+
+  test("a default changed since, or a rule for a provider removed since, moves no threads", async () => {
+    const { primary, settings, placeThread } = await placed();
+    settings.set("vmSizes", { boxd: "4x16" });
+    expect((await placeThread()).vmId).toBe(primary);
+    settings.set("repoRules", [{ repo: "acme/app", provider: "e2b", size: null }]);
+    expect((await placeThread()).vmId).toBe(primary);
+  });
+
+  test("when no VM of the new size can be added, new threads go on using the old one", async () => {
+    const { primary, settings, driver, placeThread } = await placed();
+    settings.set("repoRules", [{ repo: "acme/app", provider: null, size: "4x16" }]);
+    driver.create = async () => {
+      throw new SandboxError("Machine limit reached.", { code: "quota" });
+    };
+    expect((await placeThread()).vmId).toBe(primary);
   });
 
   test("a new repository shares a VM that has room, and gets a new VM once none has", async () => {
