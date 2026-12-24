@@ -369,8 +369,6 @@ export class Rpc {
     for (const [tag, card] of Object.entries(cards)) this.local[tag] = (call) => this.answerCard(call, card);
     this.localServers = new LocalServers(hub);
     this.previews = new PreviewTabs(hub, this.localServers);
-    hub.on("shell", () => this.sendShell());
-    hub.on("close", () => clearTimeout(this.shellPause));
   }
 
   async handle(client: RpcClient, frame: Frame) {
@@ -469,7 +467,7 @@ export class Rpc {
    * Sends the merged shell to every client following it: at once, or with what else changes until the pause after the
    * last send is over. All in one go, so it is built and made text once for them all.
    */
-  private sendShell() {
+  private readonly sendShell = () => {
     if (this.shellPause) {
       this.shellDue = true;
       return;
@@ -482,12 +480,16 @@ export class Rpc {
       this.shellDue = false;
       this.sendShell();
     }, shellEveryMs);
-  }
+  };
 
   /** Sends the merged shell now and as it changes (see `sendShell`), until the client interrupts. */
   private followShell(call: Call) {
     const id = String(call.id);
     let sent = this.shellSnapshot();
+    const stop = () => {
+      this.shellFollowers.delete(send);
+      if (!this.shellFollowers.size) this.hub.off("shell", this.sendShell);
+    };
     const send = () => {
       try {
         const next = this.shellSnapshot();
@@ -497,13 +499,14 @@ export class Rpc {
         this.chunk(call, next);
       } catch (error) {
         // End this stream, not the send to the other clients.
-        this.shellFollowers.delete(send);
+        stop();
         call.client.cancels.delete(id);
         this.fail(call, error);
       }
     };
+    if (!this.shellFollowers.size) this.hub.on("shell", this.sendShell);
     this.shellFollowers.add(send);
-    call.client.cancels.set(id, () => this.shellFollowers.delete(send));
+    call.client.cancels.set(id, stop);
     this.chunk(call, sent);
     if (call.payload.requestCompletionMarker) this.chunk(call, { kind: "synchronized" });
   }
