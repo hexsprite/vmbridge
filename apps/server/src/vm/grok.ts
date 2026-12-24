@@ -53,15 +53,19 @@ export const grok: TerminalProgram = {
   files: (settings) => ({ "settings.toml": `# VM Bridge writes this from the settings on your computer. What you set in Grok on this VM wins.\n${toml(settings)}` }),
   /**
    * The user asked for this repository on this VM, so Grok need not ask whether to trust it. It goes by the checkout a
-   * worktree belongs to. The user's own instructions are the ones Codex gets on a VM. Skills come from a folder Grok
-   * reads as well. Only root can write the defaults, and without them Grok still starts.
+   * worktree belongs to. Two launches at once wait for each other there, as Grok cannot read a file that names one
+   * twice. The user's own instructions are the ones Codex gets on a VM. Skills come from a folder Grok reads as well.
+   * Only root can write the defaults, and without them Grok still starts.
    */
   prepare(worktree, folder) {
     const trusted = quote(`[folders.${JSON.stringify(checkoutOf(worktree))}]`);
     const settings = quote(`${folder}/settings.toml`);
     return `mkdir -p ${config}
 [ -e ${config}/AGENTS.md ] || ln -sfn "$CODEX_HOME/AGENTS.md" ${config}/AGENTS.md
-grep -qsxF ${trusted} ${config}/trusted_folders.toml || printf '\\n%s\\ntrusted = true\\ndecided_at = %s\\n' ${trusted} "$(date +%s)" >> ${config}/trusted_folders.toml
+(
+  command -v flock >/dev/null && flock 9
+  grep -qsxF ${trusted} ${config}/trusted_folders.toml || printf '\\n%s\\ntrusted = true\\ndecided_at = %s\\n' ${trusted} "$(date +%s)" >> ${config}/trusted_folders.toml
+) 9>${config}.lock
 if ! cmp -s ${settings} ${defaults}; then
   as_root() { if [ "$(id -u)" = 0 ]; then "$@"; else sudo -n "$@"; fi; }
   (umask 022; as_root mkdir -p ${defaults.slice(0, defaults.lastIndexOf("/"))} && as_root install -m 644 ${settings} ${defaults}) >&2 || echo "Grok Build starts without the user's settings." >&2

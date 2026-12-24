@@ -101,6 +101,16 @@ describe("starting Grok Build on a VM", () => {
     expect(read(`${root}/grok/AGENTS.md`)).toBe("Be brief.");
   });
 
+  test("trusts a checkout once when several launches prepare it together", async () => {
+    const { at, box, read, write } = grokVm();
+    // Long enough for all of them to look before the first one writes.
+    write("/workspace/bin/date", "#!/bin/bash\nsleep 0.3\necho 7\n", 0o700);
+    // macOS has none.
+    if (!Bun.which("flock")) write("/workspace/bin/flock", "#!/usr/bin/perl\nopen(my $lock, '>&=', $ARGV[0]) or die;\nflock($lock, 2) or die;\n", 0o700);
+    await Promise.all([1, 2, 3].map(() => prepareProgram(box, grok, worktree, {})));
+    expect(read(`${root}/grok/trusted_folders.toml`).trim()).toBe(`[folders."${at("/workspace/app")}"]\ntrusted = true\ndecided_at = 7`);
+  });
+
   test("writes the settings as the VM's defaults when they changed", async () => {
     const { at, box, read } = grokVm();
     const writes = () => read("/workspace/sudo.log").split("\n").filter((line) => line.includes("install")).length;
