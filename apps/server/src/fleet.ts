@@ -695,7 +695,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       signal?.throwIfAborted();
       this.boxes.set(vmId, box);
       this.saveMachine(vmId, driver, box.id);
-      if (wasAsleep && !(driver.keepsMemory ?? providers[vm.provider].features.keepsMemory)) this.restarted.add(box);
+      if (wasAsleep && !(driver.keepsMemory?.(vm.checkpoint) ?? providers[vm.provider].features.keepsMemory)) this.restarted.add(box);
       const woken = box;
       // A T3 server still running from before VM Bridge restarted may be in the middle of a turn: then the idle sweep restarts it later.
       const backend = await this.connect(vm, box, await version, async (preview, descriptor) => {

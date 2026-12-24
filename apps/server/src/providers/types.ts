@@ -104,8 +104,11 @@ export interface Driver {
    * it to sleep and waking it gives it a new machine with a new limit. Absent: VMs run as long as they like.
    */
   ending?(box: Box): Promise<boolean>;
-  /** Whether programs may still run after a wake, where a setting decides (ComputeSDK). Absent: the definition's `features.keepsMemory`. */
-  readonly keepsMemory?: boolean;
+  /**
+   * Whether programs may still run after a wake from this checkpoint, or from none, where that depends on how the VM
+   * went to sleep (ComputeSDK). Absent: the definition's `features.keepsMemory`.
+   */
+  keepsMemory?(checkpoint: string | null): boolean;
   destroy(sandboxId: string): Promise<void>;
   /** Deletes a checkpoint `sleep` made, or a base snapshot `snapshot` made, once nothing needs it. One already gone is fine. */
   deleteCheckpoint(checkpoint: string): Promise<void>;

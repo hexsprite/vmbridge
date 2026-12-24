@@ -128,6 +128,13 @@ describe("ComputeSDK sleep", () => {
     expect(order.lastIndexOf("GET /snapshots/snap-1")).toBeLessThan(order.indexOf("DELETE /sandboxes/box-1"));
   });
 
+  test("programs may still run after a pause, chosen or not, and never after a wake from a snapshot", () => {
+    for (const sleep of ["snapshot", "files", "memory"]) {
+      const { driver } = fake({ sleep });
+      expect([driver.keepsMemory!(null), driver.keepsMemory!("snap-1")]).toEqual([true, false]);
+    }
+  });
+
   test("a user who is not root has /workspace saved from the home folder, which the wake moves back", async () => {
     const { driver, sent, commands } = fake({}, ({ method, path, body }) => {
       if (path.endsWith("/commands") && String(body.command).includes("$HOME")) return ended("1000:1000 /home/user\n");
@@ -187,7 +194,6 @@ describe("ComputeSDK sleep", () => {
   test("with pausing chosen a VM is paused, unless ComputeSDK deletes it within the hour", async () => {
     const paused = fake({ sleep: "files" });
     expect(await paused.driver.sleep(await paused.driver.connect("box-1"))).toEqual({});
-    expect(paused.driver.keepsMemory).toBe(true);
 
     const ending = fake({ sleep: "files" }, ({ method, path }) => (method === "GET" && path === "/sandboxes/box-1" ? { json: { sandbox: sandbox({ timeoutMs: hour / 2 }) } } : undefined));
     expect(await ending.driver.sleep(await ending.driver.connect("box-1"))).toEqual({ checkpoint: "snap-1" });
@@ -308,6 +314,23 @@ describe("a ComputeSDK VM about to be deleted", () => {
     await driver.wake({ ...input, sandboxId: "box-1", checkpoint: null });
     expect(await driver.ending!(box)).toBe(false);
     expect(sent("DELETE", "/sandboxes/box-1")).toHaveLength(0);
+  });
+
+  test("is tried again before its new end, once it could be extended after all", async () => {
+    const createdAt = new Date(Date.now() - 12 * hour + 14 * 60_000).toISOString();
+    let timeoutMs = 12 * hour;
+    const { driver } = fake({}, ({ method, path }) => {
+      if (path.endsWith("/extend")) timeoutMs = 24 * hour;
+      if (path === "/sandboxes/box-1" || path.endsWith("/extend")) return { json: { sandbox: sandbox({ createdAt, timeoutMs, capabilities: { pause: false, extend: true } }) } };
+      if (method === "POST" && path.endsWith("/snapshots")) return { json: { snapshot: snapshot({ status: "failed" }) } };
+    });
+    const box = await driver.connect("box-1");
+    await failure(driver.sleep(box));
+    expect(await driver.ending!(box)).toBe(false);
+    await driver.keepAlive(box);
+    expect(await driver.ending!(box)).toBe(false);
+    setSystemTime(Date.now() + 12 * hour);
+    expect(await driver.ending!(box)).toBe(true);
   });
 });
 

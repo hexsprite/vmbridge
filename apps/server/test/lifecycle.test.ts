@@ -1455,6 +1455,29 @@ function idleFleet() {
   return { ...context, hub };
 }
 
+test("where it depends on the sleep, a running OpenCode is looked for after a pause, but not after a wake from a checkpoint", async () => {
+  const { fleet, driver, box } = setup();
+  Object.assign(driver, { keepsMemory: (checkpoint: string | null) => checkpoint === null });
+  let looked: boolean | undefined;
+  const run = box.run.bind(box);
+  box.run = (async (command: string, options?: { stdin?: string }) => {
+    if (options?.stdin?.includes("Starting OpenCode") || options?.stdin?.includes("opencode/server.log")) looked = !options.stdin.includes("state=down");
+    return run(command, options);
+  }) as unknown as Box["run"];
+  const vm = await fleet.create();
+  await fleet.ensure(vm.id);
+  await fleet.opencode(vm.id);
+  const lookedAfter = async (slept: { checkpoint?: string }) => {
+    driver.sleep = async () => slept;
+    await fleet.sleep(vm.id);
+    await fleet.ensure(vm.id);
+    await fleet.opencode(vm.id);
+    return looked;
+  };
+  expect(await lookedAfter({})).toBe(true);
+  expect(await lookedAfter({ checkpoint: "saved" })).toBe(false);
+});
+
 describe("a VM its provider soon deletes", () => {
   /** An awake VM that is due for a new machine until it gets one, or until `hopeless`. */
   async function endingVm() {
@@ -1501,13 +1524,18 @@ describe("a VM its provider soon deletes", () => {
   });
 
   test("stays asleep when it could only be paused, as awake it would be as close to its end", async () => {
-    const { store, driver, events, vm, sweep, notices } = await endingVm();
+    const { hub, store, t3, driver, events, vm, sweep, notices } = await endingVm();
+    store.insertProject({ id: "p1", url: "https://github.com/acme/app.git", branch: null, title: "app", createdAt: 0 });
+    store.addProjectVm("p1", vm.id);
+    store.setCheckout("p1", vm.id, "/workspace/app");
+    t3.state.answer = (tag) => (tag === "vcs.listRefs" ? { refs: [{ name: "main" }, { name: "hand-made" }] } : null);
     driver.sleep = async () => (events.push("sleep"), {});
     await sweep();
     await until(() => notices.length > 0);
     expect(notices).toEqual([`${vm.name} is paused`]);
     expect(events).toEqual(["sleep"]);
     expect(store.vm(vm.id)?.state).toBe("sleeping");
+    expect(await hub.localBranches("p1", vm.id)).toEqual(new Set(["main", "hand-made"]));
   });
 
   test("goes on running when it cannot be saved, and a notice says to push its work", async () => {

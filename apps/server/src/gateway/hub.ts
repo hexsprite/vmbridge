@@ -1911,8 +1911,15 @@ export class Hub extends EventEmitter<HubEvents> {
   /** Before a sleep the idle sweep did not decide on, such as one asked for on the dashboard: saves what changed. */
   async saveBeforeSleep(vmId: string) {
     const backend = this.fleet.backend(vmId);
+    if (!backend) return;
     const shell = this.reported.get(vmId);
-    if (backend && shell) await this.saveThreads(vmId, backend, shell, this.sleepSaveMs);
+    await Promise.all([this.keepBranches(vmId, backend), shell && this.saveThreads(vmId, backend, shell, this.sleepSaveMs)]);
+  }
+
+  /** Keeps the local branches of each project on an awake VM, so the project's branch list still has them while it is away. */
+  private async keepBranches(vmId: string, live: Backend) {
+    const projects = this.store.projects().filter((project) => project.vms.some((entry) => entry.vmId === vmId));
+    await Promise.all(projects.map((project) => this.readBranches(live, project.id, vmId)));
   }
 
   // Idle sleep
@@ -2049,9 +2056,7 @@ export class Hub extends EventEmitter<HubEvents> {
   private async keepForAway(vmId: string, live: Backend, shell: Shell) {
     const listing = this.keepFiles(vmId, shell);
     await this.saveThreads(vmId, live, this.owned(vmId, shell), this.sleepSaveMs);
-    for (const project of this.store.projects()) {
-      if (project.vms.some((entry) => entry.vmId === vmId)) await this.readBranches(live, project.id, vmId);
-    }
+    await this.keepBranches(vmId, live);
     await listing;
   }
 

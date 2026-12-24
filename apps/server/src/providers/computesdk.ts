@@ -57,15 +57,15 @@ export function computeSdkDriver(config: ProviderConfig, fetch?: Fetch): Driver 
     ...base,
     // No base snapshots: installing the tools takes less time than loading them from one (see computesdk-native.ts).
     snapshot: undefined,
-    get keepsMemory() {
-      return settings().pause !== null;
-    },
+    // A pause keeps programs at some providers, whatever was asked for. A new VM made from a snapshot has none.
+    keepsMemory: (checkpoint) => checkpoint === null,
     verify: provider.verify,
     options: async (field) => (field === "providers" ? provider.managed() : []),
 
     async sleep(box, saved) {
       const sandbox = await provider.sandbox(box.id);
       limits.delete(box.id);
+      unsavable.delete(box.id);
       const pausable = sandbox.capabilities?.pause === true;
       // One with little time left would be deleted soon after it wakes. A snapshot starts a new one, with all of it.
       if (settings().pause && pausable && !costlyPause.has(sandbox.provider ?? "") && time(sandbox).left > hour) {
@@ -104,6 +104,8 @@ export function computeSdkDriver(config: ProviderConfig, fetch?: Fetch): Driver 
       if (left > longestRunMs / 2 || !known.sandbox.capabilities?.extend || Date.now() < (known.extendAt ?? 0)) return;
       try {
         limits.set(box.id, { sandbox: await provider.extend(box.id, ran + longestRunMs) });
+        // It has a new end, before which it can be tried again.
+        unsavable.delete(box.id);
       } catch {
         // At a provider's own maximum every try is refused, and `ending` moves the VM. Any other failure may pass.
         limits.set(box.id, { ...known, extendAt: Date.now() + extendAgainMs });
@@ -206,7 +208,7 @@ export const computeSdkProvider: ProviderDefinition = {
         { value: "files", label: "Pause it" },
         { value: "memory", label: "Pause it, programs too" },
       ],
-      help: "Repositories and the home folder are saved, packages installed with apt are not. On Blaxel and Vercel, only repositories are saved. Pausing keeps everything, but ComputeSDK deletes a paused VM after 7 days.",
+      help: "Repositories and the home folder are saved, packages installed with apt are not. On Blaxel and Vercel, only repositories are saved. Pausing keeps the whole disk, but ComputeSDK deletes a paused VM after 7 days.",
     },
     {
       key: "longestRun",
