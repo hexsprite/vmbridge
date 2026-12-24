@@ -292,6 +292,21 @@ describe("attachments through VM Bridge", () => {
       // Two policies, both enforced: the VM's can only narrow VM Bridge's.
       expect(page.headers.get("content-security-policy")).toBe(`${policy}, ${bridgePolicy}`);
     }
+    // Only one plain media type is left out.
+    for (const [type, policy] of [
+      ["image/png", null],
+      ["video/mp4; codecs=avc1", null],
+      ["application/pdf", null],
+      ["image/png, text/html", bridgePolicy],
+      ["image/png; a=b, text/html", bridgePolicy],
+      ["image/svg+xml", bridgePolicy],
+      ["image/x+xml", bridgePolicy],
+      ["application/pdfx", bridgePolicy],
+    ] as const) {
+      vm1.serve(() => new Response("bytes", { headers: { "content-type": type } }));
+      const file = await fetch("/api/assets/vm1.other.signature/file");
+      expect({ type, policy: file.headers.get("content-security-policy") }).toEqual({ type, policy });
+    }
     expect((await fetch("/api/assets/nope.payload.signature/image.png")).status).toBe(404);
     close();
   });
