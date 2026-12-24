@@ -12,6 +12,7 @@ import type { Clones } from "./clones.ts";
 import type { FileTrees } from "./files.ts";
 import { threadStamp } from "./saved.ts";
 import { SavedThreadSearch, type SavedThread } from "./search.ts";
+import { shellChanges } from "./shell-changes.ts";
 import { SavedThreadFind } from "./find.ts";
 import { isHeldCommand } from "./held.ts";
 import type { Terminals } from "./terminals.ts";
@@ -24,7 +25,7 @@ import { projectForPath, projectRoot, vmForPath } from "./paths.ts";
 import { PreviewTabs, type Visit } from "./preview-tabs.ts";
 import { tunnelScope } from "./preview.ts";
 import { githubName, githubRepository, type RemoteBranches } from "./repos.ts";
-import { str, threadsOf, type Projection, type Row, type Wire } from "./types.ts";
+import { str, threadsOf, type Projection, type Row, type Shell, type Wire } from "./types.ts";
 
 /** One connected T3 client socket. */
 export interface RpcClient {
@@ -190,6 +191,8 @@ export class Rpc {
   private shellPause?: ReturnType<typeof setTimeout>;
   /** The merged shell changed during the pause. */
   private shellDue = false;
+  /** What changed since a merged shell clients were sent, up to `to`. Worked out once for all that hold the same one. */
+  private readonly shellSteps = new WeakMap<Shell, { to: Shell; changes: Wire[] | undefined }>();
 
   constructor(
     private readonly hub: Hub,
@@ -482,21 +485,31 @@ export class Rpc {
     }, shellEveryMs);
   };
 
-  /** Sends the merged shell now and as it changes (see `sendShell`), until the client interrupts. */
+  private changesSince(from: Shell) {
+    const to = this.hub.shell();
+    let step = this.shellSteps.get(from);
+    if (step?.to !== to) {
+      step = { to, changes: shellChanges(from, to) };
+      this.shellSteps.set(from, step);
+    }
+    return step;
+  }
+
+  /** Sends the merged shell now, then what changes in it (see `sendShell`), until the client interrupts. */
   private followShell(call: Call) {
     const id = String(call.id);
-    let sent = this.shellSnapshot();
+    const first = this.shellSnapshot();
+    let sent = this.hub.shell();
     const stop = () => {
       this.shellFollowers.delete(send);
       if (!this.shellFollowers.size) this.hub.off("shell", this.sendShell);
     };
     const send = () => {
       try {
-        const next = this.shellSnapshot();
-        // This client subscribed after the change, and has it.
-        if (next === sent) return;
-        sent = next;
-        this.chunk(call, next);
+        const { to, changes } = this.changesSince(sent);
+        sent = to;
+        if (!changes || (changes[0]?.kind === "cursor" && call.payload.acceptShellDeltas !== true)) this.chunk(call, this.shellSnapshot());
+        else if (changes.length) call.client.send({ _tag: "Chunk", requestId: call.id, values: changes });
       } catch (error) {
         // End this stream, not the send to the other clients.
         stop();
@@ -507,7 +520,7 @@ export class Rpc {
     if (!this.shellFollowers.size) this.hub.on("shell", this.sendShell);
     this.shellFollowers.add(send);
     call.client.cancels.set(id, stop);
-    this.chunk(call, sent);
+    this.chunk(call, first);
     if (call.payload.requestCompletionMarker) this.chunk(call, { kind: "synchronized" });
   }
 

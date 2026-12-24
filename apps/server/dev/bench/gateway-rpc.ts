@@ -6,7 +6,8 @@
  *
  * - getThreadTitles: one `orchestration.getThreadTitles` read of 10 threads, answered by VM Bridge itself.
  * - shell read: the merged shell, as `GET /api/orchestration/shell` and `getArchivedShellSnapshot` read it.
- * - thread update fanout: a VM reports one `thread.updated`, and every client following the shell gets it, as text.
+ * - thread update fanout: a VM reports one `thread.updated`, and every client following the shell gets it, as text. They
+ *   are sent changes at most twice a second (`shellEveryMs`), so most runs time the report alone.
  */
 import { EventEmitter } from "node:events";
 import { parseArgs } from "node:util";
