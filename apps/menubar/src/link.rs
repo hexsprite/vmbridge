@@ -94,7 +94,7 @@ pub struct Link {
 }
 
 impl Link {
-    pub fn open(origin: &str, notifies: bool, report: impl Fn(Event) + Send + 'static) -> Self {
+    pub fn open(origin: &str, notifies: bool, report: impl Fn(Event) + Send + Sync + 'static) -> Self {
         let (messages, inbox) = channel();
         let client = Arc::new(Client::new(origin));
         let kept = Arc::new(Kept { origin: origin.to_owned(), wanted: AtomicBool::new(true), changing: Mutex::default() });
@@ -103,7 +103,7 @@ impl Link {
             kept: kept.clone(),
             messages: messages.clone(),
             inbox,
-            report: Box::new(report),
+            report: Arc::new(report),
             password: None,
             typed: false,
             notifies,
@@ -160,7 +160,7 @@ struct Worker {
     kept: Arc<Kept>,
     messages: Sender<Message>,
     inbox: Receiver<Message>,
-    report: Box<dyn Fn(Event) + Send>,
+    report: Arc<dyn Fn(Event) + Send + Sync>,
     password: Option<String>,
     /// The password was typed, and is saved once it works.
     typed: bool,
@@ -384,18 +384,23 @@ impl Worker {
             _ => None,
         });
         let sessions = overview.vms.iter().flat_map(|vm| &vm.open_code_sessions);
-        let logos: Vec<String> =
+        let mut logos: Vec<String> =
             projects.chain(sessions.filter_map(|session| session.provider.as_ref().and_then(ModelProvider::logo))).collect();
         (self.report)(Event::Overview(overview));
-        for url in logos {
-            // Asked for once: what has no logo, or one that fails, shows its first letter.
-            if !self.icons.insert(url.clone()) {
-                continue;
-            }
-            if let Ok((bytes, kind)) = self.client.file(&url) {
-                (self.report)(Event::Icon(url, bytes, kind));
-            }
+        // Asked for once: what has no logo, or one that fails, shows its first letter.
+        logos.retain(|url| self.icons.insert(url.clone()));
+        if logos.is_empty() {
+            return;
         }
+        // On their own thread, as a slow one would hold up notices and signing out.
+        let (client, report) = (self.client.clone(), self.report.clone());
+        thread::spawn(move || {
+            for url in logos {
+                if let Ok((bytes, kind)) = client.file(&url) {
+                    report(Event::Icon(url, bytes, kind));
+                }
+            }
+        });
     }
 }
 
@@ -408,7 +413,8 @@ mod tests {
 
     use super::*;
 
-    /// A VM Bridge that takes "right" as its password. Its event streams bring one notice, then stay open.
+    /// A VM Bridge that takes "right" as its password. Its event streams bring one notice, then stay open. So does its
+    /// project's logo, which therefore never arrives in full.
     fn bridge() -> (String, Arc<Mutex<Vec<String>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -450,7 +456,10 @@ mod tests {
             }
             "POST /login" => ("401 Unauthorized", "", r#"{"error":"That key is not right."}"#.into()),
             _ if !signed_in => ("401 Unauthorized", "", r#"{"error":"Log in first."}"#.into()),
-            "GET /overview" => ("200 OK", "", r#"{"vms":[{"id":"vm1","name":"fern","state":"ready"}]}"#.into()),
+            "GET /overview" => {
+                let project = r#"{"id":"p1","title":"atlas","icon":{"kind":"image","url":"/admin/api/logo"}}"#;
+                ("200 OK", "", format!(r#"{{"vms":[{{"id":"vm1","name":"fern","state":"ready"}}],"projects":[{project}]}}"#))
+            }
             "GET /traffic" => ("200 OK", "", "[]".into()),
             _ => {
                 let event = r#"data: {"type":"notice","tag":"vm1","title":"fern is up","body":""}"#;
@@ -538,6 +547,18 @@ mod tests {
         });
         assert!(closed);
         assert!(!seen.lock().unwrap().contains(&"closed GET /events".to_owned()));
+    }
+
+    #[test]
+    fn a_logo_that_stalls_holds_up_nothing_else() {
+        let (origin, seen) = bridge();
+        let (link, events) = open(&origin, true);
+        link.sign_in("right".into());
+        while !matches!(next(&events), Event::Notice(_)) {}
+        link.sign_out();
+        while !matches!(next(&events), Event::SignedOut(None)) {}
+        let seen = seen.lock().unwrap();
+        assert!(seen.contains(&"GET /logo".to_owned()) && !seen.contains(&"closed GET /logo".to_owned()));
     }
 
     #[test]
