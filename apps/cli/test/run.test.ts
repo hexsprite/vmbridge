@@ -119,3 +119,35 @@ test("a new start takes over a running VM Bridge, whose devices are told it is r
   expect(await second.child.exited).toBe(0);
   expect(existsSync(join(dir, "data", "vmbridge.pid"))).toBe(false);
 }, 30_000);
+
+test("the CLI beside VM Bridge finds it on any port, and asks whether it runs when it does not", async () => {
+  dir = mkdtempSync(join(tmpdir(), "vmbridge-cli-"));
+  const env = { PATH: process.env.PATH ?? "", HOME: dir, VMBRIDGE_HOME: join(dir, "data") };
+  const vb = async (...args: string[]) => {
+    const child = Bun.spawn(["bun", cli, ...args], { env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    const [out, err, code] = await Promise.all([child.stdout.text(), child.stderr.text(), child.exited]);
+    return { out, err, code };
+  };
+  const first = await launch(await freePort());
+  expect(await vb("ls", "--json")).toEqual({ out: "[]\n", err: "", code: 0 });
+  const paired = JSON.parse(readFileSync(join(dir, "data", "cli.json"), "utf8")) as { token: string };
+  expect(paired).toEqual({ token: expect.any(String), local: true });
+  // As older versions saved it, always with the default port.
+  writeFileSync(join(dir, "data", "cli.json"), JSON.stringify({ ...paired, url: "http://127.0.0.1:3774" }));
+  first.child.kill("SIGTERM");
+  await first.child.exited;
+
+  const port = await freePort();
+  const second = await launch(port);
+  const [listed, prepared] = await Promise.all([vb("ls", "--json"), vb("links", "prepare", "boxd", "thread")]);
+  expect(listed).toEqual({ out: "[]\n", err: "", code: 0 });
+  // VM Bridge's own answer.
+  expect(prepared.err).toBe("Start a run on VM Bridge first.\n");
+  // Signed in as before, so it did not pair again.
+  expect((await vb("links")).out.trim().split("\n")).toHaveLength(1);
+  second.child.kill("SIGTERM");
+  await second.child.exited;
+
+  const stopped = { out: "", err: `Could not reach VM Bridge at http://127.0.0.1:${port}. Is it running?\n`, code: 1 };
+  expect(await Promise.all([vb("ls"), vb("links", "prepare", "boxd", "thread")])).toEqual([stopped, stopped]);
+}, 60_000);

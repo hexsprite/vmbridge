@@ -3,9 +3,10 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node
 import { hostname } from "node:os";
 import { join } from "node:path";
 import type { OpenCodeLaunchEvent, OpenCodeWorktrees } from "@vmbridge/contracts";
-import { databasePath, dataDir, defaultPort, pairThisMachine, tokenExchange } from "@vmbridge/server";
+import { databasePath, dataDir, pairThisMachine, tokenExchange } from "@vmbridge/server";
 import { launchView, type LaunchView } from "./launch-view.ts";
 import { sidebarConfig } from "./opencode-sidebar.ts";
+import { localAddress } from "./process.ts";
 import { pickWorktree, worktreeList } from "./worktree-picker.ts";
 
 interface SignIn {
@@ -19,17 +20,20 @@ const signInPath = () => join(dataDir(), "cli.json");
 
 export function savedSignIn(): SignIn | null {
   try {
-    const value = JSON.parse(readFileSync(signInPath(), "utf8")) as Partial<SignIn>;
-    return typeof value.url === "string" && typeof value.token === "string" ? { url: value.url, token: value.token, local: value.local === true } : null;
+    const { url, token, local } = JSON.parse(readFileSync(signInPath(), "utf8")) as Partial<SignIn>;
+    if (typeof token !== "string") return null;
+    // Older versions saved a local address too, which was wrong for any port but the default one.
+    if (local === true) return { url: localAddress(), token, local };
+    return typeof url === "string" ? { url, token, local: false } : null;
   } catch {
     return null;
   }
 }
 
-function save(signIn: SignIn) {
+/** A local sign-in is saved without its address, which can change at every start. */
+function save({ url, token, local }: SignIn) {
   mkdirSync(dataDir(), { recursive: true, mode: 0o700 });
-  writeFileSync(signInPath(), JSON.stringify(signIn), { mode: 0o600 });
-  return signIn;
+  writeFileSync(signInPath(), JSON.stringify(local ? { token, local } : { url, token, local }), { mode: 0o600 });
 }
 
 /** The saved sign-in. On the machine VM Bridge runs on, the CLI pairs itself the first time; elsewhere it needs `login`. */
@@ -39,7 +43,9 @@ export function signIn(): SignIn {
   if (!existsSync(databasePath())) {
     throw new Error("Sign in to VM Bridge first with `vmbridge login <pairing link>`. Make the link in the dashboard, under Devices.");
   }
-  return save({ url: `http://127.0.0.1:${defaultPort}`, token: pairThisMachine(`Terminal on ${hostname()}`), local: true });
+  const paired = { url: localAddress(), token: pairThisMachine(`Terminal on ${hostname()}`), local: true };
+  save(paired);
+  return paired;
 }
 
 export async function login(link: string | undefined) {

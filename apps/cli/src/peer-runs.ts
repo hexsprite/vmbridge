@@ -1,6 +1,6 @@
 import { createInterface } from "node:readline/promises";
 import type { ProviderId, VmState } from "@vmbridge/contracts";
-import { signIn } from "./opencode.ts";
+import { ask } from "./opencode.ts";
 
 interface Inventory {
   providers: ProviderId[];
@@ -37,14 +37,8 @@ export async function prepareLink(args: string[], create: boolean, outside?: {
 }) {
   const threadId = args.at(-1);
   if (!threadId || args.length > 2) throw new Error("Use vmbridge links prepare [provider] <thread-id> [--create].");
-  const { url, token } = signIn();
   const send = async (body?: object) => {
-    const response = await fetch(new URL("/api/vmbridge/links/prepare", url), {
-      method: body ? "POST" : "GET", redirect: "error",
-      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
-      body: JSON.stringify(body),
-    });
-    if (!response.ok) throw new Error((await response.json() as { error?: string }).error ?? "Could not prepare this run.");
+    const { response } = await ask("/api/vmbridge/links/prepare", { method: body ? "POST" : "GET", redirect: "error", body: body && JSON.stringify(body) });
     return response;
   };
   const selection = args.length === 2 ? { provider: args[0] } : await pick(await (await send()).json() as Inventory);

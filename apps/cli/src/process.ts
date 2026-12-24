@@ -1,8 +1,24 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
-import { childEnv, dataDir } from "@vmbridge/server";
+import { childEnv, dataDir, defaultPort } from "@vmbridge/server";
 
 export const pidFile = () => join(dataDir(), "vmbridge.pid");
+const addressFile = () => join(dataDir(), "vmbridge.url");
+
+/** Notes where VM Bridge listens on this machine, for `localAddress`. `host` is its only address, when --host set one. */
+export function saveAddress(host: string | undefined, port: number) {
+  const reachable = !host || host === "0.0.0.0" ? "127.0.0.1" : host === "::" ? "::1" : host;
+  writeFileSync(addressFile(), `http://${reachable.includes(":") ? `[${reachable}]` : reachable}:${port}`, { mode: 0o600 });
+}
+
+/** Where VM Bridge on this machine listens, or last did. Every start notes it anew, so nothing else should save it. */
+export function localAddress() {
+  try {
+    return new URL(readFileSync(addressFile(), "utf8")).origin;
+  } catch {
+    return `http://127.0.0.1:${defaultPort}`;
+  }
+}
 
 /** Asks a running VM Bridge to stop quickly because another one starts right after it (see `start().stop`). */
 export const restartSignal = "SIGUSR2";

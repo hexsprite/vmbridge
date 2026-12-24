@@ -3,7 +3,7 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { compiled, linkManager, dashboardKey, dataDir, defaultPort, start, version } from "@vmbridge/server";
-import { pidFile, restartSignal, runningPid, stopProcess } from "./process.ts";
+import { pidFile, restartSignal, runningPid, saveAddress, stopProcess } from "./process.ts";
 import { protectLog, service, serviceAddresses } from "./service.ts";
 import { exec, failedExit } from "./exec.ts";
 import { login, openCode, resumeOpenCode } from "./opencode.ts";
@@ -155,6 +155,7 @@ async function run({ awsProvider, ...options }: ReturnType<typeof serverOptions>
   const server = await start({ ...options, ...(asService ? { installUpdate: updateFromDashboard } : {}) });
   mkdirSync(dataDir(), { recursive: true, mode: 0o700 });
   writeFileSync(pidFile(), String(process.pid));
+  saveAddress(options.host, server.port);
   // A service installed by an older version left its log readable by everyone.
   protectLog();
 

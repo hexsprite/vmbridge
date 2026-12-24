@@ -329,7 +329,7 @@ bun run compile        # dist/vmbridge
             <Section id="terminal" title="VMs from a terminal">
               <p>
                 List, make, wake, sleep and delete VMs from any terminal or script signed in to VM Bridge. On the computer VM Bridge runs on, it
-                signs itself in. On another, run <Code>vb login</Code> once with a pairing link from Devices.
+                finds VM Bridge on any port and signs itself in. On another, run <Code>vb login</Code> once with a pairing link from Devices.
               </p>
               <Table
                 head={["Command", "What it does"]}
