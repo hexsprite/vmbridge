@@ -776,6 +776,8 @@ export interface Overview {
   machine: boolean;
   /** Where the password is changed instead of the dashboard, such as a Worker's secret. Null when the dashboard changes it. */
   passwordSource: string | null;
+  /** The fewest characters a new password can have, and whether the internet can try the one in use, a shorter one. */
+  password: { minLength: number; short: boolean };
   budget: BudgetStatus;
   notifications: NotificationAddress | null;
 }

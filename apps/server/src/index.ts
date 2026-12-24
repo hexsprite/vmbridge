@@ -155,7 +155,11 @@ export function dashboardKey(dir = dataDir()) {
   // sealing ran, once the other tables are done too.
   plaintext(db, dir, migrated, [secrets]);
   const auth = new DashboardAuth(db, secrets, bunPasswords);
+  // Read from its row: `Settings` writes defaults, which is the server's to do.
+  const tunnel = db.one<{ enabled: number | null }>("SELECT json_extract(value, '$.enabled') AS enabled FROM settings WHERE key = 'cloudflareTunnel'");
+  auth.isPublic = () => tunnel?.enabled === 1 || publicOrigin(process.env.VMBRIDGE_PUBLIC_URL) !== null;
   return {
+    minLength: auth.minLength,
     encryptionKey: { location: key.location, created: key.created },
     isSet: () => auth.hasKey(),
     async set(key: string) {
@@ -253,6 +257,7 @@ async function serveBridge(options: StartOptions, publicUrl: string | null, dir:
     },
   });
   const { settings, key: encryptionKey, secrets, traffic, skills, fleet, boat, stats, openCodeSessions, usage, budget, facts, hub, gateway, commands, opencode, ports, auth } = bridge;
+  auth.isPublic = () => publicUrl !== null || settings.get("cloudflareTunnel").enabled;
   if (process.platform === "darwin") fleet.on("notice", notifyMac);
   clearOldThreads(db, settings, bridge.store);
   // Defined before the server starts listening; its listener only opens once the tunnel is on.
@@ -446,6 +451,8 @@ async function serveBridge(options: StartOptions, publicUrl: string | null, dir:
     /** Where this install's encryption key lives, and whether this start made it. */
     encryptionKey: { location: encryptionKey.location, created: encryptionKey.created },
     network: () => network.info(),
+    /** The internet can reach the dashboard, and its password is known to be a short one. */
+    shortPassword: auth.isPublic() && auth.short,
     /** Waits a little for the Cloudflare Tunnel's address, so it can be printed with the others. */
     tunnelReady: () => tunnel.ready(20_000),
     /**

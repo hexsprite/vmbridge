@@ -28,7 +28,7 @@ import {
 import { analyticsReport } from "./analytics.ts";
 import { InvalidSignIn, type AgentAuth, type TokenInput } from "./agent-auth/profiles.ts";
 import { accessEvents, browserName, recordAccess } from "./auth/access-log.ts";
-import { InvalidPassword, TooManyAttempts, type DashboardAuth } from "./auth/dashboard.ts";
+import { InvalidPassword, publicMinLength, TooManyAttempts, type DashboardAuth } from "./auth/dashboard.ts";
 import { testAddress } from "./connection-test.ts";
 import { fetchGitHubAccount, fetchGitHubRepos, GitHubRejected, type PullRequests } from "./github.ts";
 import type { Clients } from "./auth/clients.ts";
@@ -365,6 +365,14 @@ export class Admin {
     }
     if (section === "network" && id && !action && method === "POST") {
       const input = await body(request);
+      if (id === "cloudflare" && input.enabled === true && !settings.get("cloudflareTunnel").enabled) {
+        if (typeof input.password !== "string" || !input.password) throw new BadRequest("Type your current password.");
+        if (!(await auth.verify(input.password, address))) {
+          note("sign-in-failed");
+          return json({ error: "The current password is not right." }, 403);
+        }
+        if (auth.short) throw new BadRequest(`Your password has fewer than ${publicMinLength} characters. Choose a longer one under Password first.`);
+      }
       const changed = await this.deps.network.change(id, input);
       if (changed && id === "cloudflare" && (input.token === null || input.token)) note(input.token ? "secret-changed" : "secret-removed", "Cloudflare Tunnel token");
       return changed ? json(changed) : json({ error: "Not found." }, 404);
@@ -1009,7 +1017,7 @@ export class Admin {
   }
 
   overview(): Overview {
-    const { settings, secrets, store, fleet, hub, clients, gateway } = this.deps;
+    const { settings, secrets, store, fleet, hub, clients, gateway, auth } = this.deps;
     const defaultProvider = settings.get("defaultProvider");
     const agents = this.deps.agents.list();
     const projects = store.projects();
@@ -1145,6 +1153,7 @@ export class Admin {
       savedInstructions: this.deps.skills.instructions.savedNames(),
       machine: this.deps.skills.hasMachine,
       passwordSource: this.deps.passwordSource,
+      password: { minLength: auth.minLength, short: auth.isPublic() && auth.short },
       budget: this.deps.budget.status(),
       notifications: this.deps.notifications.address(),
     };

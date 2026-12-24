@@ -10,7 +10,7 @@ your VM providers, as they do anywhere else, and Railway can be one of them.
 
 1. Click **Deploy on Railway** above, or find **VM Bridge** in Railway's template marketplace, and click **Deploy Now**.
 2. Railway shows the template's variables. The dashboard password and the encryption key are generated for you.
-   Keep them, or type your own password (at least 8 characters).
+   Keep them, or type your own password (at least 12 characters).
 3. Railway builds the [Dockerfile](../Dockerfile), which takes a few minutes, and starts VM Bridge with a volume at
    `/data` and an address on `up.railway.app`.
 4. Open that address and log in with the password from the service's **Variables** tab. Add a provider and sign in
@@ -23,7 +23,7 @@ For OpenCode, [install VM Bridge](../README.md#install) on each computer too, wh
 
 | Variable | What it does | Template value |
 | --- | --- | --- |
-| `VMBRIDGE_PASSWORD` | The first dashboard password, at least 8 characters. VM Bridge saves it on its first start. After that, change the password in the dashboard's **Settings**: changing the variable does nothing. | Generated |
+| `VMBRIDGE_PASSWORD` | The first dashboard password, at least 12 characters. VM Bridge saves it on its first start. After that, change the password in the dashboard's **Settings**: changing the variable does nothing. | Generated |
 | `VMBRIDGE_ENCRYPTION_KEY` | Encrypts provider keys, the GitHub token, agent sign-ins and environment variables. Keep a copy in a password manager. VM Bridge will not start with a different key, and without it the saved data can't be read. | Generated, like `openssl rand -base64 32` |
 | `VMBRIDGE_PUBLIC_URL` | The address VM Bridge hands out in pairing links and answers the dashboard on. If you add a custom domain, set this to it. | `https://${{RAILWAY_PUBLIC_DOMAIN}}` |
 | `PORT` | The port VM Bridge listens on. The service's domain forwards to it. | `3774` |

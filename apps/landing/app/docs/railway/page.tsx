@@ -186,7 +186,7 @@ export default function RailwayGuide() {
                   and click <strong>Deploy Now</strong>.
                 </li>
                 <li>
-                  Keep the generated password and encryption key, or type your own password of at least 8 characters. The{" "}
+                  Keep the generated password and encryption key, or type your own password of at least 12 characters. The{" "}
                   <a href="#variables" className={link}>
                     other variables
                   </a>{" "}
@@ -233,7 +233,7 @@ vb opencode`}</Block>
                   [
                     <Name key="n">VMBRIDGE_PASSWORD</Name>,
                     <Value key="v" value="generated">
-                      The first dashboard password, at least 8 characters. VM Bridge saves it on its first start, and changing the variable later
+                      The first dashboard password, at least 12 characters. VM Bridge saves it on its first start, and changing the variable later
                       does nothing. Change the password in the dashboard, under <strong>Settings</strong>, <strong>Password</strong>.
                     </Value>,
                   ],

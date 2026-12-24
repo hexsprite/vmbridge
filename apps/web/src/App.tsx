@@ -168,6 +168,14 @@ function Dashboard({ onLoggedOut }: { onLoggedOut: () => void }) {
               </Button>
             </div>
           )}
+          {overview?.password.short && !(view === "settings" && tab === "password") && (
+            <div role="status" className="flex items-center gap-3 rounded-xl border border-warning/40 bg-warning/10 px-3 py-2 text-sm">
+              <span className="min-w-0 flex-1">VM Bridge is on the internet with a password of fewer than {overview.password.minLength} characters.</span>
+              <Button variant="outline" size="sm" onClick={() => go({ view: "settings", tab: "password" })}>
+                Change it
+              </Button>
+            </div>
+          )}
           {failing.length > 0 && !(view === "settings" && tab === "devices") && (
             <div role="status" className="flex items-center gap-3 rounded-xl border border-warning/40 bg-warning/10 px-3 py-2 text-sm">
               <span className="min-w-0 flex-1">

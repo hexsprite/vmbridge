@@ -93,6 +93,8 @@ export interface SettingValues {
 
 /** The dashboard password's hash. Older versions kept it unencrypted, as the `dashboardKeyHash` setting. */
 export const passwordHashSecret = "dashboard.passwordHash";
+/** "long" or "short" for the internet, noted whenever the password is seen, as its hash does not say. Sealed: it helps guessing. */
+export const passwordLengthSecret = "dashboard.passwordLength";
 const legacyPasswordHash = "dashboardKeyHash";
 
 const defaultMachineName = "VM Bridge";

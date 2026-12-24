@@ -1,3 +1,4 @@
+import { publicMinLength } from "../auth/dashboard.ts";
 import { base64Key, keyBytes, keyVariable, minPassphraseLength } from "../encryption.ts";
 import { escapeHtml, htmlPage } from "../html-page.ts";
 
@@ -11,8 +12,8 @@ export interface Env {
 }
 
 export const passwordVariable = "VMBRIDGE_PASSWORD";
-/** Longer than on Bun (8): a Worker's dashboard is on the public internet from the first minute. */
-export const minPasswordLength = 12;
+/** A Worker's dashboard is on the public internet from the first minute. */
+export const minPasswordLength = publicMinLength;
 
 /**
  * What is wrong with the Worker's secrets, in words for whoever deployed it, or an empty list when both are usable.

@@ -101,10 +101,10 @@ async function readSecret(question: string): Promise<string> {
   }
 }
 
-async function chooseKey(): Promise<string> {
+async function chooseKey(minLength: number): Promise<string> {
   for (;;) {
-    const key = await readSecret("Choose a dashboard password (at least 8 characters): ");
-    if (key.length < 8) {
+    const key = await readSecret(`Choose a dashboard password (at least ${minLength} characters): `);
+    if (key.length < minLength) {
       console.log("Too short.");
       continue;
     }
@@ -129,7 +129,7 @@ async function ensureKey({ force = false, ask = true } = {}) {
     if (!process.stdin.isTTY) {
       throw new Error("Set a dashboard password first: run `vmbridge password` in a terminal, or set VMBRIDGE_PASSWORD.");
     }
-    await keys.set(await chooseKey());
+    await keys.set(await chooseKey(keys.minLength));
     console.log("Password saved.");
   } finally {
     keys.close();
@@ -198,6 +198,7 @@ async function run({ awsProvider, ...options }: ReturnType<typeof serverOptions>
   else if (cloudflare.state === "failed") console.log(`\n  Cloudflare Tunnel did not start: ${cloudflare.error}`);
   else if (cloudflare.enabled && !cloudflare.url) console.log("\n  Cloudflare Tunnel is getting its address ready. It shows in Settings > Addresses once it works.");
   else if (cloudflare.mode === "quick" && cloudflare.url) console.log("\n  The Cloudflare Tunnel address changes every time VM Bridge restarts.");
+  if (server.shortPassword) console.log("\n  VM Bridge is on the internet, and its password has fewer than 12 characters. Choose a longer one in Settings > Password.");
   if (setupCode) console.log("\nOpen a link to choose your password and finish setup. Press Ctrl+C to stop.");
   else if (server.setupCode) console.log("\nNo dashboard password yet. Set one with `vmbridge password`, or start `vmbridge run` in a terminal for a setup link.");
   else console.log("\nOpen the dashboard to set up providers and pair devices. Press Ctrl+C to stop.");

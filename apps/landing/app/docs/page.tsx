@@ -721,7 +721,8 @@ bun run compile        # dist/vmbridge
               </p>
               <Block>{`brew install cloudflared`}</Block>
               <p>
-                The tunnel is off until you turn it on, because anyone on the internet can then reach your login page. Your dashboard password,
+                The tunnel is off until you turn it on, because anyone on the internet can then reach your login page. Turning it on asks for your
+                password, which has to have at least 12 characters. Your dashboard password,
                 pairing links and the one-time setup link still protect everything behind it. Once it is on, its address appears with the others:
                 in Settings, in the links <Code>vmbridge run</Code> prints and in pairing links.
               </p>

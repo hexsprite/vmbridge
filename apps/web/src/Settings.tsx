@@ -7,6 +7,7 @@ import { agentFeedbackModes, machineNameMaxLength, type AddressTest, type AgentF
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Field, FieldDescription, FieldError, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Item, ItemActions, ItemContent, ItemDescription, ItemGroup, ItemTitle } from "@/components/ui/item";
@@ -41,14 +42,14 @@ const tabs: Tab<SettingsTab>[] = [
 export function Settings({ overview, traffic, onLoggedOut }: { overview: Overview; traffic: TrafficEvent[]; onLoggedOut: () => void }) {
   const [tab, setTab] = useQueryState("tab", parseAsStringLiteral(tabs.map((entry) => entry.id)).withDefault("vms"));
   return (
-    <Page title="Settings" tabs={tabs} tab={tab} onTab={setTab}>
+    <Page title="Settings" tabs={tabs.map((entry) => (entry.id === "password" ? { ...entry, attention: overview.password.short } : entry))} tab={tab} onTab={setTab}>
       {tab === "vms" && <VmSettings overview={overview} />}
       {tab === "repos" && <RepoRules overview={overview} />}
       {tab === "env" && <Environment overview={overview} />}
       {tab === "devices" && <Devices overview={overview} traffic={traffic} />}
       {tab === "notifications" && <Notifications address={overview.notifications} />}
       {tab === "addresses" && <Addresses />}
-      {tab === "password" && <Password source={overview.passwordSource} onLoggedOut={onLoggedOut} />}
+      {tab === "password" && <Password source={overview.passwordSource} rules={overview.password} onLoggedOut={onLoggedOut} />}
     </Page>
   );
 }
@@ -542,12 +543,17 @@ function TunnelBadge({ state }: { state: CloudflareInfo["state"] }) {
 function CloudflareTunnel({ info, onChange }: { info: CloudflareInfo; onChange: (network: BridgeNetworkInfo) => void }) {
   const [hostname, setHostname] = useState(info.hostname ?? "");
   const [token, setToken] = useState("");
+  const [password, setPassword] = useState("");
+  const [asking, setAsking] = useState(false);
   const action = useAction();
-  const save = (body: { enabled?: boolean; hostname?: string; token?: string | null }) =>
-    void action.run(async () => {
-      onChange(await api<BridgeNetworkInfo>("/network/cloudflare", { body }));
-      setToken("");
-    });
+  const confirm = useAction();
+  const send = async (body: { enabled?: boolean; password?: string; hostname?: string; token?: string | null }) => onChange(await api<BridgeNetworkInfo>("/network/cloudflare", { body }));
+  const save = (body: { enabled?: boolean; hostname?: string; token?: string | null }) => void action.run(() => send(body).then(() => setToken("")));
+  const ask = (open: boolean) => {
+    setAsking(open);
+    setPassword("");
+    confirm.setError(null);
+  };
 
   if (!info.installed) {
     return (
@@ -571,9 +577,35 @@ function CloudflareTunnel({ info, onChange }: { info: CloudflareInfo; onChange: 
           {info.url && info.mode === "quick" && <ItemDescription>Changes every time VM Bridge restarts. Use your own domain to keep it.</ItemDescription>}
         </ItemContent>
         <ItemActions>
-          <Switch id="cloudflare-tunnel" checked={info.enabled} disabled={action.busy} onCheckedChange={(enabled) => save({ enabled })} />
+          <Switch id="cloudflare-tunnel" checked={info.enabled} disabled={action.busy} onCheckedChange={(enabled) => (enabled ? ask(true) : save({ enabled }))} />
         </ItemActions>
       </Item>
+      <Dialog open={asking} onOpenChange={ask}>
+        <DialogContent>
+          <form
+            className="flex flex-col gap-4"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void confirm.run(() => send({ enabled: true, password })).then((ok) => ok && ask(false));
+            }}
+          >
+            <DialogHeader>
+              <DialogTitle>Open VM Bridge to the internet?</DialogTitle>
+              <DialogDescription>Anyone can then try your password.</DialogDescription>
+            </DialogHeader>
+            <Field data-invalid={Boolean(confirm.error)}>
+              <FieldLabel htmlFor="tunnel-password">Current password</FieldLabel>
+              <Input id="tunnel-password" className="h-9" type="password" autoFocus autoComplete="current-password" value={password} onChange={(event) => setPassword(event.target.value)} />
+              {confirm.error && <FieldError>{confirm.error}</FieldError>}
+            </Field>
+            <DialogFooter>
+              <Button type="submit" disabled={confirm.busy || !password}>
+                Turn on
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
       {info.enabled && info.error && <FieldError>{info.error}</FieldError>}
       <form
         className="flex flex-col gap-4"
@@ -620,7 +652,7 @@ function CloudflareTunnel({ info, onChange }: { info: CloudflareInfo; onChange: 
   );
 }
 
-function Password({ source, onLoggedOut }: { source: string | null; onLoggedOut: () => void }) {
+function Password({ source, rules, onLoggedOut }: { source: string | null; rules: Overview["password"]; onLoggedOut: () => void }) {
   const [current, setCurrent] = useState("");
   const [password, setPassword] = useState("");
   const action = useAction();
@@ -641,6 +673,11 @@ function Password({ source, onLoggedOut }: { source: string | null; onLoggedOut:
   }
   return (
     <Section title="Password">
+      {rules.short && (
+        <p role="status" className="rounded-xl border border-warning/40 bg-warning/10 px-3 py-2 text-sm">
+          VM Bridge is on the internet, and your password has fewer than {rules.minLength} characters. Choose a longer one.
+        </p>
+      )}
       <form
         className="flex flex-col gap-4"
         onSubmit={(event) => {
@@ -654,12 +691,12 @@ function Password({ source, onLoggedOut }: { source: string | null; onLoggedOut:
         </Field>
         <Field data-invalid={Boolean(action.error)}>
           <FieldLabel htmlFor="new-password">New password</FieldLabel>
-          <Input id="new-password" className="h-9" type="password" autoComplete="new-password" minLength={8} value={password} onChange={(event) => setPassword(event.target.value)} />
-          <FieldDescription>At least 8 characters. Changing it logs out every browser.</FieldDescription>
+          <Input id="new-password" className="h-9" type="password" autoComplete="new-password" minLength={rules.minLength} value={password} onChange={(event) => setPassword(event.target.value)} />
+          <FieldDescription>At least {rules.minLength} characters. Changing it logs out every browser.</FieldDescription>
           {action.error && <FieldError>{action.error}</FieldError>}
         </Field>
         <div className="flex gap-2">
-          <Button type="submit" size="lg" className="px-4" disabled={action.busy || !current || password.length < 8}>
+          <Button type="submit" size="lg" className="px-4" disabled={action.busy || !current || password.length < rules.minLength}>
             Change password
           </Button>
           <Button type="button" variant="outline" size="lg" className="px-4" onClick={logOut}>

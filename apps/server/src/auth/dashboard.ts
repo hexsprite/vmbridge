@@ -1,12 +1,15 @@
 import type { SignedInBrowser } from "@vmbridge/contracts";
 import type { Sql } from "../sql.ts";
 import { timingSafeEqual } from "node:crypto";
-import { passwordHashSecret, type Secrets } from "../settings.ts";
+import { passwordHashSecret, passwordLengthSecret, type Secrets } from "../settings.ts";
 import type { Place } from "./access-log.ts";
 import type { Passwords } from "./password.ts";
 import { hashToken, newToken } from "./tokens.ts";
 
 const sessionMs = 30 * 86_400_000;
+const minLength = 8;
+/** What a new password needs once anyone on the internet can reach the login page. */
+export const publicMinLength = 12;
 const cookieName = "vmbridge_session";
 // Over HTTPS the prefix makes browsers refuse the cookie unless it is Secure and host-only, so no other site on the
 // domain and no plain HTTP page can set or replace it. Sessions issued before it keep working under the plain name.
@@ -40,6 +43,8 @@ export class DashboardAuth {
   /** The same for every address but loopback together, oldest first. */
   private readonly globalFailures: number[] = [];
   private readonly watchers = new Set<() => void>();
+  /** Whether the internet can reach the dashboard. Set where that is known. */
+  isPublic = () => false;
   /** Kept only in memory: a restart makes a new one. */
   private setupCode: string | null = null;
 
@@ -53,9 +58,30 @@ export class DashboardAuth {
     return this.secrets.has(passwordHashSecret);
   }
 
+  /** The fewest characters a new password can have. */
+  get minLength(): number {
+    return this.isPublic() ? publicMinLength : minLength;
+  }
+
+  /** The password in use is known to be shorter than one the internet can try should be. It keeps working. */
+  get short(): boolean {
+    return this.secrets.get(passwordLengthSecret) === "short";
+  }
+
+  private noteLength(key: string) {
+    const length = key.length < publicMinLength ? "short" : "long";
+    if (this.secrets.get(passwordLengthSecret) !== length) this.secrets.set(passwordLengthSecret, length);
+  }
+
+  private checkLength(key: string) {
+    if (key.length >= this.minLength) return;
+    throw new InvalidPassword(`The password needs at least ${this.minLength} characters${this.isPublic() ? ", because VM Bridge is on the internet" : ""}.`);
+  }
+
   async setKey(key: string): Promise<void> {
-    checkKey(key);
+    this.checkLength(key);
     this.secrets.set(passwordHashSecret, await this.passwords.hash(key));
+    this.noteLength(key);
     // A new key ends every existing dashboard session.
     this.db.run("DELETE FROM admin_sessions");
     this.checkWatched();
@@ -88,7 +114,7 @@ export class DashboardAuth {
     if (!expected || this.hasKey() || !timingSafeEqual(Buffer.from(hashToken(code)), Buffer.from(hashToken(expected)))) return null;
     // A right code with a short password is not a guess, so it is not counted.
     succeeded();
-    checkKey(key);
+    this.checkLength(key);
     // Spent before hashing the password, so a second request racing this one cannot use it too.
     this.setupCode = null;
     await this.setKey(key);
@@ -209,12 +235,13 @@ export class DashboardAuth {
   }
 
   /** Checks a key against the one in use, throttling failed attempts. */
-  private async verify(key: string, address: string): Promise<boolean> {
+  async verify(key: string, address: string): Promise<boolean> {
     const succeeded = this.throttle(address);
     const hash = this.secrets.get(passwordHashSecret);
     const { ok, outdated } = hash ? await this.passwords.verify(key, hash) : { ok: false, outdated: false };
     if (!ok) return false;
     succeeded();
+    this.noteLength(key);
     // Swaps a hash from an older version for the current kind, keeping every session. Checked again after hashing,
     // with no await before the write, so a password changed meanwhile is never put back.
     if (outdated) {
@@ -228,10 +255,6 @@ export class DashboardAuth {
 export class InvalidPassword extends Error {}
 
 export const isLoopback = (address: string) => /^(?:127\.|::ffff:127\.)/.test(address) || address === "::1";
-
-function checkKey(key: string) {
-  if (key.length < 8) throw new InvalidPassword("The password needs at least 8 characters.");
-}
 
 export class TooManyAttempts extends Error {
   constructor() {
