@@ -13,6 +13,7 @@ import { FileTrees } from "./gateway/files.ts";
 import { T3Gateway } from "./gateway/http.ts";
 import { openCodeLauncher } from "./gateway/opencode-launch.ts";
 import { OpenCodeGateway } from "./gateway/opencode.ts";
+import { VmPorts } from "./gateway/vm-ports.ts";
 import { BoatSignIn } from "./providers/boat-sign-in.ts";
 import { Hub } from "./gateway/hub.ts";
 import { RemoteBranches } from "./gateway/repos.ts";
@@ -100,8 +101,9 @@ export function openBridge(runtime: BridgeRuntime) {
     (repository, branch) => fetchPullRequestStatus(repository, branch, secrets.get("github.token")),
     runtime.openCodeDomain,
   );
+  const ports = new VmPorts(store, fleet, rpc.localServers, runtime.openCodeDomain);
   const auth = new DashboardAuth(db, secrets, runtime.passwords);
-  return { settings, encryption, key, secrets, store, traffic, agents, skills, fleet, boat, stats, openCodeSessions, pullRequests, usage, budget, facts, hub, notifications, gateway, commands, opencode, clients, auth };
+  return { settings, encryption, key, secrets, store, traffic, agents, skills, fleet, boat, stats, openCodeSessions, pullRequests, usage, budget, facts, hub, notifications, gateway, commands, opencode, ports, clients, auth };
 }
 
 export type Bridge = ReturnType<typeof openBridge>;

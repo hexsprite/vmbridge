@@ -125,7 +125,7 @@ export const reconcileEveryMs = 10 * 60_000;
  * What VM Bridge reaches on each VM. Railway opens only the ports a VM was made or last woken with, so a Railway VM
  * awake from before a port was added reaches it once it sleeps and wakes. Other providers open any port on demand.
  */
-const vmPorts = [t3Port, opencodePort, devRelayPort];
+export const vmPorts = [t3Port, opencodePort, devRelayPort];
 /** How long after a failed delete `Fleet.deleteExpired` tries again. */
 const deleteAgainMs = 10 * 60_000;
 /** How often the sidebar's look at a worktree fetches its base branch, to say how far behind it is. */
@@ -221,7 +221,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
   /** When each OpenCode worktree's base branch was last fetched, by `<vmId>/<name>`. */
   private readonly baseFetchedAt = new Map<string, number>();
   /** Previews of the relay to dev servers' ports (see `portPreview`), by the machine they were made on, with the driver that made them. */
-  private readonly relayPreviews = new WeakMap<Box, { driver: Driver; preview: Promise<Preview> }>();
+  private readonly relayPreviews = new WeakMap<Box, { driver: Driver; password: string; preview: Promise<Preview> }>();
   /** Connections `runningOpenCode` made to read OpenCode, for the machine they were made on. */
   private readonly openCodeReaders = new WeakMap<Box, Promise<OpenCodeServer>>();
   private readonly placing = new Map<string, Promise<string>>();
@@ -2287,25 +2287,28 @@ printf '%s' "$base"`,
 
   /**
    * A provider preview of the dev server on `port` on an awake VM, through the VM's relay (see `devRelayProgram`), or
-   * null while the VM sleeps or OpenCode never ran on it, as the relay answers only with its password. A preview is
-   * kept for the machine it was made on, which a wake replaces, until a minute before it expires. A page's first load
-   * asks for many files at once, and they share one preview.
+   * null while the VM sleeps. The relay answers only with OpenCode's password, or one of its own on a VM OpenCode never
+   * ran on. A preview is kept for the machine it was made on, which a wake replaces, until a minute before it expires. A
+   * page's first load asks for many files at once, and they share one preview.
    */
   async portPreview(vmId: string, port: number): Promise<Preview | null> {
     const vm = this.store.vm(vmId);
     const box = this.machineReady(vmId) ? this.boxes.get(vmId) : undefined;
-    if (!vm?.opencodePassword || !box) return null;
+    if (!vm || !box) return null;
     const driver = this.driver(vm.provider);
     const kept = this.relayPreviews.get(box);
     // A preview made before the provider's key changed may carry a key the provider no longer accepts.
     let preview = kept?.driver === driver ? await kept.preview.catch(() => null) : null;
+    let password = kept?.password;
     if (!preview || (preview.expiresAt !== undefined && preview.expiresAt - Date.now() < 60_000)) {
       // Another request may have started a new one while this waited.
       let making = this.relayPreviews.get(box);
       if (!making || making === kept || making.driver !== driver) {
+        const own = vm.opencodePassword ?? newToken();
         const made = {
           driver,
-          preview: runProgram(box, devRelayProgram, "Relaying dev servers", 15_000).then(() =>
+          password: own,
+          preview: runProgram(box, devRelayProgram(own), "Relaying dev servers", 15_000).then(() =>
             driver.preview ? driver.preview(box, devRelayPort) : box.preview(devRelayPort),
           ),
         };
@@ -2316,8 +2319,9 @@ printf '%s' "$base"`,
         making = made;
       }
       preview = await making.preview;
+      password = making.password;
     }
-    return { ...preview, headers: { ...preview.headers, [devRelayHeaders.port]: String(port), [devRelayHeaders.password]: vm.opencodePassword } };
+    return { ...preview, headers: { ...preview.headers, [devRelayHeaders.port]: String(port), [devRelayHeaders.password]: vm.opencodePassword ?? password ?? "" } };
   }
 
   /**

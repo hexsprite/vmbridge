@@ -150,10 +150,23 @@ server.listen(listen, "0.0.0.0", () => fs.writeFileSync(file, process.pid + "\\t
 
 const devRelayFile = "/tmp/vmbridge-dev-relay";
 /**
+ * Leaves `password` in the VM's password file, which only its user can read. runProgram sends this on stdin, so it stays
+ * out of process arguments.
+ */
+const savePassword = (password: string) => `umask 077
+[[ -d ${dir} ]] || mkdir -p ${dir}
+chmod 700 ${dir}
+if ! [[ -f ${passwordPath} && "$(<${passwordPath})" == ${quote(password)} ]]; then
+${put}
+${writes({ [passwordPath]: password })}
+fi`;
+
+/**
  * Starts the relay to the VM's dev servers (see `devRelayScript`) unless it runs already. It also reaches a server
  * listening only on loopback, as Vite does by default, where a provider's proxy cannot.
  */
-export const devRelayProgram = `if [ -s ${devRelayFile} ] && kill -0 "$(cut -f1 ${devRelayFile})" 2>/dev/null; then exit 0; fi
+export const devRelayProgram = (password: string) => `${savePassword(password)}
+if [ -s ${devRelayFile} ] && kill -0 "$(cut -f1 ${devRelayFile})" 2>/dev/null; then exit 0; fi
 rm -f ${devRelayFile}
 . ${root}/env
 nohup node -e ${quote(devRelayScript)} ${devRelayPort} ${passwordPath} ${devRelayFile} >/dev/null 2>&1 &
@@ -311,14 +324,7 @@ export async function startOpenCode(box: Box, password: string, cwd: string, det
     await runProgram(
       box,
       [
-        "umask 077",
-        `[[ -d ${dir} ]] || mkdir -p ${dir}
-chmod 700 ${dir}`,
-        // runProgram supplies this comparison on stdin. Keep the password out of process arguments.
-        `if ! [[ -f ${passwordPath} && "$(<${passwordPath})" == ${quote(password)} ]]; then
-${put}
-${writes({ [passwordPath]: password })}
-fi`,
+        savePassword(password),
         // Before the sign-ins are read, which an install has no use for.
         toolPath,
         installOpenCodeCli,

@@ -90,9 +90,13 @@ export function dedicatedHost(url: URL, domain?: string) {
   return !!parent && (parent === "localhost" || parent === openCodeDomain(domain));
 }
 
-/** The project's own address for a browser that asked at `url`, or null when it has none that browser can open. */
-export function projectOrigin(id: string, url: URL, domain?: string) {
-  if (openCodeDomain(domain)) return `https://${projectHost(id, domain!)}`;
+/** An address of its own for `label`, for a browser that asked at `url`, or null when there is none that browser can open. */
+export function ownOrigin(label: string, url: URL, domain?: string) {
+  const parent = openCodeDomain(domain);
+  if (parent) return `https://${label}.${parent}`;
   if (!["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)) return null;
-  return `${url.protocol}//${projectLabel(id)}.localhost${url.port && `:${url.port}`}`;
+  return `${url.protocol}//${label}.localhost${url.port && `:${url.port}`}`;
 }
+
+/** The project's own address for a browser that asked at `url`, or null when it has none that browser can open. */
+export const projectOrigin = (id: string, url: URL, domain?: string) => ownOrigin(projectLabel(id), url, domain);

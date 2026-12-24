@@ -31,6 +31,7 @@ import type { Hub } from "./gateway/hub.ts";
 import { keptIconHeaders, projectIcon } from "./gateway/icons.ts";
 import type { T3Gateway } from "./gateway/http.ts";
 import type { Commands } from "./gateway/exec.ts";
+import type { VmPorts } from "./gateway/vm-ports.ts";
 import { restartUnlessRunning, sleepUnlessRunning, sleepWhenDone } from "./gateway/sleep.ts";
 import { projectHost } from "./gateway/opencode-auth.ts";
 import { openCodePrefix, type OpenCodeGateway } from "./gateway/opencode.ts";
@@ -104,6 +105,7 @@ export interface AdminDeps {
   budget: Budget;
   notifications: Notifications;
   commands: Commands;
+  ports: VmPorts;
 }
 
 export class BadRequest extends Error {}
@@ -211,7 +213,7 @@ export class Admin {
   private async route(request: Request, path: string, address: string): Promise<Response> {
     const { settings, secrets, store, fleet, hub, clients, auth, gateway, agents, skills } = this.deps;
     const method = request.method;
-    const [, section, id, action] = path.split("/");
+    const [, section, id, action, item] = path.split("/");
 
     if (path === "/logout" && method === "POST") {
       const headers = new Headers({ "content-type": "application/json" });
@@ -750,6 +752,14 @@ export class Admin {
       // A fresh reading for an open details panel. It never wakes the VM.
       if (action === "stats" && method === "GET") return json(await this.deps.stats.sample(id));
       if (action === "starts" && method === "GET") return json(store.starts(id));
+      if (action === "ports" && !item && method === "GET") return json({ ports: await this.deps.ports.list(id), openable: this.deps.ports.openable(new URL(request.url)) });
+      // The dashboard links here, and this goes on to the port's own address, signed in. No other page may send a browser.
+      if (action === "ports" && item && method === "GET") {
+        const foreign = !["same-origin", "none"].includes(request.headers.get("sec-fetch-site") ?? "none");
+        const link = foreign ? null : await this.deps.ports.link(id, Number(item), new URL(request.url));
+        if (!link) return json({ error: "Nothing listens on this port now." }, 404);
+        return new Response(null, { status: 302, headers: { location: link, "cache-control": "no-store" } });
+      }
       if (action === "log" && method === "GET") return json({ log: await fleet.t3Log(id) });
       // Refused while a thread runs, as a sleep is, unless told to go ahead.
       if (action === "restart" && method === "POST") {

@@ -4,6 +4,7 @@
 import { isT3Path } from "../gateway/http.ts";
 import { endServiceWorker, withoutOpenCodeFiles } from "../gateway/opencode-pages.ts";
 import { matchOpenCodeRequest } from "../gateway/opencode.ts";
+import { portTarget } from "../gateway/vm-ports.ts";
 import { withSecurityHeaders } from "../security-headers.ts";
 import { secretProblems, setupPage, type Env } from "./env.ts";
 
@@ -23,6 +24,8 @@ export default {
     const problems = secretProblems(env);
     if (problems.length > 0) return setupPage(problems);
 
+    // First, as nothing at a VM port's own address is the dashboard's to answer.
+    if (portTarget(url, env.VMBRIDGE_OPENCODE_DOMAIN)) return env.BRIDGE.getByName("bridge").fetch(request);
     const ended = endServiceWorker(request, env.VMBRIDGE_OPENCODE_DOMAIN);
     if (ended) return ended;
     const path = url.pathname;

@@ -32,6 +32,7 @@ import { uploadPrefix } from "./gateway/attachments.ts";
 import { isT3Path, type SocketData } from "./gateway/http.ts";
 import { endServiceWorker, withoutOpenCodeFiles } from "./gateway/opencode-pages.ts";
 import { matchOpenCodeRequest } from "./gateway/opencode.ts";
+import { portTarget } from "./gateway/vm-ports.ts";
 import { vmRoutes } from "./gateway/vms.ts";
 import { hookPrefix } from "./gateway/webhooks.ts";
 import { Listeners } from "./bun/listeners.ts";
@@ -241,7 +242,7 @@ async function serveBridge(options: StartOptions, publicUrl: string | null, dir:
       if (!migrated) markMigrated();
     },
   });
-  const { settings, key: encryptionKey, secrets, traffic, skills, fleet, boat, stats, openCodeSessions, usage, budget, facts, hub, gateway, commands, opencode, auth } = bridge;
+  const { settings, key: encryptionKey, secrets, traffic, skills, fleet, boat, stats, openCodeSessions, usage, budget, facts, hub, gateway, commands, opencode, ports, auth } = bridge;
   if (process.platform === "darwin") fleet.on("notice", notifyMac);
   clearOldThreads(db, settings, bridge.store);
   // Defined before the server starts listening; its listener only opens once the tunnel is on.
@@ -299,6 +300,15 @@ async function serveBridge(options: StartOptions, publicUrl: string | null, dir:
       },
       fetch(request, server) {
         if (stopping) return new Response("VM Bridge is stopping", { status: 503, headers: { "retry-after": "1" } });
+        const relay = (upgrade: Request, viewer: Viewer) => (server.upgrade(upgrade, { data: { viewer } }) ? undefined : null);
+        // First, as nothing at a VM port's own address is the dashboard's to answer. The text check spares other requests
+        // the parsing, which `repeat` below does without.
+        const vmPort = /^https?:\/\/port-/i.test(request.url) ? portTarget(new URL(request.url), opencode.domain) : null;
+        if (vmPort) {
+          // The first request can wait for the provider to open the port.
+          server.timeout(request, 100);
+          return ports.fetch(request, vmPort, relay);
+        }
         const ended = endServiceWorker(request, opencode.domain);
         if (ended) return ended;
         const repeated = opencode.repeat(request);
@@ -323,7 +333,6 @@ async function serveBridge(options: StartOptions, publicUrl: string | null, dir:
         if (request.body && !picker && !path.startsWith(uploadPrefix) && !path.startsWith(hookPrefix) && !opencodeRequest && (length === null || !(Number(length) <= 2 * 1024 * 1024))) {
           return new Response("Request body too large", { status: 413 });
         }
-        const relay = (upgrade: Request, viewer: Viewer) => (server.upgrade(upgrade, { data: { viewer } }) ? undefined : null);
         // Before T3's paths: `opencode api` asks for /api/ paths at the root.
         if (opencodeRequest) {
           // A request can wait for its VM to wake for longer than the 60 seconds above (see OpenCodeGateway).

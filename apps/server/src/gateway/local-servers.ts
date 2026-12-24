@@ -233,6 +233,12 @@ export class LocalServers {
     });
   }
 
+  /** The ports a VM's servers listen on now, as it numbers them. None while it is not awake. */
+  async portsOf(vmId: string): Promise<number[]> {
+    if (!this.fresh(vmId)) await this.check(vmId);
+    return [...new Set((this.fresh(vmId) ?? []).map((server) => server.port))].sort((a, b) => a - b);
+  }
+
   /** The saved bindings, without those `prune` drops. */
   private ports(): PortBinding[] {
     if (this.bindings) return this.bindings;

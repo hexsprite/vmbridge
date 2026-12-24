@@ -26,6 +26,7 @@ import { failureText, noCapacity } from "../src/providers/types.ts";
 import { saveEnvVars, Secrets, Settings } from "../src/settings.ts";
 import { skillDescription, Skills } from "../src/skills.ts";
 import type { VmLoad } from "../src/placement.ts";
+import { devRelayHeaders } from "../src/vm/opencode.ts";
 import { Store } from "../src/store.ts";
 import type { Traffic } from "../src/traffic.ts";
 import { T3Rejected } from "../src/vm/backend.ts";
@@ -1068,6 +1069,27 @@ describe("waking", () => {
     calls.length = 0;
     expect(await fleet.runningOpenCode(vm.id)).toBeNull();
     expect(calls).toEqual([]);
+  });
+
+  test("a VM OpenCode never ran on opens its ports with a password of its own, which is not taken for OpenCode's", async () => {
+    const { fleet, store, box, files } = setup();
+    const vm = await fleet.create();
+    expect(await fleet.portPreview(vm.id, 3000)).toBeNull();
+    await fleet.ensure(vm.id);
+    const programs: string[] = [];
+    const run = box.run.bind(box);
+    box.run = (async (command: string, options?: { stdin?: string }) => (options?.stdin && programs.push(options.stdin), run(command, options))) as typeof box.run;
+    const password = async () => (await fleet.portPreview(vm.id, 3000))?.headers?.[devRelayHeaders.password];
+    const own = await password();
+    expect(own).toBeString();
+    expect(files["/workspace/.vmbridge/opencode/password"]).toBe(own);
+    // Started once for every request.
+    expect(await password()).toBe(own);
+    expect(programs).toHaveLength(1);
+    expect(store.vm(vm.id)?.opencodePassword).toBeNull();
+    // OpenCode's takes over in the file the relay reads.
+    await fleet.opencode(vm.id);
+    expect(await password()).toBe(store.vm(vm.id)!.opencodePassword!);
   });
 
   test("a dev server's preview is reused until the provider's key changes, then made with the new key", async () => {

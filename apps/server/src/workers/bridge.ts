@@ -8,6 +8,7 @@ import { keyFromText, keyVariable } from "../encryption.ts";
 import { message } from "../fleet.ts";
 import type { Upgrade } from "../gateway/http.ts";
 import { matchOpenCodeRequest } from "../gateway/opencode.ts";
+import { portTarget } from "../gateway/vm-ports.ts";
 import { vmRoutes } from "../gateway/vms.ts";
 import { bridgeJobs } from "../jobs.ts";
 import { releaseCheck } from "../release.ts";
@@ -108,7 +109,9 @@ export class BridgeObject extends DurableObject<Env> {
     const running = this.running;
     if (!running) return setupPage(this.failure ? [this.failure] : secretProblems(this.env));
     const url = new URL(request.url);
-    const { opencode } = running.bridge;
+    const { opencode, ports } = running.bridge;
+    const vmPort = portTarget(url, opencode.domain);
+    if (vmPort) return (await ports.fetch(request, vmPort, running.relayUpgrade)) ?? new Response("Not found", { status: 404 });
     const repeated = opencode.repeat(request);
     if (repeated) return repeated;
     const matched = matchOpenCodeRequest(request, opencode.domain, url);

@@ -102,7 +102,9 @@ export function relayUpgrader(): RelayUpgrade {
         } catch {}
       },
     });
-    const init: WorkersResponseInit = { status: 101, webSocket: client };
+    // A browser that asks for a subprotocol, such as Vite's, drops a socket that answers none. Bun answers the first too.
+    const protocol = request.headers.get("sec-websocket-protocol")?.split(",")[0]?.trim();
+    const init: WorkersResponseInit = { status: 101, webSocket: client, ...(protocol ? { headers: { "sec-websocket-protocol": protocol } } : {}) };
     return new Response(null, init);
   };
 }

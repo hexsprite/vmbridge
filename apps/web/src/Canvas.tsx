@@ -52,6 +52,7 @@ import { ConnectOpenCode } from "./OpenCode.tsx";
 import { AgentAvatar, OpenCodeSessionItem, T3SessionItem } from "./SessionRow.tsx";
 import { RecentStarts, StartLine, StartSteps } from "./VmStarts.tsx";
 import { monthCost, StatusDot, VmStatusLabel } from "./VmStatus.tsx";
+import { VmPorts } from "./VmPorts.tsx";
 import { VmT3 } from "./VmT3.tsx";
 
 /** A connection animates while it carried a request this recently. */
@@ -865,6 +866,7 @@ export function VmDetails({
         {vm.spotRisk && vm.spotRisk.reasons.length > 0 && (
           <p className={cn("rounded-lg border p-3 text-[13px]", vm.spotRisk.level === "high" ? "border-warning/40 bg-warning/10" : "text-muted-foreground")}>{vm.spotRisk.reasons.join(" ")}</p>
         )}
+        <VmPorts vm={vm} />
         {awake && <Resources stats={vm.stats} now={now} />}
         <section className="flex flex-col gap-2">
           <h3 className="text-xs font-medium text-muted-foreground">Repositories</h3>

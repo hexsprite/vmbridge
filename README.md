@@ -137,6 +137,10 @@ OpenCode app and `vb opencode` work with any of VM Bridge's addresses.
   Worker variables. Route `*.oc.example.com` to the bridge with wildcard DNS and TLS, preserving the
   hostname and WebSocket upgrades. Use the new project addresses in the dashboard.
 
+The dashboard links to what listens on a VM, such as a dev server, in the VM's details. Each port of
+each VM opens at an address of its own in the same way, `http://port-<port>-<vm>.localhost:3774` or
+under your domain.
+
 The bridge checks for active sessions, jobs and shells before idle sleep. It wakes the VM ahead of
 scheduled OpenCode automations when the budget allows. Active event triggers keep the VM awake.
 
