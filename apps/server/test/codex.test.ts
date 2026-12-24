@@ -32,7 +32,9 @@ afterAll(() => vm.stop(true));
 
 /** VM Bridge with one project on one VM, which has a worktree made for Codex and one made for OpenCode. */
 function setup({ awake = true } = {}) {
-  const store = new Store(openDatabase(":memory:"), testEncryption);
+  const db = openDatabase(":memory:");
+  const store = new Store(db, testEncryption);
+  db.run("INSERT INTO clients (id, name, token_hash, created_at, expires_at) VALUES ('mac', 'Mac', 'hash', 0, 1)");
   store.insertVm({ id: "vm1", provider: "boxd", name: "vm1", size: "4x8", state: "ready", createdAt: 0 });
   for (const id of ["p1", "p2"]) {
     store.insertProject({ id, url: `https://github.com/acme/${id}.git`, branch: null, title: id, createdAt: 0 });
@@ -60,7 +62,7 @@ function setup({ awake = true } = {}) {
 }
 
 const session = (project = "p1", worktree: { vmId: string; name: string } | null = { vmId: "vm1", name: "ab12cd34" }, password = projectPassword) =>
-  issueSession(password, project, worktree, { clientId: "mac" });
+  issueSession(password, project, worktree, "mac");
 
 /** Asks for the socket as a terminal does. `takes` is what the terminal's connection says of each frame it is sent. */
 function open(gateway: CodexGateway, password: string | null, takes: () => number = () => 1) {
@@ -128,7 +130,7 @@ describe("Codex gateway", () => {
     devices.close();
     expect(await closed).toEqual([1008, "Device removed"]);
     const { opened } = calls;
-    const unnamed = issueSession(projectPassword, "p1", { vmId: "vm1", name: "ab12cd34" });
+    const unnamed = issueSession(projectPassword, "p1", { vmId: "vm1", name: "ab12cd34" }, null);
     expect([session(), unnamed].map((password) => open(gateway, password).response?.status)).toEqual([401, 401]);
     expect(calls.opened).toBe(opened);
   });

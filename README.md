@@ -171,7 +171,8 @@ See [docs/PROVIDERS.md](docs/PROVIDERS.md).
 Open a project's OpenCode address from the dashboard and sign in as `opencode` with the project
 password. An authenticated `POST /api/pair` also creates a single-use code valid for five minutes.
 Opening `/auth/connect/<code>` in a browser signs it in, until it goes unused for 30 days. An API client receives a session token instead.
-Changing the project password revokes those sessions. Projects on one VM share the same OpenCode
+Changing the project password revokes those sessions. Removing a device ends the ones
+`vb opencode` gave it. Projects on one VM share the same OpenCode
 and Codex servers and filesystem. The project and worktree select the default directory.
 
 In a browser, each project's OpenCode opens at its own address, apart from the dashboard. The

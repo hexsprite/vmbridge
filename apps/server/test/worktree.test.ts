@@ -424,7 +424,7 @@ describe("the resume list", () => {
     const clones = { find: () => project } as unknown as Clones;
     const handle = openCodeLauncher({ store, hub: { fleet } as Hub, clones, traffic: new Traffic(db), githubToken: () => undefined });
     const ask = async () => {
-      const response = await handle(new Request("http://bridge.test/api/vmbridge/opencode?remote=x"));
+      const response = await handle(new Request("http://bridge.test/api/vmbridge/opencode?remote=x"), "device");
       return ((await response.json()) as OpenCodeWorktrees).worktrees.map((worktree) => worktree.name);
     };
 
@@ -451,7 +451,7 @@ describe("the resume list", () => {
     const fleet = fleetWith(() => Object.entries(names).map(([name, agent]) => ({ name, branch: `${agent}/${name}`, changedAt: 1_000 })), new Map(Object.entries(sessions)), unsaved);
     const handle = openCodeLauncher({ store, hub: { fleet } as Hub, clones: { find: () => project } as unknown as Clones, traffic: new Traffic(db), githubToken: () => undefined });
     const ask = async (path: string) => {
-      const { worktrees } = (await (await handle(new Request(`http://bridge.test/api/vmbridge/${path}remote=x`))).json()) as OpenCodeWorktrees;
+      const { worktrees } = (await (await handle(new Request(`http://bridge.test/api/vmbridge/${path}remote=x`), "device")).json()) as OpenCodeWorktrees;
       return Object.fromEntries(worktrees.map(({ name, agent, state, lastPrompt }) => [name, [agent, state, lastPrompt]]));
     };
     return { store, fleet, ask };
@@ -514,7 +514,7 @@ describe("closing vmbridge opencode", () => {
     } as unknown as Hub["fleet"];
     const handle = openCodeLauncher({ store, hub: { fleet } as Hub, clones: {} as never, traffic: new Traffic(db), githubToken: () => undefined });
     const body = JSON.stringify({ projectId: "p1", vmId: "vm1", name: "ab12cd34" });
-    const close = () => handle(new Request("http://bridge.test/api/vmbridge/opencode", { method: "DELETE", body }));
+    const close = () => handle(new Request("http://bridge.test/api/vmbridge/opencode", { method: "DELETE", body }), "device");
     return { store, removal, close, asked, unsaved };
   };
 
@@ -602,7 +602,7 @@ describe("launching other agents", () => {
     let leaving: AbortSignal | undefined;
     const placing = Promise.withResolvers<never>();
     hub.placeOpenCode = (_project, _step, _detail, signal) => ((leaving = signal), placing.promise);
-    const response = await handle(new Request("http://bridge.test/api/vmbridge/codex", { method: "POST", body: JSON.stringify({ remote: "x" }) }));
+    const response = await handle(new Request("http://bridge.test/api/vmbridge/codex", { method: "POST", body: JSON.stringify({ remote: "x" }) }), "mac");
     expect(leaving?.aborted).toBe(false);
     await response.body!.cancel();
     expect(leaving?.aborted).toBe(true);
@@ -620,7 +620,7 @@ describe("launching other agents", () => {
     expect(store.openCodeWorktrees("p1").map(({ name, agent }) => ({ name, agent }))).toEqual([{ name: "ab12cd34", agent: "codex" }]);
     // Each agent lists only its own.
     const names = async (agent: string) =>
-      ((await (await handle(new Request(`http://bridge.test/api/vmbridge/${agent}?remote=x`))).json()) as OpenCodeWorktrees).worktrees.map((worktree) => worktree.name);
+      ((await (await handle(new Request(`http://bridge.test/api/vmbridge/${agent}?remote=x`), "device")).json()) as OpenCodeWorktrees).worktrees.map((worktree) => worktree.name);
     expect(await names("codex")).toEqual(["ab12cd34"]);
     expect(await names("opencode")).toEqual([]);
   });
@@ -656,7 +656,7 @@ describe("launching other agents", () => {
     store.addOpenCodeWorktree({ projectId: "p1", vmId: "vm1", agent: "opencode", name: "ef56ab78", branch: "opencode/ef56ab78", base: null });
     expect(await post("codex", { remote: "x", resume: "ef56ab78" })).toEqual([{ error: "ef56ab78 was made for another agent. Open it with `vb opencode resume ef56ab78`." }]);
     expect(calls).toEqual([]);
-    expect((await handle(new Request("http://bridge.test/api/vmbridge/claude", { method: "POST", body: "{}" }))).status).toBe(404);
+    expect((await handle(new Request("http://bridge.test/api/vmbridge/claude", { method: "POST", body: "{}" }), "device")).status).toBe(404);
   });
 
   test("opens an unnoted worktree by name only with the agent it was made for", async () => {

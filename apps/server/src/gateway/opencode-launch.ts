@@ -29,7 +29,7 @@ export interface LaunchTarget {
   /** The agent's settings on the machine that asked, as its terminal sent them. Empty when it sent none. */
   settings: Record<string, unknown>;
   /** The device that asked. */
-  clientId?: string;
+  clientId: string;
 }
 
 interface LaunchAddress {
@@ -74,9 +74,9 @@ function openCodeAgent({ store, hub }: Deps): LaunchAgent {
   return {
     label: "OpenCode",
     start: (vmId, detail) => hub.fleet.opencode(vmId, detail),
-    address: ({ projectId, vmId, name }) => ({
+    address: ({ projectId, vmId, name, clientId }) => ({
       path: `${openCodePrefix}${projectId}/w/${vmId}/${name}`,
-      password: issueSession(projectPassword(store, projectId), projectId, { vmId, name }),
+      password: issueSession(projectPassword(store, projectId), projectId, { vmId, name }, clientId),
     }),
   };
 }
@@ -96,7 +96,7 @@ export function launchedAgent(path: string): LaunchKind | null {
  */
 export function openCodeLauncher(deps: Deps) {
   const agents: Partial<Record<LaunchKind, LaunchAgent>> = { ...deps.agents, opencode: openCodeAgent(deps) };
-  return async (request: Request, clientId?: string): Promise<Response> => {
+  return async (request: Request, clientId: string): Promise<Response> => {
     const { pathname } = new URL(request.url);
     if (pathname === worktreesPath && request.method === "GET") return await list(deps, null, request);
     const kind = launchedAgent(pathname);
@@ -115,7 +115,7 @@ export function openCodeLauncher(deps: Deps) {
  * the terminal shows each as it happens. The last line has the agent's address under this server and its password, or
  * the error.
  */
-async function launch({ store, hub, clones, traffic }: Deps, kind: LaunchKind, agent: LaunchAgent, request: Request, clientId?: string) {
+async function launch({ store, hub, clones, traffic }: Deps, kind: LaunchKind, agent: LaunchAgent, request: Request, clientId: string) {
   const body = (await request.json().catch(() => null)) as { remote?: unknown; branch?: unknown; resume?: unknown; settings?: unknown } | null;
   const remote = typeof body?.remote === "string" ? body.remote : "";
   const branch = typeof body?.branch === "string" && branchName(body.branch) ? body.branch : null;

@@ -56,7 +56,7 @@ export class CodexGateway implements LaunchAgent {
   }
 
   address({ projectId, vmId, name, clientId }: LaunchTarget) {
-    return { path: codexSocketPath, password: issueSession(projectPassword(this.store, projectId), projectId, { vmId, name }, { clientId }) };
+    return { path: codexSocketPath, password: issueSession(projectPassword(this.store, projectId), projectId, { vmId, name }, clientId) };
   }
 
   /** Ends the connections of devices that were removed or whose sign-in expired. */

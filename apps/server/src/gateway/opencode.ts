@@ -92,7 +92,8 @@ const machineFile = "/api/experimental/machine/file/read";
 const ticketRoute = (path: string) => ticketed.some((pattern) => pattern.test(path)) || path === machineFile;
 const issuesTicket = /^\/api\/(?:pty\/[\w-]+\/connect-token|experimental\/(?:persistent-pty\/[\w-]+\/connect-token|client-mcp\/token|machine\/file\/ticket))$/;
 type Destination = { projectId: string; worktree: Worktree | null };
-type Identity = Destination & { expires: number };
+/** `clientId` is the paired device its session came from, or null when it came from the project password. */
+type Identity = Destination & { expires: number; clientId: string | null };
 type Ticket = Destination & {
   vmId: string;
   expires: number;
@@ -356,6 +357,8 @@ interface Connections {
   relays: Set<Relay>;
   reads: Set<string>;
   peers: Set<string>;
+  /** The paired devices whose sessions were let in. */
+  clients: Set<string>;
 }
 
 interface Seen {
@@ -385,7 +388,7 @@ export class OpenCodeGateway {
   private readonly touched = new Map<string, number>();
   /** When each worktree's use was last noted, by `<project>/<name>`. */
   private readonly worktreeUses = new Map<string, number>();
-  private readonly pairings = new Map<string, Destination & { expires: number }>();
+  private readonly pairings = new Map<string, Identity>();
   // Browser sockets and media elements can drop the base path and send only the upstream ticket.
   private readonly tickets = new Map<string, Ticket>();
   private nextTicketExpiry = Infinity;
@@ -432,7 +435,7 @@ export class OpenCodeGateway {
   private connectionsFor(projectId: string) {
     let active = this.connections.get(projectId);
     if (!active) {
-      active = { end: new AbortController(), streams: new Set(), feeds: new Map(), relays: new Set(), reads: new Set(), peers: new Set() };
+      active = { end: new AbortController(), streams: new Set(), feeds: new Map(), relays: new Set(), reads: new Set(), peers: new Set(), clients: new Set() };
       this.connections.set(projectId, active);
     }
     return active;
@@ -461,6 +464,14 @@ export class OpenCodeGateway {
     return controller.signal;
   }
 
+  /**
+   * Ends a removed device's access: what it has open, and the tickets and pairing codes it made. Other clients of the
+   * projects it used are cut off too, but their sessions still work, so they connect again.
+   */
+  removeDevice(clientId: string) {
+    for (const [projectId, active] of this.connections) if (active.clients.has(clientId)) this.store.revokeOpenCode(projectId);
+  }
+
   /** Ends a project's open OpenCode connections, as after its password changed. */
   disconnect(projectId: string) {
     const active = this.connections.get(projectId);
@@ -476,11 +487,11 @@ export class OpenCodeGateway {
     for (const [code, pairing] of this.pairings) if (pairing.projectId === projectId) this.pairings.delete(code);
   }
 
-  pairingCode(projectId: string, worktree: Worktree | null = null) {
+  pairingCode(projectId: string, worktree: Worktree | null = null, clientId: string | null = null) {
     const now = Date.now();
     for (const [code, pairing] of this.pairings) if (pairing.expires <= now) this.pairings.delete(code);
     const code = randomBytes(16).toString("base64url");
-    this.pairings.set(code, { projectId, worktree, expires: now + pairingMs });
+    this.pairings.set(code, { projectId, worktree, clientId, expires: now + pairingMs });
     return { code, expiresInSeconds: pairingMs / 1000 };
   }
 
@@ -511,7 +522,7 @@ export class OpenCodeGateway {
     }
     this.pairings.delete(code);
     const browser = request.headers.get("accept")?.includes("text/html");
-    const token = issueSession(password, pairing.projectId, pairing.worktree, { seconds: browser ? browserSessionSeconds : undefined });
+    const token = issueSession(password, pairing.projectId, pairing.worktree, pairing.clientId, browser ? browserSessionSeconds : undefined);
     return browser ? this.browserSession(url, token) : Response.json({ token }, { headers });
   }
 
@@ -554,7 +565,7 @@ export class OpenCodeGateway {
     const key = digest ?? this.store.encryption.fingerprint(credential);
     if (projectId === null && !credential.startsWith("vmb1.")) {
       const id = this.store.openCodeProjectByFingerprint(key);
-      return id ? { projectId: id, worktree: null, expires: Infinity } : null;
+      return id ? { projectId: id, worktree: null, expires: Infinity, clientId: null } : null;
     }
     const cached = this.credentials.get(key);
     if (cached && cached.grant === this.store.openCodeGrant(cached.identity.projectId) && cached.identity.expires > Date.now()) {
@@ -564,6 +575,7 @@ export class OpenCodeGateway {
     if (identity) {
       if (this.credentials.size >= 1024) this.credentials.delete(this.credentials.keys().next().value!);
       this.credentials.set(key, { identity, grant: this.store.openCodeGrant(identity.projectId) });
+      if (identity.clientId) this.connectionsFor(identity.projectId).clients.add(identity.clientId);
     }
     return identity;
   }
@@ -815,18 +827,18 @@ export class OpenCodeGateway {
     const sessionExpires = Math.min(identity?.expires ?? Infinity, issued?.sessionExpires ?? Infinity);
     if (target.worktree && !project.vms.some((entry) => entry.vmId === target.worktree!.vmId)) return notFound();
     if (pathname === "/api/pair") {
-      if (!signedIn || request.method !== "POST") return notFound();
-      const pairing = this.pairingCode(project.id, target.worktree);
+      if (!identity || request.method !== "POST") return notFound();
+      const pairing = this.pairingCode(project.id, target.worktree, identity.clientId);
       return Response.json({ code: pairing.code, expires_in: pairing.expiresInSeconds }, { headers: { "cache-control": "no-store" } });
     }
     if (
-      signedIn &&
+      identity &&
       pathname === "/" &&
       request.method === "GET" &&
       request.headers.get("accept")?.includes("text/html") &&
       (url.pathname !== "/" || !cookie)
     ) {
-      return this.browserSession(url, issueSession(this.store.openCodePassword(project.id)!, project.id, target.worktree, { seconds: browserSessionSeconds }));
+      return this.browserSession(url, issueSession(this.store.openCodePassword(project.id)!, project.id, target.worktree, identity.clientId, browserSessionSeconds));
     }
     if (signedIn && request.method === "GET" && pathname === statusPath) {
       if (!target.worktree) return notFound();

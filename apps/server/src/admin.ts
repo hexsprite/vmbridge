@@ -861,6 +861,7 @@ export class Admin {
       clients.revoke(id);
       note("device-removed", clients.name(id));
       gateway.disconnect(id);
+      this.deps.opencode.removeDevice(id);
       fleet.emit("changed");
       return json({ ok: true });
     }

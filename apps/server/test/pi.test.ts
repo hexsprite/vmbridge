@@ -61,7 +61,7 @@ describe("starting Pi on a VM", () => {
   test("names the terminal, and starts it in the worktree with VM Bridge's extension", async () => {
     const { at, box, folder, read, write } = vm(pi);
     const hub = { fleet: { machine: async () => box }, out: (value: unknown) => value } as unknown as Hub;
-    const address = await terminalAgents(hub).pi!.address({ projectId: "p1", vmId: "vm1", name: "ab12cd34", directory: worktree, settings: { quietStartup: true, shellPath: "/x" } });
+    const address = await terminalAgents(hub).pi!.address({ projectId: "p1", vmId: "vm1", name: "ab12cd34", directory: worktree, clientId: "mac", settings: { quietStartup: true, shellPath: "/x" } });
     expect(address.terminal).toEqual({ threadId: "vmbridge-pi-p1-ab12cd34", terminalId: "pi", cwd: worktree, command: `exec bash '${folder}/start.sh'`, marker: markerOf(pi), pid: null });
     expect(JSON.parse(read(`${root}/pi/settings.json`))).toEqual({ quietStartup: true });
 

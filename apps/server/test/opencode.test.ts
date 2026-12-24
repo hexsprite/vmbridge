@@ -1,10 +1,16 @@
 import { EventEmitter } from "node:events";
 import { afterAll, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { OpenCodeLaunchEvent } from "@vmbridge/contracts";
+import { Clients } from "../src/auth/clients.ts";
 import { openDatabase } from "../src/bun/sqlite.ts";
 import { openSocket } from "../src/bun/socket.ts";
-import type { Fleet } from "../src/fleet.ts";
+import { Fleet } from "../src/fleet.ts";
 import { matchOpenCodeRequest, OpenCodeGateway, promptText } from "../src/gateway/opencode.ts";
 import { issueSession, projectHost, projectLabel, renewedSession, sessionSeconds } from "../src/gateway/opencode-auth.ts";
+import { dashboardKey, databasePath, start } from "../src/index.ts";
 import { Store, type ProjectRow } from "../src/store.ts";
 import { Traffic } from "../src/traffic.ts";
 import { OpenCodeServer } from "../src/vm/opencode.ts";
@@ -153,7 +159,7 @@ function setup({ awake = true, wakeMs = 0, wakeWaitMs = 1_000, port = vm.port, s
   };
   const traffic = new Traffic(db);
   const gateway = new OpenCodeGateway(store, fleet, traffic, pullRequest, domain, wakeWaitMs);
-  return { gateway, calls, store, pullRequests, fleet, traffic };
+  return { gateway, calls, store, pullRequests, fleet, traffic, clients: new Clients(db) };
 }
 
 const basic = (password: string) => `Basic ${btoa(`opencode:${password}`)}`;
@@ -471,7 +477,7 @@ describe("OpenCode gateway", () => {
 
   test("cached credentials still check the requested project and password rotation", async () => {
     const { gateway, store } = setup();
-    const token = issueSession(projectPassword, "p1", null);
+    const token = issueSession(projectPassword, "p1", null, null);
     const check = async (path: string, secret: string) => (await send(gateway, path, { headers: { authorization: basic(secret) } })).status;
     for (const secret of [projectPassword, token]) {
       expect(await check("/opencode/p1/api/info", secret)).toBe(200);
@@ -667,7 +673,7 @@ describe("OpenCode gateway", () => {
       const now = Date.now();
       const clock = spyOn(Date, "now").mockReturnValue(now - sessionSeconds * 1000 + 100);
       try {
-        const session = issueSession(projectPassword, "p1", null);
+        const session = issueSession(projectPassword, "p1", null, null);
         clock.mockReturnValue(now);
         const post = send(gateway, "/api/experimental/space/subscribe", {
           method: "POST",
@@ -1064,7 +1070,7 @@ describe("OpenCode gateway", () => {
   test("the project checkout and a signed worktree survive absolute paths, without overriding explicit locations", async () => {
     const { gateway, store } = setup();
     store.setCheckout("p1", "vm1", "/workspace/second");
-    const token = issueSession(projectPassword, "p1", { vmId: "vm1", name: "demo" });
+    const token = issueSession(projectPassword, "p1", { vmId: "vm1", name: "demo" }, null);
     const headers = { authorization: basic(token) };
     await send(gateway, "/api/location", { headers: { authorization: basic(projectPassword) } });
     await send(gateway, "/api/fs/list", { headers });
@@ -1149,14 +1155,14 @@ describe("OpenCode gateway", () => {
 
       // A cookie from when they lasted 400 days gets the shorter time once used.
       clock.mockReturnValue(signedIn);
-      const old = first.split("=")[0] + "=" + issueSession(projectPassword, "p1", null);
+      const old = first.split("=")[0] + "=" + issueSession(projectPassword, "p1", null, null);
       const shorter = (await at(1, old, "/", { "sec-fetch-mode": "navigate" })).cookie!;
       expect((await at(32, shorter)).status).toBe(401);
 
       // What else a session says stays, such as the one worktree it is for.
       clock.mockReturnValue(signedIn);
-      const renewed = renewedSession(projectPassword, issueSession(projectPassword, "p1", { vmId: "vm1", name: "ab12cd34" }))!;
-      expect(JSON.parse(atob(renewed.split(".")[1]!))).toEqual({ projectId: "p1", worktree: { vmId: "vm1", name: "ab12cd34" }, expires: signedIn + 30 * day });
+      const renewed = renewedSession(projectPassword, issueSession(projectPassword, "p1", { vmId: "vm1", name: "ab12cd34" }, null))!;
+      expect(JSON.parse(atob(renewed.split(".")[1]!))).toEqual({ projectId: "p1", worktree: { vmId: "vm1", name: "ab12cd34" }, clientId: null, expires: signedIn + 30 * day });
     } finally {
       clock.mockRestore();
     }
@@ -1235,7 +1241,7 @@ describe("OpenCode gateway", () => {
     const now = Date.now();
     const clock = spyOn(Date, "now").mockReturnValue(now - sessionSeconds * 1000 + 10_000);
     try {
-      const session = issueSession(projectPassword, "p1", null);
+      const session = issueSession(projectPassword, "p1", null, null);
       clock.mockReturnValue(now);
       const issue = (path: string, password = session) => send(gateway, path, { method: "POST", headers: { authorization: basic(password) } });
       const file = "/api/experimental/machine/file/ticket";
@@ -1272,7 +1278,7 @@ describe("OpenCode gateway", () => {
     const { gateway } = setup();
     const now = Date.now();
     const clock = spyOn(Date, "now").mockReturnValue(now - sessionSeconds * 1000 + 100);
-    const session = issueSession(projectPassword, "p1", null);
+    const session = issueSession(projectPassword, "p1", null, null);
     clock.mockReturnValue(now);
     try {
       const closed = await openTestSocket(gateway, session);
@@ -1292,7 +1298,7 @@ describe("OpenCode gateway", () => {
   test("rotating a password closes its paired socket and held stream within 500 ms, leaving other projects connected", async () => {
     const { store, gateway } = setup();
     store.addProjectVm("p2", "vm1");
-    const session = issueSession(projectPassword, "p1", null);
+    const session = issueSession(projectPassword, "p1", null, null);
     const one = await openTestSocket(gateway, session);
     const two = await openTestSocket(gateway, "other-pass");
     const reader = await openHeldEvents(gateway, projectPassword);
@@ -1314,6 +1320,58 @@ describe("OpenCode gateway", () => {
       gateway.disconnect("p1");
       gateway.disconnect("p2");
     }
+  });
+
+  test("removing a device ends its sessions, what it has open and the sessions made from them, and no one else's", async () => {
+    const { store, gateway, clients } = setup();
+    store.addProjectVm("p2", "vm1");
+    const device = (name: string) => clients.authenticate(clients.exchange(clients.createLink(name).token)!)!.id;
+    const removed = device("Old laptop");
+    const session = issueSession(projectPassword, "p1", null, removed);
+    const kept = issueSession(projectPassword, "p1", null, device("Laptop"));
+    const status = async (password: string) => (await send(gateway, "/api/info", { headers: { authorization: basic(password) } })).status;
+    const pair = async () => {
+      const response = await send(gateway, "/api/pair", { method: "POST", headers: { authorization: basic(session) } });
+      return ((await response.json()) as { code: string }).code;
+    };
+    const paired = ((await (await send(gateway, `/auth/connect/${await pair()}`)).json()) as { token: string }).token;
+    const own = (path: string, headers: Record<string, string>) =>
+      gateway.fetch(new Request(`http://${projectLabel("p1")}.localhost:3774${path}`, { headers }), noUpgrade) as Promise<Response>;
+    const page = await own("/opencode/p1/", { authorization: basic(session), accept: "text/html" });
+    const cookie = page.headers.get("set-cookie")!.split(";")[0]!;
+    const browser = async () => (await own("/api/info", { cookie })).status;
+    const unused = await pair();
+    expect([await status(session), await status(paired), await browser(), await status(kept)]).toEqual([200, 200, 200, 200]);
+
+    const socket = await openTestSocket(gateway, session);
+    const other = await openTestSocket(gateway, "other-pass");
+    let otherClosed = false;
+    void other.promise.then(() => (otherClosed = true));
+    const reader = await openHeldEvents(gateway, paired);
+    const drained = (async () => {
+      while (!(await reader.read()).done) continue;
+    })();
+    try {
+      clients.revoke(removed);
+      gateway.removeDevice(removed);
+      expect(await Promise.race([Promise.all([socket.promise, drained]).then(() => true), Bun.sleep(500).then(() => false)])).toBe(true);
+      expect([await status(session), await status(paired), await browser()]).toEqual([401, 401, 401]);
+      expect((await send(gateway, `/auth/connect/${unused}`)).status).toBe(401);
+      expect([await status(kept), await status(projectPassword)]).toEqual([200, 200]);
+      expect(otherClosed).toBe(false);
+    } finally {
+      gateway.disconnect("p1");
+      gateway.disconnect("p2");
+    }
+  });
+
+  test("a session from before they named their device works only without a worktree, as a device's always has one", async () => {
+    const { gateway } = setup();
+    // As they were: JSON leaves an undefined device out.
+    const before = (worktree: { vmId: string; name: string } | null) => issueSession(projectPassword, "p1", worktree, undefined as unknown as null);
+    const status = async (password: string) => (await send(gateway, "/api/info", { headers: { authorization: basic(password) } })).status;
+    expect(await status(before(null))).toBe(200);
+    expect(await status(before({ vmId: "vm1", name: "ab12cd34" }))).toBe(401);
   });
 
   test("deleting a project stops its open HTTP response within 500 ms", async () => {
@@ -1416,7 +1474,7 @@ describe("OpenCode gateway", () => {
     const now = Date.now();
     const clock = spyOn(Date, "now").mockReturnValue(now - sessionSeconds * 1000 + 10_000);
     try {
-      const session = issueSession(projectPassword, "p1", null);
+      const session = issueSession(projectPassword, "p1", null, null);
       clock.mockReturnValue(now);
       const headers = { authorization: basic(session), "x-opencode-ticket": "1" };
       const response = await send(gateway, "/api/experimental/client-mcp/token?name=editor", { method: "POST", headers });
@@ -1568,4 +1626,48 @@ test("a prompt's text is found however OpenCode nests it, and cut short", () => 
   expect(promptText({ command: "review", arguments: "" })).toBe("review");
   expect(promptText({ parts: [] })).toBeNull();
   expect(promptText({ text: "a".repeat(300) })!.length).toBe(120);
+});
+
+test("removing a device in the dashboard ends the session `vmbridge opencode` gave it", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "vmbridge-opencode-"));
+  const key = "removed device test key";
+  const keys = dashboardKey(dir);
+  await keys.set(key);
+  keys.close();
+  const db = openDatabase(databasePath(dir));
+  db.run("INSERT INTO vms (id, provider, name, size, state, created_at) VALUES ('vm1', 'e2b', 'vm1', 'medium', 'sleeping', 0)");
+  db.run("INSERT INTO projects (id, url, title, created_at) VALUES ('p1', 'https://example.com/acme/app.git', 'app', 0)");
+  db.run("INSERT INTO project_vms (project_id, vm_id, checkout_path, added_at) VALUES ('p1', 'vm1', '/workspace/app', 0)");
+  db.run("INSERT INTO opencode_worktrees (project_id, vm_id, name, branch, created_at, last_used_at) VALUES ('p1', 'vm1', 'ab12cd34', 'fix/login', 0, 0)");
+  const clients = new Clients(db);
+  const access = clients.exchange(clients.createLink("Old laptop").token)!;
+  const { id } = clients.authenticate(access)!;
+  db.close();
+  const fakes = [
+    spyOn(Fleet.prototype, "findWorktree").mockResolvedValue({ vmId: "vm1", path: "/workspace/app-worktrees/ab12cd34", branch: "fix/login" }),
+    spyOn(Fleet.prototype, "opencode").mockResolvedValue({} as OpenCodeServer),
+  ];
+  const bridge = await start({ dir, host: "127.0.0.1", port: 0 });
+  try {
+    const base = `http://127.0.0.1:${bridge.port}`;
+    const login = await fetch(`${base}/admin/api/login`, { method: "POST", headers: { "content-type": "application/json", origin: base }, body: JSON.stringify({ key }) });
+    const cookie = login.headers.get("set-cookie")!.split(";")[0]!;
+    const launch = await fetch(`${base}/api/vmbridge/opencode`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${access}` },
+      body: JSON.stringify({ remote: "https://example.com/acme/app.git", resume: "ab12cd34" }),
+    });
+    const events = (await launch.text()).trim().split("\n").map((line) => JSON.parse(line) as OpenCodeLaunchEvent);
+    const last = events.at(-1)!;
+    if (!("ready" in last)) throw new Error(JSON.stringify(last));
+    const { path, password } = last.ready;
+    const status = async () => (await fetch(`${base}${path}/vmbridge/status`, { headers: { authorization: basic(password) } })).status;
+    expect(await status()).toBe(200);
+    expect((await fetch(`${base}/admin/api/clients/${id}`, { method: "DELETE", headers: { "content-type": "application/json", origin: base, cookie } })).status).toBe(200);
+    expect(await status()).toBe(401);
+  } finally {
+    for (const fake of fakes) fake.mockRestore();
+    await bridge.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

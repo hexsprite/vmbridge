@@ -72,7 +72,7 @@ describe("starting Claude Code on a VM", () => {
     const { at, box, folder, read, write } = claudeVm();
     write(`${config}/.claude.json`, JSON.stringify({ userID: "u", projects: { "/other": { cost: 1 }, [at(worktree)]: { cost: 2 } } }));
     const hub = { fleet: { machine: async () => box }, out: (value: unknown) => value } as unknown as Hub;
-    const address = await terminalAgents(hub).claude!.address({ projectId: "p1", vmId: "vm1", name: "ab12cd34", directory: worktree, settings: { model: "opus", env: { A: "b" }, hooks: {} } });
+    const address = await terminalAgents(hub).claude!.address({ projectId: "p1", vmId: "vm1", name: "ab12cd34", directory: worktree, clientId: "mac", settings: { model: "opus", env: { A: "b" }, hooks: {} } });
     expect(address).toEqual({
       path: "/ws",
       password: "",

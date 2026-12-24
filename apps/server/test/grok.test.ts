@@ -61,7 +61,7 @@ describe("starting Grok Build on a VM", () => {
   test("names the terminal, and goes on with the worktree's last conversation when there is one", async () => {
     const { at, box, folder, write } = grokVm();
     const hub = { fleet: { machine: async () => box }, out: (value: unknown) => value } as unknown as Hub;
-    const address = await terminalAgents(hub).grok!.address({ projectId: "p1", vmId: "vm1", name: "ab12cd34", directory: worktree, settings: {} });
+    const address = await terminalAgents(hub).grok!.address({ projectId: "p1", vmId: "vm1", name: "ab12cd34", directory: worktree, clientId: "mac", settings: {} });
     expect(address.terminal).toEqual({ threadId: "vmbridge-grok-p1-ab12cd34", terminalId: "grok", cwd: worktree, command: `exec bash '${folder}/start.sh'`, marker: markerOf(grok), pid: null });
 
     write(`${root}/grok-cli/grok`, '#!/bin/bash\nprintf "%s|" "$PWD" "$VMBRIDGE_GROK" "$GROK_HOME" "$GROK_DISABLE_AUTOUPDATER $GROK_TELEMETRY_ENABLED $GROK_CLAUDE_HOOKS_ENABLED" "color:$NO_COLOR$CI" "$@"\n', 0o700);
