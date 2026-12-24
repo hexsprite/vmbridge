@@ -109,7 +109,7 @@ export function RepoOptionsDialog({
           {error && <FieldError>{error}</FieldError>}
           <Field>
             <FieldTitle>Environment variables</FieldTitle>
-            <FieldDescription className="text-[13px]">Only its own VMs get these, which other repositories then do not use.</FieldDescription>
+            <FieldDescription className="text-[13px]">Only its VMs get these, and other repositories stay off those VMs.</FieldDescription>
             <RepoVariables rule={rule} onChange={onRules} />
           </Field>
         </div>
