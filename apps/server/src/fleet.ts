@@ -21,6 +21,7 @@ import type { Skills } from "./skills.ts";
 import { Bases } from "./vm/bases.ts";
 import { deleteFolder, DiskFull, isDiskFull, largestFolders } from "./vm/disk.ts";
 import { newToken } from "./auth/tokens.ts";
+import { GitHubApps, type OwnerToken } from "./github-app.ts";
 import { givenBy } from "./given.ts";
 import {
   findWorktreeProgram,
@@ -44,7 +45,7 @@ import {
 } from "./vm/opencode.ts";
 import { syncSkills } from "./vm/skills.ts";
 import { readT3Log } from "./vm/t3-log.ts";
-import { checkoutRoot, clearCaches, cloneProgram, credentialsFingerprint, fetchRefProgram, fetchRestProgram, partialClone, prepareVm, quote, readCodexAuth, resolveT3Version, root, runProgram, startT3, t3Port, writeCodexAuth, writeCredentials, type VmCredentials } from "./vm/runtime.ts";
+import { checkoutRoot, clearCaches, cloneProgram, credentialsFingerprint, fetchRefProgram, fetchRestProgram, partialClone, prepareVm, quote, readCodexAuth, resolveT3Version, root, runProgram, startT3, t3Port, writeCodexAuth, writeCredentials, writeGitHubTokens, type VmCredentials } from "./vm/runtime.ts";
 
 type FleetEvents = {
   /** The VM can serve OpenCode, even if T3 has not connected yet. */
@@ -287,6 +288,13 @@ export class Fleet extends EventEmitter<FleetEvents> {
   private readonly deleting = new Map<string, string>();
   private closed = false;
   readonly bases: Bases;
+  readonly githubApps: GitHubApps;
+  /** The GitHub App tokens written to each machine, so they are written again only when they change. */
+  private readonly githubWritten = new WeakMap<Box, string>();
+  /** VMs that lack a GitHub App token now, reported once. */
+  private readonly githubFailed = new Set<string>();
+  /** Repositories being cloned to a VM, or cloned there for one command, which are none of its projects (yet). */
+  private readonly cloning = new Map<string, Set<string>>();
 
   /** Pauses before each try to reconnect a VM whose T3 connection dropped. After the last, it is put to sleep. */
   reconnectPausesMs = [1_000, 5_000, 15_000];
@@ -331,6 +339,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
     readonly openSocket: OpenSocket,
   ) {
     super();
+    this.githubApps = new GitHubApps(secrets);
     this.on("offline", (vmId) => this.opencodes.delete(vmId));
     this.bases = new Bases(
       store,
@@ -898,6 +907,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
         box = this.boxes.get(vmId);
         signal.throwIfAborted();
       }
+      // Asked for while the VM wakes, so they are there once it takes its sign-ins.
+      if (this.githubApps.active) void this.githubTokens(vmId);
       box = await driver.wake({
         key: vm.id,
         size: sizeOf(vm.provider, vm.size),
@@ -1110,7 +1121,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       if (codexAuth) await this.agents.adoptCodex(codexAuth, vm.id);
       watch.lap("read Codex sign-in");
     }
-    const credentials = await this.credentials();
+    const credentials = await this.credentialsFor(vm.id);
     const fingerprint = credentialsFingerprint(credentials, this.store.encryption);
     signal?.throwIfAborted();
     // Woken for OpenCode on a VM it ran on before, so its files and sign-ins are there: it starts beside the preparing.
@@ -1122,6 +1133,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
     const previewing = box.preview(t3Port);
     previewing.catch(() => {});
     const setup = await preparing;
+    this.githubWritten.set(box, JSON.stringify(credentials.githubTokens));
     signal?.throwIfAborted();
     this.refuseDistrusted(vm.id);
     const preview = await previewing;
@@ -1240,7 +1252,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       const backend = this.backend(vmId);
       const box = this.boxes.get(vmId);
       if (!vm || !backend || !box) return;
-      const credentials = await this.credentials();
+      const credentials = await this.credentialsFor(vmId);
       const fingerprint = credentialsFingerprint(credentials, this.store.encryption);
       const update = this.t3Update(vm)?.version;
       if (vm.t3Credentials === fingerprint && !update) return;
@@ -1321,8 +1333,10 @@ export class Fleet extends EventEmitter<FleetEvents> {
     const vm = this.store.vm(vmId);
     const box = this.boxes.get(vmId);
     if (!vm || !box) return null;
-    const { github, env, codexAuthJson, claudeOAuthToken, anthropicAuthToken, opencodeApiKey } = await this.credentials();
-    const known = [vm.t3Token, vm.opencodePassword, github?.token, claudeOAuthToken, anthropicAuthToken, opencodeApiKey];
+    const { githubTokens = [], env, codexAuthJson, claudeOAuthToken, anthropicAuthToken, opencodeApiKey } = await this.credentialsFor(vmId);
+    // The saved GitHub token also where an app took its place, as T3 may have started with it.
+    const github = [this.secrets.get("github.token"), ...githubTokens.map(({ token }) => token)];
+    const known = [vm.t3Token, vm.opencodePassword, ...github, claudeOAuthToken, anthropicAuthToken, opencodeApiKey];
     return readT3Log(box, [...known.filter((value) => typeof value === "string"), ...Object.values(env ?? {}), ...strings(codexAuthJson && JSON.parse(codexAuthJson))]);
   }
 
@@ -1332,14 +1346,16 @@ export class Fleet extends EventEmitter<FleetEvents> {
       const box = this.boxes.get(vmId);
       return box ? [{ vmId, box }] : [];
     });
-    const credentials = await this.credentials();
-    const fingerprint = credentialsFingerprint(credentials, this.store.encryption);
+    // Once for all, so VMs behind on them show it even when none is awake.
+    await this.credentials();
     await Promise.all(
       awake.map(({ vmId, box }) =>
         this.exclusive(vmId, async () => {
           if (!this.backend(vmId)) return;
+          const credentials = await this.credentialsFor(vmId);
           this.noteGiven(vmId, credentials);
-          await writeCredentials(box, credentials, fingerprint);
+          await writeCredentials(box, credentials, credentialsFingerprint(credentials, this.store.encryption));
+          this.githubWritten.set(box, JSON.stringify(credentials.githubTokens));
           if (credentials.codexAuthJson) this.codexGiven.set(box, credentials.codexAuthJson);
         }).catch(() => this.traffic.record({ kind: "provider", operation: "write sign-ins", vmId, status: "error" })),
       ),
@@ -1524,7 +1540,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
    */
   async install(newVmId: string, box: Box, vm: VmRow, signal?: AbortSignal) {
     const version = this.t3Update(vm)?.version ?? vm.t3Version ?? (await this.t3Version());
-    const credentials = await this.credentials();
+    const credentials = await this.credentialsFor(vm.id);
     signal?.throwIfAborted();
     this.noteGiven(newVmId, credentials);
     await prepareVm(box, version, credentials, credentialsFingerprint(credentials, this.store.encryption), signal);
@@ -1592,13 +1608,17 @@ export class Fleet extends EventEmitter<FleetEvents> {
     const vm = this.store.vm(vmId);
     if (!vm || vm.distrustedAt !== null) return;
     // It got its sign-ins before VM Bridge noted them, so it counts as having what every VM gets now.
-    if (vm.t3Credentials !== null && this.store.given(vmId).length === 0) this.noteGiven(vmId, await this.credentials());
+    if (vm.t3Credentials !== null && this.store.given(vmId).length === 0) {
+      const saved = this.secrets.get("github.token");
+      this.noteGiven(vmId, { ...(await this.credentials()), ...(saved && { githubTokens: [{ owner: "*", token: saved }] }) });
+    }
     this.store.setDistrusted(vmId, Date.now());
     this.store.updateVm(vmId, { t3Token: null, opencodePassword: null });
     // One made for a single command stays too, until the user deletes it.
     const { [vmId]: _temporary, ...temporary } = this.settings.get("temporaryVms");
     this.settings.set("temporaryVms", temporary);
     this.traffic.record({ kind: "system", operation: "VM marked as not trusted", vmId, status: "ok" });
+    void this.githubApps.revoke(vmId);
     // Now, rather than once a wake or update running on it lets go of its lock below.
     const backend = this.backends.get(vmId);
     this.backends.delete(vmId);
@@ -1929,6 +1949,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
       this.prepared.delete(vmId);
       this.waiting.delete(vmId);
       this.reclaimed.delete(vmId);
+      this.cloning.delete(vmId);
+      void this.githubApps.revoke(vmId);
       if (vm.sandboxId && vm.state !== "gone") await this.driver(vm.provider).destroy(vm.sandboxId);
       // A VM asleep as a checkpoint has no sandbox left, only the checkpoint.
       if (vm.checkpoint) await this.driver(vm.provider).deleteCheckpoint(vm.checkpoint);
@@ -2329,6 +2351,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       }
       if (signal && !project.vms.some((entry) => entry.vmId === vmId)) this.store.addProjectVm(projectId, vmId);
       this.store.setCheckout(projectId, vmId, checkoutPath);
+      this.cloning.get(vmId)?.delete(project.url);
       this.emit("changed");
       signal?.throwIfAborted();
     } finally {
@@ -2636,6 +2659,10 @@ printf '%s' "$base"`,
     signal?.throwIfAborted();
     const box = this.boxes.get(vmId);
     if (!box) throw new Error(`VM ${vmId} is not connected.`);
+    const cloning = this.cloning.get(vmId) ?? new Set();
+    this.cloning.set(vmId, cloning.add(project.url));
+    // Its tokens cover only the repositories it holds, so it needs one that covers this one too.
+    await this.writeGitHubTokens(vmId, box);
     const staging = `${root}/clone-${crypto.randomUUID()}`;
     const command = `set -eu\n. ${root}/env\n${cloneProgram(project.url, path, project.branch, staging)}`;
     try {
@@ -2648,6 +2675,7 @@ printf '%s' "$base"`,
       }
       throw new Error(`Cloning failed: ${output}`);
     } catch (error) {
+      cloning.delete(project.url);
       // Why it was stopped, rather than how the provider's SDK reports that.
       signal?.throwIfAborted();
       throw error;
@@ -2749,6 +2777,7 @@ printf '%s' "$base"`,
     const used = new Set([...this.settings.get("providers"), ...this.store.vms().map((vm) => vm.provider)]);
     // So the dashboard can tell sleeping VMs behind on sign-ins or variables before any VM wakes.
     void this.credentials().catch(() => {});
+    void this.checkGitHubApps().catch(() => {});
     // Builds first, so `reap` leaves their VMs alone.
     this.prepareBases();
     void this.bases.reap().catch(() => {});
@@ -2768,7 +2797,8 @@ printf '%s' "$base"`,
   private async credentials(): Promise<VmCredentials> {
     const token = this.secrets.get("github.token");
     const account = this.settings.get("github");
-    const github = token && account ? { token, login: account.login, name: account.name ?? account.login, email: account.email } : undefined;
+    const saved = token && account ? { token, login: account.login, name: account.name ?? account.login, email: account.email } : undefined;
+    const github = this.githubApps.active ? this.author(saved) : saved;
     const env = envVars(this.secrets);
     const credentials: VmCredentials = {
       ...(await this.agents.vmSecrets()),
@@ -2781,6 +2811,67 @@ printf '%s' "$base"`,
       this.emit("changed");
     }
     return credentials;
+  }
+
+  /** With a GitHub App no token goes into a VM's environment, where it could not be renewed. Commits stay the person's. */
+  private author(saved: VmCredentials["github"]): VmCredentials["github"] {
+    const app = this.githubApps.author;
+    if (saved) return { login: saved.login, name: saved.name, email: saved.email };
+    return app && { login: app.name, ...app };
+  }
+
+  /** What one VM gets: what every VM gets, and with a GitHub App the tokens for its own repositories. */
+  private async credentialsFor(vmId: string): Promise<VmCredentials> {
+    const credentials = await this.credentials();
+    return this.githubApps.active ? { ...credentials, githubTokens: await this.githubTokens(vmId) } : credentials;
+  }
+
+  private async githubTokens(vmId: string): Promise<OwnerToken[]> {
+    const held = this.store.projects().filter((project) => project.vms.some((entry) => entry.vmId === vmId));
+    const names = [...held.map((project) => project.url), ...(this.cloning.get(vmId) ?? [])].flatMap((url) => githubName(url) ?? []);
+    const { tokens, missing, error } = await this.githubApps.vmTokens(vmId, [...new Set(names)]);
+    const operation = "renew GitHub App tokens";
+    if (error && !this.githubFailed.has(vmId)) {
+      this.githubFailed.add(vmId);
+      this.failed(operation, error, { vmId });
+    } else if (!error && this.githubFailed.delete(vmId)) this.traffic.record({ kind: "provider", operation, vmId, status: "ok" });
+    // The saved token goes only to a VM with a repository no app reaches.
+    const saved = missing.length ? this.secrets.get("github.token") : undefined;
+    return saved ? [...tokens, { owner: "*", token: saved }] : tokens;
+  }
+
+  /** `owner/name` of the GitHub repositories VM Bridge holds. */
+  githubRepositories() {
+    return [...new Set(this.store.projects().flatMap((project) => githubName(project.url) ?? []))];
+  }
+
+  /** Looks up on GitHub what the user's apps reach now. */
+  async checkGitHubApps() {
+    await this.githubApps.check(this.githubRepositories());
+    this.emit("changed");
+  }
+
+  private async writeGitHubTokens(vmId: string, box: Box) {
+    if (!this.githubApps.active) return;
+    const credentials = await this.credentialsFor(vmId);
+    const written = JSON.stringify(credentials.githubTokens);
+    if (!credentials.githubTokens || this.githubWritten.get(box) === written) return;
+    this.noteGiven(vmId, credentials);
+    await writeGitHubTokens(box, credentials.githubTokens);
+    this.githubWritten.set(box, written);
+  }
+
+  /** Gives awake VMs new GitHub App tokens before theirs run out, and when what an app reaches changed. Restarts nothing. */
+  async renewGitHubTokens() {
+    if (!this.githubApps.active) return;
+    await Promise.all(
+      [...this.prepared].map((vmId) =>
+        this.exclusive(vmId, async () => {
+          const box = this.prepared.has(vmId) ? this.boxes.get(vmId) : undefined;
+          if (box) await this.writeGitHubTokens(vmId, box);
+        }).catch((error: unknown) => this.failed("renew GitHub App tokens", error, { vmId })),
+      ),
+    );
   }
 
   /**

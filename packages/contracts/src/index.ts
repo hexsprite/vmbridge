@@ -773,6 +773,34 @@ export interface GitHubAccount {
   checkedAt: number;
 }
 
+/** A GitHub App the user made for VM Bridge on one account. It gives VMs tokens that last an hour. */
+export interface GitHubAppInfo {
+  id: number;
+  name: string;
+  /** The account or organization it is on, whose repositories it can reach. */
+  owner: string;
+  avatarUrl: string;
+  /** Installed on GitHub, so VMs get its tokens. */
+  installed: boolean;
+  error: string | null;
+  /** GitHub's page to install it, and to choose its repositories later. */
+  installUrl: string;
+  settingsUrl: string;
+}
+
+/** GitHub's form that makes an app, filled in. The browser posts `manifest` to `action`. */
+export interface GitHubAppForm {
+  action: string;
+  manifest: string;
+}
+
+/** What a VM holding the repository gets for it: an app's one-hour token, the saved token, or nothing. */
+export interface GitHubRepositoryAccess {
+  /** `owner/name` */
+  repo: string;
+  access: "app" | "token" | "none";
+}
+
 export interface BridgeSettings {
   /** The name T3 shows for this machine. */
   machineName: string;
@@ -807,6 +835,9 @@ export interface Overview {
   defaultProvider: ProviderId | null;
   repoRules: RepoRule[];
   github: GitHubAccount | null;
+  githubApps: GitHubAppInfo[];
+  /** The GitHub repositories VM Bridge holds, once an app is installed. */
+  githubAccess: GitHubRepositoryAccess[];
   agents: AgentProfile[];
   /** Names of the environment variables every VM gets. Their values never leave VM Bridge's server. */
   env: string[];

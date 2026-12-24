@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { AgentSecrets } from "../agent-auth/profiles.ts";
 import type { Encryption } from "../encryption.ts";
+import type { OwnerToken } from "../github-app.ts";
 import type { Box } from "../providers/index.ts";
 import { isNewer } from "../release.ts";
 import agents from "./agents/package.json" with { type: "json" };
@@ -106,6 +107,10 @@ const codexAuthPath = `${root}/codex/auth.json`;
 
 const gitConfigPath = `${root}/gitconfig`;
 const gitCredentialsPath = `${root}/git-credentials`;
+/** With a GitHub App: a token for each owner, what prints one of them, and the `gh` that uses it. */
+const githubTokensPath = `${root}/github-tokens`;
+const githubTokenPath = `${root}/github-token`;
+const ghWrapperPath = `${root}/github-bin/gh`;
 /** The fingerprint of the sign-ins the running T3 server read from the env file when it started. */
 const startedCredentialsPath = `${t3DataDir}/credentials`;
 /** The npm `t3` version the running T3 server started as. */
@@ -113,7 +118,13 @@ const startedVersionPath = `${t3DataDir}/version`;
 
 /** Credentials VM Bridge passes into a VM. Agents and git use only these, never the provider's. */
 export interface VmCredentials extends AgentSecrets {
-  github?: { token: string; login: string; name: string; email: string };
+  /** Without a token when a GitHub App is installed, as then `githubTokens` holds them. */
+  github?: { token?: string; login: string; name: string; email: string };
+  /**
+   * With a GitHub App: tokens for the repositories on this VM, by owner. They last an hour, so git and gh read them on
+   * each run and nothing keeps them in its environment. The owner `*`, which comes last, stands for every other one.
+   */
+  githubTokens?: OwnerToken[];
   /** Environment variables set in the dashboard. Absent rather than empty, so having none leaves the fingerprint as it was. */
   env?: Record<string, string>;
 }
@@ -208,6 +219,7 @@ function envFile(credentials: VmCredentials, fingerprint: string) {
   const lines = [
     `unset ${providerVars.join(" ")}`,
     toolPath,
+    ...(credentials.githubTokens ? [`export PATH="${root}/github-bin:$PATH"`] : []),
     // Every VM is a sandbox. Some providers (Vast.ai) only give root, and Claude Code refuses to skip its permission
     // prompts as root unless this says it is in one.
     "export IS_SANDBOX=1",
@@ -228,11 +240,12 @@ const gitValue = (value: string) => `"${value.replaceAll("\\", "\\\\").replaceAl
  * Git setup every VM includes from its global config. The empty helper drops any credential helper
  * the provider set for github.com, so git only ever uses VM Bridge's token.
  */
-function gitConfig(github: VmCredentials["github"]) {
+function gitConfig({ github, githubTokens }: VmCredentials) {
   const lines = ['[credential "https://github.com"]', "\thelper ="];
+  if (githubTokens) lines.push("\tuseHttpPath = true", `\thelper = !bash ${githubTokenPath}`);
+  else if (github) lines.push(`\thelper = store --file ${gitCredentialsPath}`);
   if (github) {
     lines.push(
-      `\thelper = store --file ${gitCredentialsPath}`,
       "[user]",
       `\tname = ${gitValue(github.name)}`,
       `\temail = ${gitValue(github.email)}`,
@@ -244,6 +257,69 @@ function gitConfig(github: VmCredentials["github"]) {
   }
   return `${lines.join("\n")}\n`;
 }
+
+/**
+ * Git's credential helper with `get`, else prints the token for the owner given, or fails when the VM has none for it.
+ * Git then goes on without one, which is enough for a public repository.
+ */
+const githubTokenScript = `#!/bin/bash
+owner="$1"
+if [ "$1" = get ]; then
+  owner=
+  while IFS='=' read -r key value && [ -n "$key" ]; do
+    if [ "$key" = path ]; then owner="\${value%%/*}"; fi
+  done
+elif [ "$1" = store ] || [ "$1" = erase ]; then exit 0
+fi
+owner="$(printf %s "$owner" | LC_ALL=C tr A-Z a-z)"
+while read -r name token; do
+  if [ "$name" = "$owner" ] || [ "$name" = "*" ]; then
+    if [ "$1" = get ]; then printf 'username=x-access-token\\npassword=%s\\n' "$token"; else printf %s "$token"; fi
+    exit 0
+  fi
+done < ${githubTokensPath}
+[ "$1" = get ]
+`;
+
+/**
+ * gh with the token for the repository it is asked about, read on each run: named with -R or GH_REPO, by an API path, a
+ * GitHub address or \`gh repo\`, else the checkout it runs in. A token the caller set stays.
+ */
+const ghWrapper = `#!/bin/bash
+here=${root}/github-bin:
+PATH="\${PATH//$here/}"
+[ -z "\${GH_TOKEN:-}\${GITHUB_TOKEN:-}" ] || exec gh "$@"
+address='^((https|ssh)://([^/@]+@)?github[.]com/|git@github[.]com:|github[.]com/)?([A-Za-z0-9-]+)/[^/]+'
+api='^(https://api[.]github[.]com)?/?(repos|orgs|users)/([A-Za-z0-9-]+)'
+token=
+# Only an owner this VM has a token for counts, so a branch such as fix/login is not taken for one.
+of() { [ -n "$token" ] || token="$(bash ${githubTokenPath} "$1")"; }
+named() { if [[ "$1" =~ $address ]]; then of "\${BASH_REMATCH[4]}"; fi; }
+before=
+for word in "$@"; do
+  case "$before" in -R|--repo) token=; named "$word"; break ;; esac
+  case "$word" in
+    --repo=*) token=; named "\${word#--repo=}"; break ;;
+    -R?*) token=; named "\${word#-R}"; break ;;
+    https://github.com/*) named "$word" ;;
+    *) if [ "$1" = api ] && [[ "$word" =~ $api ]]; then of "\${BASH_REMATCH[3]}"; elif [ "$1" = repo ]; then named "$word"; fi ;;
+  esac
+  before="$word"
+done
+[ -n "$token" ] || named "\${GH_REPO:-}"
+if [ -z "$token" ]; then
+  remote="$(git config --get-regexp '^remote[.].*[.]gh-resolved$' 2>/dev/null | head -n 1 | cut -d' ' -f1)"
+  remote="\${remote#remote.}"
+  remote="\${remote%.gh-resolved}"
+  named "$(git remote get-url "\${remote:-origin}" 2>/dev/null)"
+fi
+# Any of the VM's tokens reads other public repositories.
+[ -n "$token" ] || read -r _ token < ${githubTokensPath}
+[ -z "$token" ] || export GH_TOKEN="$token"
+exec gh "$@"
+`;
+
+const githubTokenFile = (tokens: OwnerToken[]) => tokens.map(({ owner, token }) => `${owner} ${token}\n`).join("");
 
 /** Written by the setup script once it succeeds, holding `setupStamp` of the version it set up. */
 export const setupStampPath = `${root}/setup-stamp`;
@@ -551,10 +627,11 @@ export async function check(box: Box, command: string, what: string, timeoutMs =
 
 /**
  * Identifies the sign-ins and variables a T3 server starts with, to tell when a running one has older ones. Codex counts by
- * sign-in rather than by auth.json, which changes every time its tokens refresh and needs no restart.
+ * sign-in rather than by auth.json, which changes every time its tokens refresh and needs no restart. A GitHub App's
+ * tokens do not count either: git and gh read them on each run.
  */
 export function credentialsFingerprint(credentials: VmCredentials, encryption: Encryption) {
-  const { codexAuthJson: _refreshes, ...rest } = credentials;
+  const { codexAuthJson: _refreshes, githubTokens: _renews, ...rest } = credentials;
   return encryption.fingerprint(JSON.stringify(rest));
 }
 
@@ -564,9 +641,14 @@ const installOpenCode = `command -v opencode >/dev/null || { npm install -g --pr
 /**
  * Writes a file atomically, creating its folder, from base64 on stdin. Its temporary file gets a new name every time:
  * while Boat restores a VM's disk after resuming it on another machine, a file made under a name that the disk's last
- * snapshot recorded as deleted can vanish, which a name reused on every wake always is.
+ * snapshot recorded as deleted can vanish, which a name reused on every wake always is. A script can be run from the
+ * moment it is there.
  */
-export const put = `put() { local temp; mkdir -p "\${1%/*}" && temp="$(mktemp "$1.vmbridge-XXXXXX")" && { base64 -d > "$temp" && mv -f "$temp" "$1" || { rm -f "$temp"; return 1; }; }; }`;
+export const put = `put() {
+  local temp
+  mkdir -p "\${1%/*}" && temp="$(mktemp "$1.vmbridge-XXXXXX")" || return 1
+  { base64 -d > "$temp" && { [ "$(head -c 2 "$temp" | tr -d '\\0')" != '#!' ] || chmod 700 "$temp"; } && mv -f "$temp" "$1"; } || { rm -f "$temp"; return 1; }
+}`;
 
 /**
  * Shell lines writing each file with `put`. The content goes as base64 in a quoted heredoc, so it never reaches a
@@ -620,12 +702,17 @@ export async function runProgram(box: Box, body: string, what: string, timeoutMs
 
 /** The sign-in files to write, Codex's aside, and those to delete because their sign-in is gone. */
 function signIns(credentials: VmCredentials, fingerprint: string) {
-  const { github, codexAuthJson } = credentials;
-  const files: Record<string, string> = { [`${root}/env`]: envFile(credentials, fingerprint), [gitConfigPath]: gitConfig(github) };
-  if (github) files[gitCredentialsPath] = `https://${encodeURIComponent(github.login)}:${encodeURIComponent(github.token)}@github.com\n`;
+  const { github, githubTokens, codexAuthJson } = credentials;
+  const files: Record<string, string> = { [`${root}/env`]: envFile(credentials, fingerprint), [gitConfigPath]: gitConfig(credentials) };
+  if (github?.token) files[gitCredentialsPath] = `https://${encodeURIComponent(github.login)}:${encodeURIComponent(github.token)}@github.com\n`;
+  if (githubTokens) {
+    files[githubTokensPath] = githubTokenFile(githubTokens);
+    files[githubTokenPath] = githubTokenScript;
+    files[ghWrapperPath] = ghWrapper;
+  }
+  const kept = [gitCredentialsPath, githubTokensPath, githubTokenPath, ghWrapperPath, ...(codexAuthJson ? [] : [codexAuthPath])];
   // Older versions kept the GitHub token in `github` too.
-  const removed = [`${root}/github`, ...(github ? [] : [gitCredentialsPath]), ...(codexAuthJson ? [] : [codexAuthPath])];
-  return { files, removed };
+  return { files, removed: [`${root}/github`, ...kept.filter((path) => !(path in files))] };
 }
 
 /**
@@ -636,6 +723,11 @@ export async function writeCredentials(box: Box, credentials: VmCredentials, fin
   const { files, removed } = signIns(credentials, fingerprint);
   if (credentials.codexAuthJson) files[codexAuthPath] = credentials.codexAuthJson;
   await runProgram(box, ["umask 077", put, writes(files), `rm -f ${removed.join(" ")}`].join("\n"), "Writing sign-ins");
+}
+
+/** Replaces the GitHub App tokens on a VM. Git and gh read them on their next command. */
+export async function writeGitHubTokens(box: Box, tokens: OwnerToken[]) {
+  await runProgram(box, ["umask 077", put, writes({ [githubTokensPath]: githubTokenFile(tokens) })].join("\n"), "Writing GitHub tokens");
 }
 
 /** What `startT3` needs to know about a T3 server, as found in the VM. */

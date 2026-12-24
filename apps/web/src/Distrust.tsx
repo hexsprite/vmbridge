@@ -52,7 +52,7 @@ export function Distrust({ overview }: { overview: Overview }) {
   return (
     <Dialog open onOpenChange={(next) => !next && close()}>
       <DialogContent className="flex max-h-[calc(100dvh-2rem)] flex-col sm:max-w-xl">
-        {vm.distrusted ? <Held vm={vm} held={vm.distrusted.held} agents={overview.agents} onClose={close} /> : <Confirm vm={vm} onClose={close} />}
+        {vm.distrusted ? <Held vm={vm} held={vm.distrusted.held} overview={overview} onClose={close} /> : <Confirm vm={vm} onClose={close} />}
       </DialogContent>
     </Dialog>
   );
@@ -97,7 +97,8 @@ function Confirm({ vm, onClose }: { vm: VmInfo; onClose: () => void }) {
   );
 }
 
-function Held({ vm, held, agents, onClose }: { vm: VmInfo; held: HeldCredential[]; agents: AgentProfile[]; onClose: () => void }) {
+function Held({ vm, held, overview, onClose }: { vm: VmInfo; held: HeldCredential[]; overview: Overview; onClose: () => void }) {
+  const own = `VM Bridge already replaced the passwords it made for this VM${overview.githubApps.some((app) => app.installed) ? " and ended its GitHub App tokens" : ""}.`;
   const action = useAction();
   const ssh = vm.provider === "ssh";
   const trust = () =>
@@ -120,8 +121,9 @@ function Held({ vm, held, agents, onClose }: { vm: VmInfo; held: HeldCredential[
           <DialogDescription>
             {!["sleeping", "gone"].includes(vm.state) ? "VM Bridge is stopping it." : ssh ? "T3 and OpenCode are stopped there. The machine stays on, and other programs an agent started can still run." : "The VM is stopped."}{" "}
             {held.length > 0
-              ? "Copies of these still work until you revoke them. VM Bridge already replaced the passwords it made for this VM."
-              : "It held no sign-ins or variables, and VM Bridge replaced the passwords it made for it."}
+              ? "Copies of these still work until you revoke them."
+              : "It held no sign-ins or variables you need to replace."}{" "}
+            {own}
             {vm.existingMachine && " Keys of your own on that machine are not listed here."}
           </DialogDescription>
         )}
@@ -129,7 +131,7 @@ function Held({ vm, held, agents, onClose }: { vm: VmInfo; held: HeldCredential[
       {held.length > 0 && (
         <ul className="-mx-4 flex min-h-0 flex-col divide-y overflow-y-auto border-y">
           {held.map((entry) => (
-            <HeldRow key={`${entry.kind} ${entry.method} ${entry.profileId ?? entry.name}`} entry={entry} profile={agents.find((profile) => profile.id === entry.profileId)} />
+            <HeldRow key={`${entry.kind} ${entry.method} ${entry.profileId ?? entry.name}`} entry={entry} profile={overview.agents.find((profile) => profile.id === entry.profileId)} />
           ))}
         </ul>
       )}

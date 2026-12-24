@@ -489,7 +489,40 @@ export class Admin {
 
     if (path === "/github/repos" && method === "GET") {
       const token = secrets.get("github.token");
-      return json(token ? await fetchGitHubRepos(token) : []);
+      const [reached, own] = await Promise.all([fleet.githubApps.repositories(), token ? fetchGitHubRepos(token) : []]);
+      return json([...new Set([...reached, ...own])]);
+    }
+    if (section === "github" && id === "apps") {
+      // Every VM gets what follows from the change, as for a new token.
+      const changed = () => {
+        fleet.emit("changed");
+        void hub.credentialsChanged().catch(() => {});
+        hub.emit("config");
+      };
+      if (action === "start" && method === "POST") {
+        const { organization } = await body(request);
+        // The address the browser uses, which sameOrigin checked against the host. GitHub sends the browser back there.
+        const origin = request.headers.get("origin") ?? new URL(request.url).origin;
+        return json(fleet.githubApps.start(origin, organization === undefined || organization === null ? null : text(organization, "The organization")));
+      }
+      if (!action && method === "POST") {
+        const input = await body(request);
+        const app = await fleet.githubApps.finish(text(input.code, "The code"), text(input.state, "The state"));
+        note("secret-changed", `GitHub App ${app.name}`);
+        changed();
+        return json(app);
+      }
+      if (action === "check" && method === "POST") {
+        await fleet.checkGitHubApps();
+        changed();
+        return json(fleet.githubApps.list());
+      }
+      if (action && method === "DELETE") {
+        const removed = fleet.githubApps.remove(Number(action));
+        if (removed) note("secret-removed", `GitHub App ${removed.name}`);
+        changed();
+        return json({ ok: true });
+      }
     }
     if (path === "/repo-rules" && method === "PUT") {
       const { rules } = await body(request);
@@ -1167,13 +1200,17 @@ export class Admin {
       bridge: { id: settings.get("bridgeId"), version: this.deps.version, startedAt: this.deps.startedAt, update: this.availableUpdate() },
       setup: {
         provider: Boolean(defaultProvider),
-        github: secrets.has("github.token"),
+        github: secrets.has("github.token") || fleet.githubApps.active,
         agents: agents.some((profile) => profile.inUse),
       },
       providers: settings.get("providers").map((id) => this.providerInfo(id, problems)),
       defaultProvider,
       repoRules: settings.get("repoRules"),
       github: secrets.has("github.token") ? settings.get("github") : null,
+      githubApps: fleet.githubApps.list(),
+      githubAccess: fleet.githubApps.active
+        ? fleet.githubRepositories().map((repo) => ({ repo, access: fleet.githubApps.reaches(repo) ? "app" : secrets.has("github.token") ? "token" : "none" }))
+        : [],
       agents,
       env: Object.keys(envVars(secrets)),
       settings: {

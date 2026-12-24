@@ -70,11 +70,13 @@ export function openBridge(runtime: BridgeRuntime) {
   });
   const stats = new Stats(fleet, store);
   const openCodeSessions = new OpenCodeSessions(fleet);
-  const pullRequests = new PullRequests(() => secrets.get("github.token"), () => fleet.emit("changed"));
+  // An app's token reads what it reaches, the saved token the rest.
+  const githubToken = async (repository: string) => (await fleet.githubApps.readToken(repository).catch(() => undefined)) ?? secrets.get("github.token");
+  const pullRequests = new PullRequests(githubToken, () => fleet.emit("changed"));
   const usage = new Usage(store, () => fleet.connected(), (vmId) => fleet.waitingForMachine(vmId));
   for (const event of ["changed", "awake", "offline"] as const) fleet.on(event, () => usage.sync());
-  const branches = new RemoteBranches(() => secrets.get("github.token"), runtime.resolve);
-  const files = new FileTrees(db, () => secrets.get("github.token"), branches);
+  const branches = new RemoteBranches(githubToken, runtime.resolve);
+  const files = new FileTrees(db, githubToken, branches);
   const budget = new Budget(settings, usage);
   fleet.refusal = (provider) => (isFree(provider) ? null : budget.refusal());
   const facts = new VmFacts(store, budget, fleet);
@@ -92,8 +94,8 @@ export function openBridge(runtime: BridgeRuntime) {
   fleet.on("offline", (vmId) => {
     if (store.vm(vmId)?.state === "sleeping") void files.refresh(store.projects().filter((project) => project.vms.some((entry) => entry.vmId === vmId)));
   });
-  const rpc = new Rpc(hub, clones, branches, traffic, () => secrets.has("github.token"), files, new Terminals(hub), runtime.peers?.(hub));
-  const gateway = new T3Gateway(hub, rpc, clients, openCodeLauncher({ store, hub, clones, traffic, githubToken: () => secrets.get("github.token") }));
+  const rpc = new Rpc(hub, clones, branches, traffic, () => secrets.has("github.token") || fleet.githubApps.active, files, new Terminals(hub), runtime.peers?.(hub));
+  const gateway = new T3Gateway(hub, rpc, clients, openCodeLauncher({ store, hub, clones, traffic, githubToken }));
   const commands = new Commands(hub, clones);
   gateway.commands = commands;
   const moves = new Moves(store, fleet, hub, traffic, commands);
@@ -101,7 +103,7 @@ export function openBridge(runtime: BridgeRuntime) {
     store,
     fleet,
     traffic,
-    (repository, branch) => fetchPullRequestStatus(repository, branch, secrets.get("github.token")),
+    async (repository, branch) => fetchPullRequestStatus(repository, branch, await githubToken(repository)),
     runtime.openCodeDomain,
   );
   const ports = new VmPorts(store, fleet, rpc.localServers, runtime.openCodeDomain);

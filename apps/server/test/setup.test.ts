@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Box } from "../src/providers/index.ts";
 import agents from "../src/vm/agents/package.json" with { type: "json" };
-import { clearCaches, partialClone, prepareBase, prepareVm, removeOldT3, settledRelease, setupStamp, startT3, t3Port, type VmCredentials } from "../src/vm/runtime.ts";
+import { clearCaches, partialClone, prepareBase, prepareVm, removeOldT3, settledRelease, setupStamp, startT3, t3Port, writeCredentials, writeGitHubTokens, type VmCredentials } from "../src/vm/runtime.ts";
 
 // A curl that logs every URL and answers only GitHub CLI release downloads, with a fake gh of the asked version,
 // and only when GH_DOWNLOADS is set, and nodejs.org from the folder NODE_DIST. Everything else fails, as GitHub's API
@@ -314,6 +314,68 @@ describe("VM setup", () => {
       partialClones: ["/workspace/app"],
       t3: { descriptor: '{"orchestrationProtocolVersion":2}', credentials: "fingerprint", version: "1.0.0" },
     });
+  });
+
+  test("with a GitHub App, git and gh use the current token of the repository's owner, read on each run", async () => {
+    const github = { login: "octo", name: "Octo", email: "octo@example.test" };
+    env.GH_DOWNLOADS = "1";
+    await prepareVm(box, "1.0.0", { github, githubTokens: [{ owner: "octo", token: "own-1" }, { owner: "acme", token: "work-1" }] }, "first");
+    writeFileSync(vmFile("gh/bin/gh"), '#!/bin/sh\necho "$GH_TOKEN"\n');
+    const atStart = readFileSync(vmFile("env"), "utf8");
+    // As an agent that started with that environment, whatever VM Bridge writes later.
+    const run = (command: string) => Bun.spawnSync(["bash", "-c", `${atStart}\n${command}`], { env, cwd: dir }).stdout.toString().trim();
+    const password = (url: string) => /^password=(.*)$/m.exec(run(`printf 'url=%s\\n\\n' '${url}' | git credential fill 2>/dev/null`))?.[1];
+    expect(run('echo "[$GH_TOKEN$GITHUB_TOKEN]"')).toBe("[]");
+    expect(password("https://github.com/AcMe/app.git")).toBe("work-1");
+    expect(password("https://github.com/octo/app")).toBe("own-1");
+    // Without a token for it, git goes on without one, and only github.com ever gets one.
+    expect(password("https://github.com/acme-tools/app")).toBeUndefined();
+    expect(password("https://github.com.example/acme/app")).toBeUndefined();
+
+    run("git init -q . && git remote add origin git@github.com:ACME/app.git");
+    const used = {
+      "gh pr list": "work-1",
+      "gh pr create --title octo/app --body x": "work-1",
+      "gh pr list -R octo/app": "own-1",
+      "gh pr view 3 --repo=octo/app": "own-1",
+      "GH_REPO=octo/app gh pr list": "own-1",
+      "gh api repos/octo/app/pulls": "own-1",
+      "gh api -X GET /orgs/ACME/members": "work-1",
+      "gh pr view https://github.com/octo/app/pull/1": "own-1",
+      "gh repo view --branch fix/login octo/app": "own-1",
+      "gh pr view fix/login": "work-1",
+      // Another account's public repository: any token reads it.
+      "cd / && gh repo view cli/cli": "own-1",
+      "GH_TOKEN=mine gh pr list": "mine",
+    };
+    for (const [command, token] of Object.entries(used)) expect([command, run(command)]).toEqual([command, token]);
+    run("git remote add upstream https://github.com/octo/app.git && git config remote.upstream.gh-resolved base");
+    expect(run("gh pr list")).toBe("own-1");
+
+    // An hour later: nothing restarts, and the next command has the new token.
+    await writeGitHubTokens(box, [{ owner: "octo", token: "own-2" }, { owner: "acme", token: "work-2" }]);
+    expect([password("https://github.com/acme/app"), run("gh pr list -R acme/app")]).toEqual(["work-2", "work-2"]);
+    for (const file of ["env", "gitconfig", "github-token", "github-bin/gh"]) expect(readFileSync(vmFile(file), "utf8")).not.toMatch(/own-|work-/);
+    expect([statSync(vmFile("github-tokens")).mode & 0o777, statSync(vmFile("github-bin/gh")).mode & 0o777]).toEqual([0o600, 0o700]);
+  });
+
+  test("a saved token stands in for owners the app does not reach, and is all that is left once the app is gone", async () => {
+    const github = { login: "octo", name: "Octo", email: "octo@example.test" };
+    env.GH_DOWNLOADS = "1";
+    await prepareVm(box, "1.0.0", { github: { ...github, token: "saved" } }, "first");
+    writeFileSync(vmFile("gh/bin/gh"), '#!/bin/sh\necho "$GH_TOKEN"\n');
+    const run = (command: string) => Bun.spawnSync(["bash", "-c", `. "${vmFile("env")}"; ${command}`], { env, cwd: dir }).stdout.toString().trim();
+    const password = (url: string) => /^password=(.*)$/m.exec(run(`printf 'url=%s\\n\\n' '${url}' | git credential fill 2>/dev/null`))?.[1];
+    expect([password("https://github.com/acme/app"), run("gh pr list")]).toEqual(["saved", "saved"]);
+
+    await writeCredentials(box, { github, githubTokens: [{ owner: "octo", token: "hour" }, { owner: "*", token: "saved" }] }, "second");
+    expect([password("https://github.com/octo/app"), password("https://github.com/acme/app")]).toEqual(["hour", "saved"]);
+    expect([run("gh pr list -R octo/app"), run("gh pr list -R acme/app")]).toEqual(["hour", "saved"]);
+    expect(existsSync(vmFile("git-credentials"))).toBe(false);
+
+    await writeCredentials(box, { github: { ...github, token: "saved" } }, "third");
+    expect([password("https://github.com/octo/app"), run("gh pr list -R octo/app")]).toEqual(["saved", "saved"]);
+    expect(["github-tokens", "github-token", "github-bin/gh"].filter((file) => existsSync(vmFile(file)))).toEqual([]);
   });
 
   test("switches OpenCode on in T3 with an OpenCode sign-in, keeping what the user set", async () => {

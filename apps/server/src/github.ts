@@ -2,6 +2,9 @@ import type { GitHubAccount, PullRequest, PullRequestStatus } from "@vmbridge/co
 
 export class GitHubRejected extends Error {}
 
+/** The token to read a repository (`owner/name`) with, or undefined to read it without one. */
+export type GitHubToken = (repository: string) => string | undefined | Promise<string | undefined>;
+
 /**
  * Headers for GitHub's REST API. GitHub answers 403 to a request with no User-Agent, and only some runtimes add one:
  * Bun does, Cloudflare Workers do not.
@@ -133,7 +136,7 @@ export class PullRequests {
   private readonly looking = new Set<string>();
 
   constructor(
-    private readonly token: () => string | undefined,
+    private readonly token: GitHubToken,
     private readonly changed: () => void,
     private readonly fetch = fetchPullRequest,
   ) {}
@@ -141,16 +144,22 @@ export class PullRequests {
   get(repository: string, branch: string): PullRequest | null {
     const key = `${repository}#${branch}`;
     const held = this.held.get(key);
-    const token = this.token();
-    if (token && !this.looking.has(key) && (!held || Date.now() - held.at >= pullRequestMaxAgeMs)) {
+    if (!this.looking.has(key) && (!held || Date.now() - held.at >= pullRequestMaxAgeMs)) {
       this.looking.add(key);
-      void this.fetch(repository, branch, token)
+      void this.lookup(repository, branch)
         .then((pullRequest) => {
+          if (pullRequest === undefined) return;
           this.held.set(key, { pullRequest, at: Date.now() });
           if (JSON.stringify(pullRequest) !== JSON.stringify(held?.pullRequest ?? null)) this.changed();
         })
         .finally(() => this.looking.delete(key));
     }
     return held?.pullRequest ?? null;
+  }
+
+  /** Undefined without a token. */
+  private async lookup(repository: string, branch: string) {
+    const token = await this.token(repository);
+    return token ? this.fetch(repository, branch, token) : undefined;
   }
 }

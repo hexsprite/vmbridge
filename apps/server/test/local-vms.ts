@@ -108,11 +108,16 @@ export function localVms(dir: string, github: Record<string, string> = {}) {
       return { exitCode: 0, timedOut: false };
     }
     if (input.signal?.aborted) return { exitCode: null, timedOut: true };
+    // Files a program writes are base64, so their paths are moved in there too.
+    const stdin = input.stdin?.replace(
+      /(<<'VMBRIDGE_FILE'\n)([A-Za-z0-9+/=\n]*)(VMBRIDGE_FILE)/g,
+      (_, start: string, data: string, end: string) => `${start}${Buffer.from(local(id, Buffer.from(data, "base64").toString())).toString("base64")}\n${end}`,
+    );
     // Its own process group, all of which goes when it is stopped, as every provider does.
     const child = Bun.spawn(["sh", "-c", local(id, input.command)], {
       cwd: local(id, input.cwd),
       env: { PATH: process.env.PATH ?? "", HOME: home(id), ...input.env },
-      stdin: input.stdin === undefined ? "ignore" : new Blob([local(id, input.stdin)]),
+      stdin: stdin === undefined ? "ignore" : new Blob([local(id, stdin)]),
       stdout: "pipe",
       stderr: "pipe",
       detached: true,

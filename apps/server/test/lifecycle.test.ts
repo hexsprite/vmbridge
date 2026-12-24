@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, setSystemTime, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -34,6 +34,7 @@ import { T3Rejected } from "../src/vm/backend.ts";
 import { VmFacts } from "../src/vm/facts.ts";
 import { vmSkill } from "../src/vm/vm-skill.ts";
 import { programFiles } from "./vm-program.ts";
+import { fakeGitHub } from "./fake-github.ts";
 import { testEncryption } from "./key.ts";
 
 /** No resource readings: placement goes by thread counts and size labels alone. */
@@ -3912,6 +3913,195 @@ describe("a VM the user does not trust", () => {
     db.run("DELETE FROM vm_credentials");
     await fleet.distrust(vm.id);
     expect(heldBy(store.given(vm.id), saved(context), testEncryption)).toMatchObject([{ kind: "github", name: "octocat", method: "fine-grained", inUse: true }]);
+  });
+});
+
+describe("a GitHub App", () => {
+  const realFetch = globalThis.fetch;
+  const account = { login: "octocat", name: null, avatarUrl: "", profileUrl: "", email: "1+octocat@users.noreply.github.com", scopes: null, expiresAt: null, checkedAt: 1 };
+  const tokensPath = "/workspace/.vmbridge/github-tokens";
+  afterEach(() => {
+    globalThis.fetch = realFetch;
+    setSystemTime();
+  });
+
+  async function withApp(...repositories: string[]) {
+    const context = idleFleet();
+    const { fleet, store, files, driver, box } = context;
+    const github = fakeGitHub();
+    globalThis.fetch = github.fetch(realFetch);
+    const { action } = fleet.githubApps.start("http://a", null);
+    await fleet.githubApps.finish(github.create(), new URL(action).searchParams.get("state")!);
+    github.install("octocat", ...repositories);
+    await fleet.checkGitHubApps();
+    const project = (id: string, repo: string) => store.insertProject({ id, url: `https://github.com/${repo}.git`, branch: null, title: id, createdAt: 0 });
+    /** What the VM's tokens cover, by owner. */
+    const given = () => Object.fromEntries((files[tokensPath] ?? "").split("\n").filter(Boolean).map((line) => [line.split(" ")[0], github.covers(line.split(" ")[1]!) ?? line.split(" ")[1]]));
+    driver.create = async () => box;
+    return { ...context, github, project, given };
+  }
+
+  test("gives a VM tokens for the repositories on it, before it clones another, and never in the environment", async () => {
+    const { fleet, store, secrets, settings, github, project, given, files, box } = await withApp("octocat/app", "octocat/web", "octocat/private");
+    secrets.set("github.token", "ghp_saved");
+    settings.set("github", account);
+    project("p1", "octocat/app");
+    project("p2", "octocat/web");
+    const cloned: unknown[] = [];
+    const run = box.run.bind(box);
+    box.run = ((command: string, options?: object) => {
+      if (command.includes("git clone")) cloned.push(given());
+      return run(command, options as never);
+    }) as typeof box.run;
+    const vmId = await fleet.place("p1");
+    await fleet.place("p2");
+    expect(cloned).toEqual([{ octocat: ["octocat/app"] }, { octocat: ["octocat/app", "octocat/web"] }]);
+    expect(files[envPath]).not.toMatch(/export G\w+_TOKEN|ghs_/);
+    expect(Object.values(files).join()).not.toContain("ghp_saved");
+    // Every token GitHub handed out covers only what the VM held then.
+    expect([...github.state.tokens.values()].flatMap((token) => token.repositories)).not.toContain("octocat/private");
+    expect(fleet.behind(store.vm(vmId)!)).toBe(false);
+  });
+
+  test("the branches a clone leaves for later come with a token that works then, also for a checkout of one command", async () => {
+    const { fleet, github, project, given, files, box } = await withApp("octocat/app", "octocat/web");
+    project("p1", "octocat/app");
+    const rest = gate();
+    const fetching: string[] = [];
+    const run = box.run.bind(box);
+    box.run = (async (command: string, options?: { stdin?: string }) => {
+      const program = options?.stdin ?? command;
+      if (program.includes("git clone")) return ok("partial\n");
+      if (!program.includes("git pack-refs")) return run(command, options);
+      fetching.push(program);
+      await rest.promise;
+      return ok();
+    }) as typeof box.run;
+    const vmId = await fleet.place("p1");
+    const path = await fleet.cloneAside(vmId, "https://github.com/octocat/web.git");
+    expect([fetching.length, fleet.partialClone(vmId, path)]).toEqual([2, true]);
+    const first = files[tokensPath];
+    setSystemTime(Date.now() + 45 * 60_000);
+    await fleet.renewGitHubTokens();
+    expect(files[tokensPath]).not.toBe(first);
+    expect(given()).toEqual({ octocat: ["octocat/app", "octocat/web"] });
+    rest.release();
+    await fleet.wholeClone(vmId, path);
+  });
+
+  test("T3's log is shown without the VM's tokens or the saved one", async () => {
+    const { fleet, secrets, project, files, box } = await withApp("octocat/app");
+    secrets.set("github.token", "ghp_saved_token");
+    project("p1", "octocat/app");
+    const vmId = await fleet.place("p1");
+    const run = box.run.bind(box);
+    box.run = (async (command: string, options?: { stdin?: string }) => {
+      const path = /tail .* > (\S+)$/.exec(command)?.[1];
+      if (path) files[path] = `Ooctocat ${files[tokensPath]!.trim().split(" ")[1]} ghp_saved_token ready\n`;
+      return run(command, options);
+    }) as typeof box.run;
+    expect(await fleet.t3Log(vmId)).toBe("octocat [hidden] [hidden] ready");
+  });
+
+  test("the saved token goes only to a VM with a repository the app does not reach", async () => {
+    const { fleet, store, secrets, settings, project, given } = await withApp("octocat/app");
+    secrets.set("github.token", "ghp_saved");
+    settings.set("github", account);
+    project("p1", "octocat/app");
+    project("p2", "acme/web");
+    const vmId = await fleet.place("p1");
+    expect(given()).toEqual({ octocat: ["octocat/app"] });
+    expect(store.given(vmId)).toEqual([]);
+    await fleet.place("p2");
+    expect(given()).toEqual({ octocat: ["octocat/app"], "*": "ghp_saved" });
+    // So the user is told to replace it when this VM turns bad.
+    expect(store.given(vmId)).toMatchObject([{ kind: "github", name: "octocat", method: "classic" }]);
+  });
+
+  test("an awake VM gets a new token before its own runs out, with nothing restarted, and a woken one as it wakes", async () => {
+    const { fleet, github, project, given, files, server, calls, events } = await withApp("octocat/app");
+    project("p1", "octocat/app");
+    const vmId = await fleet.place("p1");
+    const first = files[tokensPath];
+    const before = [calls.length, server.starts, server.restarts];
+    await fleet.renewGitHubTokens();
+    expect(calls).toHaveLength(before[0]!);
+    setSystemTime(Date.now() + 45 * 60_000);
+    await fleet.renewGitHubTokens();
+    expect(files[tokensPath]).not.toBe(first);
+    expect(given()).toEqual({ octocat: ["octocat/app"] });
+    expect([server.starts, server.restarts]).toEqual(before.slice(1) as [number, number]);
+    expect(fleet.stale(vmId)).toBe(false);
+
+    await fleet.sleep(vmId);
+    const asleep = github.state.requests.length;
+    setSystemTime(Date.now() + 3 * 60 * 60_000);
+    await fleet.renewGitHubTokens();
+    expect(github.state.requests).toHaveLength(asleep);
+    expect(given()).not.toEqual({ octocat: ["octocat/app"] });
+    await fleet.ensure(vmId);
+    expect(given()).toEqual({ octocat: ["octocat/app"] });
+    expect(events.at(-1)).toBe("wake");
+  });
+
+  test("GitHub being down neither stops a wake nor fills the log, and the VM gets its token once it is back", async () => {
+    const { fleet, github, project, given, recorded } = await withApp("octocat/app");
+    project("p1", "octocat/app");
+    const vmId = await fleet.place("p1");
+    await fleet.sleep(vmId);
+    setSystemTime(Date.now() + 2 * 60 * 60_000);
+    github.state.down = true;
+    await fleet.ensure(vmId);
+    for (let i = 0; i < 3; i++) await fleet.renewGitHubTokens();
+    const renewals = () => recorded.filter((event) => event.operation === "renew GitHub App tokens").map((event) => event.status);
+    expect(renewals()).toEqual(["error"]);
+    github.state.down = false;
+    await fleet.renewGitHubTokens();
+    expect(given()).toEqual({ octocat: ["octocat/app"] });
+    expect(renewals()).toEqual(["error", "ok"]);
+  });
+
+  test("a VM nobody trusts loses its tokens at once, and a deleted one too", async () => {
+    const { fleet, github, project, files } = await withApp("octocat/app");
+    project("p1", "octocat/app");
+    const vmId = await fleet.place("p1");
+    const held = () => files[tokensPath]!.trim().split(" ")[1]!;
+    const token = held();
+    await fleet.distrust(vmId);
+    await until(() => github.covers(token) === null);
+    fleet.trust(vmId);
+    await fleet.ensure(vmId);
+    const next = held();
+    expect(github.covers(next)).toEqual(["octocat/app"]);
+    await fleet.destroy(vmId);
+    await until(() => github.covers(next) === null);
+  });
+
+  test("until it is installed, and once it is removed, VMs have the saved token as before", async () => {
+    const context = setup();
+    const { fleet, secrets, settings, files } = context;
+    fleet.onConnect = async () => {};
+    const github = fakeGitHub();
+    globalThis.fetch = github.fetch(realFetch);
+    secrets.set("github.token", "ghp_saved");
+    settings.set("github", account);
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    const before = { ...files };
+    const { action } = fleet.githubApps.start("http://a", null);
+    const app = await fleet.githubApps.finish(github.create(), new URL(action).searchParams.get("state")!);
+    await fleet.shareCredentials();
+    expect(files).toEqual(before);
+    github.install("octocat", "octocat/app");
+    await fleet.checkGitHubApps();
+    await fleet.shareCredentials();
+    expect(files[envPath]).not.toContain("ghp_saved");
+    // Its agents still have the old environment, so T3 restarts once nothing runs there.
+    expect(fleet.stale(vm.id)).toBe(true);
+    fleet.githubApps.remove(app.id);
+    await fleet.shareCredentials();
+    expect(files).toEqual(before);
+    expect(fleet.stale(vm.id)).toBe(false);
   });
 });
 

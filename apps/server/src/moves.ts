@@ -30,7 +30,7 @@ export class MoveRefused extends Error {}
  * Bridge writes on every connect. The rest is work and is copied, such as OpenCode's data and password.
  */
 const installed: Record<string, string[]> = {
-  ".": ["node", "npm", "gh", "t3-home", "env", "gitconfig", "git-credentials", "setup.sh", "start-t3.sh", "setup-stamp"],
+  ".": ["node", "npm", "gh", "t3-home", "env", "gitconfig", "git-credentials", "github-tokens", "github-token", "github-bin", "setup.sh", "start-t3.sh", "setup-stamp"],
   opencode: ["cli", "npm-cache", "cli.lock", "install.log", "server.log", "server.pid"],
   // T3's browser.
   t3: ["tools"],

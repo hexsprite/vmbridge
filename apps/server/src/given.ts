@@ -7,9 +7,11 @@ import type { VmCredentials } from "./vm/runtime.ts";
 export function givenBy(credentials: VmCredentials, encryption: Encryption): GivenCredential[] {
   const entry = (kind: GivenCredential["kind"], name: string, method: HeldCredential["method"], value?: string) =>
     value ? [{ kind, name, method, fingerprint: encryption.fingerprint(value) }] : [];
-  const { github, env = {} } = credentials;
+  const { github, githubTokens, env = {} } = credentials;
+  // An app's own tokens run out within the hour and VM Bridge ends them itself, so only a saved one needs replacing.
+  const saved = github?.token ?? githubTokens?.find(({ owner }) => owner === "*")?.token;
   return [
-    ...(github ? entry("github", github.login, github.token.startsWith("github_pat_") ? "fine-grained" : "classic", github.token) : []),
+    ...(github && saved ? entry("github", github.login, saved.startsWith("github_pat_") ? "fine-grained" : "classic", saved) : []),
     ...entry("codex", "", "chatgpt", credentials.codexSignIn),
     ...entry("claude", "", "setup-token", credentials.claudeOAuthToken),
     ...entry("claude", "", "auth-token", credentials.anthropicAuthToken),

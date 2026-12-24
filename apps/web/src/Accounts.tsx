@@ -29,6 +29,7 @@ import { interrupts } from "@/lib/vm-status";
 import { ago, api, elapsed, useTick } from "./api.ts";
 import { AgentLogo, ProviderLogo } from "./brand.tsx";
 import { CopyButton } from "./CopyButton.tsx";
+import { GitHubApps } from "./GitHubApps.tsx";
 import { Page, Section, type Tab } from "./Page.tsx";
 import { sizePrice } from "./price.tsx";
 import { Private } from "./Private.tsx";
@@ -53,24 +54,34 @@ const listRank = (id: ProviderId) => {
   return index === -1 ? featuredProviders.length : index;
 };
 
+/** The repositories whose VMs get the saved GitHub token, once an app gives the others theirs. Null: every VM gets it. */
+const savedTokenRepos = ({ githubApps, githubAccess }: Overview) =>
+  githubApps.some((app) => app.installed) ? githubAccess.filter((entry) => entry.access === "token").map((entry) => entry.repo) : null;
+
 export function Accounts({ overview }: { overview: Overview }) {
+  const risky = overview.github !== null && savedTokenRepos(overview)?.length !== 0 && githubTokenRisks(overview.github).length > 0;
   const tabs: Tab<AccountsTab>[] = [
     { id: "provider", label: "Providers", icon: Plug01Icon, attention: !overview.setup.provider },
-    { id: "github", label: "GitHub", icon: GithubIcon, attention: !overview.setup.github || (overview.github !== null && githubTokenRisks(overview.github).length > 0) },
+    { id: "github", label: "GitHub", icon: GithubIcon, attention: !overview.setup.github || risky },
     { id: "agents", label: "Agent sign-in", icon: Robot01Icon, attention: !overview.setup.agents },
   ];
   const [tab, setTab] = useQueryState("tab", parseAsStringLiteral(tabs.map((entry) => entry.id)).withDefault(overview.setup.provider ? "agents" : "provider"));
   return (
     <Page title="Accounts" tabs={tabs} tab={tab} onTab={setTab}>
       {tab === "provider" && <Providers overview={overview} />}
-      {tab === "github" && <GitHub account={overview.github} />}
+      {tab === "github" && (
+        <>
+          <GitHubApps overview={overview} />
+          <GitHub account={overview.github} repos={savedTokenRepos(overview)} />
+        </>
+      )}
       {tab === "agents" && <Agents profiles={overview.agents} />}
     </Page>
   );
 }
 
 /** A button that asks before it takes something away. `children` say what that changes. */
-function ConfirmButton({ label, title, onConfirm, children, ...props }: Omit<ComponentProps<typeof Button>, "title"> & { label: string; title: string; onConfirm: () => void }) {
+export function ConfirmButton({ label, title, onConfirm, children, ...props }: Omit<ComponentProps<typeof Button>, "title"> & { label: string; title: string; onConfirm: () => void }) {
   return (
     <AlertDialog>
       <AlertDialogTrigger asChild>
@@ -707,13 +718,13 @@ function ProviderForm({ provider, overview, onSaved }: { provider: ProviderInfo;
   );
 }
 
-function GitHub({ account }: { account: GitHubAccount | null }) {
+function GitHub({ account, repos }: { account: GitHubAccount | null; repos: string[] | null }) {
   const [token, setToken] = useState("");
   const action = useAction();
   const now = Date.now();
   const expiresSoon = account?.expiresAt != null && account.expiresAt - now < 7 * 24 * 60 * 60_000;
   return (
-    <Section title="GitHub">
+    <Section title="Saved token">
       {account && (
         <>
           <Item variant="outline">
@@ -738,7 +749,12 @@ function GitHub({ account }: { account: GitHubAccount | null }) {
                     .then((ok) => ok && toast.success("GitHub disconnected. Sleeping VMs drop the token when they wake. Revoke it on GitHub too."))
                 }
               >
-                VMs can no longer push, open pull requests or clone private repositories. To connect again, you need a token.
+                {repos === null
+                  ? "VMs can no longer push, open pull requests or clone private repositories."
+                  : repos.length === 0
+                    ? "No VM gets this token, so nothing changes for them."
+                    : `VMs can no longer push to ${new Intl.ListFormat("en").format(repos)}, or open pull requests there.`}{" "}
+                To connect again, you need a token.
               </ConfirmButton>
             </ItemActions>
           </Item>
@@ -754,7 +770,11 @@ function GitHub({ account }: { account: GitHubAccount | null }) {
             <dt className="text-muted-foreground">Checked</dt>
             <dd>{ago(account.checkedAt, now)}</dd>
           </dl>
-          <GitHubTokenRisks account={account} />
+          {repos?.length === 0 ? (
+            <p className="rounded-lg border p-3 text-sm">No VM gets this token any more. Disconnect it, then revoke it on GitHub.</p>
+          ) : (
+            <GitHubTokenRisks account={account} repos={repos} />
+          )}
         </>
       )}
       <form
@@ -790,13 +810,13 @@ function GitHub({ account }: { account: GitHubAccount | null }) {
   );
 }
 
-/** Why the saved token is worth replacing. Nothing when it is not. */
-export function GitHubTokenRisks({ account }: { account: GitHubAccount }) {
+/** Why the saved token is worth replacing. Nothing when it is not. With `repos`, only VMs holding one of those get it. */
+export function GitHubTokenRisks({ account, repos }: { account: GitHubAccount; repos?: string[] | null }) {
   const risks = githubTokenRisks(account);
   if (risks.length === 0) return null;
   return (
     <div className="flex flex-col gap-2 rounded-lg border border-warning/40 bg-warning/10 p-3 text-sm">
-      <p className="font-medium">Every VM gets this token</p>
+      <p className="font-medium break-words">{repos ? `VMs with ${new Intl.ListFormat("en").format(repos)} get this token` : "Every VM gets this token"}</p>
       <ul className="flex list-disc flex-col gap-1 pl-4.5">
         {risks.map((risk) => (
           <li key={risk}>{risk}</li>

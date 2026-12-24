@@ -1,5 +1,6 @@
 // The bundle adds <style> tags at runtime (toasts, the canvas) and embeds its fonts as data: URLs. GitHub serves
-// account avatars, and models.dev the logos of the AI providers OpenCode sessions use.
+// account avatars, and models.dev the logos of the AI providers OpenCode sessions use. Accounts posts a form to GitHub
+// to make a GitHub App.
 const contentSecurityPolicy = [
   "default-src 'self'",
   "script-src 'self'",
@@ -9,7 +10,7 @@ const contentSecurityPolicy = [
   "connect-src 'self'",
   "object-src 'none'",
   "base-uri 'none'",
-  "form-action 'self'",
+  "form-action 'self' https://github.com",
   "frame-ancestors 'none'",
 ].join("; ");
 

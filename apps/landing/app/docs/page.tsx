@@ -648,6 +648,17 @@ bun run compile        # dist/vmbridge
                 installed and signed in, so agents can open pull requests.
               </p>
               <p>
+                Better than one token on every VM: under <strong>Accounts</strong>, <strong>GitHub</strong>, create your own GitHub App. GitHub asks you
+                to confirm it and to choose its repositories. Each VM then gets tokens that last an hour and cover only the repositories on that VM.{" "}
+                <Code>git</Code> and <Code>gh</Code> read the current one on each run, and <Code>GH_TOKEN</Code> is no longer set. A tool that needs it
+                can use <Code>gh auth token</Code>. Pull requests come from the app, and commits stay yours. An app covers one account, so make another
+                for each organization. Until then, a VM with a repository the app does not cover also gets your saved token.
+              </p>
+              <p>
+                VM Bridge renews these tokens while a VM is awake. If VM Bridge itself is off for an hour, running VMs can no longer push until it is
+                back.
+              </p>
+              <p>
                 VMs get the Codex sign-in without the token that renews it, so a copy of the file stops working within 10 days. VM Bridge
                 renews it and gives it to every awake VM. While VM Bridge is off, Codex keeps working for at least 5 days on a VM left awake.
               </p>
@@ -837,7 +848,7 @@ bun run compile        # dist/vmbridge
               <List
                 items={[
                   <>
-                    <strong>Encrypted:</strong> provider keys, the GitHub token, environment variables for VMs, each VM&apos;s T3 token, installed
+                    <strong>Encrypted:</strong> provider keys, the GitHub token, your GitHub Apps&apos; private keys, environment variables for VMs, each VM&apos;s T3 token, installed
                     skill files, agent sign-ins and the conversations saved from VMs.
                   </>,
                   <>

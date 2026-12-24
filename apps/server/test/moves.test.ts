@@ -2,6 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { sleepWhenDone } from "../src/gateway/sleep.ts";
+import { fakeGitHub } from "./fake-github.ts";
 import { cleanUp, expectWork, git, isProgram, journal, movingVm, save, sendMessage, until } from "./move-rig.ts";
 
 afterEach(cleanUp);
@@ -283,4 +284,35 @@ test("a move waits for a new checkout's other branches, and those that would not
   expect(git(moved, "branch", "-r").trim().split(/\s*\n\s*/)).toContain("origin/fix");
   await until(() => !fleet.partialClone(vmId, "/workspace/app"), "the fetch to be noted");
   expect([partial(app), git(app, "branch", "-r")]).toEqual([true, ""]);
+}, 60_000);
+
+test("with a GitHub App, the new VM has a token for the VM's repositories before T3 starts there, and it ends with the VM's trust", async () => {
+  const { bridge, vmId, machine, machinesOn } = await movingVm();
+  const { moves, fleet, store } = bridge;
+  const realFetch = globalThis.fetch;
+  const github = fakeGitHub();
+  globalThis.fetch = github.fetch(realFetch);
+  try {
+    store.insertProject({ id: "p2", url: "https://github.com/octocat/app.git", branch: null, title: "octocat-app", createdAt: 2 });
+    store.addProjectVm("p2", vmId);
+    const { action } = fleet.githubApps.start("http://a", null);
+    await fleet.githubApps.finish(github.create(), new URL(action).searchParams.get("state")!);
+    github.install("octocat", "octocat/app");
+    await fleet.checkGitHubApps();
+    await fleet.shareCredentials();
+    // Left by the old machine, so only a token of its own can be on the new one.
+    save(machine.path("workspace/.vmbridge/github-tokens"), "octocat ghs_of_the_old_machine\n");
+    const tokenOn = (at: typeof machine) => readFileSync(at.path("workspace/.vmbridge/github-tokens"), "utf8").trim().split(" ")[1]!;
+    let atStart: string | undefined;
+    bridge.life.before = async (asked) => void (asked.what === "daytona start" && (atStart ??= tokenOn(machinesOn("daytona")[0]!)));
+    await moves.start(vmId, { provider: "daytona" });
+    await moves.settled();
+    expect(github.covers(atStart!)).toEqual(["octocat/app"]);
+    const now = tokenOn(machinesOn("daytona")[0]!);
+    expect(github.covers(now)).toEqual(["octocat/app"]);
+    await fleet.distrust(vmId);
+    await until(() => github.covers(atStart!) === null && github.covers(now) === null, "the tokens to end");
+  } finally {
+    globalThis.fetch = realFetch;
+  }
 }, 60_000);

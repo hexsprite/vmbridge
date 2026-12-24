@@ -66,6 +66,8 @@ export function bridgeJobs(deps: { hub: Hub; fleet: Fleet; boat: BoatSignIn; sta
       },
     },
     { name: "Codex sign-in refresh", everyMs: 60 * 60_000, run: () => fleet.syncCodexAuth().catch(() => {}) },
+    // Tokens from a GitHub App last an hour and are replaced 20 minutes early. Each run asks GitHub only for those due.
+    { name: "GitHub App tokens", everyMs: 60_000, run: () => fleet.renewGitHubTokens() },
     // A T3 release that turned 3 days old reaches the base snapshots within the hour, and each VM just before it next sleeps.
     { name: "T3 update check", everyMs: 60 * 60_000, run: () => fleet.checkT3() },
     { name: "model list check", everyMs: 60 * 60_000, run: () => hub.checkModels() },
