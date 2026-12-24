@@ -1960,6 +1960,12 @@ printf '%s' "$base"`,
     return flight;
   }
 
+  /** `reconcile` for providers whose VMs sleep as checkpoints, so that a sandbox a sleep failed to delete is not billed for long. */
+  async reconcileSleeping() {
+    const asleep = this.store.vms().filter((vm) => vm.checkpoint);
+    await Promise.all([...new Set(asleep.map((vm) => vm.provider))].map((provider) => this.reconcile(provider)));
+  }
+
   private async findUntracked(provider: ProviderId) {
     const driver = this.driver(provider);
     const labels = this.labels();
@@ -1969,8 +1975,9 @@ printf '%s' "$base"`,
       if (sandbox.labels.vmbridge !== labels.vmbridge || !sandbox.key) continue;
       const owner = vmKey.exec(sandbox.key)?.[1];
       if (!owner && !buildKey.test(sandbox.key)) continue;
-      // Read now, not before listing, so a create or wake that finished meanwhile counts.
-      if (this.store.vms().some((vm) => vm.sandboxId === sandbox.id)) continue;
+      // Read now, not before listing, so a create or wake that finished meanwhile counts. A VM asleep as a checkpoint has
+      // no sandbox: one still there is what its sleep failed to delete, and is billed.
+      if (this.store.vms().some((vm) => vm.sandboxId === sandbox.id && !vm.checkpoint)) continue;
       if (owner && this.locks.has(owner)) continue;
       if (!owner && (this.bases.running(provider) || this.store.builders(provider).some((base) => base.builder === sandbox.id))) continue;
       try {
@@ -2021,11 +2028,12 @@ printf '%s' "$base"`,
    * A stop of VM Bridge cut this VM's sleep short. It reconnects unless the provider says it sleeps, so that the idle
    * sweep can put it to sleep: left running, it is billed, and ComputeSDK would delete it with its files.
    */
-  private async resumeCutShort({ id, provider, sandboxId }: VmRow) {
+  private async resumeCutShort({ id, provider, sandboxId, lastConnectedAt }: VmRow) {
     const states = await this.driver(provider).states(this.labels()).catch(() => undefined);
     const state = states?.get(sandboxId!);
-    // Woken or deleted meanwhile.
-    if (this.closed || this.store.vm(id)?.state !== "sleeping") return;
+    const vm = this.store.vm(id);
+    // Woken or deleted meanwhile, or woken and put back to sleep, which the answer is too old to tell anything about.
+    if (this.closed || vm?.state !== "sleeping" || vm.sandboxId !== sandboxId || vm.lastConnectedAt !== lastConnectedAt || !mayBeAwake(vm)) return;
     if (state === "paused" || state === "stopped") this.store.updateVm(id, { lastSleptAt: Date.now() });
     else await this.ensure(id);
   }

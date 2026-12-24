@@ -774,6 +774,19 @@ describe("VMs VM Bridge lost track of", () => {
     expect(store.vm(kept.id)).not.toBeNull();
   });
 
+  test("deletes the sandbox a sleep left behind once its files were saved, and not the one of a VM that is awake", async () => {
+    const { fleet, store, settings, driver, events } = setup();
+    const vm = await fleet.create();
+    driver.list = async () => [sandbox("sb1", vm.id, settings.get("bridgeId").slice(0, 12))];
+    await fleet.reconcileSleeping();
+    await fleet.reconcile("boxd");
+    expect(events).toEqual(["create"]);
+    store.updateVm(vm.id, { state: "sleeping", checkpoint: "cp1" });
+    await fleet.reconcileSleeping();
+    expect(events).toEqual(["create", "destroy sb1"]);
+    expect(store.vm(vm.id)).toMatchObject({ state: "sleeping", checkpoint: "cp1" });
+  });
+
   test("leaves a VM alone while its create runs", async () => {
     const { fleet, store, settings, driver, box, events } = setup();
     const created = gate();
@@ -2767,6 +2780,32 @@ describe("a dropped T3 connection", () => {
     await until(() => store.vm(vm.id)!.lastSleptAt !== null);
     await Bun.sleep(20);
     expect(events).toEqual(["create", "wake"]);
+    expect(store.vm(vm.id)?.state).toBe("sleeping");
+  });
+
+  test("a late answer about a cut short sleep does not touch a VM that was used and put to sleep meanwhile", async () => {
+    const { fleet, newFleet, store, driver, events } = setup();
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    const { sleep } = driver;
+    const answer = gate();
+    Object.assign(driver, { sleep: () => new Promise(() => {}), states: async () => (await answer.promise, new Map([["sb1", "running"]])) });
+    void fleet.sleep(vm.id);
+    await until(() => store.vm(vm.id)?.state === "sleeping");
+    fleet.close();
+
+    driver.sleep = sleep;
+    const restarted = newFleet();
+    restarted.onConnect = async () => {};
+    await restarted.resume();
+    await Bun.sleep(2);
+    await restarted.ensure(vm.id);
+    await Bun.sleep(2);
+    await restarted.sleep(vm.id);
+    events.splice(0);
+    answer.release();
+    await Bun.sleep(20);
+    expect(events).toEqual([]);
     expect(store.vm(vm.id)?.state).toBe("sleeping");
   });
 });

@@ -57,6 +57,7 @@ export function bridgeJobs(deps: { hub: Hub; fleet: Fleet; boat: BoatSignIn; sta
         hub.attachments.sweep();
       },
     },
+    { name: "leftover VMs", everyMs: 60 * 60_000, run: () => fleet.reconcileSleeping() },
     { name: "Codex sign-in refresh", everyMs: 60 * 60_000, run: () => fleet.syncCodexAuth().catch(() => {}) },
     // A new T3 release reaches the base snapshots within the hour, and awake VMs once nothing runs on them.
     { name: "T3 update check", everyMs: 60 * 60_000, run: () => fleet.checkT3() },
