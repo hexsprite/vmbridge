@@ -1,9 +1,20 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ComponentProps } from "react";
 import { parseAsStringLiteral, useQueryState } from "nuqs";
 import { toast } from "sonner";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { GithubIcon, LinkSquare02Icon, Plug01Icon, Robot01Icon } from "@hugeicons/core-free-icons";
 import { agentKinds, boatOutcomes, type AgentAuthMethod, type AgentKind, type AgentProfile, type ClaudeLogin, type CodexLogin, type GitHubAccount, type Overview, type ProviderField, type ProviderId, type ProviderInfo, type SelectOption } from "@vmbridge/contracts";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+  AlertDialogTrigger,
+} from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Field, FieldContent, FieldDescription, FieldError, FieldGroup, FieldLabel, FieldLegend, FieldSet, FieldTitle } from "@/components/ui/field";
@@ -50,6 +61,31 @@ export function Accounts({ overview }: { overview: Overview }) {
       {tab === "github" && <GitHub account={overview.github} />}
       {tab === "agents" && <Agents profiles={overview.agents} />}
     </Page>
+  );
+}
+
+/** A button that asks before it takes something away. `children` say what that changes. */
+function ConfirmButton({ label, title, onConfirm, children, ...props }: Omit<ComponentProps<typeof Button>, "title"> & { label: string; title: string; onConfirm: () => void }) {
+  return (
+    <AlertDialog>
+      <AlertDialogTrigger asChild>
+        <Button type="button" variant="ghost" size="sm" {...props} className={cn("text-destructive", props.className)}>
+          {label}
+        </Button>
+      </AlertDialogTrigger>
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <AlertDialogTitle className="min-w-0 break-words">{title}</AlertDialogTitle>
+          <AlertDialogDescription>{children}</AlertDialogDescription>
+        </AlertDialogHeader>
+        <AlertDialogFooter>
+          <AlertDialogCancel>Cancel</AlertDialogCancel>
+          <AlertDialogAction variant="destructive" onClick={onConfirm}>
+            {label}
+          </AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
   );
 }
 
@@ -203,7 +239,7 @@ export function Providers({ overview, bare }: { overview: Overview; bare?: boole
   return (
     <>
       {bare ? <div className="flex flex-col gap-5">{picker}</div> : <Section title="Providers">{picker}</Section>}
-      {provider && <ProviderForm key={provider.id} provider={provider} onSaved={replace} />}
+      {provider && <ProviderForm key={provider.id} provider={provider} vms={overview.vms.filter((vm) => vm.provider === provider.id).length} onSaved={replace} />}
     </>
   );
 }
@@ -296,7 +332,16 @@ function ChoiceCard({ choice, checked, onChange }: { choice: SelectOption; check
   );
 }
 
-function ProviderForm({ provider, onSaved }: { provider: ProviderInfo; onSaved: (provider: ProviderInfo) => void }) {
+/** What stays after removing a provider that holds `vms` VMs. */
+function removalWarning(provider: ProviderInfo, vms: number) {
+  if (vms === 0) return "You can add it again later.";
+  const stay = `${vms === 1 ? "1 VM stays" : `${vms} VMs stay`} on ${provider.label} and may still cost money.`;
+  // Without a key of its own, VM Bridge reaches them only through the sign-in, which ends with the provider.
+  if (!provider.signIn?.connected || provider.secretsSet.length > 0) return stay;
+  return `${stay} VM Bridge signs out of ${provider.label}, so it can no longer put ${vms === 1 ? "it" : "them"} to sleep or delete ${vms === 1 ? "it" : "them"}.`;
+}
+
+function ProviderForm({ provider, vms, onSaved }: { provider: ProviderInfo; vms: number; onSaved: (provider: ProviderInfo) => void }) {
   const [values, setValues] = useState<Record<string, string>>(provider.values);
   const [options, setOptions] = useState<Record<string, SelectOption[]>>({});
   const save = useAction();
@@ -361,7 +406,7 @@ function ProviderForm({ provider, onSaved }: { provider: ProviderInfo; onSaved: 
   const remove = () =>
     save.run(async () => {
       onSaved(await api<ProviderInfo>(`/providers/${provider.id}`, { method: "DELETE" }));
-      toast.success(`${provider.label} removed. Its VMs keep running.`);
+      toast.success(vms === 0 ? `${provider.label} removed.` : `${provider.label} removed. ${vms === 1 ? "1 VM stays" : `${vms} VMs stay`} on it.`);
     });
 
   const featured = featuredProvider(provider.id);
@@ -509,9 +554,9 @@ function ProviderForm({ provider, onSaved }: { provider: ProviderInfo; onSaved: 
             </Button>
           )}
           {provider.added && (
-            <Button type="button" variant="ghost" size="lg" className="h-9 px-4 text-destructive" disabled={save.busy} onClick={() => void remove()}>
-              Remove
-            </Button>
+            <ConfirmButton label="Remove" title={`Remove ${provider.label}?`} size="lg" className="h-9 px-4" disabled={save.busy} onConfirm={() => void remove()}>
+              {removalWarning(provider, vms)}
+            </ConfirmButton>
           )}
           <Button asChild variant="link" className="ml-auto text-muted-foreground">
             <a href={provider.website} target="_blank" rel="noreferrer">
@@ -545,19 +590,18 @@ function GitHub({ account }: { account: GitHubAccount | null }) {
               <Button variant="outline" size="sm" disabled={action.busy} onClick={() => void action.run(() => api("/github/check", { body: {} }))}>
                 Check again
               </Button>
-              <Button
-                variant="ghost"
-                size="sm"
-                className="text-destructive"
+              <ConfirmButton
+                label="Disconnect"
+                title="Disconnect GitHub?"
                 disabled={action.busy}
-                onClick={() =>
+                onConfirm={() =>
                   void action
                     .run(() => api("/github", { method: "DELETE" }))
                     .then((ok) => ok && toast.success("GitHub disconnected. Sleeping VMs drop the token when they wake. Revoke it on GitHub too."))
                 }
               >
-                Disconnect
-              </Button>
+                VMs can no longer push, open pull requests or clone private repositories. To connect again, you need a token.
+              </ConfirmButton>
             </ItemActions>
           </Item>
           <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-6 gap-y-2 text-sm">
@@ -673,19 +717,19 @@ export function AgentSection({ agent, profiles, collapsed }: { agent: AgentKind;
                 Use
               </Button>
             )}
-            <Button
-              variant="ghost"
-              size="sm"
-              className="text-destructive"
+            <ConfirmButton
+              label="Remove"
+              title={`Remove ${profile.name}?`}
               disabled={action.busy}
-              onClick={() =>
+              onConfirm={() =>
                 void action
                   .run(() => api(`/agents/${profile.id}`, { method: "DELETE" }))
                   .then((ok) => ok && toast.success(`${profile.name} removed. Sleeping VMs drop it when they wake. Revoke it at its source too.`))
               }
             >
-              Remove
-            </Button>
+              {profile.inUse && (profiles.length > 1 ? `VMs switch to another ${agentNames[agent]} sign-in. ` : `VMs can no longer use ${agentNames[agent]}. `)}
+              To use it again, sign in again.
+            </ConfirmButton>
           </ItemActions>
         </Item>
       ))}
