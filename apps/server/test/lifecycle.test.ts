@@ -1066,6 +1066,14 @@ describe("waking", () => {
     expect(store.vm(vm.id)).toMatchObject({ state: "error", error: "Disk full. Largest folders: /workspace/app/node_modules (2.0 GB)" });
   });
 
+  test("a full disk is cleared for a wake OpenCode asked for too", async () => {
+    const { fleet, store, vm, cleared } = await fullDisk(true);
+    store.updateVm(vm.id, { opencodePassword: "pw" });
+    await fleet.machine(vm.id);
+    expect(cleared).toHaveLength(1);
+    await fleet.ensure(vm.id);
+  });
+
   test("another failure is not tried again, and clears nothing", async () => {
     const { fleet, vm, box, calls } = await fullDisk(true);
     const run = box.run.bind(box);

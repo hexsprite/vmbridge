@@ -901,8 +901,9 @@ export class Fleet extends EventEmitter<FleetEvents> {
     try {
       return await connect();
     } catch (error) {
-      // Connecting again could stop an OpenCode that already works there.
-      if (signal?.aborted || this.opencodes.has(vmId) || !(await isDiskFull(box, error))) throw error;
+      // Connecting again could stop an OpenCode that already works there. Before the VM is prepared, none does.
+      const usedByOpenCode = this.prepared.has(vmId) && this.opencodes.has(vmId);
+      if (signal?.aborted || usedByOpenCode || !(await isDiskFull(box, error))) throw error;
     }
     this.emit("wakeDetail", vmId, "Disk full, clearing VM Bridge's caches");
     this.traffic.record({ kind: "system", operation: "Disk full, clearing VM Bridge's caches", vmId });
