@@ -68,8 +68,9 @@ export async function menubar() {
     return console.log(`VM Bridge ${version} runs from source here (with Bun). Build the app from it with \`apps/menubar/bundle.sh --install\`.`);
   }
   console.log("Downloading the menu bar app...");
-  await installApp(await downloadRelease(version, releaseFile));
+  const changed = await installApp(await downloadRelease(version, releaseFile));
   run(["open", installedApp()]);
+  if (!changed) return console.log("The menu bar app was up to date already.");
   console.log("VM Bridge is in your menu bar. `vmbridge update` keeps it up to date.");
 }
 
