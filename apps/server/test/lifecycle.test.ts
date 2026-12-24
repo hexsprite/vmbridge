@@ -808,6 +808,48 @@ describe("a VM made for one command", () => {
   });
 });
 
+describe("a VM on its way up", () => {
+  test("says what it does now and how long this usually takes, until it is up or failed", async () => {
+    const { fleet, store, driver, box } = setup();
+    const other = { id: "other", provider: "boxd", size: "2x8" } as const;
+    for (const ms of [18_000, 20_000, 90_000]) store.recordVmEvent(other, "wake", ms);
+    store.recordVmEvent(other, "start", 40_000);
+    const vm = await fleet.create();
+    expect(fleet.progress(vm.id)).toBeNull();
+
+    let waking = gate();
+    driver.wake = async () => (await waking.promise, box);
+    const started = fleet.ensure(vm.id);
+    await until(() => fleet.progress(vm.id) !== null);
+    // A first start takes longer than a wake, so it is measured against other first starts.
+    expect(fleet.progress(vm.id)).toEqual({ usualMs: 40_000, steps: [{ name: "Waiting for boxd", startedAt: expect.any(Number) }] });
+    const seen: string[] = [];
+    fleet.on("changed", () => {
+      const name = fleet.progress(vm.id)?.steps.at(-1)?.name;
+      if (name && name !== seen.at(-1)) seen.push(name);
+    });
+    waking.release();
+    await started;
+    expect(seen).toEqual(["Preparing the VM", "Starting T3", "Waiting for T3 to answer", "Reading T3's settings"]);
+    expect(fleet.progress(vm.id)).toBeNull();
+
+    await fleet.sleep(vm.id);
+    await Bun.sleep(2);
+    waking = gate();
+    driver.wake = async () => {
+      await waking.promise;
+      throw new Error("boxd is down.");
+    };
+    const failing = fleet.ensure(vm.id);
+    failing.catch(() => {});
+    await until(() => fleet.progress(vm.id) !== null);
+    expect(fleet.progress(vm.id)?.usualMs).toBe(20_000);
+    waking.release();
+    await expect(failing).rejects.toThrow("boxd is down.");
+    expect(fleet.progress(vm.id)).toBeNull();
+  });
+});
+
 describe("VMs on machines the user already has", () => {
   test("take the machine's name and prices once it runs, and keep their own name when it has none", async () => {
     const { fleet, store, driver } = setup();

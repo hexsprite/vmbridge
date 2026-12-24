@@ -47,7 +47,7 @@ import { Logo, ProjectIcon, ProviderLogo } from "./brand.tsx";
 import { CopyButton } from "./CopyButton.tsx";
 import { ConnectOpenCode } from "./OpenCode.tsx";
 import { AgentAvatar, OpenCodeSessionItem, T3SessionItem } from "./SessionRow.tsx";
-import { RecentStarts } from "./VmStarts.tsx";
+import { RecentStarts, StartLine, StartSteps } from "./VmStarts.tsx";
 import { monthCost, StatusDot, VmStatusLabel } from "./VmStatus.tsx";
 
 /** A connection animates while it carried a request this recently. */
@@ -270,6 +270,7 @@ function VmCard({ data }: NodeProps<VmNode>) {
         ))}
         {projects.length > shown.length && <span className="pl-6 text-faint">+{projects.length - shown.length} more</span>}
         {projects.length === 0 && <span className="text-faint">No repository yet</span>}
+        {vm.progress && <StartLine progress={vm.progress} />}
         {vm.state === "error" && vm.error && <p className="line-clamp-2 text-xs text-destructive">{vm.error}</p>}
         {vm.state !== "error" && vm.problem && <p className="line-clamp-2 text-xs text-destructive">{vm.problem}</p>}
       </div>
@@ -837,6 +838,7 @@ export function VmDetails({
           {status.kind === "needs-you" && <p className="text-[13px] text-muted-foreground">{status.detail}. The VM stays awake until you answer in T3 Code.</p>}
           {status.kind === "working" && status.detail && <p className="text-[13px] text-muted-foreground">{status.detail}</p>}
         </div>
+        {vm.progress && <StartSteps progress={vm.progress} />}
         {vm.error && <p className="rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-[13px] text-destructive">{vm.error}</p>}
         {vm.state !== "error" && vm.problem && (
           <p className="rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-[13px] text-destructive">{vm.problem}</p>

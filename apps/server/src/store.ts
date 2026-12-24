@@ -647,10 +647,10 @@ export class Store extends EventEmitter<{ openCodeRevoked: [projectId: string] }
       .map((row) => ({ ...row, steps: row.steps ? (JSON.parse(row.steps) as StartStep[]) : [] }));
   }
 
-  /** How long the provider's latest wakes from sleep took, newest first. */
-  recentWakeMs(provider: ProviderId, limit = 5): number[] {
+  /** How long the provider's latest wakes from sleep took, or its creates or first starts, newest first. */
+  recentWakeMs(provider: ProviderId, kind: VmStart["kind"] = "wake", limit = 5): number[] {
     return this.db
-      .all<{ ms: number }>("SELECT duration_ms AS ms FROM vm_events WHERE provider = ? AND kind = 'wake' AND duration_ms IS NOT NULL ORDER BY at DESC, id DESC LIMIT ?", provider, limit)
+      .all<{ ms: number }>("SELECT duration_ms AS ms FROM vm_events WHERE provider = ? AND kind = ? AND duration_ms IS NOT NULL ORDER BY at DESC, id DESC LIMIT ?", provider, kind, limit)
       .map((row) => row.ms);
   }
 

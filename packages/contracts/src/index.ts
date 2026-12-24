@@ -403,6 +403,7 @@ export interface VmInfo {
   /** For VMs on spot instances: how likely the provider is to take it back. */
   spotRisk: SpotRisk | null;
   cost: VmCost;
+  progress: VmProgress | null;
 }
 
 /** What a VM costs, estimated in US dollars as the Usage page does. */
@@ -438,6 +439,14 @@ export interface StartStep {
   name: string;
   part: StartPart;
   ms: number;
+}
+
+/** A VM being created, woken or connected to now. */
+export interface VmProgress {
+  /** Every step so far with when it began, the last one still running. Never empty. */
+  steps: { name: string; startedAt: number }[];
+  /** How long this usually takes on the VM's provider. Null when unknown, as for a reconnect. */
+  usualMs: number | null;
 }
 
 /** A create, first start or wake of a VM that ended. */

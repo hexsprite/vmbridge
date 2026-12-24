@@ -1,7 +1,58 @@
 import { memo, useEffect, useState } from "react";
-import type { StartPart, StartStep, VmInfo, VmStart } from "@vmbridge/contracts";
+import type { StartPart, StartStep, VmInfo, VmProgress, VmStart } from "@vmbridge/contracts";
 import { cn } from "@/lib/utils";
-import { ago, api, duration, useTick } from "./api.ts";
+import { ago, api, duration, elapsed, useTick } from "./api.ts";
+
+/** Counts up by itself, so nothing around it renders every second. */
+function Seconds({ since }: { since: number }) {
+  useTick(1_000);
+  return elapsed(since);
+}
+
+/** How long the start has taken so far, such as "14s, usually 20s". */
+function StartTime({ progress: { steps, usualMs } }: { progress: VmProgress }) {
+  return (
+    <span className="shrink-0 tabular-nums">
+      <Seconds since={steps[0]!.startedAt} />
+      {usualMs !== null && `, usually ${elapsed(0, Math.max(1_000, usualMs))}`}
+    </span>
+  );
+}
+
+/** What a VM on its way up does now, on one line. */
+export function StartLine({ progress }: { progress: VmProgress }) {
+  const { name } = progress.steps.at(-1)!;
+  return (
+    <p className="flex justify-between gap-3 text-xs">
+      <span className="truncate" title={name}>
+        {name}
+      </span>
+      <StartTime progress={progress} />
+    </p>
+  );
+}
+
+/** Every step so far of a VM on its way up. The details around it render every second. */
+export const StartSteps = memo(function StartSteps({ progress }: { progress: VmProgress }) {
+  const { steps } = progress;
+  return (
+    <div className="flex flex-col gap-1.5 rounded-lg border p-3 text-[13px]">
+      {steps.map((step, index) => {
+        const next = steps[index + 1];
+        return (
+          <div key={index} className={cn("flex justify-between gap-3", next && "text-muted-foreground")}>
+            <span className="min-w-0 break-words">{step.name}</span>
+            <span className="shrink-0 tabular-nums">{next ? elapsed(step.startedAt, next.startedAt) : <Seconds since={step.startedAt} />}</span>
+          </div>
+        );
+      })}
+      <div className="flex justify-between gap-3 border-t pt-1.5">
+        <span>Total</span>
+        <StartTime progress={progress} />
+      </div>
+    </div>
+  );
+});
 
 /** In the order a start goes through them, so each keeps its place and color in every bar. */
 const parts: { id: StartPart; label: (vm: VmInfo) => string; color: string }[] = [

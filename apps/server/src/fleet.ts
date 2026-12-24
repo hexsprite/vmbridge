@@ -1,9 +1,10 @@
 import { randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { SandboxError, type Preview } from "@opencoredev/sandbox-sdk";
-import type { ProviderId, ProviderSetup, StartPart, StartStep, VmSize, VmState } from "@vmbridge/contracts";
+import type { ProviderId, ProviderSetup, StartPart, StartStep, VmProgress, VmSize, VmStart, VmState } from "@vmbridge/contracts";
 import { hasSize, providers, sizeOf, type Box, type Driver } from "./providers/index.ts";
 import { isNoCapacity, isTakenBack, type CreateVm, type SignIn } from "./providers/types.ts";
+import { median } from "./analytics.ts";
 import { BudgetReached } from "./budget.ts";
 import { envVars, type Settings, type Secrets } from "./settings.ts";
 import { busyNotice, choose, maxVmsPerProject, overflowRetryMs, roomiest, type VmLoad } from "./placement.ts";
@@ -222,8 +223,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
   private readonly waiting = new Map<string, { at: number; tries: number }>();
   /** VMs whose machine the provider took back, or is about to, recorded once each until the VM connects again. */
   private readonly reclaimed = new Set<string>();
-  /** The steps so far of each VM being created, woken or connected to (see `step`). */
-  private readonly steps = new Map<string, { name: string; part: StartPart; startedAt: number }[]>();
+  /** VMs being created, woken or connected to, with their steps so far (see `step`) and how long it usually takes. */
+  private readonly underway = new Map<string, { usualMs: number | null; steps: { name: string; part: StartPart; startedAt: number }[] }>();
   private closed = false;
   readonly bases: Bases;
 
@@ -344,20 +345,33 @@ export class Fleet extends EventEmitter<FleetEvents> {
     this.emit("changed");
   }
 
+  /** Before the first `step` of a create, first start or wake, whose usual time the dashboard shows. */
+  private beginSteps({ id, provider }: Pick<VmRow, "id" | "provider">, kind: VmStart["kind"]) {
+    this.underway.set(id, { usualMs: median(this.store.recentWakeMs(provider, kind)), steps: [] });
+  }
+
   /**
    * Says what a VM on its way up does from now on, in a few plain words, and what that waits on. The step before it ends
    * here, so a call goes right before the work it names. How long each took is saved with the create or wake.
    */
   private step(vmId: string, part: StartPart, name: string) {
-    this.steps.set(vmId, [...(this.steps.get(vmId) ?? []), { name, part, startedAt: Date.now() }]);
+    const { usualMs, steps } = this.underway.get(vmId) ?? { usualMs: null, steps: [] };
+    this.underway.set(vmId, { usualMs, steps: [...steps, { name, part, startedAt: Date.now() }] });
     this.emit("wakeDetail", vmId, name);
+    this.emit("changed");
   }
 
   /** Ends the last step, and gives how long each one took. */
   private endSteps(vmId: string): StartStep[] {
-    const steps = this.steps.get(vmId) ?? [];
-    this.steps.delete(vmId);
+    const steps = this.underway.get(vmId)?.steps ?? [];
+    this.underway.delete(vmId);
     return steps.map(({ name, part, startedAt }, index) => ({ name, part, ms: (steps[index + 1]?.startedAt ?? Date.now()) - startedAt }));
+  }
+
+  /** What a VM on its way up is doing, for the dashboard. */
+  progress(vmId: string): VmProgress | null {
+    const { usualMs, steps } = this.underway.get(vmId) ?? { usualMs: null, steps: [] };
+    return steps.length > 0 ? { usualMs, steps: steps.map(({ name, startedAt }) => ({ name, startedAt })) } : null;
   }
 
   private labels() {
@@ -417,6 +431,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
     return this.exclusive(id, async () => {
       const started = performance.now();
       const watch = stopwatch("create", id);
+      this.beginSteps({ id, provider }, "create");
       let box: Box;
       let based: boolean;
       try {
@@ -695,6 +710,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
     this.setState(vmId, "starting");
     this.emit("waking", vmId, wasAsleep);
     const kind = vm.lastConnectedAt === null ? "start" : "wake";
+    if (wasAsleep) this.beginSteps(vm, kind);
     const started = performance.now();
     const watch = stopwatch("wake", vmId);
     let box: Box | undefined;

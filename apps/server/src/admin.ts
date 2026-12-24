@@ -914,6 +914,7 @@ export class Admin {
             now,
           ),
           cost: { ...(costs.get(vm.id) ?? { hourly: null, diskOnly: false }), month: month.get(vm.id) ?? { amount: 0, partial: false } },
+          progress: fleet.progress(vm.id),
         };
       });
     return {
