@@ -621,6 +621,11 @@ bun run compile        # dist/vmbridge
                 deleted here comes off the VMs. When two folders hold the same skill name, the first in the order above wins, and skills over 5 MB
                 are skipped. Turning it off keeps what it installed until you remove it. skills.sh skills are not affected.
               </p>
+              <p>
+                Every VM also has a built-in skill, <Code>vmbridge-vm</Code>. It tells agents that their VM sleeps, what that ends, and how to wait
+                for a long job. What it says about the VM comes from <Code>/workspace/.vmbridge/vm.json</Code>, which VM Bridge keeps up to date. To
+                replace it, install your own skill named <Code>vmbridge-vm</Code>.
+              </p>
               <Table
                 head={["Agent", "Reads skills from"]}
                 rows={[

@@ -51,6 +51,7 @@ import { spotRisk, spotRiskWindowMs } from "./spot-risk.ts";
 import type { Budget } from "./budget.ts";
 import { envNameProblem, envValueProblem } from "./vm/runtime.ts";
 import type { SkillsState } from "./vm/skills.ts";
+import { vmSkill } from "./vm/vm-skill.ts";
 import { describeOpenCodeSessions, type OpenCodeSessions } from "./vm/opencode-sessions.ts";
 import type { Stats } from "./vm/stats.ts";
 
@@ -1018,8 +1019,10 @@ export class Admin {
     };
   }
 
+  /** Only for what the user installed: a VM waiting for just the built-in skill is not worth a note. */
   private skillsPending(vm: VmRow, skills: SkillsState) {
-    return vm.sandboxId !== null && vm.skills !== skills.fingerprint && (skills.skills.length > 0 || skills.instructions.length > 0 || vm.skills !== null);
+    const installed = skills.skills.some((skill) => skill.hash !== vmSkill.hash) || skills.instructions.length > 0;
+    return vm.sandboxId !== null && vm.skills !== skills.fingerprint && (installed || vm.skills !== null);
   }
 
   /** Server-sent events: every traffic event, a fresh overview whenever the fleet changes, and notices to show. */

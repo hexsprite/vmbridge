@@ -4,6 +4,7 @@ import { watchRunningMs, type Fleet } from "./fleet.ts";
 import type { Hub } from "./gateway/hub.ts";
 import type { Traffic } from "./traffic.ts";
 import { heartbeatMs, type Usage } from "./usage.ts";
+import type { VmFacts } from "./vm/facts.ts";
 import type { OpenCodeSessions } from "./vm/opencode-sessions.ts";
 import type { Stats } from "./vm/stats.ts";
 
@@ -15,8 +16,8 @@ export interface Job {
 }
 
 /** VM Bridge's periodic work. Each run handles its own failures. */
-export function bridgeJobs(deps: { hub: Hub; fleet: Fleet; boat: BoatSignIn; stats: Stats; openCodeSessions: OpenCodeSessions; usage: Usage; budget: Budget; traffic: Traffic }): Job[] {
-  const { hub, fleet, boat, stats, openCodeSessions, usage, budget, traffic } = deps;
+export function bridgeJobs(deps: { hub: Hub; fleet: Fleet; boat: BoatSignIn; stats: Stats; openCodeSessions: OpenCodeSessions; usage: Usage; budget: Budget; facts: VmFacts; traffic: Traffic }): Job[] {
+  const { hub, fleet, boat, stats, openCodeSessions, usage, budget, facts, traffic } = deps;
   let budgetLevel = budget.status().level;
   return [
     {
@@ -78,6 +79,8 @@ export function bridgeJobs(deps: { hub: Hub; fleet: Fleet; boat: BoatSignIn; sta
     // Often enough for the dashboard's high memory warning; opening a VM's details reads it right away.
     { name: "VM stats", everyMs: 30_000, run: () => stats.sampleAll().catch(() => {}) },
     { name: "OpenCode sessions", everyMs: 15_000, run: () => openCodeSessions.refreshAll().catch(() => {}) },
+    // A changed setting, and what is left of the budget, reach agents within a minute.
+    { name: "VM facts", everyMs: 60_000, run: () => facts.refresh() },
     {
       name: "usage heartbeat",
       everyMs: heartbeatMs,

@@ -1171,13 +1171,11 @@ export class Fleet extends EventEmitter<FleetEvents> {
   }
 
   /**
-   * Brings a VM's skills and instructions up to date. A VM that never had any, and still should not, is left alone.
+   * Brings a VM's skills and instructions up to date.
    * `manifest` is the VM's skills manifest when the caller read it already. Returns whether anything changed on the VM.
    */
   private async syncSkills(vmId: string, box: Box, manifest?: string | null) {
-    const vm = this.store.vm(vmId);
     const state = this.skills.state();
-    if (!state.skills.length && !state.instructions.length && !vm?.skills) return false;
     const started = performance.now();
     let changed: boolean;
     try {

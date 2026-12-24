@@ -18,14 +18,17 @@ import { threadStamp } from "../src/gateway/saved.ts";
 import type { Projection, Shell, Wire } from "../src/gateway/types.ts";
 import { SandboxError } from "@opencoredev/sandbox-sdk";
 import type { SandboxInfo } from "@opencoredev/sandbox-sdk/provider";
-import { providers, type Box, type Driver } from "../src/providers/index.ts";
+import type { BudgetStatus } from "@vmbridge/contracts";
+import { providers, sizeOf, type Box, type Driver } from "../src/providers/index.ts";
 import { noCapacity } from "../src/providers/types.ts";
 import { saveEnvVars, Secrets, Settings } from "../src/settings.ts";
-import { Skills } from "../src/skills.ts";
+import { skillDescription, Skills } from "../src/skills.ts";
 import type { VmLoad } from "../src/placement.ts";
 import { Store } from "../src/store.ts";
 import type { Traffic } from "../src/traffic.ts";
 import { T3Rejected } from "../src/vm/backend.ts";
+import { VmFacts } from "../src/vm/facts.ts";
+import { vmSkill } from "../src/vm/vm-skill.ts";
 import { programFiles } from "./vm-program.ts";
 import { testEncryption } from "./key.ts";
 
@@ -139,7 +142,7 @@ function setup(skillRoots?: string[]) {
     activityGate: undefined as ReturnType<typeof gate> | undefined,
   };
   /** What each skills sync sent, and the order skill syncs and T3 starts happened in. */
-  const synced: { skills: { name: string; files?: unknown[] }[]; instructions: { agent: string; text: string }[] }[] = [];
+  const synced: { skills: { name: string; hash: string; files?: unknown[] }[]; instructions: { agent: string; text: string }[] }[] = [];
   const order: string[] = [];
   /** Every call that reaches the VM: commands, file reads and writes, starts and preview URLs. */
   const calls: string[] = [];
@@ -3026,14 +3029,14 @@ describe("skills", () => {
 
     skills.installLocal(folder("review", "Reviews code."));
     await fleet.shareSkills();
-    expect(synced.map((sync) => sync.skills.map((skill) => skill.name))).toEqual([["review"]]);
+    expect(synced.map((sync) => sync.skills.map((skill) => skill.name))).toEqual([["vmbridge-vm"], ["review", "vmbridge-vm"]]);
     expect(store.vm(vm.id)?.skills).toBe(skills.state().fingerprint);
     expect([server.starts, server.restarts]).toEqual([1, 0]);
     expect(fleet.backend(vm.id)).toBe(backend);
 
     // Already there: nothing is sent again.
     await fleet.shareSkills();
-    expect(synced).toHaveLength(1);
+    expect(synced).toHaveLength(2);
   });
 
   test("only a skill whose files changed is sent again", async () => {
@@ -3048,7 +3051,7 @@ describe("skills", () => {
     expect(skills.refreshLocal()).toBe(true);
     await fleet.shareSkills();
     const last = synced.at(-1)!.skills;
-    expect(last.map((skill) => [skill.name, Boolean(skill.files)])).toEqual([["deploy", false], ["review", true]]);
+    expect(last.map((skill) => [skill.name, Boolean(skill.files)])).toEqual([["deploy", false], ["review", true], ["vmbridge-vm", false]]);
   });
 
   test.each(["pause", "stop"])("a VM asleep (%s) through changes has them before anything uses it on wake", async (style) => {
@@ -3078,7 +3081,7 @@ describe("skills", () => {
     fleet.onConnect = async () => void order.push("connect");
     await fleet.ensure(vm.id);
     expect(order).toEqual(style === "pause" ? ["skills", "connect"] : ["skills", "start", "connect"]);
-    expect(synced.at(-1)!.skills.map((skill) => skill.name)).toEqual(["review"]);
+    expect(synced.at(-1)!.skills.map((skill) => skill.name)).toEqual(["review", "vmbridge-vm"]);
     expect(store.vm(vm.id)?.skills).toBe(skills.state().fingerprint);
   });
 
@@ -3096,7 +3099,7 @@ describe("skills", () => {
     const { fleet, skills, synced } = setup([claudeRoot, agentsRoot]);
     const vm = await fleet.create();
     await fleet.ensure(vm.id);
-    const names = () => synced.at(-1)!.skills.map((skill) => skill.name);
+    const names = () => synced.at(-1)!.skills.map((skill) => skill.name).filter((name) => name !== "vmbridge-vm");
 
     skills.setSyncAll(true);
     await fleet.shareSkills();
@@ -3122,11 +3125,85 @@ describe("skills", () => {
     expect(skills.list().map((skill) => skill.name)).toEqual(["alpha", "gamma"]);
   });
 
+  test("every VM gets the one about itself, and an installed skill of that name replaces it", async () => {
+    const { fleet, skills, synced } = setup([root]);
+    await fleet.ensure((await fleet.create()).id);
+    expect(synced.at(-1)!.skills.map((skill) => [skill.name, Boolean(skill.files)])).toEqual([["vmbridge-vm", true]]);
+    // Not something the user installed.
+    expect(skills.list()).toEqual([]);
+    expect(skillDescription(Buffer.from(skills.files("vmbridge-vm")[0]!.data, "base64").toString())).toContain("sleeps when no agent works");
+
+    skills.installLocal(folder("vmbridge-vm", "The user's own."));
+    await fleet.shareSkills();
+    const [sent, ...others] = synced.at(-1)!.skills;
+    expect(others).toEqual([]);
+    expect(Buffer.from((sent!.files![0] as { data: string }).data, "base64").toString()).toContain("The user's own.");
+
+    skills.remove("vmbridge-vm");
+    await fleet.shareSkills();
+    expect(synced.at(-1)!.skills[0]!.hash).toBe(vmSkill.hash);
+  });
+
   test("a new VM has every skill before T3 first starts", async () => {
     const { fleet, skills, order } = setup([root]);
     skills.installLocal(folder("review", "Reviews code."));
     await fleet.ensure((await fleet.create()).id);
     expect(order).toEqual(["skills", "start"]);
+  });
+});
+
+describe("what agents can look up about their VM", () => {
+  const path = "/workspace/.vmbridge/vm.json";
+
+  test("is there once the VM is awake, and follows settings and the budget without needless writes", async () => {
+    const { fleet, store, settings, files, calls } = setup();
+    const status = { monthlyUsd: null as number | null, spent: { amount: 12.4 } };
+    const facts = new VmFacts(store, { status: () => status as BudgetStatus }, fleet);
+    const written = () => JSON.parse(files[path] ?? "null") as unknown;
+    const writes = () => calls.filter((call) => call === `write ${path}`).length;
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    await until(() => files[path] !== undefined);
+    const first = { name: vm.name, provider: "boxd", size: sizeOf(vm.provider, vm.size).label, sleepsAfterIdleMinutes: 5, memorySurvivesSleep: providers.boxd.features.keepsMemory, budget: null };
+    expect(written()).toEqual(first);
+    await facts.refresh();
+    expect(writes()).toBe(1);
+
+    settings.set("providerIdleMinutes", { boxd: 20 });
+    status.monthlyUsd = 50;
+    await facts.refresh();
+    expect(written()).toEqual({ ...first, sleepsAfterIdleMinutes: 20, budget: { monthlyUsd: 50, leftUsd: 37 } });
+    // Some cents later the whole dollars are the same.
+    status.spent.amount = 12.9;
+    await facts.refresh();
+    expect(writes()).toBe(2);
+    status.spent.amount = 61;
+    await facts.refresh();
+    expect(written()).toMatchObject({ budget: { monthlyUsd: 50, leftUsd: 0 } });
+
+    // Asleep, nothing is written. It wakes with the file written again, as its disk may be an older one.
+    await fleet.sleep(vm.id);
+    delete files[path];
+    await facts.refresh();
+    expect(files[path]).toBeUndefined();
+    await fleet.ensure(vm.id);
+    await until(() => files[path] !== undefined);
+  });
+
+  test("is tried again after a write that failed", async () => {
+    const { fleet, store, settings, box, files } = setup();
+    const facts = new VmFacts(store, { status: () => ({ monthlyUsd: null, spent: { amount: 0 } }) as BudgetStatus }, fleet);
+    const write = box.files.write;
+    let refused = 0;
+    box.files.write = (async (written: Record<string, string>) => {
+      if (path in written && !refused++) throw new Error("The upload broke off.");
+      return write(written);
+    }) as typeof write;
+    await fleet.ensure((await fleet.create()).id);
+    await until(() => refused === 1);
+    await Bun.sleep(0);
+    await facts.refresh();
+    expect(files[path]).toContain("sleepsAfterIdleMinutes");
   });
 });
 

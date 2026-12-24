@@ -27,6 +27,7 @@ import type { Sql } from "./sql.ts";
 import { Store } from "./store.ts";
 import { Traffic } from "./traffic.ts";
 import { Usage } from "./usage.ts";
+import { VmFacts } from "./vm/facts.ts";
 import { OpenCodeSessions } from "./vm/opencode-sessions.ts";
 import { Stats } from "./vm/stats.ts";
 
@@ -73,6 +74,7 @@ export function openBridge(runtime: BridgeRuntime) {
   const files = new FileTrees(db, () => secrets.get("github.token"), branches);
   const budget = new Budget(settings, usage);
   fleet.refusal = () => budget.refusal();
+  const facts = new VmFacts(store, budget, fleet);
   const hub = new Hub(store, settings, fleet, traffic, stats, budget, files);
   agents.onChange = () => {
     fleet.emit("changed");
@@ -99,7 +101,7 @@ export function openBridge(runtime: BridgeRuntime) {
     runtime.openCodeDomain,
   );
   const auth = new DashboardAuth(db, secrets, runtime.passwords);
-  return { settings, encryption, key, secrets, store, traffic, agents, skills, fleet, boat, stats, openCodeSessions, pullRequests, usage, budget, hub, notifications, gateway, commands, opencode, clients, auth };
+  return { settings, encryption, key, secrets, store, traffic, agents, skills, fleet, boat, stats, openCodeSessions, pullRequests, usage, budget, facts, hub, notifications, gateway, commands, opencode, clients, auth };
 }
 
 export type Bridge = ReturnType<typeof openBridge>;
