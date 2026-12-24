@@ -25,4 +25,7 @@ test("takes the user's portable settings along, also from a file with comments, 
   expect(droid.settings!(dir)).toEqual({});
   save('{\n  // Factory\'s website gets no copy.\n  "cloudSessionSync": false,\n  "customModels": [{ "apiKey": "secret" }]\n}');
   expect(droid.settings!(dir)).toEqual({ cloudSessionSync: false });
+  save('{ "cloudSessionSync": true, "theme": "one", "sessionDefaultSettings": { "interactionMode": "spec", "autonomyLevel": "low" } }');
+  writeFileSync(join(dir, ".factory", "settings.local.json"), '{ "cloudSessionSync": false, "sessionDefaultSettings": { "autonomyLevel": "high" } }');
+  expect(droid.settings!(dir)).toEqual({ cloudSessionSync: false, theme: "one", sessionDefaultSettings: { interactionMode: "spec", autonomyLevel: "high" } });
 });

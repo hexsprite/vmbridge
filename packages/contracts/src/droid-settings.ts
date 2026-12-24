@@ -34,7 +34,16 @@ const checks: Record<string, Check> = {
 };
 /** The same, one level down. */
 const groups: Record<string, Record<string, Check>> = {
-  sessionDefaultSettings: { interactionMode: oneOf("auto", "spec"), autonomyLevel: oneOf(...autonomy), specModeModel: model, specModeReasoningEffort: effort },
+  sessionDefaultSettings: {
+    model,
+    reasoningEffort: effort,
+    interactionMode: oneOf("auto", "spec"),
+    autonomyLevel: oneOf(...autonomy),
+    // What older versions wrote for the two above, which Droid still reads.
+    autonomyMode: oneOf("normal", "spec", "auto-low", "auto-medium", "auto-high"),
+    specModeModel: model,
+    specModeReasoningEffort: effort,
+  },
   telemetry: { enabled: onOrOff },
 };
 

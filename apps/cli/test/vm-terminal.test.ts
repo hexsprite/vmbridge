@@ -814,6 +814,12 @@ test("the second Ctrl+Q takes Grok's screen away at once, and Grok need not wait
   expect(left).not.toMatch(/Resume this|--resume|\x1b\[c/);
 });
 
+test("a Droid that already runs gets its keyboard mode back, which it sets only once", async () => {
+  const client = open({ pid: 7 }, "", {}, "droid");
+  await client.attach({ pid: 7, history: "the end of a long conversation", sequence: 1 });
+  await client.sees("\x1b[>1u");
+});
+
 test("Droid gets an Enter once it is past its questions, and its advice on how to come back stays out", async () => {
   const client = open({}, "", {}, "droid");
   await client.attach({ pid: 7, history: "root@vm:~# ", sequence: 1 });

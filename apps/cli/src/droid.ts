@@ -8,20 +8,30 @@ import type { TerminalAgent } from "./launch.ts";
 import type { TerminalApp } from "./terminal-app.ts";
 import { inTerminal } from "./vm-agent.ts";
 
-/** Droid's settings from this machine, which may have comments in them. Its folder has secrets too, so nothing else there is read. */
-function settings() {
+/** One of Droid's settings files on this machine, which may have comments in it. Its folder has secrets too, so nothing else there is read. */
+function read(name: "settings.json" | "settings.local.json") {
   try {
-    return portableDroidSettings(Bun.JSONC.parse(readFileSync(join(process.env.FACTORY_HOME_OVERRIDE || homedir(), ".factory", "settings.json"), "utf8")));
+    return portableDroidSettings(Bun.JSONC.parse(readFileSync(join(process.env.FACTORY_HOME_OVERRIDE || homedir(), ".factory", name), "utf8")));
   } catch {
     // Not there, or not one Droid could read either.
     return {};
   }
 }
 
+/** The local file counts more, down to each setting in a group. */
+function settings() {
+  const merged = read("settings.json");
+  for (const [key, value] of Object.entries(read("settings.local.json"))) merged[key] = value instanceof Object ? { ...Object(merged[key]), ...value } : value;
+  return merged;
+}
+
+/** Has the terminal tell keys apart that it otherwise sends alike, such as Enter with and without Shift. */
+const keyboard = "\x1b[>1u";
+
 export const droidApp: TerminalApp = {
   label: "Droid",
   // It draws on the usual screen.
-  startModes: () => "\x1b[?1004h\x1b[?2004h\x1b[?2031h\x1b[?25l",
+  startModes: () => `\x1b[?1004h\x1b[?2004h\x1b[?2031h\x1b[?25l${keyboard}`,
   readsKeys: "\x1b[?2004h",
   // It first asks the terminal what it can do, for a second. It reads keys from that time all at once, where an Enter could
   // count as part of the text.
