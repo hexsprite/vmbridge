@@ -164,6 +164,12 @@ export interface ThreadPlacement {
 
 interface Wake {
   promise: Promise<Backend>;
+  /** The VM has its tools and sign-ins, so a repository can be cloned while its skills go over and T3 starts. */
+  cloneable: PromiseWithResolvers<void>;
+  /** Clones running beside the wake. */
+  clones: Set<Promise<void>>;
+  /** Aborted when the wake fails, which stops its clones before the VM goes back to sleep. */
+  failed: AbortController;
   /** OpenCode can use the VM before T3 starts. */
   prepared: PromiseWithResolvers<Box>;
   waiters: number;
@@ -656,6 +662,9 @@ export class Fleet extends EventEmitter<FleetEvents> {
       const prepared = Promise.withResolvers<Box>();
       prepared.promise.catch(() => {});
       const starting: Wake = {
+        cloneable: Promise.withResolvers(),
+        clones: new Set(),
+        failed: new AbortController(),
         prepared,
         waiters: 0,
         controller: signal ? new AbortController() : undefined,
@@ -860,6 +869,9 @@ export class Fleet extends EventEmitter<FleetEvents> {
       return backend;
     } catch (error) {
       const steps = this.endSteps(vmId);
+      // Nothing may still write to the VM as it goes back to sleep. Their hold on it goes too, so it is not taken for use below.
+      wake.failed.abort(error);
+      await Promise.allSettled(wake.clones);
       if (signal?.aborted && (box || isNoCapacity(error))) {
         // A provider wake can still return a replacement sandbox. Its ID is already on record.
         try {
@@ -1019,8 +1031,11 @@ export class Fleet extends EventEmitter<FleetEvents> {
     }
     if (codexAuth) this.codexGiven.set(box, codexAuth);
     signal?.throwIfAborted();
-    // Before T3 starts or VM Bridge sends it anything, so no agent on a woken VM runs with old skills.
-    if (await this.syncSkills(vm.id, box, setup.skillsManifest)) watch.lap("sync skills");
+    wake?.cloneable.resolve();
+    // Before T3 starts, so no agent on a woken VM runs with old skills: T3 goes on by itself with turns a stop cut short
+    // and with automations that are due. Where it never ran it has none, so there it starts beside them, below.
+    const firstStart = vm.lastConnectedAt === null;
+    if (!firstStart && (await this.syncSkills(vm.id, box, setup.skillsManifest))) watch.lap("sync skills");
     // The skills installer updates files in place. Let it finish, then stop before restarting anything.
     signal?.throwIfAborted();
     // A server still running an older T3 restarts into the one setup installed, as when its sign-ins changed.
@@ -1041,17 +1056,22 @@ export class Fleet extends EventEmitter<FleetEvents> {
       );
     }
     signal?.throwIfAborted();
+    // From here T3 startup must finish.
+    if (wake) wake.controller = undefined;
     // Ready for OpenCode, which starts while T3 does. After stopping OpenCode above, so that never stops one started now.
-    this.prepared.add(vm.id);
-    if (wake) {
-      // From here OpenCode can already be using the VM, and T3 startup must finish.
-      wake.controller = undefined;
-      wake.prepared.resolve(box);
-    }
-    this.emit("prepared", vm.id);
-    this.step(vm.id, "t3", "Starting T3");
-    let server = await startT3(box, vm.t3Token, restart, setup.t3);
-    watch.lap("start T3, session");
+    const prepared = (firstStart ? this.syncSkills(vm.id, box, setup.skillsManifest) : Promise.resolve()).then(() => {
+      this.prepared.add(vm.id);
+      wake?.prepared.resolve(box);
+      this.emit("prepared", vm.id);
+      // Only now, though T3 started beside the skills: until they are there, the VM is still being prepared.
+      this.step(vm.id, "t3", "Starting T3");
+    });
+    // Both finish before a failure of either puts the VM back to sleep.
+    const [started, synced] = await Promise.allSettled([startT3(box, vm.t3Token, restart, setup.t3), prepared]);
+    if (synced.status === "rejected") throw synced.reason;
+    if (started.status === "rejected") throw started.reason;
+    let server = started.value;
+    watch.lap(firstStart ? "start T3, session, sync skills" : "start T3, session");
     if (server.descriptor.orchestrationProtocolVersion !== 2) {
       throw new Error(`T3 ${version} speaks orchestration protocol ${server.descriptor.orchestrationProtocolVersion}. VM Bridge supports 2.`);
     }
@@ -1911,41 +1931,51 @@ export class Fleet extends EventEmitter<FleetEvents> {
   }
 
   /**
-   * Wakes one of a project's VMs and makes sure it holds the checkout and T3 knows the project. For OpenCode it waits
-   * only until the VM is prepared, and T3 learns of a new checkout once it answers.
+   * Wakes one of a project's VMs and makes sure it holds the checkout, cloned while T3 starts, and T3 knows the project.
+   * For OpenCode it waits only until the VM is prepared, and T3 learns of a new checkout once it answers.
    */
   private async setUp(vmId: string, projectId: string, progress: (detail: string) => void, options: PlacementOptions = {}) {
     const { signal, detail, forOpenCode } = options;
     signal?.throwIfAborted();
     const project = this.project(projectId);
-    let backend: Backend | undefined;
+    const existing = project.vms.find((entry) => entry.vmId === vmId)?.checkoutPath;
+    let waking: Promise<Backend> | undefined;
+    let wake: Wake | undefined;
     if (forOpenCode) {
       if (!this.machineReady(vmId)) progress(this.wakeStep(vmId));
       await this.machine(vmId, detail);
     } else {
       const step = this.backend(vmId) ? undefined : this.wakeStep(vmId);
       // Register our interest before publishing progress, which can synchronously cancel this wake.
-      const waking = this.ensureTelling(vmId, detail, signal);
+      waking = this.ensureTelling(vmId, detail, signal);
+      // Awaited below, unless the clone fails first.
+      waking.catch(() => {});
+      wake = this.connecting.get(vmId);
       if (step) progress(step);
-      backend = await waking;
+      await (existing || !wake ? waking : Promise.race([wake.cloneable.promise, waking]));
       signal?.throwIfAborted();
     }
-    const existing = project.vms.find((entry) => entry.vmId === vmId)?.checkoutPath;
     if (existing) {
       // Cloned for OpenCode before T3 answered, then VM Bridge restarted before telling T3: tell it now.
-      if (backend) await this.registered(vmId, project, existing, backend, options);
+      if (waking) await this.registered(vmId, project, existing, await waking, options);
       return;
     }
     const release = this.lease(vmId);
     const checkoutPath = this.reserveCheckout(vmId, project);
     signal?.addEventListener("abort", release, { once: true });
+    wake?.failed.signal.addEventListener("abort", release, { once: true });
     try {
       progress("Cloning the repository");
       signal?.throwIfAborted();
-      await this.clone(vmId, project, checkoutPath, signal);
+      const stops = [signal, wake?.failed.signal].filter((stop) => stop !== undefined);
+      const cloning = this.clone(vmId, project, checkoutPath, stops.length ? AbortSignal.any(stops) : undefined);
+      wake?.clones.add(cloning);
+      await cloning;
       signal?.throwIfAborted();
-      if (backend) {
+      if (waking) {
         progress("Registering the project with T3");
+        const backend = await waking;
+        signal?.throwIfAborted();
         await this.registered(vmId, project, checkoutPath, backend, {
           signal,
           onCommit: () => {
@@ -2208,6 +2238,7 @@ printf '%s' "$base"`,
 
   /** Clones the project into `path` (see `cloneProgram`). */
   private async clone(vmId: string, project: Pick<ProjectRow, "url" | "branch">, path: string, signal?: AbortSignal) {
+    signal?.throwIfAborted();
     const box = this.boxes.get(vmId);
     if (!box) throw new Error(`VM ${vmId} is not connected.`);
     const staging = `${root}/clone-${crypto.randomUUID()}`;
@@ -2221,6 +2252,10 @@ printf '%s' "$base"`,
         throw new Error("The VM could not read this repository. Check GitHub access in the VM Bridge dashboard.");
       }
       throw new Error(`Cloning failed: ${output}`);
+    } catch (error) {
+      // Why it was stopped, rather than how the provider's SDK reports that.
+      signal?.throwIfAborted();
+      throw error;
     } finally {
       // A provider kill can bypass the shell's EXIT trap. Never remove a published checkout.
       if (signal?.aborted) await box.run(`rm -rf -- ${quote(staging)}`, { timeoutMs: 30_000 }).catch(() => {});

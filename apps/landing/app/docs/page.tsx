@@ -631,7 +631,7 @@ bun run compile        # dist/vmbridge
                 items={[
                   "Awake VMs get it right away, even during an agent turn, without restarting T3 or the agents.",
                   "A sleeping or stopped VM gets it when it wakes, before T3 starts serving.",
-                  "A new VM has every skill before T3 first starts.",
+                  "A new VM has every skill before an agent runs on it.",
                   "Edits to a skill on this machine reach the VMs within a few seconds. A skills.sh skill changes only when you press Update.",
                   "Removing a skill takes it off every VM. Skills put on a VM some other way, and a skill with the same name already there, are left alone.",
                 ]}

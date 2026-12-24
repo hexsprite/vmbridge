@@ -2149,6 +2149,124 @@ describe("placing new threads", () => {
   });
 });
 
+describe("setting up a new VM", () => {
+  /** A project with no VM yet and one skill to copy. Each of its three slow steps waits for its gate, noted in `begun`. */
+  function slow() {
+    const context = setup();
+    const { fleet, store, skills, box, order } = context;
+    fleet.onConnect = async () => void order.push("connect");
+    store.insertProject({ id: "p1", url: "https://github.com/acme/app.git", branch: null, title: "app", createdAt: 0 });
+    skills.installUpload("review", [{ path: "SKILL.md", data: btoa("---\nname: review\ndescription: Reviews code\n---\n") }]);
+    const begun: string[] = [];
+    const gates = { clone: gate(), skills: gate(), t3: gate() };
+    /** What each step does once its gate opens, instead of succeeding. */
+    const fails: Partial<Record<keyof typeof gates, () => unknown>> = {};
+    let stopped: AbortSignal | undefined;
+    const run = box.run.bind(box);
+    box.run = (async (command: string, options?: { stdin?: string; signal?: AbortSignal }) => {
+      const step = command.includes("git clone") ? "clone" : command.includes("skills.mjs") ? "skills" : undefined;
+      if (!step) return run(command, options);
+      begun.push(step);
+      if (step === "clone") stopped = options?.signal;
+      const abort = Promise.withResolvers<never>();
+      options?.signal?.addEventListener("abort", () => abort.reject(new Error("The command was aborted.")));
+      await Promise.race([gates[step].promise, abort.promise]);
+      return fails[step]?.() ?? run(command, options);
+    }) as typeof box.run;
+    const start = box.start.bind(box);
+    box.start = (async (...input: Parameters<typeof box.start>) => {
+      begun.push("t3");
+      await gates.t3.promise;
+      fails.t3?.();
+      return start(...input);
+    }) as typeof box.start;
+    return { ...context, begun, gates, fails, cloneSignal: () => stopped };
+  }
+
+  test("clones the repository and copies skills while T3 starts, and is not used before all three are done", async () => {
+    const { fleet, store, begun, gates, order } = slow();
+    const steps: string[] = [];
+    let placed = false;
+    const placing = fleet.place("p1", (step) => steps.push(step)).then((vmId) => ((placed = true), vmId));
+    await until(() => begun.length === 3);
+    expect(begun.toSorted()).toEqual(["clone", "skills", "t3"]);
+
+    // OpenCode's agents would run without the skills.
+    const vmId = store.vms()[0]!.id;
+    gates.t3.release();
+    await until(() => order.includes("start"));
+    expect(fleet.machineReady(vmId)).toBe(false);
+    expect(order).not.toContain("connect");
+    gates.skills.release();
+    await until(() => Boolean(fleet.backend(vmId)));
+    expect(order.indexOf("connect")).toBeGreaterThan(order.indexOf("skills"));
+
+    expect(placed).toBe(false);
+    expect(fleet.leased(vmId)).toBe(true);
+    gates.clone.release();
+    await placing;
+    expect(store.project("p1")?.vms).toEqual([{ vmId, checkoutPath: "/workspace/app" }]);
+    expect(fleet.leased(vmId)).toBe(false);
+    expect(steps.slice(1)).toEqual([`Starting ${store.vm(vmId)!.name} on boxd`, "Cloning the repository", "Registering the project with T3"]);
+  });
+
+  test("a clone that fails is reported at once, while its VM goes on starting", async () => {
+    const { fleet, store, gates, fails } = slow();
+    fails.clone = () => ({ ...failed, stderr: "fatal: could not read Username for 'https://github.com'" });
+    gates.clone.release();
+    await expect(fleet.place("p1")).rejects.toThrow("The VM could not read this repository. Check GitHub access in the VM Bridge dashboard.");
+    const vmId = store.vms()[0]!.id;
+    expect(fleet.leased(vmId)).toBe(false);
+    expect(store.project("p1")?.vms[0]?.checkoutPath).toBeNull();
+    gates.skills.release();
+    gates.t3.release();
+    await until(() => store.vm(vmId)?.state === "ready");
+  });
+
+  test.each(["running", "done"])("T3 failing with the clone %s reports T3's failure and puts the VM back to sleep", async (clone) => {
+    const { fleet, store, begun, gates, fails, events, calls, cloneSignal } = slow();
+    fails.t3 = () => {
+      throw new Error("T3 did not start.");
+    };
+    const steps: string[] = [];
+    const placing = fleet.place("p1", (step) => steps.push(step));
+    placing.catch(() => {});
+    await until(() => begun.length === 3);
+    if (clone === "done") {
+      gates.clone.release();
+      await until(() => steps.includes("Registering the project with T3"));
+    }
+    // The skills still going over are left to finish first.
+    gates.t3.release();
+    await Bun.sleep(10);
+    expect(events).not.toContain("sleep");
+    gates.skills.release();
+    await expect(placing).rejects.toThrow("T3 did not start.");
+    expect(cloneSignal()?.aborted).toBe(true);
+    if (clone === "running") expect(calls.at(-1)).toStartWith("rm -rf -- '/workspace/.vmbridge/clone-");
+    expect(events).toEqual(["create", "wake", "sleep"]);
+    const [vm] = store.vms();
+    expect(vm).toMatchObject({ state: "error", error: "T3 did not start." });
+    expect(fleet.leased(vm!.id)).toBe(false);
+  });
+
+  test("skills that cannot be copied fail the wake, once T3 has started", async () => {
+    const { fleet, store, gates, fails, events, server } = slow();
+    fails.skills = () => failed;
+    gates.skills.release();
+    gates.clone.release();
+    const placing = fleet.place("p1");
+    placing.catch(() => {});
+    await Bun.sleep(10);
+    expect(events).not.toContain("sleep");
+    gates.t3.release();
+    await expect(placing).rejects.toThrow("failed (exit 1)");
+    expect(server.starts).toBe(1);
+    expect(events).toEqual(["create", "wake", "sleep"]);
+    expect(fleet.machineReady(store.vms()[0]!.id)).toBe(false);
+  });
+});
+
 function idleFleet() {
   const context = setup();
   const hub = new Hub(context.store, context.settings, context.fleet, context.traffic, unmeasured);
@@ -3212,11 +3330,15 @@ describe("skills", () => {
     expect(synced.at(-1)!.skills[0]!.hash).toBe(vmSkill.hash);
   });
 
-  test("a new VM has every skill before T3 first starts", async () => {
+  test("a new VM has every skill before anything can use it", async () => {
     const { fleet, skills, order } = setup([root]);
     skills.installLocal(folder("review", "Reviews code."));
+    fleet.on("prepared", () => order.push("prepared"));
+    fleet.onConnect = async () => void order.push("connect");
     await fleet.ensure((await fleet.create()).id);
-    expect(order).toEqual(["skills", "start"]);
+    expect(order.toSorted()).toEqual(["connect", "prepared", "skills", "start"]);
+    expect(order.indexOf("skills")).toBeLessThan(order.indexOf("prepared"));
+    expect(order.at(-1)).toBe("connect");
   });
 });
 
@@ -3280,7 +3402,7 @@ describe("instructions", () => {
   const saved = agentDirs.map((name) => process.env[name]);
   afterEach(() => agentDirs.forEach((name, at) => (saved[at] === undefined ? delete process.env[name] : (process.env[name] = saved[at]))));
 
-  test("reach a new VM before T3 starts, then each edit and their removal while it is awake", async () => {
+  test("reach a new VM before anything can use it, then each edit and their removal while it is awake", async () => {
     // This machine's agent folders, with only Codex's file.
     const base = mkdtempSync(join(tmpdir(), "vmbridge-home-"));
     temps.push(base);
@@ -3294,8 +3416,10 @@ describe("instructions", () => {
     expect(skills.instructions.list()).toEqual([{ agent: "codex", path: agentsMd, sync: false }]);
     skills.instructions.setSync("codex", true);
     const vm = await fleet.create();
+    fleet.onConnect = async () => void order.push("connect");
     await fleet.ensure(vm.id);
-    expect(order).toEqual(["skills", "start"]);
+    expect(order.toSorted()).toEqual(["connect", "skills", "start"]);
+    expect(order.at(-1)).toBe("connect");
     expect(synced.at(-1)!.instructions.map((file) => [file.agent, file.text])).toEqual([["codex", "v1"]]);
 
     writeFileSync(agentsMd, "v2");
