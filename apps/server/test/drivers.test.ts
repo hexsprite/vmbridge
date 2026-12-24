@@ -34,8 +34,7 @@ describe.each(Object.keys(asked) as FakedProvider[])("%s", (id) => {
     await open().verify();
     const error = await open("live_wrong_secret").verify().then(() => undefined, (cause: unknown) => cause);
     expect(error).toMatchObject({ code: "auth" });
-    // bead's errors still repeat what bead answered.
-    if (id !== "bead") expect(Bun.inspect(error)).not.toContain("live_wrong_secret");
+    expect(Bun.inspect(error)).not.toContain("live_wrong_secret");
   });
 
   test("a new VM gets its size, and a limit in case VM Bridge is down", async () => {

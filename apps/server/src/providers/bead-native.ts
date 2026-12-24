@@ -25,7 +25,9 @@ function mapError(cause: unknown, sandboxId?: string): SandboxError {
     cause instanceof InvalidArgumentError ? "invalid_argument" :
     cause instanceof TimeoutError ? "timeout" :
     cause instanceof Error && cause.name === "AbortError" ? "aborted" : "provider";
-  return new SandboxError(`bead request failed: ${cause instanceof Error ? cause.message : "unknown error"}`, {
+  // What bead says about a key it refused may repeat the key.
+  const reason = code === "auth" ? "the API key was refused. Check it in Accounts." : cause instanceof Error ? cause.message : "unknown error";
+  return new SandboxError(`bead request failed: ${reason}`, {
     code,
     provider: "bead",
     sandboxId,
