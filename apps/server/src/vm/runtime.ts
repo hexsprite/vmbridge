@@ -129,10 +129,13 @@ export function envValueProblem(value: string) {
   return null;
 }
 
+/** Puts what setup installs before what the image has. */
+export const toolPath = `export PATH="${root}/node/bin:${root}/npm/bin:${root}/gh/bin:$PATH"`;
+
 function envFile(credentials: VmCredentials, fingerprint: string) {
   const lines = [
     `unset ${providerVars.join(" ")}`,
-    `export PATH="${root}/node/bin:${root}/npm/bin:${root}/gh/bin:$PATH"`,
+    toolPath,
     // Every VM is a sandbox. Some providers (Vast.ai) only give root, and Claude Code refuses to skip its permission
     // prompts as root unless this says it is in one.
     "export IS_SANDBOX=1",
@@ -208,9 +211,8 @@ const agentPackage = (name: keyof typeof agents.dependencies) => `${name}@${agen
 const setupScript = `#!/bin/bash
 set -euo pipefail
 umask 077
-# First, so the script's own variables below replace any of the same name from the dashboard.
-. ${root}/env
-root=${root}
+# The variables of ${root}/env without any sign-in.
+${envFile({}, "")}root=${root}
 version="$1"
 stamp="$2"
 
@@ -243,9 +245,15 @@ node_ok() {
 if ! node_ok; then
   case "$(uname -m)" in x86_64) arch=x64 ;; aarch64|arm64) arch=arm64 ;; *) echo "unsupported CPU" >&2; exit 70 ;; esac
   base=https://nodejs.org/dist/latest-v22.x
-  file="$(fetch "$base/SHASUMS256.txt" | awk -v a="linux-$arch.tar.gz" '$2 ~ a { print $2 }')"
+  # The published hash and the file's name, as sha256sum reads them.
+  sum="$(fetch "$base/SHASUMS256.txt" | awk -v a="linux-$arch.tar.gz" '$2 ~ a')"
+  file="\${sum##* }"
+  nodenew="$(mktemp -d "$root/node.XXXXXX")"
+  { fetch "$base/$file" > "$nodenew/$file" && (cd "$nodenew" && printf '%s\\n' "$sum" | sha256sum -c - >/dev/null); } ||
+    { rm -rf "$nodenew"; echo "Could not download Node, or the download does not match its published hash." >&2; exit 1; }
   rm -rf "$root/node" && mkdir -p "$root/node"
-  fetch "$base/$file" | tar -xz -C "$root/node" --strip-components=1
+  tar -xzf "$nodenew/$file" -C "$root/node" --strip-components=1
+  rm -rf "$nodenew"
 fi
 
 if ! command -v git >/dev/null; then
@@ -536,17 +544,20 @@ export async function prepareVm(box: Box, t3Version: string, credentials: VmCred
     "umask 077",
     `mkdir -p ${root} && chmod 700 ${root}`,
     put,
-    writes({ ...files, [`${root}/setup.sh`]: setupScript, [`${root}/start-t3.sh`]: startScript }),
     `rm -f ${removed.join(" ")}`,
-    `. ${root}/env`,
+    writes({ [`${root}/setup.sh`]: setupScript, [`${root}/start-t3.sh`]: startScript }),
+    // Packages run scripts of their own as they install, so every install comes before the sign-ins and the dashboard's
+    // variables are written and read. The shell may hold an earlier set already, when it is a login shell.
+    `unset ${[...providerVars, ...Object.keys(credentials.env ?? {}).filter((name) => !envNameProblem(name))].join(" ")}`,
+    toolPath,
     // Setup's output goes to stderr: stdout is the report below. A VM that lost T3 since its stamp runs setup again.
     `if [ "$(cat ${setupStampPath} 2>/dev/null)" != ${quote(stamp)} ] || ! command -v t3 >/dev/null; then bash ${root}/setup.sh ${quote(t3Version)} ${quote(stamp)} >&2; fi`,
     // Outside setup, as it follows the sign-ins rather than the image. Only with a sign-in: without one the CLI is not
     // installed, and T3 would list OpenCode as broken.
-    `if [ -n "\${OPENCODE_API_KEY:-}" ]; then`,
-    `  ${installOpenCode}`,
-    `  node -e ${quote(enableOpenCodeScript)} ${t3SettingsPath}`,
-    "fi",
+    ...(credentials.opencodeApiKey ? [installOpenCode] : []),
+    writes(files),
+    `. ${root}/env`,
+    ...(credentials.opencodeApiKey ? [`node -e ${quote(enableOpenCodeScript)} ${t3SettingsPath}`] : []),
   ];
   if (credentials.codexAuthJson) {
     lines.push(

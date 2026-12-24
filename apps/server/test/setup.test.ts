@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Box } from "../src/providers/index.ts";
@@ -7,11 +7,13 @@ import agents from "../src/vm/agents/package.json" with { type: "json" };
 import { prepareVm, settledRelease, setupStamp, startT3, t3Port, type VmCredentials } from "../src/vm/runtime.ts";
 
 // A curl that logs every URL and answers only GitHub CLI release downloads, with a fake gh of the asked version,
-// and only when GH_DOWNLOADS is set. Everything else fails, as GitHub's API does for anonymous calls from boxd.
+// and only when GH_DOWNLOADS is set, and nodejs.org from the folder NODE_DIST. Everything else fails, as GitHub's API
+// does for anonymous calls from boxd.
 const fakeCurl = `#!/bin/bash
 for url; do :; done
 echo "$url" >> "$CURL_LOG"
 case "$url" in
+  https://nodejs.org/dist/latest-v22.x/*) cat "\${NODE_DIST:-/missing}/\${url##*/}" 2>/dev/null || exit 22 ;;
   https://github.com/cli/cli/releases/download/*)
     [ -n "\${GH_DOWNLOADS:-}" ] || exit 22
     version="\${url##*/gh_}"; version="\${version%%_linux*}"
@@ -23,10 +25,13 @@ esac
 `;
 
 // An npm that logs what it was asked to install and leaves each agent CLI in the prefix. The first BROKEN of those
-// do not run, as npm leaves a package when the download of its native binary fails.
+// do not run, as npm leaves a package when the download of its native binary fails. It also notes the variables it got,
+// and VM Bridge's files that hold a sign-in, as a package's install script could read them.
 const fakeNpm = [
   "#!/bin/bash",
   'echo "$*" >> "$NPM_LOG"',
+  'env >> "$NPM_LOG.env"',
+  'grep -rl s3cr3t "$HOME/.vmbridge" >> "$NPM_LOG.saw"',
   "prefix=",
   "while [ $# -gt 0 ]; do",
   '  case "$1" in',
@@ -167,6 +172,66 @@ describe("VM setup", () => {
     // Claude Code went in with the first setup and still runs, so only T3 is installed.
     expect(installs().slice(2)).toEqual([expect.stringMatching(/ t3@1\.0\.1$/)]);
     expect(readFileSync(vmFile("setup-stamp"), "utf8")).toBe(setupStamp("1.0.1"));
+  });
+
+  test("installs on a new VM find no sign-in, neither in their variables nor in a file", async () => {
+    const credentials: VmCredentials = {
+      github: { token: "s3cr3t-github", login: "octo", name: "Octo Cat", email: "octo@example.test" },
+      codexAuthJson: '{"tokens":"s3cr3t-codex"}',
+      claudeOAuthToken: "s3cr3t-claude",
+      opencodeApiKey: "s3cr3t-opencode",
+      env: { DATABASE_URL: "s3cr3t-dashboard" },
+    };
+    // The shell that starts setup can hold an earlier set, as login shells read the env file.
+    Object.assign(env, { GH_TOKEN: "s3cr3t-shell", DATABASE_URL: "s3cr3t-shell", IMAGE_NODE_HOME: "/opt/node" });
+    // OpenCode's CLI installs in the background, past the point where the sign-ins are written.
+    writeFileSync(join(dir, "bin", "setsid"), "#!/bin/sh\n", { mode: 0o755 });
+    await prepareVm(box, "1.0.0", credentials, "fingerprint");
+
+    expect(log("npm.log").map((line) => line.replace(/^.* /, ""))).toEqual(["t3@1.0.0", claudePackage, `opencode-ai@${agents.dependencies["opencode-ai"]}`]);
+    const seen = readFileSync(join(dir, "npm.log.env"), "utf8");
+    expect(seen).not.toContain("s3cr3t");
+    expect(readFileSync(join(dir, "npm.log.saw"), "utf8")).toBe("");
+    // The image's own variables stay, as its Node may need them.
+    expect(seen).toContain("IMAGE_NODE_HOME=/opt/node");
+    // The agents still get theirs.
+    expect(readFileSync(vmFile("env"), "utf8")).toContain("export DATABASE_URL='s3cr3t-dashboard'");
+    expect(readFileSync(vmFile("codex/auth.json"), "utf8")).toContain("s3cr3t-codex");
+  });
+
+  describe("on an image with an old Node", () => {
+    const name = `node-v22.99.0-linux-${process.arch === "arm64" ? "arm64" : "x64"}.tar.gz`;
+
+    /** nodejs.org with one release, whose Node hands over to this machine's. */
+    function publishNode() {
+      const real = readlinkSync(join(dir, "bin", "node"));
+      env.NODE_DIST = join(dir, "node-dist");
+      mkdirSync(env.NODE_DIST);
+      mkdirSync(join(dir, "release", "node", "bin"), { recursive: true });
+      writeFileSync(join(dir, "release", "node", "bin", "node"), `#!/bin/sh\nexec "${real}" "$@"\n`, { mode: 0o755 });
+      expect(Bun.spawnSync(["tar", "-czf", join(env.NODE_DIST, name), "-C", join(dir, "release"), "node"]).exitCode).toBe(0);
+      const hash = new Bun.CryptoHasher("sha256").update(readFileSync(join(env.NODE_DIST, name))).digest("hex");
+      const others = [`${"0".repeat(64)}  ${name.replace(".tar.gz", "-musl.tar.gz")}`, `${"1".repeat(64)}  node-v22.99.0.tar.gz`];
+      writeFileSync(join(env.NODE_DIST, "SHASUMS256.txt"), `${others[0]}\n${hash}  ${name}\n${others[1]}\n`);
+      rmSync(join(dir, "bin", "node"));
+      writeFileSync(join(dir, "bin", "node"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    }
+
+    test("installs Node when the download matches its published hash", async () => {
+      publishNode();
+      await prepareVm(box, "1.0.0", {}, "fingerprint");
+      expect(existsSync(vmFile("node/bin/node"))).toBe(true);
+      expect(readFileSync(vmFile("setup-stamp"), "utf8")).toBe(setupStamp("1.0.0"));
+      expect(readdirSync(vmFile("")).filter((entry) => entry.startsWith("node."))).toEqual([]);
+    });
+
+    test("stops before anything is installed when the download does not match", async () => {
+      publishNode();
+      writeFileSync(join(env.NODE_DIST!, name), "another file");
+      await expect(prepareVm(box, "1.0.0", {}, "fingerprint")).rejects.toThrow("does not match its published hash");
+      expect(readdirSync(vmFile("")).filter((entry) => entry.startsWith("node"))).toEqual([]);
+      expect(log("npm.log")).toEqual([]);
+    });
   });
 
   test("agent CLIs are pinned to exact versions, and one already on the VM is left as it is", async () => {

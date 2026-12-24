@@ -3,7 +3,7 @@ import type { Preview } from "@opencoredev/sandbox-sdk";
 import type { Box } from "../providers/index.ts";
 import type { OpenSocket } from "../runtime.ts";
 import { previewTarget } from "./backend.ts";
-import { installOpenCodeCli, openCodeCli, openCodeCliVersion, openCodeDir, put, quote, root, runProgram, writes } from "./runtime.ts";
+import { installOpenCodeCli, openCodeCli, openCodeCliVersion, openCodeDir, put, quote, root, runProgram, toolPath, writes } from "./runtime.ts";
 
 export const opencodePort = 4096;
 const dir = openCodeDir;
@@ -319,8 +319,10 @@ chmod 700 ${dir}`,
 ${put}
 ${writes({ [passwordPath]: password })}
 fi`,
-        `. ${root}/env`,
+        // Before the sign-ins are read, which an install has no use for.
+        toolPath,
         installOpenCodeCli,
+        `. ${root}/env`,
         freshBoot ? "state=down" : `state="$(${probe})"; for _ in 1 2; do [ "$state" = unknown ] || break; sleep 1; state="$(${probe})"; done`,
         // In a subshell, as it exits once nothing listens.
         `case "$state" in up) echo up; exit 0 ;; deferred) echo deferred; exit 0 ;; unknown|status*) echo "Could not check OpenCode activity." >&2; exit 1 ;; down) ;; *) (\n${stopScript}\n) ;; esac`,
