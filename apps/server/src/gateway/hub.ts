@@ -922,7 +922,7 @@ export class Hub extends EventEmitter<HubEvents> {
 
   managesLinks(clientId: string) {
     return this.store.db.one(
-      "SELECT 1 FROM clients WHERE id = ? AND revoked_at IS NULL AND expires_at > ? AND manage_links = 1",
+      "SELECT 1 FROM clients WHERE id = ? AND revoked_at IS NULL AND expires_at > ? AND manage_links = 1 AND access = 'full' AND projects IS NULL",
       clientId, Date.now(),
     ) !== undefined;
   }
@@ -1465,12 +1465,16 @@ export class Hub extends EventEmitter<HubEvents> {
    * and `-` made `-`, at most 80 characters.
    */
   attachmentVm(attachmentId: string): string | null {
-    const segment = attachmentSegment.exec(attachmentId)?.[1]?.toLowerCase();
-    if (!segment) return null;
-    const direct = this.store.threadVm(segment);
-    if (direct) return direct;
-    const vms = new Set(this.store.threads().filter((thread) => attachmentThreadSegment(thread.id) === segment).map((thread) => thread.vmId));
+    const vms = new Set(this.attachmentThreads(attachmentId).map((threadId) => this.store.threadVm(threadId)));
     return vms.size === 1 ? [...vms][0]! : null;
+  }
+
+  /** The threads an attachment's ID can be named after. */
+  attachmentThreads(attachmentId: string): string[] {
+    const segment = attachmentSegment.exec(attachmentId)?.[1]?.toLowerCase();
+    if (!segment) return [];
+    if (this.store.threadVm(segment)) return [segment];
+    return this.store.threads().flatMap(({ id }) => (attachmentThreadSegment(id) === segment ? [id] : []));
   }
 
   /**

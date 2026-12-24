@@ -22,6 +22,7 @@ import {
   type BoatOutcome,
   type AccessAction,
   type AccessReport,
+  type DeviceAccess,
   type AgentProfile,
 } from "@vmbridge/contracts";
 import { analyticsReport } from "./analytics.ts";
@@ -716,7 +717,7 @@ export class Admin {
         try {
           const input = await body(request);
           if (input.manageLinks !== undefined && typeof input.manageLinks !== "boolean") throw new BadRequest("Choose whether this device can manage links.");
-          link = clients.createLink(text(input.name, "The name"), input.manageLinks);
+          link = clients.createLink(text(input.name, "The name"), input.manageLinks, this.deviceAccess(input.access));
         } catch (error) {
           throw new BadRequest(message(error));
         }
@@ -883,6 +884,18 @@ export class Admin {
       // Removed again since, it has its own time.
       if (this.removedEnv.get(name) === removed) this.removedEnv.delete(name);
     }, envUndoMs + 2_000).unref?.();
+  }
+
+  /** What a new device may do: full access unless the dashboard asked for less. */
+  private deviceAccess(input: unknown): DeviceAccess | undefined {
+    if (input === undefined) return undefined;
+    const { level, projects } = (input ?? {}) as Record<string, unknown>;
+    if (level !== "full" && level !== "view") throw new BadRequest("Choose full access or view only.");
+    if (projects === null) return { level, projects };
+    if (!Array.isArray(projects) || !projects.length || !projects.every((id) => typeof id === "string" && this.deps.store.project(id))) {
+      throw new BadRequest("Pick at least one project.");
+    }
+    return { level, projects: [...new Set(projects as string[])] };
   }
 
   private providerInfo(id: ProviderId, problems = this.deps.traffic.problems()): ProviderInfo {

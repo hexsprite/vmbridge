@@ -281,8 +281,18 @@ export interface AddressTest {
   steps: { step: ConnectionStep; problems: string[] }[];
 }
 
+/**
+ * What a paired device may do: everything, only look, or only the `vb` commands on VMs. `projects` are the IDs of the
+ * ones it is limited to, or null for all.
+ */
+export interface DeviceAccess {
+  level: "full" | "view" | "vms";
+  projects: string[] | null;
+}
+
 export interface PairingLink {
   manageLinks: boolean;
+  access: DeviceAccess;
   id: string;
   name: string;
   createdAt: number;
@@ -293,6 +303,7 @@ export interface PairingLink {
 /** A device paired with VM Bridge through a pairing link. */
 export interface ClientInfo {
   manageLinks: boolean;
+  access: DeviceAccess;
   id: string;
   name: string;
   createdAt: number;

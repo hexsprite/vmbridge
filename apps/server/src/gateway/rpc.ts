@@ -1,3 +1,4 @@
+import type { DeviceAccess } from "@vmbridge/contracts";
 import type { Traffic } from "../traffic.ts";
 import { message, NoProvider } from "../fleet.ts";
 import { primaryVm } from "../store.ts";
@@ -9,6 +10,7 @@ import { AgentTools } from "./agent-tools.ts";
 import { heldAssetUrl, relayedAssetUrl } from "./attachments.ts";
 import { refusal } from "./capabilities.ts";
 import type { Clones } from "./clones.ts";
+import { DeviceFence, isLimited, NotAllowed } from "./device-access.ts";
 import type { FileTrees } from "./files.ts";
 import { threadStamp } from "./saved.ts";
 import { SavedThreadSearch, type SavedThread } from "./search.ts";
@@ -30,6 +32,8 @@ import { str, threadsOf, type Projection, type Row, type Shell, type Wire } from
 /** One connected T3 client socket. */
 export interface RpcClient {
   readonly clientId: string;
+  /** What the device may do. Everything when absent. */
+  readonly access?: DeviceAccess;
   send(frame: Wire): void;
   /** False once the socket closed or the device lost its access. */
   open(): boolean;
@@ -84,6 +88,29 @@ export function frameText(frame: Wire): string {
     sharedValues.set(value, text);
   }
   return `{"_tag":"Chunk","requestId":${JSON.stringify(frame.requestId)},"values":[${text}]}`;
+}
+
+/** T3's error for a request its session lacks the scope for. */
+const notAllowed = (error: NotAllowed, access?: DeviceAccess) => {
+  const scope = access?.level === "view" ? "orchestration:operate" : "orchestration:read";
+  return { _tag: "EnvironmentAuthorizationError", message: error.message, requiredScope: scope, requiredPermission: scope };
+};
+
+/** A client whose answers go through `answer`. A stream's value it gives nothing for is not sent. */
+function narrowed(client: RpcClient, answer: (value: unknown) => unknown): RpcClient {
+  return {
+    clientId: client.clientId,
+    access: client.access,
+    cancels: client.cancels,
+    open: () => client.open(),
+    send(frame) {
+      const exit = frame.exit as Wire | undefined;
+      if (frame._tag === "Exit" && exit?._tag === "Success") return client.send({ ...frame, exit: { ...exit, value: answer(exit.value) } });
+      if (frame._tag !== "Chunk") return client.send(frame);
+      const values = ((frame.values ?? []) as unknown[]).map(answer).filter((value) => value !== undefined);
+      if (values.length) client.send({ ...frame, values });
+    },
+  };
 }
 
 type StreamEvent = "config" | "scheduledTasks" | "clones";
@@ -213,6 +240,7 @@ export class Rpc {
   /** Servers listening on awake VMs, which preview tabs and the desktop app's loopback tunnel reach. */
   readonly localServers: LocalServers;
   readonly previews: PreviewTabs;
+  readonly fence: DeviceFence;
   /**
    * The thread each device session (`clientId`) last sent a `thread.visit` for, which its uploads most likely go to.
    * By session, not socket: the gateway gives every frame its own `RpcClient`.
@@ -244,6 +272,7 @@ export class Rpc {
     terminals?: Terminals,
     peers?: PeerRoutes,
   ) {
+    this.fence = new DeviceFence(hub);
     this.savedSearch = new SavedThreadSearch((threadId, vmId) => hub.store.projection<Projection>(threadId, vmId));
     const handoffs = new ThreadHandoffs(hub);
     const mcp = new McpGateway(hub);
@@ -434,10 +463,15 @@ export class Rpc {
     if (frame._tag !== "Request" || !["string", "number"].includes(typeof frame.id) || typeof frame.tag !== "string") {
       throw new Error("Invalid RPC frame.");
     }
-    const call: Call = { id: frame.id as RequestId, tag: frame.tag, payload: (frame.payload ?? {}) as Wire, client };
+    let call: Call = { id: frame.id as RequestId, tag: frame.tag, payload: (frame.payload ?? {}) as Wire, client };
     const started = performance.now();
     const local = this.local[call.tag];
     try {
+      if (client.access && isLimited(client.access)) {
+        const admitted = await this.admit(call, client.access);
+        if (!admitted) return;
+        call = admitted;
+      }
       if (!local) return await this.forward(call);
       const read = call.tag === "preview.list" || call.tag === "subscribePreviewEvents" || call.tag === "subscribeDiscoveredLocalServers";
       if (call.tag.startsWith("preview.") || read) {
@@ -467,7 +501,30 @@ export class Rpc {
       if (call.tag === "orchestration.launchThread" && typeof call.payload.threadId === "string") {
         this.hub.reportSetup(call.payload.threadId, message(error), "failed");
       }
+      if (error instanceof NotAllowed) return client.send(tagged(call.id, notAllowed(error, client.access)));
       this.fail(call, error);
+    }
+  }
+
+  /**
+   * A limited device's request as it may go on, its answers narrowed to what the device may see. Throws `NotAllowed`
+   * for one it may not make, and gives null when it left or took the request back meanwhile.
+   */
+  private async admit(call: Call, access: DeviceAccess): Promise<Call | null> {
+    const { client } = call;
+    const id = String(call.id);
+    const waiting = new AbortController();
+    const interrupt = () => waiting.abort();
+    client.cancels.set(id, interrupt);
+    try {
+      const { payload, answer } = await this.fence.admit({ clientId: client.clientId, access }, call.tag, call.payload, waiting.signal);
+      if (waiting.signal.aborted || !client.open()) return null;
+      return { ...call, payload, client: answer ? narrowed(client, answer) : client };
+    } catch (error) {
+      if (waiting.signal.aborted) return null;
+      throw error;
+    } finally {
+      if (client.cancels.get(id) === interrupt) client.cancels.delete(id);
     }
   }
 
@@ -550,6 +607,8 @@ export class Rpc {
     const id = String(call.id);
     const first = this.shellSnapshot();
     let sent = this.hub.shell();
+    // One thread's change can be that it left the device's projects, and a change it may not see still moves the sequence.
+    const whole = Boolean(call.client.access?.projects);
     const stop = () => {
       this.shellFollowers.delete(send);
       if (!this.shellFollowers.size) this.hub.off("shell", this.sendShell);
@@ -558,7 +617,7 @@ export class Rpc {
       try {
         const { to, changes } = this.changesSince(sent);
         sent = to;
-        if (!changes || (changes[0]?.kind === "cursor" && call.payload.acceptShellDeltas !== true)) this.chunk(call, this.shellSnapshot());
+        if (!changes || whole || (changes[0]?.kind === "cursor" && call.payload.acceptShellDeltas !== true)) this.chunk(call, this.shellSnapshot());
         else if (changes.length) call.client.send({ _tag: "Chunk", requestId: call.id, values: changes });
       } catch (error) {
         // End this stream, not the send to the other clients.
@@ -1251,7 +1310,8 @@ export class Rpc {
         if (tag === "preview.close" || tag === "preview.reportStatus") return this.reply(call, null);
         throw new Error("This VM is asleep. Sending a message wakes it.");
       }
-      if (tag === "preview.open" && typeof payload.url === "string" && payload.runtime === "server") {
+      // Another VM's server is not one a device for some projects can be shown to be allowed.
+      if (tag === "preview.open" && typeof payload.url === "string" && payload.runtime === "server" && !client.access?.projects) {
         const remote = await this.previews.open(target.vmId, payload, signal);
         if (signal.aborted || !client.open()) return;
         if (!this.previews.active(target) || (remote && !this.previews.active(remote))) throw new Error("The preview moved.");
@@ -1774,13 +1834,15 @@ export class Rpc {
     const awake = Boolean(this.hub.fleet.backend(vmId));
     if (!mutating && !awake) {
       // The composer's @ file search: a message to this VM is likely next.
-      if (tag === "projects.searchEntries") this.hub.prewake(vmId, "@ file search");
+      if (tag === "projects.searchEntries" && client.access?.level !== "view") this.hub.prewake(vmId, "@ file search");
       const cached = tag === "orchestration.getThreadProjection" ? this.hub.store.projection(String(payload.threadId), vmId) : null;
       if (cached) return this.reply(call, this.hub.out(cached, vmId));
       const found = tag === "projects.searchEntries" ? await this.searchAsleep(payload, vmId) : undefined;
       check();
       if (found) return this.reply(call, found);
-      if (!pullRequestPage.has(tag) && !webhookLog.has(tag) && !wakesForIssue(tag, payload)) throw new Error("This VM is asleep. Sending a message wakes it.");
+      // Waking one costs money, so a device that views only never does.
+      const wakes = client.access?.level !== "view" && (pullRequestPage.has(tag) || webhookLog.has(tag) || wakesForIssue(tag, payload));
+      if (!wakes) throw new Error("This VM is asleep. Sending a message wakes it.");
     }
 
     const release = mutating ? this.hub.fleet.lease(vmId) : () => {};

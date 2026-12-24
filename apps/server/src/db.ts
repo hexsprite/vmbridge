@@ -570,6 +570,14 @@ export const migrations = [
   ALTER TABLE admin_sessions ADD COLUMN last_used_at INTEGER;
   UPDATE admin_sessions SET id = lower(hex(randomblob(16)));
   `,
+  // What each device may do (see gateway/device-access.ts): its level, and the IDs of the projects it is limited to as
+  // JSON, or null for all. Devices and links from before this keep full access.
+  `
+  ALTER TABLE pairing_links ADD COLUMN access TEXT NOT NULL DEFAULT 'full';
+  ALTER TABLE pairing_links ADD COLUMN projects TEXT;
+  ALTER TABLE clients ADD COLUMN access TEXT NOT NULL DEFAULT 'full';
+  ALTER TABLE clients ADD COLUMN projects TEXT;
+  `,
 ];
 
 /**

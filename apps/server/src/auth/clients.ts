@@ -1,5 +1,5 @@
 import type { Sql } from "../sql.ts";
-import type { ClientInfo, PairingLink } from "@vmbridge/contracts";
+import type { ClientInfo, DeviceAccess, PairingLink } from "@vmbridge/contracts";
 import { hashToken, newToken } from "./tokens.ts";
 
 export const pairingLinkMs = 15 * 60_000;
@@ -18,7 +18,17 @@ export interface Refusal {
   clientId?: string;
 }
 
-interface ClientRow {
+/** As the pairing_links and clients tables hold a `DeviceAccess`. */
+interface AccessRow {
+  access: DeviceAccess["level"];
+  projects: string | null;
+}
+
+const accessOf = ({ access, projects }: AccessRow): DeviceAccess => ({ level: access, projects: projects === null ? null : (JSON.parse(projects) as string[]) });
+const projectsText = ({ projects }: DeviceAccess) => projects && JSON.stringify(projects);
+const everything: DeviceAccess = { level: "full", projects: null };
+
+interface ClientRow extends AccessRow {
   id: string;
   name: string;
   created_at: number;
@@ -40,24 +50,26 @@ export class Clients {
 
   constructor(private readonly db: Sql) {}
 
-  createLink(name: string, manageLinks = true): { link: PairingLink; token: string } {
+  /** Only a device with full access can manage links, whatever `manageLinks` says. */
+  createLink(name: string, manageLinks = true, access = everything): { link: PairingLink; token: string } {
+    manageLinks &&= access.level === "full" && access.projects === null;
     const trimmed = name.trim();
     if (!trimmed || trimmed.length > 60) throw new Error("Name the device in 1 to 60 characters.");
     const token = newToken();
     const now = Date.now();
-    const link: PairingLink = { id: crypto.randomUUID(), name: trimmed, manageLinks, createdAt: now, expiresAt: now + pairingLinkMs, redeemedAt: null };
+    const link: PairingLink = { id: crypto.randomUUID(), name: trimmed, manageLinks, access, createdAt: now, expiresAt: now + pairingLinkMs, redeemedAt: null };
     this.db.run(
-      "INSERT INTO pairing_links (id, name, token_hash, created_at, expires_at, manage_links) VALUES (?, ?, ?, ?, ?, ?)",
-      link.id, link.name, hashToken(token), link.createdAt, link.expiresAt, Number(manageLinks),
+      "INSERT INTO pairing_links (id, name, token_hash, created_at, expires_at, manage_links, access, projects) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      link.id, link.name, hashToken(token), link.createdAt, link.expiresAt, Number(manageLinks), access.level, projectsText(access),
     );
     return { link, token };
   }
 
   links(): PairingLink[] {
-    return this.db.all<{ id: string; name: string; created_at: number; expires_at: number; redeemed_at: number | null; manage_links: number }>(
-      "SELECT id, name, created_at, expires_at, redeemed_at, manage_links FROM pairing_links ORDER BY created_at DESC LIMIT 50",
+    return this.db.all<AccessRow & { id: string; name: string; created_at: number; expires_at: number; redeemed_at: number | null; manage_links: number }>(
+      "SELECT id, name, created_at, expires_at, redeemed_at, manage_links, access, projects FROM pairing_links ORDER BY created_at DESC LIMIT 50",
     )
-      .map((row) => ({ id: row.id, name: row.name, createdAt: row.created_at, expiresAt: row.expires_at, redeemedAt: row.redeemed_at, manageLinks: row.manage_links === 1 }));
+      .map((row) => ({ id: row.id, name: row.name, createdAt: row.created_at, expiresAt: row.expires_at, redeemedAt: row.redeemed_at, manageLinks: row.manage_links === 1, access: accessOf(row) }));
   }
 
   deleteLink(id: string): void {
@@ -68,28 +80,28 @@ export class Clients {
   exchange(pairingToken: string): string | null {
     const now = Date.now();
     return this.db.transaction(() => {
-      const link = this.db.one<{ id: string; name: string; manage_links: number }>(
-        "SELECT id, name, manage_links FROM pairing_links WHERE token_hash = ? AND redeemed_at IS NULL AND expires_at > ?",
+      const link = this.db.one<AccessRow & { id: string; name: string; manage_links: number }>(
+        "SELECT id, name, manage_links, access, projects FROM pairing_links WHERE token_hash = ? AND redeemed_at IS NULL AND expires_at > ?",
         hashToken(pairingToken), now,
       );
       if (!link) return null;
       this.db.run("UPDATE pairing_links SET redeemed_at = ? WHERE id = ?", now, link.id);
       const access = newToken();
       this.db.run(
-        "INSERT INTO clients (id, name, token_hash, created_at, expires_at, manage_links) VALUES (?, ?, ?, ?, ?, ?)",
-        crypto.randomUUID(), link.name, hashToken(access), now, now + clientSessionMs, link.manage_links,
+        "INSERT INTO clients (id, name, token_hash, created_at, expires_at, manage_links, access, projects) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        crypto.randomUUID(), link.name, hashToken(access), now, now + clientSessionMs, link.manage_links, link.access, link.projects,
       );
       return access;
     });
   }
 
   /** The client behind a bearer token, if the session is live. Each use keeps the session alive for another 30 days. */
-  authenticate(bearer: string): { id: string; name: string; expiresAt: number } | null {
+  authenticate(bearer: string): { id: string; name: string; expiresAt: number; access: DeviceAccess } | null {
     const row = this.db.one<ClientRow>(
-      "SELECT id, name, created_at, expires_at, last_seen_at, last_connected_at, manage_links FROM clients WHERE token_hash = ? AND revoked_at IS NULL AND expires_at > ?",
+      "SELECT id, name, created_at, expires_at, last_seen_at, last_connected_at, manage_links, access, projects FROM clients WHERE token_hash = ? AND revoked_at IS NULL AND expires_at > ?",
       hashToken(bearer), Date.now(),
     );
-    return row ? { id: row.id, name: row.name, expiresAt: this.touch(row) } : null;
+    return row ? { id: row.id, name: row.name, expiresAt: this.touch(row), access: accessOf(row) } : null;
   }
 
   /** Why `authenticate` refused a bearer token. A removed or expired device is named, since it no longer shows in the list. */
@@ -109,9 +121,13 @@ export class Clients {
   }
 
   valid(clientId: string): boolean {
-    return (
-      this.db.one("SELECT 1 FROM clients WHERE id = ? AND revoked_at IS NULL AND expires_at > ?", clientId, Date.now()) !== undefined
-    );
+    return this.access(clientId) !== null;
+  }
+
+  /** What a device may do, or null once it was removed or its session expired. */
+  access(clientId: string): DeviceAccess | null {
+    const row = this.db.one<AccessRow>("SELECT access, projects FROM clients WHERE id = ? AND revoked_at IS NULL AND expires_at > ?", clientId, Date.now());
+    return row ? accessOf(row) : null;
   }
 
   /** Marks the device seen and slides its session forward, at most once a minute so requests don't each write. Returns the expiry. */
@@ -125,7 +141,7 @@ export class Clients {
 
   list(connected: ReadonlySet<string>): ClientInfo[] {
     return this.db.all<ClientRow>(
-      "SELECT id, name, created_at, expires_at, last_seen_at, last_connected_at, manage_links FROM clients WHERE revoked_at IS NULL AND expires_at > ? ORDER BY created_at",
+      "SELECT id, name, created_at, expires_at, last_seen_at, last_connected_at, manage_links, access, projects FROM clients WHERE revoked_at IS NULL AND expires_at > ? ORDER BY created_at",
       Date.now(),
     )
       .map((row) => ({
@@ -137,12 +153,13 @@ export class Clients {
         lastConnectedAt: row.last_connected_at,
         connected: connected.has(row.id),
         manageLinks: row.manage_links === 1,
+        access: accessOf(row),
       }));
   }
 
   setManageLinks(clientId: string, enabled: boolean): boolean {
     return this.db.run(
-      "UPDATE clients SET manage_links = ? WHERE id = ? AND revoked_at IS NULL AND expires_at > ?",
+      "UPDATE clients SET manage_links = ? WHERE id = ? AND revoked_at IS NULL AND expires_at > ? AND access = 'full' AND projects IS NULL",
       Number(enabled), clientId, Date.now(),
     ) === 1;
   }

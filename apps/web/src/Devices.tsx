@@ -3,7 +3,7 @@ import { HugeiconsIcon } from "@hugeicons/react";
 import { QRCodeSVG } from "qrcode.react";
 import { toast } from "sonner";
 import { LaptopIcon, Link01Icon } from "@hugeicons/core-free-icons";
-import type { AddressKind, ClientInfo, CreatedPairing, Overview, PairingLink, TrafficEvent } from "@vmbridge/contracts";
+import type { AddressKind, ClientInfo, CreatedPairing, DeviceAccess, Overview, PairingLink, ProjectInfo, TrafficEvent } from "@vmbridge/contracts";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -18,13 +18,13 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
-import { Field, FieldContent, FieldDescription, FieldError, FieldLabel } from "@/components/ui/field";
+import { Field, FieldContent, FieldDescription, FieldError, FieldLabel, FieldLegend, FieldSet } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { Switch } from "@/components/ui/switch";
 import { Item, ItemActions, ItemContent, ItemDescription, ItemGroup, ItemMedia, ItemTitle } from "@/components/ui/item";
 import { useAction } from "@/hooks/use-action";
-import { failingReason, sinceText } from "@/lib/devices";
+import { accessLabel, failingReason, sinceText } from "@/lib/devices";
 import { Access } from "./Access.tsx";
 import { ago, api, useTick } from "./api.ts";
 import { CopyButton } from "./CopyButton.tsx";
@@ -42,7 +42,7 @@ export function Devices({ overview, traffic }: { overview: Overview; traffic: Tr
 
   return (
     <>
-      <Pair clients={overview.clients} links={links} onCreated={refresh} />
+      <Pair clients={overview.clients} projects={overview.projects} links={links} onCreated={refresh} />
 
       <Section title="Paired devices" actions={overview.clients.length > 0 && <Badge variant="secondary">{overview.clients.length}</Badge>}>
         {overview.clients.length === 0 ? (
@@ -61,6 +61,7 @@ export function Devices({ overview, traffic }: { overview: Overview; traffic: Tr
               <Device
                 key={client.id}
                 client={client}
+                access={accessLabel(client.access, overview.projects)}
                 failing={failingReason(client.id, traffic, now)}
                 now={now}
                 busy={manage.busy}
@@ -83,7 +84,7 @@ export function Devices({ overview, traffic }: { overview: Overview; traffic: Tr
                 </ItemMedia>
                 <ItemContent>
                   <ItemTitle>{link.name}</ItemTitle>
-                  <ItemDescription>Expires in {Math.max(1, Math.round((link.expiresAt - now) / 60_000))} min{!link.manageLinks && " · Link management off"}</ItemDescription>
+                  <ItemDescription>Expires in {Math.max(1, Math.round((link.expiresAt - now) / 60_000))} min{accessNote(link, overview.projects)}</ItemDescription>
                 </ItemContent>
                 <ItemActions>
                   <Button variant="ghost" disabled={manage.busy} onClick={() => void manage.run(() => api(`/pairing/${link.id}`, { method: "DELETE" }).then(refresh))}>
@@ -101,8 +102,19 @@ export function Devices({ overview, traffic }: { overview: Overview; traffic: Tr
   );
 }
 
-function Pair({ clients, links, onCreated }: { clients: ClientInfo[]; links: PairingLink[]; onCreated: () => Promise<void> }) {
+/** What an unused link gives less than full access, after its expiry. */
+function accessNote({ access, manageLinks }: PairingLink, projects: ProjectInfo[]) {
+  const label = accessLabel(access, projects) ?? (manageLinks ? null : "Link management off");
+  return label && ` · ${label}`;
+}
+
+const optionClass = "flex min-w-0 cursor-pointer items-center gap-3 rounded-lg border px-3 py-2 text-sm has-data-checked:border-primary has-data-checked:bg-primary/5";
+
+function Pair({ clients, projects, links, onCreated }: { clients: ClientInfo[]; projects: ProjectInfo[]; links: PairingLink[]; onCreated: () => Promise<void> }) {
   const [name, setName] = useState("");
+  const [level, setLevel] = useState<DeviceAccess["level"]>("full");
+  const [some, setSome] = useState(false);
+  const [picked, setPicked] = useState<string[]>([]);
   const [manageLinks, setManageLinks] = useState(true);
   const [created, setCreated] = useState<CreatedPairing | null>(null);
   const create = useAction();
@@ -121,8 +133,11 @@ function Pair({ clients, links, onCreated }: { clients: ClientInfo[]; links: Pai
         onSubmit={(event) => {
           event.preventDefault();
           void create.run(async () => {
-            setCreated(await api<CreatedPairing>("/pairing", { body: { name, manageLinks } }));
+            setCreated(await api<CreatedPairing>("/pairing", { body: { name, manageLinks, access: { level, projects: some ? picked : null } } }));
             setName("");
+            setLevel("full");
+            setSome(false);
+            setPicked([]);
             setManageLinks(true);
             await onCreated();
           });
@@ -133,15 +148,62 @@ function Pair({ clients, links, onCreated }: { clients: ClientInfo[]; links: Pai
           <Input id="device-name" className="h-9" value={name} maxLength={60} onChange={(event) => setName(event.target.value)} placeholder="Work laptop" />
           {create.error && <FieldError>{create.error}</FieldError>}
         </Field>
-        <Field orientation="horizontal">
-          <Switch id="pair-manage-links" checked={manageLinks} disabled={create.busy} onCheckedChange={setManageLinks} />
-          <FieldContent>
-            <FieldLabel htmlFor="pair-manage-links">Manage linked environments</FieldLabel>
-            <FieldDescription>Allow this device to approve or remove links and confirm VM creation, which may incur charges.</FieldDescription>
-          </FieldContent>
-        </Field>
+        <FieldSet className="min-w-0 gap-2">
+          <FieldLegend variant="label">Access</FieldLegend>
+          <RadioGroup value={level} onValueChange={(value) => setLevel(value === "view" ? "view" : "full")} aria-label="Access" className="grid gap-1.5 sm:grid-cols-2">
+            <label className={optionClass}>
+              <RadioGroupItem value="full" />
+              Full access
+            </label>
+            <label className={optionClass}>
+              <RadioGroupItem value="view" />
+              View only
+            </label>
+          </RadioGroup>
+          {level === "view" && <FieldDescription>Reads threads and files. It can't send messages, wake VMs or open terminals.</FieldDescription>}
+        </FieldSet>
+        {projects.length > 0 && (
+          <FieldSet className="min-w-0 gap-2">
+            <FieldLegend variant="label">Projects</FieldLegend>
+            <RadioGroup value={some ? "some" : "all"} onValueChange={(value) => setSome(value === "some")} aria-label="Projects" className="grid gap-1.5 sm:grid-cols-2">
+              <label className={optionClass}>
+                <RadioGroupItem value="all" />
+                All projects
+              </label>
+              <label className={optionClass}>
+                <RadioGroupItem value="some" />
+                Only some
+              </label>
+            </RadioGroup>
+            {some && (
+              <div className="flex max-h-56 flex-col overflow-y-auto rounded-lg border py-1">
+                {projects.map((project) => (
+                  <label key={project.id} className="flex min-w-0 cursor-pointer items-center gap-3 px-3 py-1.5 text-sm">
+                    <input
+                      type="checkbox"
+                      className="size-4 shrink-0 accent-primary"
+                      checked={picked.includes(project.id)}
+                      onChange={(event) => setPicked(event.target.checked ? [...picked, project.id] : picked.filter((id) => id !== project.id))}
+                    />
+                    <span className="truncate">{project.title}</span>
+                  </label>
+                ))}
+              </div>
+            )}
+            {some && level === "full" && <FieldDescription>It gets no terminals. Its agents can still reach other projects on the same VM.</FieldDescription>}
+          </FieldSet>
+        )}
+        {level === "full" && !some && (
+          <Field orientation="horizontal">
+            <Switch id="pair-manage-links" checked={manageLinks} disabled={create.busy} onCheckedChange={setManageLinks} />
+            <FieldContent>
+              <FieldLabel htmlFor="pair-manage-links">Manage linked environments</FieldLabel>
+              <FieldDescription>Allow this device to approve or remove links and confirm VM creation, which may incur charges.</FieldDescription>
+            </FieldContent>
+          </Field>
+        )}
         <div>
-          <Button type="submit" size="lg" className="px-4" disabled={create.busy || !name.trim()}>
+          <Button type="submit" size="lg" className="px-4" disabled={create.busy || !name.trim() || (some && picked.length === 0)}>
             Create link
           </Button>
         </div>
@@ -200,8 +262,10 @@ export function PairingLinks({ created }: { created: CreatedPairing }) {
   );
 }
 
-function Device({ client, failing, now, busy, onManageLinks, onRemove }: {
+function Device({ client, access, failing, now, busy, onManageLinks, onRemove }: {
   client: ClientInfo;
+  /** What it is limited to, if anything. */
+  access: string | null;
   failing: string | null;
   now: number;
   busy: boolean;
@@ -228,22 +292,25 @@ function Device({ client, failing, now, busy, onManageLinks, onRemove }: {
             ? `Paired ${ago(client.createdAt, now)}`
             : `${client.lastConnectedAt ? `Not connected since ${sinceText(client.lastConnectedAt, now)}` : "Never connected"}, paired ${ago(client.createdAt, now)}`}
         </ItemDescription>
+        {access && <ItemDescription className="break-words">{access}</ItemDescription>}
         {failing && <ItemDescription className="text-destructive">Its requests are failing: {failing}</ItemDescription>}
       </ItemContent>
       <ItemActions className="w-full justify-between sm:w-auto sm:gap-5">
-        <label className="flex items-center gap-2 text-sm">
-          <Switch
-            aria-label={`Manage linked environments for ${client.name}`}
-            checked={client.manageLinks}
-            disabled={busy}
-            onCheckedChange={onManageLinks}
-          />
-          <span className="sm:hidden">Manage links</span>
-          <span className="hidden sm:inline">Manage linked environments</span>
-        </label>
+        {!access && (
+          <label className="flex items-center gap-2 text-sm">
+            <Switch
+              aria-label={`Manage linked environments for ${client.name}`}
+              checked={client.manageLinks}
+              disabled={busy}
+              onCheckedChange={onManageLinks}
+            />
+            <span className="sm:hidden">Manage links</span>
+            <span className="hidden sm:inline">Manage linked environments</span>
+          </label>
+        )}
         <AlertDialog>
           <AlertDialogTrigger asChild>
-            <Button variant="ghost" className="text-destructive" disabled={busy}>
+            <Button variant="ghost" className="ml-auto text-destructive" disabled={busy}>
               Remove
             </Button>
           </AlertDialogTrigger>

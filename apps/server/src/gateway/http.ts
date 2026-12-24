@@ -1,3 +1,4 @@
+import type { DeviceAccess } from "@vmbridge/contracts";
 import type { Clients, Refusal } from "../auth/clients.ts";
 import { browserName, recordAccess } from "../auth/access-log.ts";
 import { clientSessionMs } from "../auth/clients.ts";
@@ -7,7 +8,8 @@ import type { RelayUpgrade } from "./relay.ts";
 import { assetPrefix, bridgeAssetUrl, heldOwner, relayedAsset, uploadPrefix } from "./attachments.ts";
 import type { Commands } from "./exec.ts";
 import { copiesPath, copyRequest, isCopyPart } from "./copies.ts";
-import { bridgeAuth, bridgeScopes, type Hub } from "./hub.ts";
+import { allowsRoute, deviceScopes, isLimited, NotAllowed } from "./device-access.ts";
+import { bridgeAuth, type Hub } from "./hub.ts";
 import { mcpUpPrefix, mcpUpstream } from "./mcp-upstream.ts";
 import { InboundPeers, managerPath, peerPath } from "./inbound-peers.ts";
 import { iconOwner, keptIconHeaders } from "./icons.ts";
@@ -70,6 +72,11 @@ const open = 1;
 
 const json = (value: unknown, status = 200) => Response.json(value, { status });
 const notFound = () => new Response("Not Found", { status: 404 });
+const insufficient = (scope: string) => json({ code: "insufficient_scope", requiredScope: scope, requiredPermission: scope, traceId: crypto.randomUUID() }, 403);
+const refusedDevice = (seen: Seen, clientId: string, text = "This device was not paired for this.") => {
+  seen.refusal = { reason: text, clientId };
+  return json({ error: "device_not_allowed", message: text }, 403);
+};
 const unauthenticated = () => json({ code: "auth_invalid", reason: "invalid_credential", traceId: crypto.randomUUID() }, 401);
 
 /** The RFC 8693 exchange that trades a pairing link's token for a bearer token. */
@@ -287,6 +294,7 @@ export class T3Gateway {
         seen.refusal = redeemed.refused;
         return unauthenticated();
       }
+      if (this.access(redeemed.clientId).level === "vms") return refusedDevice(seen, redeemed.clientId);
       const upgraded = upgrade(request, { clientId: redeemed.clientId, cancels: new Map(), ...(from.address ? { address: from.address } : {}) });
       if (upgraded !== null) return upgraded;
       seen.refusal = { reason: "not a WebSocket upgrade", clientId: redeemed.clientId };
@@ -319,7 +327,7 @@ export class T3Gateway {
     const client = bearer ? this.clients.authenticate(bearer) : null;
     if (bearer && !client) seen.refusal = this.clients.refusal(bearer);
     if (path === "/api/auth/session") {
-      const scopes = client ? this.scopes(client.id) : [];
+      const scopes = client ? deviceScopes(client.access, this.hub.managesLinks(client.id)) : [];
       return json({
         authenticated: Boolean(client),
         auth: bridgeAuth,
@@ -338,6 +346,8 @@ export class T3Gateway {
       return unauthenticated();
     }
     seen.clientId = client.id;
+    const { access } = client;
+    if (!allowsRoute(access, request.method, path)) return refusedDevice(seen, client.id);
 
     if (path === previewUploadPath || path === previewDownloadPath) return this.previewFile(request, url, client.id);
     if (managerPath(path)) return this.peers.manage(request, path, client.id).catch(() => json({ error: "pairing_failed" }, 400));
@@ -352,15 +362,32 @@ export class T3Gateway {
     if (path === "/api/vmbridge/exec" && request.method === "POST" && this.commands) return this.command(this.commands, request, client.id);
     if (path.startsWith(copiesPath)) return copyRequest(this.hub, request, url);
     if (/^\/api\/vmbridge\/ports\/\d+$/.test(path) && request.method === "GET") return portRequest(this.hub, this.rpc.localServers, url);
-    if (path === "/api/orchestration/shell" && request.method === "GET") return json(this.hub.shell());
+    const view = this.rpc.fence.view(access);
+    if (path === "/api/orchestration/shell" && request.method === "GET") return json(view.shell(this.hub.shell()));
     if (path === "/api/projects" && request.method === "GET") {
-      const projects = (this.hub.shell().projects ?? []).map((project) => ({ ...project, deletedAt: null }));
+      const projects = (view.shell(this.hub.shell()).projects ?? []).map((project) => ({ ...project, deletedAt: null }));
       return json({ projects, updatedAt: new Date().toISOString() });
     }
-    if (path === "/api/projects/mutate" && request.method === "POST") return this.mutateProject(request, client.id);
+    if (path === "/api/projects/mutate" && request.method === "POST") return this.mutateProject(request, client.id, access);
     const thread = /^\/api\/orchestration\/threads\/([^/]+)(?:\/(bounded|history|transcript))?$/.exec(path);
-    if (thread && request.method === "GET") return this.thread(client.id, decodeURIComponent(thread[1]!), thread[2], url);
-    if (path === pullRequestDiffPath && request.method === "POST") return this.pullRequestDiff(request);
+    if (thread && request.method === "GET") {
+      const threadId = decodeURIComponent(thread[1]!);
+      if (isLimited(access)) {
+        const refused = await this.fenced(seen, client.id, () => this.rpc.fence.admitThread({ clientId: client.id, access }, threadId, request.signal));
+        if (refused) return refused;
+      }
+      return this.thread(client.id, threadId, thread[2], url);
+    }
+    if (path === pullRequestDiffPath && request.method === "POST") {
+      const input = (await request.json()) as Wire;
+      if (isLimited(access)) {
+        const device = { clientId: client.id, access };
+        // T3 has no method for a diff. It names what the page's other reads do.
+        const refused = await this.fenced(seen, client.id, () => this.rpc.fence.admit(device, "pullRequests.detail", input, request.signal));
+        if (refused) return refused;
+      }
+      return this.pullRequestDiff(input, access.level !== "view");
+    }
     seen.failure = "not a route VM Bridge serves";
     return json({ error: "unsupported_bridge_route" }, 404);
   }
@@ -373,12 +400,26 @@ export class T3Gateway {
     return commands.fetch(request, ended.signal, () => this.streams.delete(stream));
   }
 
+  /** The refusal for what a limited device may not see, or undefined. */
+  private async fenced(seen: Seen, clientId: string, check: () => Promise<unknown>) {
+    try {
+      await check();
+    } catch (error) {
+      if (error instanceof NotAllowed) return refusedDevice(seen, clientId, error.message);
+      throw error;
+    }
+  }
+
+  /** What a device may do, or nothing at all once it was removed. */
+  private access(clientId: string): DeviceAccess {
+    return this.clients.access(clientId) ?? { level: "vms", projects: [] };
+  }
+
   private async previewFile(request: Request, url: URL, clientId: string) {
     const download = url.pathname === previewDownloadPath;
     const scope = download ? "orchestration:read" : "preview:operate";
-    if (!bridgeScopes.includes(scope)) {
-      return json({ code: "insufficient_scope", requiredScope: scope, requiredPermission: scope, traceId: crypto.randomUUID() }, 403);
-    }
+    const access = this.access(clientId);
+    if (!deviceScopes(access, false).includes(scope) || !this.rpc.fence.view(access).thread(url.searchParams.get("threadId"))) return insufficient(scope);
     const target = this.rpc.previews.resolve(url.searchParams.get("threadId"), url.searchParams.get("tabId"));
     if (!target?.tabId) return download ? new Response(null, { status: 404 }) : pickerGone();
     const { backend, vmId, threadId, tabId } = target;
@@ -418,8 +459,13 @@ export class T3Gateway {
     }
     const { clientId } = redeemed;
     const query = previewQuery(url);
-    if (!bridgeScopes.includes("orchestration:read")) return json({ code: "insufficient_scope", requiredScope: "orchestration:read" }, 403);
+    const access = this.access(clientId);
+    const scopes = deviceScopes(access, false);
     const threadId = query.get("threadId");
+    if (!scopes.includes("orchestration:read") || !this.rpc.fence.view(access).thread(threadId)) {
+      seen.refusal = { reason: "preview not allowed for this device", clientId };
+      return insufficient("orchestration:read");
+    }
     const tabId = query.get("tabId");
     const target = this.rpc.previews.resolve(threadId, tabId);
     const reconnecting = () => this.rpc.previews.reconnecting(threadId, tabId);
@@ -427,7 +473,8 @@ export class T3Gateway {
       query.set("threadId", target.threadId);
       query.set("tabId", target.tabId);
     }
-    if (!bridgeScopes.includes("preview:operate")) query.set("interactive", "false");
+    const interactive = scopes.includes("preview:operate");
+    if (!interactive) query.set("interactive", "false");
     const offline = (id: string) => {
       if (id !== target?.vmId) return;
       if (reconnecting()) stream.end(1011, "reconnect");
@@ -464,7 +511,7 @@ export class T3Gateway {
         } : socket);
       },
       received: (data) => {
-        if (!target) return;
+        if (!target || !interactive) return;
         const input = previewInput(data, (url) => this.rpc.localServers.navigate(target.vmId, url));
         if (input !== undefined) stream.viewer.received(input);
       },
@@ -496,9 +543,9 @@ export class T3Gateway {
       return unauthenticated();
     }
     const { clientId } = redeemed;
-    if (!this.hub.canOperateLocalServers()) {
+    if (!this.hub.canOperateLocalServers() || !deviceScopes(this.access(clientId), false).includes(tunnelScope)) {
       seen.refusal = { reason: `no ${tunnelScope} scope`, clientId };
-      return json({ code: "insufficient_scope", requiredScope: tunnelScope, requiredPermission: tunnelScope, traceId: crypto.randomUUID() }, 403);
+      return insufficient(tunnelScope);
     }
     const vmId = url.searchParams.get("vm");
     const target = vmId ? (await this.rpc.localServers.listening(port, [vmId]))[0] : await this.rpc.localServers.target(port);
@@ -586,12 +633,13 @@ export class T3Gateway {
 
   /**
    * A pull request's diff, from the VM that has its project. It is read with the rest of the pull request's page, so it
-   * wakes that VM as they do. The answer holds the repository's own relative paths, so it is relayed unchanged.
+   * wakes that VM as they do, unless `wakes` is false. The answer holds the repository's own relative paths, so it is
+   * relayed unchanged.
    */
-  private async pullRequestDiff(request: Request) {
-    const input = (await request.json()) as Wire;
+  private async pullRequestDiff(input: Wire, wakes: boolean) {
     const vmId = this.hub.route(input);
-    const backend = await this.hub.fleet.ensure(vmId);
+    const backend = wakes ? await this.hub.fleet.ensure(vmId) : this.hub.fleet.backend(vmId);
+    if (!backend) throw new Error("This VM is asleep. Sending a message wakes it.");
     const upstream = await backend.http(pullRequestDiffPath, {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -600,12 +648,6 @@ export class T3Gateway {
       signal: AbortSignal.timeout(2 * 60_000),
     });
     return new Response(upstream.body, { status: upstream.status, headers: { "content-type": upstream.headers.get("content-type") ?? "application/json" } });
-  }
-
-  private scopes(clientId: string) {
-    return this.hub.managesLinks(clientId)
-      ? [...bridgeScopes, "access:write"]
-      : bridgeScopes.filter((scope) => scope !== "access:read");
   }
 
   private async exchange(request: Request, seen: Seen, address?: string) {
@@ -633,7 +675,7 @@ export class T3Gateway {
       issued_token_type: tokenExchange.requested,
       token_type: "Bearer",
       expires_in: clientSessionMs / 1000,
-      scope: this.scopes(client.id).join(" "),
+      scope: deviceScopes(client.access, this.hub.managesLinks(client.id)).join(" "),
     });
   }
 
@@ -641,7 +683,7 @@ export class T3Gateway {
    * T3's `POST /api/projects/mutate`, which the T3 CLI's `project` commands use: answered as the socket's
    * `projects.mutate` is, with T3's HTTP errors.
    */
-  private async mutateProject(request: Request, clientId: string) {
+  private async mutateProject(request: Request, clientId: string, access: DeviceAccess) {
     const traceId = crypto.randomUUID();
     const invalid = (reason: string) => json({ _tag: "EnvironmentRequestInvalidError", code: "invalid_request", reason, traceId }, 400);
     const mutation = (await request.json().catch(() => null)) as Wire | null;
@@ -649,6 +691,7 @@ export class T3Gateway {
     const exit = await new Promise<Wire>((resolve) => {
       const client: RpcClient = {
         clientId,
+        access,
         cancels: new Map(),
         open: () => true,
         send: (frame) => frame._tag === "Exit" && resolve(frame.exit as Wire),
@@ -708,7 +751,8 @@ export class T3Gateway {
   }
 
   received(socket: ClientSocket, raw: string) {
-    if (!this.clients.valid(socket.data.clientId)) return socket.close(1008, "Session expired");
+    const access = this.clients.access(socket.data.clientId);
+    if (!access) return socket.close(1008, "Session expired");
     this.clients.markConnected(socket.data.clientId);
     let decoded: unknown;
     try {
@@ -718,6 +762,7 @@ export class T3Gateway {
     }
     const client: RpcClient = {
       clientId: socket.data.clientId,
+      access,
       cancels: socket.data.cancels,
       send: (frame) => {
         if (socket.readyState !== open) return;

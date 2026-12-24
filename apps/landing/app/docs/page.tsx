@@ -287,7 +287,9 @@ bun run compile        # dist/vmbridge
                 items={[
                   "Each link works once and expires after 15 minutes.",
                   "Pairing swaps the link for a token that only that device holds. VM Bridge stores a hash of it.",
-                  "Remove a device under Settings, Devices to sign it out right away.",
+                  "Choose full access or view only, for all projects or some. A view only device reads threads and files, but can't send messages, wake VMs or open terminals.",
+                  "A device for some projects sees only those, and gets no terminals or VM commands. With full access, its agents can still reach other projects on the same VM.",
+                  "Remove a device under Settings, Devices to sign it out right away. To change what it can do, remove it and pair it again.",
                   "Devices also lists the browsers signed in to the dashboard, each with a button to end it, and 90 days of sign-ins, failed sign-ins and changes to devices and secrets.",
                 ]}
               />
@@ -372,7 +374,7 @@ bun run compile        # dist/vmbridge
                   </>,
                   "A command in vb shell keeps the VM awake. An idle prompt does not, and the next key wakes the VM again. When the connection drops, the shell ends with what runs in it, as with SSH.",
                   "A VM goes by its name or its ID. When two have the same name, use the ID.",
-                  "Every paired device can do this, so remove the ones you no longer use under Devices.",
+                  "Every device paired with full access to all projects can do this, so remove the ones you no longer use under Devices.",
                 ]}
               />
             </Section>
