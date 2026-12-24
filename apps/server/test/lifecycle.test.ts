@@ -1426,6 +1426,8 @@ describe("machines that stop and start without VM Bridge", () => {
     expect(store.vmEventTimes(vm.id, "reclaim", 0)).toHaveLength(1);
     expect(store.vmEventTimes(vm.id, "no_capacity", 0)).toEqual([]);
 
+    // The reconnect has to be refused first, or it takes the working wake below and nothing is left to tell.
+    await until(() => fleet.waitingForMachine(vm.id));
     driver.wake = async () => box;
     Object.assign(driver, { states: async () => new Map([["sb1", "running"]]) });
     await fleet.watchMachines();
