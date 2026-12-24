@@ -145,6 +145,8 @@ export class Hub extends EventEmitter<HubEvents> {
   private readonly configs: Map<string, ServerConfig>;
   private readonly schedules: Map<string, ScheduledTasks>;
   private readonly scheduledStarts = new Map<string, { at: number; failures: number; running: boolean }>();
+  /** VMs being moved to a new machine (see `moveVm`). */
+  private readonly moving = new Set<string>();
   private readonly setupProgress = new Map<string, Wire>();
   /** The agent feedback mode each connected VM's T3 last reported or was sent. */
   private readonly feedbackModes = new Map<string, unknown>();
@@ -1970,13 +1972,16 @@ export class Hub extends EventEmitter<HubEvents> {
     for (const vmId of this.fleet.connected()) {
       const backend = this.fleet.backend(vmId);
       const vm = this.store.vm(vmId);
+      if (this.moving.has(vmId)) continue;
+      // Before anything that leaves a VM for a later sweep: deleted, it would lose what runs in its terminals all the same.
+      // Not waited for, as it can take minutes, in which the other VMs need their sweeps.
+      if (await this.fleet.ending(vmId)) {
+        void this.moveVm(vmId);
+        continue;
+      }
       if (!backend || !vm || this.fleet.leased(vmId)) continue;
       const shell = await backend.json<Shell>("/api/orchestration/shell").catch(() => null);
       if (!shell) continue;
-      if (await this.fleet.ending(vmId)) {
-        await this.moveVm(vmId, shell);
-        continue;
-      }
       // Only asked when the VM would otherwise restart or sleep, as asking runs a command on it. A busy OpenCode counts as
       // activity, so the next sweeps leave it for another idle period.
       const due = this.fleet.stale(vmId) || now - (vm.lastActivityAt ?? vm.createdAt) >= idleMs;
@@ -2068,18 +2073,33 @@ export class Hub extends EventEmitter<HubEvents> {
 
   /**
    * Puts a VM its provider soon deletes to sleep, busy or not, and wakes it on a new machine, where T3 goes on with the
-   * interrupted turns.
+   * interrupted turns. One that could only be paused stays asleep: awake again, it would be as close to its end.
    */
-  private async moveVm(vmId: string, shell: Shell) {
+  private async moveVm(vmId: string) {
+    const vm = this.store.vm(vmId);
+    if (!vm) return;
+    const { label } = providers[vm.provider];
+    this.moving.add(vmId);
     this.traffic.record({ kind: "system", operation: "Longest run reached, moving the VM to a new machine", vmId });
     try {
-      await this.fleet.sleep(vmId, async (live) => {
-        await this.keepForAway(vmId, live, shell);
-        return true;
-      });
-      await this.fleet.ensure(vmId);
+      await Promise.all([this.saveBeforeSleep(vmId), this.keepFiles(vmId)]);
+      await this.fleet.sleep(vmId);
+      if (this.store.vm(vmId)?.checkpoint) {
+        // A failed wake is on record, and the files are safe: the next request tries again.
+        await this.fleet.ensure(vmId).catch(() => {});
+        return;
+      }
+      this.traffic.record({ kind: "system", operation: "Could not move the VM to a new machine, paused it", vmId, status: "error" });
+      this.fleet.emit("notice", { tag: vmId, title: `${vm.name} is paused`, body: `Its time at ${label} is nearly up, and it could not be moved to a new machine. Open it to try again.` });
     } catch (error) {
-      this.traffic.record({ kind: "system", operation: `Could not move the VM: ${error instanceof Error ? error.message : String(error)}`, vmId, status: "error" });
+      this.traffic.record({ kind: "system", operation: `Could not move the VM: ${message(error)}`, vmId, status: "error" });
+      // It runs until its end, so its work goes on and can be pushed.
+      await this.fleet.ensure(vmId).catch(() => {});
+      // Still due to be moved: the next sweep tries again.
+      if (await this.fleet.ending(vmId)) return;
+      this.fleet.emit("notice", { tag: vmId, title: `${label} deletes ${vm.name} in a few minutes`, body: "Its files could not be saved. Push the work you want to keep." });
+    } finally {
+      this.moving.delete(vmId);
     }
   }
 

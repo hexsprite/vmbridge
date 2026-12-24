@@ -509,13 +509,16 @@ export function computeSdk(apiKey: () => string, settings: () => ComputeSdkSetti
 
   const snapshotPath = (id: string) => `/snapshots/${encodeURIComponent(id)}`;
 
-  /** The create request that wakes a sleeping VM: at the provider it was, whatever is picked now, as its home folder fits that image. */
+  /**
+   * The create request that wakes a sleeping VM: at the provider it was, whatever is picked now, as its home folder fits
+   * that image. The region set now still counts, as it can be about where files may be.
+   */
   async function restoring(from: string, body: CreateRequest) {
     const { snapshot } = await json<{ snapshot: Snapshot }>("GET", snapshotPath(from));
     const [first] = snapshot.paths ?? [];
     if (snapshot.status !== "ready" || !first) throw fail("The snapshot no longer exists", "not_found");
     return {
-      body: { ...body, only: [snapshot.provider], ignore: [], region: undefined, regionMode: undefined, minDiskGib: undefined, requirePause: undefined },
+      body: { ...body, only: [snapshot.provider], ignore: [], minDiskGib: undefined, requirePause: undefined },
       script: readyScript(first === "/workspace" ? undefined : `${first}/${savedDir}`),
     };
   }
@@ -561,6 +564,9 @@ export function computeSdk(apiKey: () => string, settings: () => ComputeSdkSetti
           timeoutMs = cause.maxTimeoutMs;
           continue;
         }
+        if (input.from && body.region && cause?.code === "no_provider_fits") {
+          throw fail(`${providerName(body.only[0]!)}, which has this VM's files, cannot start it in the region set in Accounts. Set another region there, or let VMs start anywhere, and try again`, "unsupported");
+        }
         // ComputeSDK tries another provider when one refuses, but not when a sandbox turns out not to work.
         const left = made?.id ?? cause?.sandboxId;
         const provider = made?.provider ?? (left && (await json<{ sandbox: Sandbox }>("GET", sandboxPath(left)).catch(() => undefined))?.sandbox.provider);
@@ -586,7 +592,8 @@ export function computeSdk(apiKey: () => string, settings: () => ComputeSdkSetti
     let { status } = made;
     while (status === "creating" && Date.now() < deadline) {
       await wait(1_000);
-      status = (await json<{ snapshot: Snapshot }>("GET", snapshotPath(made.id))).snapshot.status;
+      // A read that fails says nothing about the save, which goes on: the next one asks again.
+      status = await json<{ snapshot: Snapshot }>("GET", snapshotPath(made.id)).then(({ snapshot }) => snapshot.status, () => status);
     }
     if (status === "ready") return made.id;
     await json("DELETE", snapshotPath(made.id)).catch(() => {});

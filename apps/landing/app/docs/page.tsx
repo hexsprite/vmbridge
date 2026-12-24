@@ -455,7 +455,7 @@ bun run compile        # dist/vmbridge
                     <strong>ComputeSDK</strong> reaches 34 providers with one key and one balance. Under ComputeSDK options in Accounts, pick
                     the ones you want or leave the choice to ComputeSDK, and set the region, the disk, how VMs sleep and how long one may
                     run. By default a sleeping VM is saved as files: your repositories and home folder, but not packages installed
-                    with apt.
+                    with apt. On Blaxel and Vercel, only your repositories are saved.
                   </>,
                   <>
                     <strong>Superserve</strong> and <strong>Kubi</strong> have one machine size. Some sizes need a paid plan: 8 and 16 vCPU on <strong>Boat</strong> and <strong>Cubicle</strong>, anything above 4 vCPU, 8 GB on <strong>Freestyle</strong>, and any size but 4 vCPU, 8 GB on <strong>Instabox</strong>. The provider refuses a size the plan does not allow.

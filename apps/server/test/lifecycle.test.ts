@@ -1455,6 +1455,76 @@ function idleFleet() {
   return { ...context, hub };
 }
 
+describe("a VM its provider soon deletes", () => {
+  /** An awake VM that is due for a new machine until it gets one, or until `hopeless`. */
+  async function endingVm() {
+    const context = idleFleet();
+    const { fleet, driver, box, events, hub } = context;
+    const state = { hopeless: false };
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    const notices: string[] = [];
+    fleet.on("notice", ({ title }) => void notices.push(title));
+    Object.assign(driver, {
+      ending: async ({ id }: Box) => id === "sb1" && !state.hopeless,
+      wake: async ({ checkpoint }: { checkpoint: string | null }) => (events.push("wake"), checkpoint ? { ...box, id: "sb2" } : box),
+    });
+    driver.sleep = async () => (events.push("sleep"), { checkpoint: "saved" });
+    events.length = 0;
+    return { ...context, vm, state, notices, sweep: () => hub.sweep() };
+  }
+
+  test("is moved to a new machine once, whatever runs in its terminals, without holding up the sweep", async () => {
+    const { fleet, store, driver, events, opencode, vm, sweep, notices } = await endingVm();
+    await fleet.opencode(vm.id);
+    const due = Date.now() + 60 * 60_000;
+    opencode.schedule = String(due);
+    const release = fleet.lease(vm.id);
+    const saving = gate();
+    driver.sleep = async () => {
+      events.push("sleep");
+      await saving.promise;
+      return { checkpoint: "saved" };
+    };
+    await sweep();
+    await until(() => events.includes("sleep"));
+    await sweep();
+    saving.release();
+    await until(() => store.vm(vm.id)?.state === "ready");
+    await sweep();
+    expect(events).toEqual(["sleep", "wake", "delete checkpoint saved"]);
+    expect(store.vm(vm.id)).toMatchObject({ sandboxId: "sb2", checkpoint: null });
+    // OpenCode is not started again by the move, so its next automation must be known.
+    expect(store.snapshot(vm.id, "opencode_due")).toBe(due);
+    expect(notices).toEqual([]);
+    release();
+  });
+
+  test("stays asleep when it could only be paused, as awake it would be as close to its end", async () => {
+    const { store, driver, events, vm, sweep, notices } = await endingVm();
+    driver.sleep = async () => (events.push("sleep"), {});
+    await sweep();
+    await until(() => notices.length > 0);
+    expect(notices).toEqual([`${vm.name} is paused`]);
+    expect(events).toEqual(["sleep"]);
+    expect(store.vm(vm.id)?.state).toBe("sleeping");
+  });
+
+  test("goes on running when it cannot be saved, and a notice says to push its work", async () => {
+    const { fleet, driver, events, vm, state, sweep, notices } = await endingVm();
+    driver.sleep = async () => {
+      events.push("sleep");
+      state.hopeless = true;
+      throw new Error("Could not save the files.");
+    };
+    await sweep();
+    await until(() => notices.length > 0);
+    expect(notices).toEqual([`boxd deletes ${vm.name} in a few minutes`]);
+    expect(events).toEqual(["sleep", "wake"]);
+    expect(fleet.backend(vm.id)).toBeDefined();
+  });
+});
+
 describe("idle sleep", () => {
   const later = () => Date.now() + 24 * 60 * 60_000;
 

@@ -1013,7 +1013,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
   private async sleepBox(vmId: string, driver: Driver, box: Box) {
     this.boxes.delete(vmId);
     this.prepared.delete(vmId);
-    const { checkpoint } = await driver.sleep(box);
+    const { checkpoint } = await driver.sleep(box, (checkpoint) => this.store.updateVm(vmId, { checkpoint, lastSleptAt: Date.now() }));
     this.store.updateVm(vmId, { checkpoint: checkpoint ?? null, lastSleptAt: Date.now() });
   }
 

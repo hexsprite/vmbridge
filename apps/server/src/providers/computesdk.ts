@@ -6,6 +6,10 @@ import { required, type Driver, type ProviderConfig, type ProviderDefinition } f
 const hour = 60 * 60_000;
 /** How long before ComputeSDK deletes a VM it is moved to a new one: saving a big VM can take minutes. */
 const endingMs = 15 * 60_000;
+/** The time left that allows a second try at saving a VM about to be deleted: a save, with as much again to pause it after. */
+const secondTryMs = 10 * 60_000;
+/** How long after a refused extend the next one is asked for. */
+const extendAgainMs = 10 * 60_000;
 const deleteWaitMs = 15_000;
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
@@ -35,7 +39,9 @@ export function computeSdkDriver(config: ProviderConfig, fetch?: Fetch): Driver 
   const base = sdkDriver({ id: "computesdk", provider, sleep: "pause", sizeOnRestore: true });
 
   // When each awake VM ends, so that the idle sweep, every 15 seconds, does not ask ComputeSDK each time.
-  const limits = new Map<string, { sandbox: Sandbox; tried?: true }>();
+  const limits = new Map<string, { sandbox: Sandbox; extendAt?: number }>();
+  // VMs about to be deleted that could be neither saved nor paused. Not tried again, as each try stops what runs there.
+  const unsavable = new Set<string>();
   const limit = async (id: string) => {
     const known = limits.get(id) ?? { sandbox: await provider.sandbox(id) };
     limits.set(id, known);
@@ -57,8 +63,7 @@ export function computeSdkDriver(config: ProviderConfig, fetch?: Fetch): Driver 
     verify: provider.verify,
     options: async (field) => (field === "providers" ? provider.managed() : []),
 
-    async sleep(box) {
-      const known = await limit(box.id);
+    async sleep(box, saved) {
       const sandbox = await provider.sandbox(box.id);
       limits.delete(box.id);
       const pausable = sandbox.capabilities?.pause === true;
@@ -68,18 +73,21 @@ export function computeSdkDriver(config: ProviderConfig, fetch?: Fetch): Driver 
         if (paused) return {};
       }
       try {
-        const { id: checkpoint } = await provider.snapshot(box.id);
+        const { id: checkpoint } = await provider.snapshot(box.id).catch((error: unknown) => {
+          // One about to be deleted has no later sleep to try again in.
+          const { left } = time(sandbox);
+          if (left > endingMs || left < secondTryMs) throw error;
+          return provider.snapshot(box.id);
+        });
+        saved?.(checkpoint);
         // The files are safe now, so a slow or failed delete must not lose them, nor hold up a wake.
         const deleted = provider.destroy(box.id).catch((error: unknown) => console.warn(`[computesdk] could not delete sleeping VM ${box.id}: ${message(error)}`));
         await Promise.race([deleted, new Promise((resolve) => setTimeout(resolve, deleteWaitMs))]);
         return { checkpoint };
       } catch (error) {
-        if (time(sandbox).left > endingMs && pausable) {
-          await provider.pause!(box.id);
-          return {};
-        }
-        // Not tried again every 15 seconds until it ends, as each try stops what runs on it.
-        limits.set(box.id, { ...known, tried: true });
+        // A VM's time stops while it is paused, so this keeps its files even shortly before its end.
+        if (pausable && (await provider.pause!(box.id).then(() => true, () => false))) return {};
+        if (time(sandbox).left < endingMs) unsavable.add(box.id);
         throw error;
       }
     },
@@ -93,15 +101,17 @@ export function computeSdkDriver(config: ProviderConfig, fetch?: Fetch): Driver 
       const known = await limit(box.id);
       const { longestRunMs } = settings();
       const { ran, left } = time(known.sandbox);
-      if (left > longestRunMs / 2 || !known.sandbox.capabilities?.extend) return;
-      // Refused once a provider's own maximum is reached. `ending` then moves the VM.
-      const extended = await provider.extend(box.id, ran + longestRunMs).catch(() => ({ ...known.sandbox, capabilities: { pause: false, extend: false } }));
-      limits.set(box.id, { ...known, sandbox: extended });
+      if (left > longestRunMs / 2 || !known.sandbox.capabilities?.extend || Date.now() < (known.extendAt ?? 0)) return;
+      try {
+        limits.set(box.id, { sandbox: await provider.extend(box.id, ran + longestRunMs) });
+      } catch {
+        // At a provider's own maximum every try is refused, and `ending` moves the VM. Any other failure may pass.
+        limits.set(box.id, { ...known, extendAt: Date.now() + extendAgainMs });
+      }
     },
 
     async ending(box) {
-      const known = await limit(box.id);
-      return !known.tried && time(known.sandbox).left < endingMs;
+      return !unsavable.has(box.id) && time((await limit(box.id)).sandbox).left < endingMs;
     },
 
     async machine(sandboxId) {
@@ -196,7 +206,7 @@ export const computeSdkProvider: ProviderDefinition = {
         { value: "files", label: "Pause it" },
         { value: "memory", label: "Pause it, programs too" },
       ],
-      help: "Repositories and the home folder are saved, packages installed with apt are not. Pausing keeps everything, but ComputeSDK deletes a paused VM after 7 days.",
+      help: "Repositories and the home folder are saved, packages installed with apt are not. On Blaxel and Vercel, only repositories are saved. Pausing keeps everything, but ComputeSDK deletes a paused VM after 7 days.",
     },
     {
       key: "longestRun",

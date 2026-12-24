@@ -146,6 +146,27 @@ describe("ComputeSDK sleep", () => {
     expect(await driver.sleep(await driver.connect("box-1"))).toEqual({ checkpoint: "snap-1" });
   });
 
+  test("what was saved is told before the VM is deleted, so a stop in between does not lose it", async () => {
+    const { driver, sent } = fake();
+    let deletes: number | undefined;
+    await driver.sleep(await driver.connect("box-1"), (checkpoint) => {
+      expect(checkpoint).toBe("snap-1");
+      deletes = sent("DELETE", "/sandboxes/box-1").length;
+    });
+    expect(deletes).toBe(0);
+    expect(sent("DELETE", "/sandboxes/box-1")).toHaveLength(1);
+  });
+
+  test("a save goes on when asking how far it is fails", async () => {
+    let reads = 0;
+    const { driver, sent } = fake({}, ({ method, path }) => {
+      if (method === "POST" && path.endsWith("/snapshots")) return { json: { snapshot: snapshot({ status: "creating" }) } };
+      if (path === "/snapshots/snap-1" && ++reads === 1) return refused(400, "upstream_error");
+    });
+    expect(await driver.sleep(await driver.connect("box-1"))).toEqual({ checkpoint: "snap-1" });
+    expect(sent("POST", "/sandboxes/box-1/snapshots")).toHaveLength(1);
+  });
+
   test("a VM that cannot be saved is paused, never deleted", async () => {
     const { driver, sent } = fake({}, ({ path }) => (path.includes("/snapshots") ? { json: { snapshot: snapshot({ status: "failed" }) } } : undefined));
     expect(await driver.sleep(await driver.connect("box-1"))).toEqual({});
@@ -176,13 +197,21 @@ describe("ComputeSDK sleep", () => {
 describe("ComputeSDK wake", () => {
   const wake = { ...input, sandboxId: "box-0", checkpoint: "snap-1" };
 
-  test("a saved VM goes back to its own provider, whatever is picked now", async () => {
+  test("a saved VM goes back to its own provider, whatever is picked now, in the region set now", async () => {
     const { driver, sent } = fake({ providers: "e2b", region: "us-west", minDisk: "40" });
     await driver.wake(wake);
     const { body } = sent("POST", "/sandboxes")[0]!;
-    expect(body).toMatchObject({ only: ["sail"], snapshotId: "snap-1", size: "large" });
-    expect(body).not.toHaveProperty("region");
+    expect(body).toMatchObject({ only: ["sail"], snapshotId: "snap-1", size: "large", region: ["us-west"], regionMode: "only" });
     expect(body).not.toHaveProperty("minDiskGib");
+  });
+
+  test("where its provider does not have that region, it is not started elsewhere, and the error says what to change", async () => {
+    const { driver, sent } = fake({ region: "us-west" }, ({ method, path }) => (method === "POST" && path === "/sandboxes" ? refused(404, "no_provider_fits") : undefined));
+    const error = await failure(driver.wake(wake));
+    expect(error?.message).toContain("Sail, which has this VM's files, cannot start it in the region set in Accounts");
+    // Not "not_found", which would drop the VM.
+    expect(error?.code).toBe("unsupported");
+    expect(sent("POST", "/sandboxes")).toHaveLength(1);
   });
 
   test("it still wakes when a longer run is chosen now than its provider allows", async () => {
@@ -212,6 +241,25 @@ describe("ComputeSDK's longest run", () => {
     expect(Number(sent("POST", "/sandboxes/box-1/extend")[0]!.body.timeoutMs) / hour).toBeCloseTo(19, 1);
   });
 
+  test("is asked for again after a failed extend, but not at once", async () => {
+    const createdAt = new Date().toISOString();
+    let tries = 0;
+    const { driver, sent } = fake({}, ({ path }) => {
+      if (path.endsWith("/extend") && ++tries === 1) return refused(500, "upstream_error");
+      if (path.startsWith("/sandboxes/box-1")) return { json: { sandbox: sandbox({ createdAt, timeoutMs: path.endsWith("/extend") ? 19 * hour : 12 * hour }) } };
+    });
+    const box = await driver.connect("box-1");
+    const asked = () => sent("POST", "/sandboxes/box-1/extend").length;
+    setSystemTime(Date.now() + 7 * hour);
+    await driver.keepAlive(box);
+    const afterOne = asked();
+    await driver.keepAlive(box);
+    expect(asked()).toBe(afterOne);
+    setSystemTime(Date.now() + 11 * 60_000);
+    await driver.keepAlive(box);
+    expect(asked()).toBe(afterOne + 1);
+  });
+
   test("where it cannot be extended, the VM is due for a new machine shortly before the end", async () => {
     const createdAt = new Date().toISOString();
     const { driver } = fake({}, ({ path }) => {
@@ -224,6 +272,42 @@ describe("ComputeSDK's longest run", () => {
     expect(await driver.ending!(box)).toBe(false);
     setSystemTime(Date.now() + 0.9 * hour);
     expect(await driver.ending!(box)).toBe(true);
+  });
+});
+
+describe("a ComputeSDK VM about to be deleted", () => {
+  /** One with 14 minutes left, whose first `failing` saves fail. */
+  const ending = (failing: number, pause: boolean) => {
+    const createdAt = new Date(Date.now() - 12 * hour + 14 * 60_000).toISOString();
+    let saves = 0;
+    return fake({}, ({ method, path }) => {
+      if (method === "GET" && path === "/sandboxes/box-1") return { json: { sandbox: sandbox({ createdAt, capabilities: { pause, extend: false } }) } };
+      if (method === "POST" && path.endsWith("/snapshots")) return { json: { snapshot: snapshot({ status: ++saves <= failing ? "failed" : "ready" }) } };
+    });
+  };
+
+  test("is saved on a second try", async () => {
+    const { driver } = ending(1, false);
+    expect(await driver.sleep(await driver.connect("box-1"))).toEqual({ checkpoint: "snap-1" });
+  });
+
+  test("is paused when it cannot be saved, and is due again once awake", async () => {
+    const { driver, sent } = ending(2, true);
+    const box = await driver.connect("box-1");
+    expect(await driver.sleep(box)).toEqual({});
+    expect(sent("POST", "/sandboxes/box-1/pause")).toHaveLength(1);
+    expect(await driver.ending!(box)).toBe(true);
+  });
+
+  test("is left running when it can be neither saved nor paused, rather than stopped again and again", async () => {
+    const { driver, sent } = ending(2, false);
+    const box = await driver.connect("box-1");
+    expect(await driver.ending!(box)).toBe(true);
+    expect((await failure(driver.sleep(box)))?.message).toContain("could not save the VM's files");
+    // Reconnecting to it, as the hub then does, does not make it due again.
+    await driver.wake({ ...input, sandboxId: "box-1", checkpoint: null });
+    expect(await driver.ending!(box)).toBe(false);
+    expect(sent("DELETE", "/sandboxes/box-1")).toHaveLength(0);
   });
 });
 

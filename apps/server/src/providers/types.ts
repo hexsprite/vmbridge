@@ -90,7 +90,11 @@ export interface Driver {
   list(labels: Record<string, string>): Promise<SandboxInfo[]>;
   /** Provider state of every sandbox carrying `labels`. Absent IDs no longer exist. */
   states(labels: Record<string, string>): Promise<Map<string, ProviderState>>;
-  sleep(box: Box): Promise<SleepResult>;
+  /**
+   * Puts an awake VM to sleep. A driver that then takes a while to delete the sandbox tells `saved` its checkpoint first,
+   * so that the files are not lost if VM Bridge stops meanwhile.
+   */
+  sleep(box: Box, saved?: (checkpoint: string) => void): Promise<SleepResult>;
   /** Wakes a sleeping VM. The returned box can have a new ID when the provider restores from a checkpoint. */
   wake(vm: WakeVm): Promise<Box>;
   /** Extends provider-side auto-stop timers while agents work. */

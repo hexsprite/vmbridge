@@ -295,7 +295,7 @@ wait "$t3_pid"
 [ -z "\${gh_pid:-}" ] || wait "$gh_pid"
 
 # Appended, as \`git config\` replaces the file, which fails where it is a mount of its own (CodeSandbox).
-git config --global --get-all include.path | grep -Fxq "$root/gitconfig" || printf '\\n[include]\\n\\tpath = %s\\n' "$root/gitconfig" >> "$HOME/.gitconfig"
+git config --global --get-all include.path | grep -Fxq "$root/gitconfig" || printf '\\n[include]\\n\\tpath = %s\\n' "$root/gitconfig" >> "\${GIT_CONFIG_GLOBAL:-$HOME/.gitconfig}"
 
 # Shells opened on the VM, such as over SSH, get what T3 and its agents get. Shells under T3 already have it, as their
 # turn started with it, so a change waiting for a busy VM does not reach a turn halfway.
