@@ -120,7 +120,15 @@ export const pullRequestPage = new Set([
 ]);
 const mutation =
   /\.(create|write|mutate|switch|remove|stop|forceStop|pull$|runStackedAction$|preparePullRequestThread$|publishRepository$|ensureScratch$|moveWorkspace$|addTaskFolderRepository$|approveLayoutCommands$)/i;
-const scheduleMutations = new Set(["scheduledTasks.upsert", "scheduledTasks.setEnabled", "scheduledTasks.delete", "scheduledTasks.runNow"]);
+const scheduleMutations = new Set([
+  "scheduledTasks.upsert",
+  "scheduledTasks.setEnabled",
+  "scheduledTasks.delete",
+  "scheduledTasks.runNow",
+  "scheduledTasks.rotateWebhookToken",
+]);
+/** A webhook automation's recent requests, which only its VM's T3 has. Someone opened them, so these wake the VM too. */
+const webhookLog = new Set(["scheduledTasks.listWebhookDeliveries", "scheduledTasks.getWebhookDelivery"]);
 /**
  * Changes a user makes on purpose to what a VM already holds, such as a review on a pull request or a new repository
  * in a checkout. They wake the VM and hold it awake until answered, as other changes do, but never place a project.
@@ -1594,7 +1602,7 @@ export class Rpc {
   /** Routes a request to its VM, waking the VM only for requests that change something. */
   private async forward(call: Call) {
     const { tag, payload, client } = call;
-    const scheduled = scheduleMutations.has(tag);
+    const scheduled = scheduleMutations.has(tag) || webhookLog.has(tag);
     if (
       !scheduled &&
       !forwardable.test(tag) &&
@@ -1603,9 +1611,6 @@ export class Rpc {
       tag !== "sourceControl.lookupRepository"
     ) {
       throw new Error(`VM Bridge does not support '${tag}'.`);
-    }
-    if (scheduled && (payload.schedule as Wire | undefined)?.type === "webhook") {
-      throw new Error("Webhook automations need a directly reachable T3 server.");
     }
     if (tag === "orchestration.launchThread" || (tag === "orchestration.dispatchCommand" && payload.type === "thread.create")) {
       const projectId = str(payload.projectId);
@@ -1665,9 +1670,9 @@ export class Rpc {
       signal.throwIfAborted();
       if (!client.open()) throw new Error("Client disconnected.");
     };
-    const scheduled = scheduleMutations.has(tag);
+    const scheduled = scheduleMutations.has(tag) || webhookLog.has(tag);
     const intentional = intentionalWrites.has(tag);
-    const mutating = scheduled || tag === "orchestration.launchThread" || tag === "orchestration.dispatchCommand" || mutation.test(tag) || intentional;
+    const mutating = scheduleMutations.has(tag) || tag === "orchestration.launchThread" || tag === "orchestration.dispatchCommand" || mutation.test(tag) || intentional;
     const launching = tag === "orchestration.launchThread" ? str(payload.threadId) : undefined;
     const progress = (detail: string) => launching && !signal.aborted && this.hub.reportSetup(launching, detail);
     check();
@@ -1688,7 +1693,7 @@ export class Rpc {
       const found = tag === "projects.searchEntries" ? await this.searchAsleep(payload, vmId) : undefined;
       check();
       if (found) return this.reply(call, found);
-      if (!pullRequestPage.has(tag)) throw new Error("This VM is asleep. Sending a message wakes it.");
+      if (!pullRequestPage.has(tag) && !webhookLog.has(tag)) throw new Error("This VM is asleep. Sending a message wakes it.");
     }
 
     const release = mutating ? this.hub.fleet.lease(vmId) : () => {};

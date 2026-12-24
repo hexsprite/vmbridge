@@ -2,6 +2,7 @@ import { EventEmitter } from "node:events";
 import type { Sql } from "./sql.ts";
 import type { PastProviderId, ProviderId, SpotCapacity, StartStep, VmSize, VmStart, VmState } from "@vmbridge/contracts";
 import { Encryption, EncryptionKeyError } from "./encryption.ts";
+import type { ScheduledTasks } from "./gateway/types.ts";
 import type { Plaintext } from "./settings.ts";
 
 export interface VmRow {
@@ -527,6 +528,23 @@ export class Store extends EventEmitter<{ openCodeRevoked: [projectId: string] }
     // The rest are what T3 reports again when the VM connects. OpenCode's next run is on record only here.
     if (kind === "opencode_due") save();
     else this.db.unsynced(save);
+  }
+
+  /** Each VM's automations as its T3 last listed them. Versions before webhooks worked saved them as they are. */
+  schedules(): Map<string, ScheduledTasks> {
+    const saved = this.snapshots<ScheduledTasks & { sealed?: string }>("scheduled_tasks");
+    return new Map([...saved].map(([vmId, value]) => [
+      vmId,
+      value.sealed ? (JSON.parse(this.encryption.open(value.sealed, `vm:${vmId}:schedules`)) as ScheduledTasks) : value,
+    ]));
+  }
+
+  /**
+   * Sealed, as whoever has a webhook automation's address can start its agent. The empty list beside it keeps a version
+   * from before this working after a rollback.
+   */
+  saveSchedules(vmId: string, schedules: ScheduledTasks) {
+    this.saveSnapshot(vmId, "scheduled_tasks", { tasks: [], sealed: this.encryption.seal(JSON.stringify(schedules), `vm:${vmId}:schedules`) });
   }
 
   threadVm(threadId: string): string | null {

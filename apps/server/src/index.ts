@@ -30,6 +30,7 @@ import { isT3Path, type SocketData } from "./gateway/http.ts";
 import { endServiceWorker, withoutOpenCodeFiles } from "./gateway/opencode-pages.ts";
 import { matchOpenCodeRequest } from "./gateway/opencode.ts";
 import { vmRoutes } from "./gateway/vms.ts";
+import { hookPrefix } from "./gateway/webhooks.ts";
 import { Listeners } from "./bun/listeners.ts";
 import { publicOrigin, wantedHosts } from "./bun/network.ts";
 import { Secrets, type Plaintext } from "./settings.ts";
@@ -233,7 +234,7 @@ export async function start(options: StartOptions = {}) {
         const url = new URL(request.url);
         const { pathname: path, search } = url;
         // A body without a length (chunked) could otherwise grow to the upload limit. OpenCode's go to the VM as they
-        // arrive, and its prompts can carry files.
+        // arrive, and its prompts can carry files. Webhooks count what they read.
         const length = request.headers.get("content-length");
         const opencodeRequest = matchOpenCodeRequest(request, opencode.domain, url);
         if (path.startsWith(mcpUpPrefix)) {
@@ -244,7 +245,7 @@ export async function start(options: StartOptions = {}) {
           });
         }
         const picker = path === previewUploadPath && request.method === "POST";
-        if (request.body && !picker && !path.startsWith(uploadPrefix) && !opencodeRequest && (length === null || !(Number(length) <= 2 * 1024 * 1024))) {
+        if (request.body && !picker && !path.startsWith(uploadPrefix) && !path.startsWith(hookPrefix) && !opencodeRequest && (length === null || !(Number(length) <= 2 * 1024 * 1024))) {
           return new Response("Request body too large", { status: 413 });
         }
         const relay = (upgrade: Request, viewer: Viewer) => (server.upgrade(upgrade, { data: { viewer } }) ? undefined : null);

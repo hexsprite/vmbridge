@@ -69,9 +69,10 @@ export class Backend {
     return previewTarget(this.preview, path);
   }
 
-  private headers(extra?: RequestInit["headers"]) {
+  private headers(extra: RequestInit["headers"], session: boolean) {
     const headers = new Headers(extra);
     for (const [name, value] of Object.entries(this.preview.headers ?? {})) headers.set(name, value);
+    if (!session) return headers;
     if (new Headers(this.preview.headers).has("authorization")) {
       // Remote web servers scope their session cookie to the environment and read it before
       // Authorization. Leave that header to the provider, even if its proxy passes it through.
@@ -85,11 +86,12 @@ export class Backend {
     return headers;
   }
 
-  async http(path: string, init: RequestInit = {}): Promise<Response> {
+  /** Without `session`, the request carries no sign-in to T3, as for a public route that shows an agent its headers. */
+  async http(path: string, init: RequestInit = {}, { session = true } = {}): Promise<Response> {
     try {
       return await fetch(this.url(path), {
         ...init,
-        headers: this.headers(init.headers),
+        headers: this.headers(init.headers, session),
         // A redirect could carry the bearer token to another origin.
         redirect: "error",
         signal: init.signal ?? AbortSignal.timeout(30_000),

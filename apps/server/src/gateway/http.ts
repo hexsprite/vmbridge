@@ -30,6 +30,7 @@ import type { Rpc, RpcClient } from "./rpc.ts";
 import { frameText } from "./rpc.ts";
 import { historyPage, latestOrdinal } from "./saved.ts";
 import type { Projection, Wire } from "./types.ts";
+import { hookPrefix } from "./webhooks.ts";
 
 export interface SocketData {
   clientId: string;
@@ -98,12 +99,13 @@ const knownPaths = new Set([
 ]);
 
 /**
- * A path as the log shows it. Ids are folded, and an upload or asset URL's token, which is what lets anyone send or
- * read the file, never shows. With `known`, a path VM Bridge does not serve is not shown at all: anyone can send one.
+ * A path as the log shows it. Ids are folded, and an upload, asset or webhook URL's token, which is what lets anyone
+ * use it, never shows. With `known`, a path VM Bridge does not serve is not shown at all: anyone can send one.
  */
 export function logPath(path: string, known = false) {
   if (path.startsWith(uploadPrefix)) return `${uploadPrefix}:token`;
   if (bridgeAssetUrl.test(path)) return `${assetPrefix}:file`;
+  if (path.startsWith(hookPrefix)) return `${hookPrefix}:hook`;
   const shown = path.replace(/\/threads\/[^/]+/, "/threads/:id");
   if (!known) return shown;
   if (shown === previewTunnelPath || knownPaths.has(shown) || /^\/api\/auth\/websocket-ticket(?:\/(rpc|media))?$/.test(shown)) return shown;
@@ -262,6 +264,8 @@ export class T3Gateway {
       return json(this.hub.descriptor());
     }
     if (peerPath(path)) return this.peers.handle(request, url).catch(() => json({ error: "peer_unavailable" }, 502));
+    // Before anything reads a sign-in: a webhook's sender can use the Authorization header for its own.
+    if (path.startsWith(hookPrefix)) return this.hub.webhooks.receive(request, path, seen);
     if (path === "/oauth/token" && request.method === "POST") return this.exchange(request, seen);
     if (path === "/ws") {
       if (url.searchParams.get("orchestrationProtocol") !== "2") {

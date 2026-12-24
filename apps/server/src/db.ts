@@ -517,6 +517,19 @@ export const migrations = [
     (SELECT vms.name FROM vms WHERE vms.id = errors.vm_id),
     (SELECT vm_usage.name FROM vm_usage WHERE vm_usage.vm_id = errors.vm_id ORDER BY vm_usage.ended_at DESC LIMIT 1));
   `,
+  // Requests to webhook automations that wait for their VM (see gateway/webhooks.ts). `request` is the method, query and
+  // headers, sealed with the context `webhook:<vm_id>:<task_id>`. `sent_at` is set just before one goes to the VM.
+  `
+  CREATE TABLE webhook_requests (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    vm_id TEXT NOT NULL REFERENCES vms(id) ON DELETE CASCADE,
+    task_id TEXT NOT NULL,
+    request TEXT NOT NULL,
+    body BLOB NOT NULL,
+    received_at INTEGER NOT NULL,
+    sent_at INTEGER
+  );
+  `,
 ];
 
 /**

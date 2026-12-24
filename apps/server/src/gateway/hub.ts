@@ -28,6 +28,7 @@ import { supported as supportsInbound } from "./peer-target.ts";
 import { isPathKey, projectForPath, projectRoot, translate, vmForPath, within, type Environments } from "./paths.ts";
 import { repositoryIdentity } from "./repos.ts";
 import { threadStamp } from "./saved.ts";
+import { hookPrefix, Webhooks } from "./webhooks.ts";
 import {
   hasLiveWork,
   isWorking,
@@ -198,6 +199,7 @@ export class Hub extends EventEmitter<HubEvents> {
   readonly icons: ProjectIcons;
   /** Images threads show, kept for while their VMs sleep. */
   readonly images: KeptImages;
+  readonly webhooks: Webhooks;
 
   constructor(
     readonly store: Store,
@@ -219,7 +221,8 @@ export class Hub extends EventEmitter<HubEvents> {
     this.configs = store.snapshots<ServerConfig>("config");
     const fallback = settings.get("fallbackConfig");
     if (fallback && !this.configs.size) this.configs.set(fallback.vmId, fallback.config);
-    this.schedules = store.snapshots<ScheduledTasks>("scheduled_tasks");
+    this.schedules = store.schedules();
+    this.webhooks = new Webhooks(this);
     this.sequence = settings.get("shellSequence");
     fleet.onConnect = (vmId, backend) => this.attach(vmId, backend);
     fleet.load = (vm) => this.load(vm);
@@ -340,7 +343,7 @@ export class Hub extends EventEmitter<HubEvents> {
       for (const snapshot of chunks(frame)) {
         if (!Array.isArray(snapshot.tasks)) continue;
         this.schedules.set(vmId, snapshot as ScheduledTasks);
-        this.store.saveSnapshot(vmId, "scheduled_tasks", snapshot);
+        this.store.saveSchedules(vmId, snapshot as ScheduledTasks);
       }
       this.emit("scheduledTasks");
     });
@@ -1286,6 +1289,17 @@ export class Hub extends EventEmitter<HubEvents> {
     const live = [...this.schedules].filter(([vmId]) => this.store.vm(vmId)?.state !== "gone");
     const timeZone = live.find(([, value]) => typeof value.timeZone === "string")?.[1].timeZone;
     return { tasks: live.flatMap(([vmId, value]) => this.out(value.tasks, vmId) as Wire[]), ...(timeZone ? { timeZone } : {}) };
+  }
+
+  /** Every VM's webhook automations, with the token in the address T3 gave each. */
+  webhooksOnVms() {
+    return [...this.schedules].flatMap(([vmId, { tasks }]) => {
+      const hooks = tasks.flatMap((task) => {
+        const [, token] = str((task.webhook as Wire | undefined)?.path)?.split(hookPrefix)[1]?.split("/") ?? [];
+        return token && (task.schedule as Wire | undefined)?.type === "webhook" ? [{ vmId, task, token }] : [];
+      });
+      return hooks.length && this.store.vmState(vmId) !== "gone" ? hooks : [];
+    });
   }
 
   /** When the next enabled automation on a VM runs, from what T3 there last reported. Null when none is scheduled. */

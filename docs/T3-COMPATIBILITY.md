@@ -21,11 +21,11 @@ On the released 1.1.33 baseline against nightly 6120, 51 of 274 RPC methods were
 <!-- t3-compat:totals:start -->
 | Surface | Compatible | Partial | Unsupported | Total |
 | --- | --- | --- | --- | --- |
-| RPC methods | 80 | 89 | 106 | 275 |
-| HTTP and media routes | 13 | 17 | 70 | 100 |
+| RPC methods | 84 | 88 | 103 | 275 |
+| HTTP and media routes | 13 | 21 | 66 | 100 |
 
-- RPC methods: 80 of 275 compatible (29%), 169 of 275 at least partly (61%).
-- HTTP and media routes: 13 of 100 compatible (13%), 30 of 100 at least partly (30%).
+- RPC methods: 84 of 275 compatible (31%), 172 of 275 at least partly (63%).
+- HTTP and media routes: 13 of 100 compatible (13%), 34 of 100 at least partly (34%).
 <!-- t3-compat:totals:end -->
 
 The first percentage counts compatible methods or routes. The second includes partial support. Every entry has the same weight, so the score does not measure how much of a typical session works.
@@ -285,13 +285,13 @@ Forwarding a prefix is not support. VM Bridge forwards whole prefixes such as `o
 | `secrets.answerRequest` | Compatible | A sleeping VM's run has ended, so it answers `agent_stopped`, as T3 does. |
 | `agentFeedback.answerRequest` | Compatible | Wakes. |
 | `scheduledTasks.subscribe` | Compatible | Every VM's schedules, merged. |
-| `scheduledTasks.upsert` | Partial | Webhook schedules are refused: they need a T3 server reachable directly. |
+| `scheduledTasks.upsert` | Compatible | Wakes. |
 | `scheduledTasks.setEnabled` | Compatible | Wakes. |
 | `scheduledTasks.delete` | Compatible | Wakes. |
 | `scheduledTasks.runNow` | Compatible | Wakes. |
-| `scheduledTasks.rotateWebhookToken` | Unsupported | Refused. |
-| `scheduledTasks.listWebhookDeliveries` | Unsupported | Refused. |
-| `scheduledTasks.getWebhookDelivery` | Unsupported | Refused. |
+| `scheduledTasks.rotateWebhookToken` | Compatible | Wakes. |
+| `scheduledTasks.listWebhookDeliveries` | Compatible | Wakes. Shows requests once they reached the VM. |
+| `scheduledTasks.getWebhookDelivery` | Compatible | Wakes. |
 
 ### Terminals
 
@@ -515,10 +515,10 @@ Devices pair with VM Bridge from its own Settings, so T3's pairing and session r
 | `POST /api/t3-connect/health` | Unsupported | T3 Connect. |
 | `POST /api/t3-connect/mint-credential` | Unsupported | T3 Connect. |
 | `POST /api/peer-link/client-pairing` | Unsupported | Peer links. |
-| `GET /api/hooks/:hookId/:token` | Unsupported | Webhook schedules. |
-| `POST /api/hooks/:hookId/:token` | Unsupported | Webhook schedules. |
-| `PUT /api/hooks/:hookId/:token` | Unsupported | Webhook schedules. |
-| `PATCH /api/hooks/:hookId/:token` | Unsupported | Webhook schedules. |
+| `GET /api/hooks/:hookId/:token` | Partial | Kept, answered with 202, then passed to the VM, which wakes. Workflow hooks are not served. |
+| `POST /api/hooks/:hookId/:token` | Partial | Kept, answered with 202, then passed to the VM, which wakes. Workflow hooks are not served. |
+| `PUT /api/hooks/:hookId/:token` | Partial | Kept, answered with 202, then passed to the VM, which wakes. Workflow hooks are not served. |
+| `PATCH /api/hooks/:hookId/:token` | Partial | Kept, answered with 202, then passed to the VM, which wakes. Workflow hooks are not served. |
 | `POST /api/guest/redeem` | Unsupported | Guest shares. |
 | `POST /api/guest/messages` | Unsupported | Guest shares. |
 | `GET /api/guest/stream` | Unsupported | Guest shares. |

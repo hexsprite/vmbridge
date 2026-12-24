@@ -447,6 +447,11 @@ bun run compile        # dist/vmbridge
                 Send a message in a sleeping thread and T3 Code shows <Code>Waking the boxd VM...</Code> until the VM answers. Then the message goes
                 through as usual. A prompt or request from OpenCode wakes a sleeping VM the same way.
               </p>
+              <p>
+                T3 Code&apos;s webhook automations work at VM Bridge&apos;s address, also while their VM sleeps: VM Bridge answers the sender, wakes the
+                VM and passes the request on. The sender has to reach that address, so GitHub needs a public one that stays the same, such as a{" "}
+                <a href="#cloudflare">Cloudflare Tunnel</a> on your own domain.
+              </p>
               <Table
                 head={["Provider", "Sleep", "Wake", "Measured wake"]}
                 rows={providers.map((p) => [

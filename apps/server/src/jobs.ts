@@ -28,6 +28,8 @@ export function bridgeJobs(deps: { hub: Hub; fleet: Fleet; boat: BoatSignIn; sta
         }),
     },
     { name: "delete temporary VMs", everyMs: 15_000, run: async () => fleet.deleteExpired() },
+    // Requests kept for a VM that failed to wake or could not take them yet.
+    { name: "webhook requests", everyMs: 15_000, run: () => hub.webhooks.deliverWaiting() },
     // Cheap unless a VM waits for a machine: each second, so the first tries come close to 5 seconds apart.
     { name: "retry waiting VMs", everyMs: 1_000, run: async () => fleet.retryWaiting() },
     // Finds machines started outside VM Bridge, and VMs waiting for one whose machine runs, within half a minute.
