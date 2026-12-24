@@ -181,7 +181,7 @@ function Report({ report, label }: { report: AnalyticsReport; label: (id: Provid
                     <span className="flex min-w-0 items-center gap-2">
                       {kind ? <AgentLogo agent={kind} className="size-5" /> : <span className="size-5 shrink-0 rounded-md bg-muted" />}
                       <span className="truncate">
-                        {agent.agent} {agent.model && <span className="font-mono text-xs text-muted-foreground">{agent.model}</span>}
+                        {agent.agent} {agent.model && <span className="text-muted-foreground">{agent.model}</span>}
                       </span>
                     </span>,
                     String(agent.threads),

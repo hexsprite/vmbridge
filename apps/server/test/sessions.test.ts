@@ -6,6 +6,7 @@ import type { Overview } from "@vmbridge/contracts";
 import { openDatabase } from "../src/bun/sqlite.ts";
 import { dashboardKey, databasePath, start } from "../src/index.ts";
 import { threadActivity } from "../src/gateway/types.ts";
+import { readableName } from "../src/model-name.ts";
 
 const password = "sessions test password";
 let cleanup = async () => {};
@@ -15,23 +16,41 @@ afterEach(() => {
   return run();
 });
 
-test("a VM's sessions name their agent and model as T3 lists them", async () => {
+test("a VM's sessions name their agent and model as T3 lists them, and never by ID", async () => {
   const dir = mkdtempSync(join(tmpdir(), "vmbridge-sessions-"));
   const keys = dashboardKey(dir);
   await keys.set(password);
   keys.close();
   const db = openDatabase(databasePath(dir));
-  db.run("INSERT INTO vms (id, provider, name, size, state, created_at) VALUES ('a1b2c3d4e5f6', 'e2b', 'vm1', 'medium', 'sleeping', 0)");
+  for (const id of ["a1b2c3d4e5f6", "b1b2c3d4e5f6"]) db.run("INSERT INTO vms (id, provider, name, size, state, created_at) VALUES (?, 'e2b', 'vm1', 'medium', 'sleeping', 0)", id);
   const config = {
     environment: { environmentId: "env1", orchestrationProtocolVersion: 2 },
     providers: [
-      { instanceId: "claudeAgent", driver: "claudeAgent", enabled: true, models: [{ slug: "claude-opus-5-5", name: "Claude Opus 5.5" }] },
-      { instanceId: "codex", driver: "codex", enabled: true, models: [] },
+      { instanceId: "claudeAgent", driver: "claudeAgent", enabled: true, checkedAt: "2026-12-02T00:00:00Z", models: [{ slug: "claude-opus-5-6", name: "Claude Opus 5.6", aliases: ["opus"] }] },
+      { instanceId: "codex", driver: "codex", enabled: false, models: [{ slug: "gpt-6.2-sol", name: "GPT-6.2-Sol" }] },
+      { instanceId: "pi", driver: "pi", enabled: true, models: [{ slug: "local/my-model-2", name: "local/my-model-2" }] },
     ],
   };
+  // Asleep for longer, so it still lists a model that is gone from the newer list, and has an older name for another.
+  const older = {
+    ...config,
+    providers: [{
+      instanceId: "claudeAgent", driver: "claudeAgent", enabled: true, checkedAt: "2026-11-02T00:00:00Z",
+      models: [{ slug: "claude-opus-4-1", name: "Claude Opus 4.1 (old)" }, { slug: "claude-opus-5-6", name: "Preview" }],
+    }],
+  };
   const thread = (id: string, provider: string, model: string) => ({ id, projectId: null, title: id, status: "idle", providerInstanceId: provider, modelSelection: { provider, model } });
-  const shell = { snapshotSequence: 1, projects: [], threads: [thread("t1", "claudeAgent", "claude-opus-5-5"), thread("t2", "codex", "gpt-6"), thread("t3", "pi", "pi-1")], archivedThreads: [] };
-  for (const id of ["t1", "t2", "t3"]) db.run("INSERT INTO threads (id, vm_id) VALUES (?, 'a1b2c3d4e5f6')", id);
+  const threads = [
+    thread("t1", "claudeAgent", "claude-opus-5-6"),
+    thread("t2", "claudeAgent", "opus"),
+    thread("t3", "claudeAgent", "claude-opus-4-1"),
+    thread("t4", "codex", "gpt-6.2-sol"),
+    thread("t5", "codex", "gpt-7-luna"),
+    thread("t6", "pi", "local/my-model-2"),
+  ];
+  const shell = { snapshotSequence: 1, projects: [], threads, archivedThreads: [] };
+  for (const { id } of threads) db.run("INSERT INTO threads (id, vm_id) VALUES (?, 'a1b2c3d4e5f6')", id);
+  db.run("INSERT INTO vm_snapshots (vm_id, config, shell) VALUES ('b1b2c3d4e5f6', ?, NULL)", JSON.stringify(older));
   db.run("INSERT INTO vm_snapshots (vm_id, config, shell) VALUES ('a1b2c3d4e5f6', ?, ?)", JSON.stringify(config), JSON.stringify(shell));
   db.close();
 
@@ -45,12 +64,25 @@ test("a VM's sessions name their agent and model as T3 lists them", async () => 
   const cookie = login.headers.get("set-cookie")!.split(";")[0]!;
   const overview = (await (await fetch(`${base}/admin/api/overview`, { headers: { cookie } })).json()) as Overview;
 
-  expect(overview.vms[0]!.sessions.map(({ agent, model }) => ({ agent, model }))).toEqual([
-    { agent: { kind: "claude", name: "Claude" }, model: "Claude Opus 5.5" },
-    // A model its agent does not list keeps its ID. An agent VM Bridge has no logo for keeps its name.
-    { agent: { kind: "codex", name: "Codex" }, model: "gpt-6" },
-    { agent: { kind: null, name: "Pi" }, model: "pi-1" },
+  const claude = { kind: "claude", name: "Claude" } as const;
+  const codex = { kind: "codex", name: "Codex" } as const;
+  expect(overview.vms.find((vm) => vm.id === "a1b2c3d4e5f6")!.sessions.map(({ agent, model }) => ({ agent, model }))).toEqual([
+    { agent: claude, model: "Claude Opus 5.6" },
+    { agent: claude, model: "Claude Opus 5.6" },
+    { agent: claude, model: "Claude Opus 4.1 (old)" },
+    // The agent is switched off, which hides its models from T3.
+    { agent: codex, model: "GPT-6.2-Sol" },
+    { agent: codex, model: "GPT 7 Luna" },
+    // An agent VM Bridge has no logo for keeps its name.
+    { agent: { kind: null, name: "Pi" }, model: "My Model 2" },
   ]);
+});
+
+test("a model no one names gets a name from its ID", () => {
+  expect(readableName("claude-opus-5-5")).toBe("Claude Opus 5.5");
+  expect(readableName("anthropic/claude-sonnet-4.5")).toBe("Claude Sonnet 4.5");
+  expect(readableName("claude-opus-4-6-20251117")).toBe("Claude Opus 4.6");
+  expect(readableName("gpt_5_codex")).toBe("GPT 5 Codex");
 });
 
 test("a thread's status is decided as T3's sidebar decides it", () => {

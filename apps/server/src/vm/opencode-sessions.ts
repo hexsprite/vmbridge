@@ -1,5 +1,6 @@
 import type { VmOpenCodeSession } from "@vmbridge/contracts";
 import type { Fleet } from "../fleet.ts";
+import { modelName, readableName } from "../model-name.ts";
 import type { Store } from "../store.ts";
 import { worktreeName, worktreePath, type OpenCodeServer } from "./opencode.ts";
 
@@ -97,22 +98,12 @@ async function readCatalog(server: OpenCodeServer): Promise<Catalog> {
   return catalog;
 }
 
-/** A name from an id the catalog lacks: "anthropic/claude-opus-5-5" becomes "Claude Opus 5.5". */
-export function readableName(id: string) {
-  return (id.split("/").at(-1) ?? id)
-    .split(/[-_\s]+/)
-    .filter(Boolean)
-    .map((word) => word[0]!.toUpperCase() + word.slice(1))
-    .join(" ")
-    .replace(/(\d) (?=\d)/g, "$1.");
-}
-
 function named(listed: ListedSession, catalog: Catalog | undefined): OpenCodeSession {
   const { providerId, modelId, ...session } = listed;
   return {
     ...session,
     provider: providerId ? { id: providerId, name: catalog?.providers.get(providerId) ?? readableName(providerId) } : null,
-    model: modelId ? (providerId && catalog?.models.get(`${providerId}/${modelId}`)) || readableName(modelId) : null,
+    model: modelId ? modelName(modelId, catalog?.models.get(`${providerId}/${modelId}`)) : null,
   };
 }
 

@@ -54,7 +54,8 @@ function setup() {
     store.updateVm(id, { state: "sleeping" });
     usage.sync(at);
   };
-  const report = (from: number, to: number) => analyticsReport(store, usage, from, to, "UTC", to);
+  const names: Record<string, string> = { "gpt-6.2-sol": "GPT-6.2-Sol", opus: "Claude Opus 5.6", "claude-opus-5-6": "Claude Opus 5.6" };
+  const report = (from: number, to: number) => analyticsReport(store, usage, from, to, "UTC", (_, model) => names[model]!, to);
   return { db, store, usage, addVm, wake, sleep, report };
 }
 
@@ -116,24 +117,25 @@ describe("report", () => {
     sleep("a", monday + hour);
     const turn = (threadId: string, runId: string, at: number, agent: string | null, model: string | null, repo: string | null = "https://github.com/acme/app.git") =>
       store.recordTurn({ threadId, runId, at, vmId: "a", provider: "boat", repo, agent, model });
-    turn("t1", "r1", monday + minute, "codex", "gpt-5.5");
-    turn("t1", "r2", monday + 2 * minute, "codex", "gpt-5.5");
+    turn("t1", "r1", monday + minute, "codex", "gpt-6.2-sol");
+    turn("t1", "r2", monday + 2 * minute, "codex", "gpt-6.2-sol");
     turn("t2", "r1", monday + day, "claudeAgent", "opus");
-    turn("t1", "r3", monday + day + minute, "codex", "gpt-5.5");
+    turn("t2", "r2", monday + day, "claudeAgent", "claude-opus-5-6");
+    turn("t1", "r3", monday + day + minute, "codex", "gpt-6.2-sol");
     turn("t3", "r1", monday + day + 2 * minute, null, null, null);
     // The same run seen again, as on every shell update.
-    turn("t1", "r1", monday + day, "codex", "gpt-5.5");
+    turn("t1", "r1", monday + day, "codex", "gpt-6.2-sol");
 
     const result = report(monday, monday + 2 * day);
     expect(result.days.map(({ threads, turns }) => [threads, turns])).toEqual([
       [1, 2],
-      [3, 3],
+      [3, 4],
     ]);
     expect(result.threads).toBe(3);
-    expect(result.repos).toEqual([{ repo: "acme/app", awakeMs: hour, threads: 2, turns: 4 }]);
+    expect(result.repos).toEqual([{ repo: "acme/app", awakeMs: hour, threads: 2, turns: 5 }]);
     expect(result.agents).toEqual([
-      { agent: "Codex", model: "gpt-5.5", threads: 1, turns: 3 },
-      { agent: "Claude", model: "opus", threads: 1, turns: 1 },
+      { agent: "Codex", model: "GPT-6.2-Sol", threads: 1, turns: 3 },
+      { agent: "Claude", model: "Claude Opus 5.6", threads: 1, turns: 2 },
       { agent: "Unknown", model: null, threads: 1, turns: 1 },
     ]);
   });

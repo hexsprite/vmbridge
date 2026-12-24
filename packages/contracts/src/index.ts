@@ -287,7 +287,7 @@ export interface VmSession {
   threadId: string;
   title: string;
   projectId: string | null;
-  /** The model's name as its agent lists it, such as "Claude Opus 5.5", or its ID when the agent does not list it. */
+  /** The model's name as its agent lists it, such as "Claude Opus 5.5", or one made from its ID when no agent does. */
   model: string | null;
   agent: SessionAgent | null;
   activity: SessionActivity;
@@ -809,6 +809,7 @@ export interface RepoActivity {
 export interface AgentActivity {
   /** Display name, such as Codex. */
   agent: string;
+  /** Its name, as `VmSession.model` has it. */
   model: string | null;
   threads: number;
   turns: number;

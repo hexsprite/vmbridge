@@ -30,7 +30,7 @@ import { openCodePrefix, type OpenCodeGateway } from "./gateway/opencode.ts";
 import { newToken } from "./auth/tokens.ts";
 import { githubName } from "./gateway/repos.ts";
 import { agentKind, agentName } from "./gateway/agents.ts";
-import { str, threadActivity } from "./gateway/types.ts";
+import { str, threadActivity, type Wire } from "./gateway/types.ts";
 import { BoatSignInError, type BoatSignIn } from "./providers/boat-sign-in.ts";
 import { hasScreen, hasSize, providerEnabled, providers, sizeOf } from "./providers/index.ts";
 import { envVars, machineName, saveEnvVars, type Secrets, type Settings } from "./settings.ts";
@@ -273,7 +273,7 @@ export class Admin {
       // Days split at the dashboard's midnights.
       const timeZone = new URL(request.url).searchParams.get("tz") || Intl.DateTimeFormat().resolvedOptions().timeZone;
       try {
-        return json(analyticsReport(store, this.deps.usage, from, to, timeZone));
+        return json(analyticsReport(store, this.deps.usage, from, to, timeZone, this.deps.hub.modelNames()));
       } catch (error) {
         if (error instanceof RangeError) throw new BadRequest("Unknown time zone.");
         throw error;
@@ -829,8 +829,9 @@ export class Admin {
     const skills = this.deps.skills.state();
     const screenSkills = this.deps.skills.state(true);
     const problems = this.deps.traffic.problems();
-    // What T3 lists for each agent, from the VMs' last reports: its name and its models' names.
+    // What T3 lists for each agent, from the VMs' last reports, such as its name.
     const agentReports = new Map(hub.agents().map((report) => [report.instanceId, report]));
+    const modelName = hub.modelNames();
     // How long each VM was awake in the last week, for how likely its provider is to take it back.
     const now = Date.now();
     const awakeMs = new Map<string, number>();
@@ -873,17 +874,16 @@ export class Admin {
           sleepsAt: idle ? (vm.lastActivityAt ?? vm.createdAt) + idleMs : null,
           projects: projects.filter((project) => project.vms.some((entry) => entry.vmId === vm.id)).map((project) => project.id),
           sessions: hub.vmThreads(vm.id).map((thread) => {
-            const selection = thread.modelSelection as { model?: unknown; provider?: unknown } | undefined;
-            const instance = str(thread.providerInstanceId) ?? str(selection?.provider);
+            const selection = thread.modelSelection as Wire | undefined;
+            const instance = str(thread.providerInstanceId) ?? str(selection?.instanceId) ?? str(selection?.provider);
             const report = instance ? agentReports.get(instance) : undefined;
             const driver = report?.driver ?? instance;
-            const slug = str(selection?.model) ?? null;
-            const listed = (report?.models as { slug?: unknown; name?: unknown }[] | undefined)?.find((model) => model.slug === slug);
+            const model = str(selection?.model);
             return {
               threadId: thread.id,
               title: String(thread.title ?? "Untitled"),
               projectId: typeof thread.projectId === "string" ? thread.projectId : null,
-              model: str(listed?.name) ?? slug,
+              model: model ? modelName(instance, model) : null,
               agent: driver ? { kind: agentKind(driver), name: report?.displayName ?? agentName(driver) } : null,
               activity: threadActivity(thread),
               updatedAt: typeof thread.updatedAt === "string" ? thread.updatedAt : null,

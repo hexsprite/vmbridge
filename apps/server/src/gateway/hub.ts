@@ -5,6 +5,7 @@ import { median } from "../analytics.ts";
 import type { Budget } from "../budget.ts";
 import { providers, sizeOf } from "../providers/index.ts";
 import { mayBeAwake, message, type Fleet } from "../fleet.ts";
+import { modelName } from "../model-name.ts";
 import type { VmLoad } from "../placement.ts";
 import type { Settings } from "../settings.ts";
 import { sleep } from "../runtime.ts";
@@ -1096,6 +1097,30 @@ export class Hub extends EventEmitter<HubEvents> {
       if (update) report.updateState = update;
       return report;
     });
+  }
+
+  /**
+   * Names models as their agent lists them, for one pass over many threads. Every VM's last report counts, the latest
+   * first, so a model newer releases dropped, or one of an agent that is switched off, keeps its name.
+   */
+  modelNames() {
+    const names = new Map<string, string>();
+    return (agent: string | null | undefined, model: string) => {
+      const key = `${agent}\n${model}`;
+      const name = names.get(key) ?? modelName(model, agent && this.listedModel(agent, model));
+      names.set(key, name);
+      return name;
+    };
+  }
+
+  private listedModel(instanceId: string, id: string) {
+    const reports = [...this.configs.values()].flatMap((config) => config.providers?.filter((entry) => entry.instanceId === instanceId) ?? []);
+    for (const report of reports.sort((a, b) => checkedAt(b) - checkedAt(a))) {
+      const models = Array.isArray(report.models) ? (report.models as Wire[]) : [];
+      // Threads also keep names T3 takes for a model, such as "opus".
+      const listed = models.find((model) => model.slug === id) ?? models.find((model) => Array.isArray(model.aliases) && model.aliases.includes(id));
+      if (listed) return listed.name;
+    }
   }
 
   /** VMs whose last report, from when they were awake, says this agent can update. */
