@@ -89,7 +89,8 @@ vmbridge menubar
 
 This puts the app in `~/Applications` and opens it, and `vmbridge update` keeps it up to date. It finds the VM Bridge
 running on the same Mac, and connects to deployments on Cloudflare, Railway or another machine by their address. It
-asks for the dashboard password once and keeps it in the Keychain until you sign out.
+asks for the dashboard password once and keeps it in the Keychain until you sign out. After an update that changes the
+app, macOS asks whether it may still read that password. Allow it, or type the password in the app again.
 
 To build it from source, with [Rust](https://rustup.rs) and Xcode's command line tools, run
 `apps/menubar/bundle.sh --install`.
