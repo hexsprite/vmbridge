@@ -212,8 +212,10 @@ if [ -d ${path} ]; then
   pushed ${path} HEAD || ${keep}
   ! git show-ref -q --verify ${branch} || pushed . ${branch} || ${keep}
   git worktree remove --force ${path}
+else
+  # Not after a normal removal, which needs it no more: it can delete a worktree another command is just making.
+  git worktree prune
 fi
-git worktree prune
 # Its branch goes only once a remote has all of it, so commits left there when an agent switched away, or when the
 # folder went first, stay in the checkout.
 if pushed . ${branch}; then git branch -D ${quote(`opencode/${name}`)} >/dev/null 2>&1 || true; fi
