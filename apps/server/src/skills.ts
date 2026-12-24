@@ -35,12 +35,12 @@ interface SkillRow {
   ref: string;
   description: string | null;
   hash: string;
-  files: string;
   installedAt: number;
   updatedAt: number;
 }
 
-const columns = "name, source, ref, description, hash, files, installed_at AS installedAt, updated_at AS updatedAt";
+/** Without `files`, which can be many megabytes over all skills and is only wanted when a VM gets one. */
+const columns = "name, source, ref, description, hash, installed_at AS installedAt, updated_at AS updatedAt";
 const skillsSh = "https://skills.sh";
 const validRepo = /^[\w.-]+\/[\w.-]+$/;
 const base64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
@@ -141,7 +141,7 @@ export class Skills extends EventEmitter<{ changed: [] }> {
   }
 
   files(name: string): SkillFile[] {
-    const row = this.row(name);
+    const row = this.db.one<{ files: string }>("SELECT files FROM skills WHERE name = ?", name);
     if (!row && name === screenSkill.name) return screenSkill.files;
     if (!row) throw new Error(`The skill ${name} is no longer installed.`);
     return JSON.parse(this.encryption.open(row.files, `skill:${name}`)) as SkillFile[];
