@@ -24,6 +24,8 @@ export interface SdkDriverOptions {
   create?: Partial<CreateOptions>;
   /** Lists sleeping sandboxes the SDK listing leaves out (boxd). */
   listSleeping?: () => Promise<{ id: string; state: ProviderState }[]>;
+  /** See `Driver.reachableHosts`. */
+  reachableHosts?: (sandboxId: string) => Promise<string[] | null>;
   /** Deletes a checkpoint or base snapshot where the SDK has no delete for this provider. */
   deleteCheckpoint?: (checkpoint: string) => Promise<void>;
 }
@@ -72,6 +74,8 @@ export function sdkDriver(options: SdkDriverOptions): Driver {
           : { cpu: input.size.vcpus, memoryMb: input.size.memoryGb * 1024, diskGb: input.size.diskGb },
       labels: input.labels,
       ports: input.ports,
+      // The SDK refuses this where it cannot be enforced, and deletes the VM when the provider does not confirm it.
+      network: input.hosts && { allow: input.hosts },
       from,
     });
   };
@@ -89,6 +93,7 @@ export function sdkDriver(options: SdkDriverOptions): Driver {
 
     create,
     connect,
+    reachableHosts: options.reachableHosts,
 
     snapshot: provider.capabilities.has("snapshot")
       ? async (box) => {

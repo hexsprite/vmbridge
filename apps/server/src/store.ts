@@ -12,6 +12,8 @@ export interface OwnVm {
   separate?: SeparateRepo;
   /** Made for one thread, so no other work is placed there, and it may go once that thread is done (see `Hub.deleteFinished`). */
   thread?: true;
+  /** The only hosts its provider lets it reach, and those of them the rule had `added` to the usual ones. */
+  internet?: { hosts: string[]; added: string[] };
 }
 
 export interface VmRow {

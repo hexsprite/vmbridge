@@ -337,7 +337,8 @@ export class Bases {
       const leftover = this.store.base(provider, size, repo)?.builder;
       if (leftover) await this.remove(provider, size, leftover, repo);
       const key = `base-${crypto.randomUUID().replaceAll("-", "").slice(0, 12)}`;
-      const input = { key, size: sizeOf(provider, size), labels: this.labels(), ports: [t3Port] };
+      if (init?.hosts && !providers[provider].features.limitsInternet) throw new Error(`${providers[provider].label} cannot limit internet access.`);
+      const input = { key, size: sizeOf(provider, size), labels: this.labels(), ports: [t3Port], hosts: init?.hosts };
       const plain = init && this.store.base(provider, size)?.snapshot;
       const box = plain
         ? await driver.create(input, plain).catch((error: unknown) => {

@@ -1,6 +1,7 @@
 import {
   agentFeedbackModes,
   agentKinds,
+  hostPattern,
   machineNameMaxLength,
   providerIds,
   type LiveMessage,
@@ -447,6 +448,14 @@ export class Admin {
         if (separate !== undefined && (typeof separate?.github !== "boolean" || (separate.agent !== null && !agentKinds.includes(separate.agent)))) {
           throw new BadRequest("Say which sign-ins a repository kept separate gets.");
         }
+        let hosts: string[] | undefined;
+        if (rule.limitInternet !== undefined) {
+          const sent: unknown = rule.limitInternet?.hosts;
+          if (!Array.isArray(sent) || sent.length > 50) throw new BadRequest("Send up to 50 hosts.");
+          hosts = [...new Set(sent.map((host) => text(host, "Each host").toLowerCase()))].sort();
+          const wrong = hosts.find((host) => !hostPattern.test(host));
+          if (wrong !== undefined) throw new BadRequest(`${wrong || "An empty line"} is not a host. Use one like example.com, or *.example.com for its subdomains.`);
+        }
         return {
           repo,
           provider: rule.provider,
@@ -454,6 +463,7 @@ export class Admin {
           ...(script.trim() ? { setupScript: script } : {}),
           ...(separate ? { separate: { github: separate.github, agent: separate.agent } } : {}),
           ...(rule.vmPerThread === true ? { vmPerThread: true } : {}),
+          ...(hosts ? { limitInternet: { hosts } } : {}),
         };
       });
       const before = settings.get("repoRules");

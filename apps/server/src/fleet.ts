@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { SandboxError, type Preview } from "@opencoredev/sandbox-sdk";
-import type { ProviderId, ProviderSetup, RepoSetup, SeparateRepo, VmSize, VmState } from "@vmbridge/contracts";
+import { hostPattern, type ProviderId, type ProviderSetup, type RepoSetup, type SeparateRepo, type VmSize, type VmState } from "@vmbridge/contracts";
 import { hasScreen, hasSize, providers, sizeOf, type Box, type Driver } from "./providers/index.ts";
 import { isNoCapacity, isTakenBack, type CreateVm, type SignIn } from "./providers/types.ts";
 import { BudgetReached } from "./budget.ts";
@@ -422,6 +422,14 @@ export class Fleet extends EventEmitter<FleetEvents> {
     if (own?.separate && providers[provider].existingMachines) {
       throw new Error(`${own.repo} is kept separate, and ${providers[provider].label} machines can hold files of other repositories. Pick another provider for it.`);
     }
+    if (own?.internet) {
+      if (!providers[provider].features.limitsInternet) {
+        throw new Error(`${own.repo} has limited internet access, which ${providers[provider].label} cannot do. Pick another provider for it.`);
+      }
+      // Claude's own service may be the user's, at any address.
+      const claude = URL.parse((await this.agents.vmSecrets()).anthropicBaseUrl ?? "")?.hostname;
+      if (claude && hostPattern.test(claude)) own.internet.hosts = [...new Set([...own.internet.hosts, claude])];
+    }
     const driver = this.driver(provider);
     const id = shortId();
     this.store.insertVm({ id, provider, name: `vm-${id.slice(0, 6)}`, size, state: "provisioning", createdAt: Date.now(), own });
@@ -433,7 +441,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       let box: Box;
       let based: boolean;
       try {
-        ({ box, based } = await this.createBox(provider, driver, { key: id, size: sizeOf(provider, size), labels: this.labels(), ports: vmPorts, signal: choice.signal }, choice.init));
+        ({ box, based } = await this.createBox(provider, driver, { key: id, size: sizeOf(provider, size), labels: this.labels(), ports: vmPorts, hosts: own?.internet?.hosts, signal: choice.signal }, choice.init));
         watch.lap(based ? "provider create from base snapshot" : "provider create");
       } catch (error) {
         this.traffic.record({ kind: "provider", operation: "create VM", vmId: id, status: "error" });
@@ -556,9 +564,10 @@ export class Fleet extends EventEmitter<FleetEvents> {
     const repo = name.toLowerCase();
     const rule = this.ruleFor(url);
     const tokenless = rule?.separate?.github === false;
-    if (rule?.setupScript) return { repo, name, script: rule.setupScript, source: "dashboard", tokenless };
+    const hosts = ownVm(this.settings.get("repoRules"), url)?.internet?.hosts;
+    if (rule?.setupScript) return { repo, name, script: rule.setupScript, source: "dashboard", tokenless, hosts };
     const file = this.store.initFile(repo)?.script;
-    return file ? { repo, name, script: file, source: "file", tokenless } : null;
+    return file ? { repo, name, script: file, source: "file", tokenless, hosts } : null;
   }
 
   /** Reads a repository's vb-init.sh again, unless a script saved in the dashboard replaces it. A failed read keeps the last one. */
@@ -781,6 +790,18 @@ export class Fleet extends EventEmitter<FleetEvents> {
       .catch((error: unknown) => this.failed("read VM prices", error, { vmId, provider: driver.id }));
   }
 
+  /**
+   * Asks the provider whether a VM still reaches only `hosts`, before it gets any sign-in: a wake can restore it as
+   * another sandbox. Throws when it reaches more, or the provider does not say, so the VM goes back to sleep.
+   */
+  private async checkInternet(provider: ProviderId, driver: Driver, sandboxId: string, hosts: string[]) {
+    const reachable = await driver.reachableHosts?.(sandboxId);
+    // Superserve's list has the name servers it needs too.
+    if (!reachable?.every((host) => hosts.includes(host) || /^(1\.1\.1\.1|8\.8\.8\.8)(\/32)?$/.test(host))) {
+      throw new Error(`${providers[provider].label} does not confirm this VM's limited internet access, so VM Bridge did not start it.`);
+    }
+  }
+
   private async open(vmId: string, wake: Wake): Promise<Backend> {
     if (this.closed) throw new Error("VM Bridge is stopping.");
     const ready = this.backend(vmId);
@@ -825,10 +846,12 @@ export class Fleet extends EventEmitter<FleetEvents> {
         size: sizeOf(vm.provider, vm.size),
         labels: this.labels(),
         ports: vmPorts,
+        hosts: vm.own?.internet?.hosts,
         sandboxId: vm.sandboxId,
         checkpoint: vm.checkpoint,
       });
       watch.lap("provider wake");
+      if (vm.own?.internet) await this.checkInternet(vm.provider, driver, box.id, vm.own.internet.hosts);
       // Restoring a checkpoint makes a new sandbox. It holds the files now, so the checkpoint can go.
       if (box.id !== vm.sandboxId) {
         this.store.updateVm(vmId, { sandboxId: box.id, checkpoint: null });

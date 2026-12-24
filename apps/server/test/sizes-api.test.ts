@@ -64,6 +64,17 @@ test("a repository is kept separate with the sign-ins it is allowed, and nothing
   expect((await rules(null)).status).toBe(400);
 });
 
+test("the hosts a repository may reach are saved as hosts, each once", async () => {
+  const rules = (hosts: unknown) => put("/repo-rules", { rules: [{ repo: "acme/api", provider: null, size: null, limitInternet: { hosts } }] });
+  expect((await rules([" API.example.com ", "*.example.org", "api.example.com"])).body).toEqual([
+    { repo: "acme/api", provider: null, size: null, limitInternet: { hosts: ["*.example.org", "api.example.com"] } },
+  ] as never);
+  expect((await rules([])).body).toEqual([{ repo: "acme/api", provider: null, size: null, limitInternet: { hosts: [] } }] as never);
+  for (const host of ["https://example.com", "example.com/path", "example.com:443", "*", "*.com.", "10.0.0.1", "localhost", "a b.com", "", 7]) {
+    expect([host, (await rules([host])).status]).toEqual([host, 400]);
+  }
+});
+
 test("a repository's own variables are saved with its rule, show only their names, and are not lost with it", async () => {
   const send = async (method: string, path: string, body?: unknown) => {
     const origin = `http://127.0.0.1:${bridge.port}`;

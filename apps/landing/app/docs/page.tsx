@@ -263,7 +263,7 @@ bun run compile        # dist/vmbridge
                 Latest, VM Bridge checks for a new T3 release every hour and rebuilds its base snapshots, while new VMs keep starting from the previous
                 ones. Running VMs update once their threads stop, and sleeping ones when they wake. When a new model needs a newer
                 Claude Code or Codex, VMs update that once their threads stop too. Under{" "}
-                <strong>Repositories</strong> you can send a repository to a given provider and VM size, give it a setup script or variables of its own, give each of its threads a new VM, or keep it separate.
+                <strong>Repositories</strong> you can send a repository to a given provider and VM size, give it a setup script or variables of its own, give each of its threads a new VM, limit what it reaches on the internet, or keep it separate.
               </p>
             </Section>
 
@@ -348,6 +348,7 @@ bun run compile        # dist/vmbridge
                   "A repository with a setup script gets VMs of its own, and shares one only when no VM can be added.",
                   "Turn on Keep separate for a repository you do not trust. Its new threads get a new VM that no other repository ever joins, without your GitHub token or environment variables, and with one agent sign-in. You can allow the token or every sign-in. If no VM can be added, its threads fail instead of sharing one. Its VMs cannot be linked to others.",
                   "Turn on New VM for each thread for a repository whose threads must not share ports, databases or tools. VM Bridge deletes a thread's VM, with its conversation, once the thread is archived and the VM itself confirms that every commit is pushed and no file is left uncommitted. In doubt it keeps the VM and its card says why. Files Git ignores do not count and go with the VM. OpenCode worktrees, automations and threads in the project's own folder share the repository's VM.",
+                  "Limit internet access lets a repository's new VMs reach only GitHub, npm, PyPI, system packages, the agents' own services and the hosts you add. It works on E2B, Superserve and boxd (not when VM Bridge runs on Cloudflare), and VM Bridge asks the provider on every wake whether the limit still holds. It narrows what a tricked agent can send away but does not close it, since GitHub can also receive data. A missing host can make an install fail.",
                   "Give a repository environment variables of its own, and only its VMs get them, on top of the ones every VM gets. Its new threads then go to VMs no other repository uses.",
                   "Deleting a VM on the dashboard names every repository on it first.",
                 ]}

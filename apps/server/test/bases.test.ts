@@ -5,6 +5,7 @@ import { openSocket } from "../src/bun/socket.ts";
 import { openDatabase } from "../src/bun/sqlite.ts";
 import { Fleet, SettingUp } from "../src/fleet.ts";
 import type { Box, Driver } from "../src/providers/index.ts";
+import type { CreateVm } from "../src/providers/types.ts";
 import { Secrets, Settings } from "../src/settings.ts";
 import { Skills } from "../src/skills.ts";
 import { Store } from "../src/store.ts";
@@ -687,6 +688,25 @@ describe("a repository's own snapshot", () => {
     expect(events.filter((event) => event.startsWith("snapshot"))).toEqual(["snapshot sb2 as snap1"]);
     expect(events).toContain("destroy sb1");
     expect(fleet.repoSetups()[0]?.snapshot).toEqual({ state: "ready", updatingSince: null });
+  });
+
+  test("with limited internet access, the VM it is built on is limited too, and one that cannot be makes none", async () => {
+    const { fleet, store, settings, driver, prepare } = opened();
+    const asked: (string[] | undefined)[] = [];
+    const create = driver.create;
+    driver.create = async (input, from) => (asked.push((input as CreateVm).hosts), create(input, from));
+    const limited = { ...rule("install meteor")[0]!, limitInternet: { hosts: ["api.example.com"] } };
+    settings.set("repoRules", [limited]);
+    await prepare();
+    expect(asked).toHaveLength(1);
+    expect(asked[0]).toContain("api.example.com");
+    expect(own(store)?.snapshot).toBe("snap1");
+
+    settings.set("providers", ["boxd", "daytona"]);
+    settings.set("repoRules", [{ ...limited, provider: "daytona" }]);
+    await prepare();
+    expect(asked).toHaveLength(1);
+    expect(fleet.repoSetups()[0]?.snapshot).toEqual({ state: "failed", reason: "Daytona cannot limit internet access." });
   });
 
   test("a script saved before the repository is opened gets its snapshot too, and keeps it", async () => {

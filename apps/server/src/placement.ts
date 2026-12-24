@@ -1,4 +1,4 @@
-import type { RepoRule, Usage } from "@vmbridge/contracts";
+import { allowedHosts, type RepoRule, type Usage } from "@vmbridge/contracts";
 import { githubName } from "./gateway/repos.ts";
 import type { OwnVm } from "./store.ts";
 
@@ -28,19 +28,26 @@ export function ruleFor(rules: readonly RepoRule[], url: string): RepoRule | und
 /** What a new VM for a repository is kept to, by its rule now. Null for one that others may join, or for no repository. */
 export function ownVm(rules: readonly RepoRule[], url: string | undefined): OwnVm | null {
   const rule = url === undefined ? undefined : ruleFor(rules, url);
-  if (!rule?.separate && !rule?.env?.length) return null;
-  return { repo: rule.repo.toLowerCase(), ...(rule.separate && { separate: rule.separate }) };
+  if (!rule?.separate && !rule?.env?.length && !rule?.limitInternet) return null;
+  const added = rule.limitInternet?.hosts;
+  return {
+    repo: rule.repo.toLowerCase(),
+    ...(rule.separate && { separate: rule.separate }),
+    ...(added && { internet: { hosts: [...new Set([...allowedHosts, ...added])], added } }),
+  };
 }
 
 /**
  * Whether new work of a repository, or of none, may go on a VM kept to `own`. Only its repository goes on such a VM, and one
  * that needs VMs of its own goes on no other. One kept separate needs a VM made while it was, as an older one held files and
- * sign-ins it may not have, and does not go back to it once it no longer is.
+ * sign-ins it may not have, and does not go back to it once it no longer is. Nor does one whose limits changed since the
+ * VM was made.
  */
 export function mayHold(rules: readonly RepoRule[], url: string | undefined, own: OwnVm | null) {
   const wanted = ownVm(rules, url);
   if (!own) return !wanted;
-  return url !== undefined && githubName(url)?.toLowerCase() === own.repo && !wanted?.separate === !own.separate;
+  const sameHosts = wanted?.internet?.added.join() === own.internet?.added.join();
+  return url !== undefined && githubName(url)?.toLowerCase() === own.repo && !wanted?.separate === !own.separate && sameHosts;
 }
 
 /** Whether agents on one VM may be linked to another. A VM kept separate links only with its repository's others. */

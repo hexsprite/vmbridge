@@ -48,6 +48,8 @@ export interface ProviderFeatures {
   keepsDisk: boolean;
   /** Memory and running processes survive sleep. */
   keepsMemory: boolean;
+  /** It can limit which hosts a VM reaches, and says which it does, so VM Bridge can check. */
+  limitsInternet?: boolean;
 }
 
 export interface ProviderInfo {
@@ -130,7 +132,42 @@ export interface RepoRule {
    * Missing: threads share VMs.
    */
   vmPerThread?: true;
+  /** Its VMs reach only `allowedHosts` and these, on providers that can limit it. Missing: every host. */
+  limitInternet?: { hosts: string[] };
 }
+
+/**
+ * What a VM with limited internet access always reaches: what VM Bridge's setup and T3 download, GitHub, npm, PyPI and
+ * system packages, and the agents' own services. `*.` stands for any subdomain.
+ */
+export const allowedHosts = [
+  "github.com",
+  "*.github.com",
+  "*.githubusercontent.com",
+  "registry.npmjs.org",
+  "registry.yarnpkg.com",
+  "nodejs.org",
+  "pypi.org",
+  "files.pythonhosted.org",
+  "deb.debian.org",
+  "security.debian.org",
+  "archive.ubuntu.com",
+  "security.ubuntu.com",
+  "ports.ubuntu.com",
+  "claude.ai",
+  "*.claude.ai",
+  "*.claude.com",
+  "*.anthropic.com",
+  "chatgpt.com",
+  "*.chatgpt.com",
+  "*.openai.com",
+  "opencode.ai",
+  "*.opencode.ai",
+  "models.dev",
+];
+
+/** A host name, or `*.` and one for its subdomains. */
+export const hostPattern = /^(?:\*\.)?(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 
 /** The sign-ins the VMs of a repository kept separate get. They never get the environment variables of every VM. */
 export interface SeparateRepo {

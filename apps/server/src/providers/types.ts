@@ -28,6 +28,9 @@ export const isNoCapacity = (error: unknown): error is SandboxError =>
 /** A `noCapacity` error for a machine the provider took back. */
 export const isTakenBack = (error: unknown) => error instanceof SandboxError && error.hint === takenBackHint;
 
+/** Every address, as providers name it in the rule that blocks what an allow list leaves out. */
+export const everywhere = "0.0.0.0/0";
+
 export interface CreateVm {
   /** Stop before starting another attempt. A submitted create must return its handle for cleanup. */
   signal?: AbortSignal;
@@ -37,6 +40,8 @@ export interface CreateVm {
   labels: Record<string, string>;
   /** Ports VM Bridge needs reachable: T3's and OpenCode's. */
   ports: number[];
+  /** The only hosts the VM may reach. Only for providers with `limitsInternet`: others would leave it open. */
+  hosts?: string[];
 }
 
 export interface SleepResult {
@@ -105,6 +110,8 @@ export interface Driver {
    * preview. boxd's preview points the machine's one default route at the port, which would take it from T3.
    */
   preview?(box: Box, port: number): Promise<Preview>;
+  /** The only hosts the provider lets a VM reach, as it says now. Null: any. Present when the provider `limitsInternet`. */
+  reachableHosts?(sandboxId: string): Promise<string[] | null>;
   /** This VM's own machine and prices. Absent: the provider's published prices by size (pricing.ts). */
   machine?(sandboxId: string): Promise<MachineInfo>;
   /**

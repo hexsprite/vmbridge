@@ -2,7 +2,7 @@ import { buildTemplate } from "@opencoredev/sandbox-sdk";
 import { e2b, type E2BOptions } from "@opencoredev/sandbox-sdk/e2b";
 import type { VmShape, VmSize } from "@vmbridge/contracts";
 import { sdkDriver } from "./sdk.ts";
-import { required, shape, type ProviderDefinition } from "./types.ts";
+import { everywhere, required, shape, type ProviderDefinition } from "./types.ts";
 
 interface E2BTemplate {
   templateID: string;
@@ -25,6 +25,7 @@ export const e2bProvider: ProviderDefinition = {
     sleep: "pause",
     keepsDisk: true,
     keepsMemory: true,
+    limitsInternet: true,
   },
   // E2B's template fixes CPU and memory, and its `base` has 512 MB, so VM Bridge builds one template per size from `base`.
   // E2B allows up to 8 vCPU, 8 GB without asking its support.
@@ -66,6 +67,10 @@ export const e2bProvider: ProviderDefinition = {
       sized: async (size) => e2b({ ...options, template: await template(size) }),
       sleep: "pause",
       create: { timeoutMs: timeoutSeconds * 1000 },
+      async reachableHosts(sandboxId) {
+        const { network } = await provider.api.request<{ network?: { allowOut?: string[]; denyOut?: string[] } }>("GET", "/sandboxes/{sandboxId}", { params: { sandboxId } });
+        return network?.denyOut?.includes(everywhere) ? (network.allowOut ?? []) : null;
+      },
     });
 
     return {

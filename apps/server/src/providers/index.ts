@@ -21,7 +21,7 @@ import { microsandboxProvider } from "./microsandbox.ts";
 import { vastProvider } from "./vast.ts";
 import { sleep } from "../runtime.ts";
 import { notFound, retryNotFound, sdkDriver } from "./sdk.ts";
-import { bySize, required, shape, type Box, type ProviderDefinition } from "./types.ts";
+import { bySize, everywhere, required, shape, type Box, type ProviderDefinition } from "./types.ts";
 
 export type { Box, Driver, ProviderDefinition, ProviderState, ScreenStream } from "./types.ts";
 
@@ -90,6 +90,16 @@ function boxdGrpcDriver(apiKey: string) {
     provider,
     sleep: "pause",
     create: { idleTimeoutMs: boxdIdleTimeoutMs },
+    // boxd takes an empty list as no limit.
+    async reachableHosts(id) {
+      const client = new Boxd({ apiKey });
+      try {
+        const { egressAllow } = await client.machines.get(id);
+        return egressAllow.length ? egressAllow : null;
+      } finally {
+        await client.close();
+      }
+    },
     // Listing would otherwise skip sleeping machines, and reading their labels wakes them.
     listSleeping: async () => (await provider.listSleeping()).map(({ id, state }) => ({ id, state })),
     // The SDK has no snapshot delete for boxd, so this uses boxd's own client.
@@ -140,6 +150,8 @@ const boxdProvider: ProviderDefinition = {
     sleep: "pause",
     keepsDisk: true,
     keepsMemory: true,
+    // The driver for Workers sets none.
+    limitsInternet: !useBoxdWeb(),
   },
   // Each with 100 GB of disk.
   sizes: [shape(1, 4), shape(2, 8), shape(4, 16), shape(8, 32)],
@@ -307,6 +319,7 @@ const superserveProvider: ProviderDefinition = {
     sleep: "pause",
     keepsDisk: true,
     keepsMemory: true,
+    limitsInternet: true,
   },
   // Superserve's own templates all have this machine. Others would need a template built for each size.
   sizes: [shape(2, 4)],
@@ -323,6 +336,10 @@ const superserveProvider: ProviderDefinition = {
       id: "superserve",
       provider,
       sleep: "pause",
+      async reachableHosts(sandboxId) {
+        const { network } = await provider.api.request<{ network?: { allow_out?: string[]; deny_out?: string[] } }>("GET", "/sandboxes/{sandboxId}", { params: { sandboxId } });
+        return network?.deny_out?.includes(everywhere) ? (network.allow_out ?? []) : null;
+      },
       // The SDK has no snapshot delete for Superserve.
       deleteCheckpoint: (snapshotId) => ignoreNotFound(provider.api.request("DELETE", `/snapshots/${encodeURIComponent(snapshotId)}`)),
     });

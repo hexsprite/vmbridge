@@ -12,6 +12,8 @@ export interface InitScript {
   script: string;
   /** It is kept separate without the GitHub token, so no VM its script ran on may have had it either. */
   tokenless?: boolean;
+  /** The only hosts its VMs reach, when its internet access is limited. The VM its snapshot is built on holds its code too. */
+  hosts?: string[];
 }
 
 /**

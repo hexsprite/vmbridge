@@ -19,7 +19,7 @@ import type { Projection, Shell, Wire } from "../src/gateway/types.ts";
 import { SandboxError } from "@opencoredev/sandbox-sdk";
 import type { SandboxInfo } from "@opencoredev/sandbox-sdk/provider";
 import { providers, type Box, type Driver } from "../src/providers/index.ts";
-import { noCapacity } from "../src/providers/types.ts";
+import { noCapacity, type CreateVm } from "../src/providers/types.ts";
 import { saveEnvVars, saveRepoEnvVars, Secrets, Settings } from "../src/settings.ts";
 import { Skills } from "../src/skills.ts";
 import type { VmLoad } from "../src/placement.ts";
@@ -1741,6 +1741,82 @@ function idleFleet() {
   context.fleet.onConnect = async () => {};
   return { ...context, hub };
 }
+
+describe("limited internet access", () => {
+  const rule = (hosts: string[], provider: "daytona" | null = null) => [{ repo: "acme/app", provider, size: null, limitInternet: { hosts } }];
+
+  /** A repository with limited access, and what the provider says its VMs reach. */
+  function limited() {
+    const context = setup();
+    const { store, settings, fleet, driver, signIns } = context;
+    fleet.onConnect = async () => {};
+    signIns.claudeOAuthToken = "claude-token";
+    settings.set("repoRules", rule(["api.example.com"]));
+    store.insertProject({ id: "p1", url: "https://github.com/acme/app.git", branch: null, title: "app", createdAt: 0 });
+    const asked: (string[] | undefined)[] = [];
+    const provider = { reach: undefined as string[] | null | undefined };
+    Object.assign(driver, {
+      create: async (input: CreateVm) => (asked.push(input.hosts), context.box),
+      reachableHosts: async () => (provider.reach === undefined ? [...asked.at(-1)!, "8.8.8.8/32"] : provider.reach),
+    });
+    return { ...context, asked, provider };
+  }
+
+  test("its VMs are made with the usual hosts, its own and the Claude service in use, and belong to it alone", async () => {
+    const { store, fleet, asked, signIns } = limited();
+    signIns.anthropicBaseUrl = "https://claude.internal.example.org/v1";
+    const own = await fleet.place("p1");
+    expect(asked).toHaveLength(1);
+    for (const host of ["github.com", "registry.npmjs.org", "*.anthropic.com", "*.openai.com", "opencode.ai", "api.example.com", "claude.internal.example.org"]) {
+      expect(asked[0]).toContain(host);
+    }
+    expect(store.vm(own)?.own).toEqual({ repo: "acme/app", internet: { hosts: asked[0]!, added: ["api.example.com"] } });
+    store.insertProject({ id: "p2", url: "https://github.com/acme/web.git", branch: null, title: "web", createdAt: 0 });
+    expect(await fleet.place("p2")).not.toBe(own);
+    expect(asked[1]).toBeUndefined();
+  });
+
+  test("another list of hosts, or none, is for new threads on another VM", async () => {
+    const { settings, fleet, asked } = limited();
+    const launch = async () => (await fleet.placeThread("p1", { progress: () => {}, placed: () => {} })).vmId;
+    const first = await launch();
+    expect(await launch()).toBe(first);
+    settings.set("repoRules", rule(["api.example.com", "other.example.com"]));
+    const second = await launch();
+    expect(second).not.toBe(first);
+    expect(asked[1]).toContain("other.example.com");
+    settings.set("repoRules", []);
+    expect([first, second]).not.toContain(await launch());
+  });
+
+  test("a VM whose provider does not confirm the limit gets no sign-in and goes back to sleep", async () => {
+    for (const reach of [null, ["*"], ["github.com", "evil.example.com"]]) {
+      const { store, fleet, provider, files, events } = limited();
+      provider.reach = reach;
+      await expect(fleet.place("p1")).rejects.toThrow("does not confirm this VM's limited internet access");
+      expect(files[envPath]).toBeUndefined();
+      expect(events).toContain("sleep");
+      expect(store.vms()[0]?.state).toBe("error");
+    }
+    // Lost while it slept, such as when a wake restores it as another sandbox.
+    const { fleet, store, provider } = limited();
+    const own = await fleet.place("p1");
+    await fleet.sleep(own);
+    await Bun.sleep(2);
+    provider.reach = null;
+    await expect(fleet.ensure(own)).rejects.toThrow("does not confirm");
+    expect(store.vm(own)?.state).toBe("error");
+  });
+
+  test("a provider that cannot limit it makes no VM", async () => {
+    const { settings, fleet, store, asked } = limited();
+    settings.set("providers", ["boxd", "daytona"]);
+    settings.set("repoRules", rule([], "daytona"));
+    await expect(fleet.place("p1")).rejects.toThrow("which Daytona cannot do");
+    expect(asked).toEqual([]);
+    expect(store.vms()).toEqual([]);
+  });
+});
 
 describe("a VM made for one thread", () => {
   /** A repository with a rule for a VM per thread, on its shared VM, and what the VMs answer when asked for unsaved work. */
