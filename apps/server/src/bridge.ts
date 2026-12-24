@@ -6,7 +6,7 @@ import { DashboardAuth } from "./auth/dashboard.ts";
 import type { Passwords } from "./auth/password.ts";
 import { type Encryption, openEncryption, type KeySource } from "./encryption.ts";
 import { Fleet } from "./fleet.ts";
-import { PullRequests, fetchPullRequestStatus, githubTokenFor } from "./github.ts";
+import { PullRequests, fetchPullRequestStatus, fetchRepoFile } from "./github.ts";
 import { Clones } from "./gateway/clones.ts";
 import { CodexGateway } from "./gateway/codex.ts";
 import { Commands } from "./gateway/exec.ts";
@@ -33,6 +33,7 @@ import { Store } from "./store.ts";
 import { Traffic } from "./traffic.ts";
 import { Usage } from "./usage.ts";
 import { VmFacts } from "./vm/facts.ts";
+import { initFileName, initMaxBytes } from "./vm/init-script.ts";
 import { OpenCodeSessions } from "./vm/opencode-sessions.ts";
 import { Stats } from "./vm/stats.ts";
 
@@ -66,14 +67,14 @@ export function openBridge(runtime: BridgeRuntime) {
   const fleet = new Fleet(store, settings, secrets, traffic, agents, skills, runtime.openSocket);
   const boat = new BoatSignIn(secrets);
   fleet.signIns = { boat };
+  fleet.readInitFile = async (repo, hadOne) => fetchRepoFile(repo, initFileName, initMaxBytes, await fleet.githubToken(repo), hadOne);
   skills.on("changed", () => {
     fleet.emit("changed");
     void fleet.shareSkills();
   });
   const stats = new Stats(fleet, store);
   const openCodeSessions = new OpenCodeSessions(fleet);
-  // An app's token reads what it reaches, the saved tokens the rest.
-  const githubToken = async (repository: string) => (await fleet.githubApps.readToken(repository).catch(() => undefined)) ?? githubTokenFor(secrets, repository);
+  const githubToken = (repository: string) => fleet.githubToken(repository);
   const pullRequests = new PullRequests(githubToken, () => fleet.emit("changed"));
   const usage = new Usage(store, () => fleet.connected(), (vmId) => fleet.waitingForMachine(vmId));
   for (const event of ["changed", "awake", "offline"] as const) fleet.on(event, () => usage.sync());

@@ -268,4 +268,18 @@ export class Secrets {
 /** Environment variables every VM gets, set in the dashboard. Kept as one secret, since the values are secrets too. */
 export const envVars = (secrets: Secrets): Record<string, string> => JSON.parse(secrets.get("env") ?? "{}");
 
+/** Those only one repository's VMs get (`owner/name`), kept the same way. */
+export const repoEnvVars = (secrets: Secrets, repo: string): Record<string, string> => JSON.parse(secrets.get(`env.${repo.toLowerCase()}`) ?? "{}");
+
+/** Saves them, with their names on the repository's rule, which says it needs VMs of its own. */
+export function saveRepoEnvVars(settings: Settings, secrets: Secrets, repo: string, vars: Record<string, string>) {
+  const names = Object.keys(vars);
+  const same = (rule: RepoRule) => rule.repo.toLowerCase() === repo.toLowerCase();
+  const rules = settings.get("repoRules");
+  const named = (rule: RepoRule): RepoRule => ({ ...rule, env: names.length ? names : undefined });
+  secrets.set(`env.${repo.toLowerCase()}`, names.length ? JSON.stringify(vars) : null);
+  const known = rules.some(same) || !names.length;
+  settings.set("repoRules", known ? rules.map((rule) => (same(rule) ? named(rule) : rule)) : [...rules, named({ repo, provider: null, size: null })]);
+}
+
 export const saveEnvVars = (secrets: Secrets, vars: Record<string, string>) => secrets.set("env", Object.keys(vars).length ? JSON.stringify(vars) : null);

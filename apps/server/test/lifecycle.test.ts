@@ -24,17 +24,18 @@ import { SandboxError } from "@opencoredev/sandbox-sdk";
 import type { SandboxInfo } from "@opencoredev/sandbox-sdk/provider";
 import type { BudgetStatus } from "@vmbridge/contracts";
 import { providers, sizeOf, type Box, type Driver } from "../src/providers/index.ts";
-import { failureText, noCapacity } from "../src/providers/types.ts";
-import { envVars, saveEnvVars, Secrets, Settings } from "../src/settings.ts";
+import { failureText, noCapacity, type CreateVm } from "../src/providers/types.ts";
+import { envVars, saveEnvVars, saveRepoEnvVars, Secrets, Settings } from "../src/settings.ts";
 import { skillDescription, Skills } from "../src/skills.ts";
 import type { VmLoad } from "../src/placement.ts";
 import { Store } from "../src/store.ts";
-import type { Traffic } from "../src/traffic.ts";
+import { Traffic } from "../src/traffic.ts";
 import { T3Rejected } from "../src/vm/backend.ts";
 import { VmFacts } from "../src/vm/facts.ts";
 import { vmSkill } from "../src/vm/vm-skill.ts";
 import { codexPort } from "../src/vm/codex.ts";
 import { devRelayHeaders, devRelayPort } from "../src/vm/opencode.ts";
+import { takeCheckout } from "../src/vm/saved-checkout.ts";
 import { programFiles } from "./vm-program.ts";
 import { fakeGitHub } from "./fake-github.ts";
 import { testEncryption } from "./key.ts";
@@ -2399,17 +2400,51 @@ describe("placing new threads", () => {
     expect(events).toEqual([]);
   });
 
-  test("a full VM gets a second one like it, which holds the same project under the same ID", async () => {
-    const { primary, turns, store, settings, placeThread } = await placed();
-    // A rule changed since the primary was made: the new VM still matches the primary.
-    settings.set("repoRules", [{ repo: "acme/app", provider: null, size: "4x16" }]);
+  test("a full VM gets a second one, which holds the same project under the same ID", async () => {
+    const { primary, turns, store, placeThread } = await placed();
     turns.set(primary, 4);
     const second = await placeThread();
     expect(second.notice).toBeNull();
     expect(second.vmId).not.toBe(primary);
-    expect(store.vm(second.vmId)).toMatchObject({ provider: "boxd", size: store.vm(primary)!.size });
     expect(store.project("p1")?.vms.map((entry) => entry.vmId)).toEqual([primary, second.vmId]);
     expect(store.project("p1")?.vms[1]?.checkoutPath).toBe("/workspace/app");
+  });
+
+  test("a changed size or provider applies to new threads, which share the new VM, and leaves the old one as it is", async () => {
+    const { primary, fleet, store, settings, events, placeThread } = await placed();
+    settings.set("repoRules", [{ repo: "acme/app", provider: null, size: "4x16" }]);
+    expect(fleet.nextThreadVm("p1")).toBeNull();
+    const bigger = (await placeThread()).vmId;
+    expect(store.vm(bigger)).toMatchObject({ provider: "boxd", size: "4x16" });
+    expect((await placeThread()).vmId).toBe(bigger);
+
+    settings.set("providers", ["boxd", "e2b"]);
+    settings.set("repoRules", [{ repo: "acme/app", provider: "e2b", size: null }]);
+    const moved = (await placeThread()).vmId;
+    expect(store.vm(moved)?.provider).toBe("e2b");
+    expect((await placeThread()).vmId).toBe(moved);
+    expect(store.project("p1")?.vms.map((entry) => entry.vmId)).toEqual([primary, bigger, moved]);
+    expect(events.filter((event) => event !== "create" && event !== "wake")).toEqual([]);
+    // The project's own folder, and a branch only the old VM has, are still there.
+    expect(await fleet.place("p1")).toBe(primary);
+    expect((await placeThread(new Set([primary]))).vmId).toBe(primary);
+  });
+
+  test("a default changed since, or a rule for a provider removed since, moves no threads", async () => {
+    const { primary, settings, placeThread } = await placed();
+    settings.set("vmSizes", { boxd: "4x16" });
+    expect((await placeThread()).vmId).toBe(primary);
+    settings.set("repoRules", [{ repo: "acme/app", provider: "e2b", size: null }]);
+    expect((await placeThread()).vmId).toBe(primary);
+  });
+
+  test("when no VM of the new size can be added, new threads go on using the old one", async () => {
+    const { primary, settings, driver, placeThread } = await placed();
+    settings.set("repoRules", [{ repo: "acme/app", provider: null, size: "4x16" }]);
+    driver.create = async () => {
+      throw new SandboxError("Machine limit reached.", { code: "quota" });
+    };
+    expect((await placeThread()).vmId).toBe(primary);
   });
 
   test("a new repository shares a VM that has room, and gets a new VM once none has", async () => {
@@ -2488,6 +2523,257 @@ describe("placing new threads", () => {
       [primary, "/workspace/app"],
       [other, "/workspace/app"],
     ]);
+  });
+
+  /** `placed`, with a second repository that has a setup script. `steps` lists the scripts and clones in the order VMs got them. */
+  async function withScript() {
+    const context = await placed();
+    const { store, settings, box } = context;
+    store.insertProject({ id: "p2", url: "https://github.com/acme/meteor.git", branch: null, title: "meteor", createdAt: 0 });
+    settings.set("repoRules", [{ repo: "acme/meteor", provider: null, size: null, setupScript: "install meteor" }]);
+    const steps: string[] = [];
+    const script = { exit: 0, running: undefined as ReturnType<typeof gate> | undefined };
+    const run = box.run.bind(box);
+    box.run = (async (command: string, options?: { stdin?: string }) => {
+      const said = (stdout: string) => ({ ok: true, exitCode: 0, stdout, stderr: "", output: stdout });
+      const written = Object.entries(programFiles(options?.stdin ?? "")).find(([path]) => path.endsWith("/script"));
+      if (written) return steps.push(written[1]), said("started");
+      if (options?.stdin?.includes("state=running")) return await script.running?.promise, said(`exit ${script.exit}`);
+      if (options?.stdin?.includes("tail -c")) return said("E: no such package");
+      const cloned = /git clone .*github\.com\/([^']+)\.git/.exec(command)?.[1];
+      if (cloned) steps.push(`clone ${cloned}`);
+      return run(command, options);
+    }) as typeof box.run;
+    return { ...context, steps, script };
+  }
+
+  test("a repository with a setup script gets a VM of its own, where the script runs before the clone", async () => {
+    const { primary, fleet, store, settings, steps } = await withScript();
+    const own = await fleet.place("p2");
+    expect(own).not.toBe(primary);
+    expect(steps).toEqual(["install meteor", "clone acme/meteor"]);
+    // Both VMs have room, but only one is anyone's to join.
+    store.insertProject({ id: "p3", url: "https://github.com/acme/web.git", branch: null, title: "web", createdAt: 0 });
+    expect(await fleet.place("p3")).toBe(primary);
+
+    // A changed script is for new VMs: it never holds up one the repository is already on.
+    settings.set("repoRules", [{ repo: "acme/meteor", provider: null, size: null, setupScript: "install meteor 3" }]);
+    await fleet.sleep(own);
+    expect(await fleet.place("p2")).toBe(own);
+    expect(steps).toEqual(["install meteor", "clone acme/meteor", "clone acme/web"]);
+  });
+
+  test("a checkout the VM's snapshot came with is brought up to date before anything is cloned", async () => {
+    const { fleet, box } = await withScript();
+    const commands: string[] = [];
+    const run = box.run.bind(box);
+    box.run = ((command: string, options?: { stdin?: string }) => (commands.push(command), run(command, options))) as typeof box.run;
+    await fleet.place("p2");
+    const clone = commands.find((command) => command.includes("git clone"))!;
+    const take = clone.indexOf(takeCheckout("acme/meteor", "https://github.com/acme/meteor.git", "/workspace/meteor", null));
+    expect(take).toBeGreaterThan(0);
+    expect(take).toBeLessThan(clone.indexOf("git clone"));
+  });
+
+  test("no repository joins a VM while the setup script it was made for still runs there", async () => {
+    const { primary, turns, fleet, store, steps, script } = await withScript();
+    script.running = gate();
+    // Cancellable, as when T3 opens it: it is not on the VM's record until its checkout is.
+    const placing = fleet.place("p2", undefined, { signal: new AbortController().signal });
+    await until(() => steps.length === 1);
+    turns.set(primary, 4);
+    store.insertProject({ id: "p3", url: "https://github.com/acme/web.git", branch: null, title: "web", createdAt: 0 });
+    const third = await fleet.place("p3");
+    script.running.release();
+    expect(new Set([primary, await placing, third]).size).toBe(3);
+  });
+
+  test("no repository joins an empty VM either, while the setup script of the one that took it runs there", async () => {
+    const context = setup();
+    const { fleet, store, settings, box } = context;
+    fleet.onConnect = async () => {};
+    const empty = (await fleet.create()).id;
+    store.insertProject({ id: "p2", url: "https://github.com/acme/meteor.git", branch: null, title: "meteor", createdAt: 0 });
+    store.insertProject({ id: "p3", url: "https://github.com/acme/web.git", branch: null, title: "web", createdAt: 0 });
+    settings.set("repoRules", [{ repo: "acme/meteor", provider: null, size: null, setupScript: "install meteor" }]);
+    const running = gate();
+    let started = false;
+    const run = box.run.bind(box);
+    box.run = (async (command: string, options?: { stdin?: string }) => {
+      if (options?.stdin?.includes("echo started")) return (started = true), ok("started");
+      if (options?.stdin?.includes("state=running")) return await running.promise, ok("exit 0");
+      return run(command, options);
+    }) as typeof box.run;
+    const placing = fleet.place("p2", undefined, { signal: new AbortController().signal });
+    await until(() => started);
+    expect(await fleet.place("p3")).not.toBe(empty);
+    running.release();
+    expect(await placing).toBe(empty);
+  });
+
+  test("with no room for a VM of its own, it shares one and runs the script there", async () => {
+    const { primary, fleet, driver, steps } = await withScript();
+    driver.create = async () => {
+      throw new SandboxError("Machine limit reached.", { code: "quota" });
+    };
+    expect(await fleet.place("p2")).toBe(primary);
+    expect(steps).toEqual(["install meteor", "clone acme/meteor"]);
+  });
+
+  test("a setup script that fails is reported, and the repository is set up without its tools", async () => {
+    const { fleet, store, recorded, steps, script } = await withScript();
+    const notices: string[] = [];
+    fleet.on("notice", (notice) => notices.push(`${notice.title}: ${notice.body}`));
+    script.exit = 100;
+    const own = await fleet.place("p2");
+    expect(steps).toEqual(["install meteor", "clone acme/meteor"]);
+    expect(store.vm(own)?.state).toBe("ready");
+    const reason = "The setup script failed (exit 100): E: no such package";
+    expect(notices).toEqual([`Setting up meteor did not finish: ${reason}`]);
+    expect(recorded).toContainEqual({ kind: "system", operation: "run the setup script of acme/meteor", vmId: own, status: "error", reason });
+
+    // This provider has no snapshots, so the dashboard tells how it went on the VM, and a retry runs it there.
+    const state = () => fleet.repoSetups().find((entry) => entry.repo === "acme/meteor")!.snapshot;
+    expect(state()).toEqual({ state: "failed", reason });
+    script.exit = 0;
+    fleet.retryRepo("acme/meteor");
+    expect(state().state).toBe("building");
+    await until(() => state().state === "unsupported");
+    expect(steps).toEqual(["install meteor", "clone acme/meteor", "install meteor"]);
+  });
+
+  /** `placed`, with every kind of sign-in and a shared variable, and the repository then kept separate with only Claude's. */
+  async function separated() {
+    const context = await placed();
+    const { settings, secrets, signIns, files, server } = context;
+    secrets.set("github.token", "ghp_secret");
+    settings.set("github", { login: "me", name: null, email: "me@example.com" } as never);
+    saveEnvVars(secrets, { DATABASE_URL: "postgres://main" });
+    Object.assign(signIns, { claudeOAuthToken: "claude-token", opencodeApiKey: "opencode-key", codexAuthJson: "{}", codexSignIn: "codex" });
+    const keep = (separate?: { github: boolean; agent: "claude" | null }) =>
+      settings.set("repoRules", [{ repo: "Acme/app", provider: null, size: null, ...(separate && { separate }) }]);
+    keep({ github: false, agent: "claude" });
+    /** The secrets the last VM to connect got, in its files and in what T3 started with. */
+    const given = () => ["ghp_secret", "postgres://main", "claude-token", "opencode-key"].filter((secret) => `${files[envPath]}${server.env}`.includes(secret));
+    const codex = () => files["/workspace/.vmbridge/codex/auth.json"];
+    return { ...context, keep, given, codex };
+  }
+
+  test("a repository kept separate gets a new VM with only what it is allowed, and everything of it goes there", async () => {
+    const { primary, fleet, store, files, given, codex, keep, placeThread } = await separated();
+    expect(fleet.nextThreadVm("p1")).toBeNull();
+    const own = (await placeThread()).vmId;
+    expect(own).not.toBe(primary);
+    expect(store.vm(own)?.own).toEqual({ repo: "acme/app", separate: { github: false, agent: "claude" } });
+    expect(given()).toEqual(["claude-token"]);
+    expect(codex()).toBeUndefined();
+    expect(files["/workspace/.vmbridge/git-credentials"]).toBeUndefined();
+    // New automations, threads in the project's folder and OpenCode ask for the project's own VM.
+    expect(await fleet.place("p1")).toBe(own);
+    expect(await fleet.place("p1", undefined, { forOpenCode: true })).toBe(own);
+    expect(store.project("p1")?.vms.map((entry) => entry.vmId)).toEqual([own, primary]);
+    expect((await placeThread()).vmId).toBe(own);
+
+    // Allowed later, it reaches the VM it has.
+    keep({ github: true, agent: null });
+    await fleet.shareCredentials();
+    expect(given()).toContain("ghp_secret");
+    expect(given()).not.toContain("postgres://main");
+  });
+
+  test("nothing else joins the VM of a repository kept separate, however full the others are", async () => {
+    const { primary, turns, fleet, store, settings, placeThread } = await separated();
+    const own = (await placeThread()).vmId;
+    turns.set(primary, 4);
+    store.insertProject({ id: "p2", url: "https://github.com/acme/web.git", branch: null, title: "web", createdAt: 0 });
+    const second = await fleet.place("p2");
+    expect([primary, own]).not.toContain(second);
+    await expect(fleet.prepareLinkedProject(own, "p2")).rejects.toThrow("may not go on that VM");
+    await expect(fleet.prepareLinkedProject(primary, "p1")).rejects.toThrow("may not go on that VM");
+    // Nor does work without a repository.
+    await fleet.destroy(primary);
+    await fleet.destroy(second);
+    expect(await fleet.any()).not.toBe(own);
+    // No longer separate: the VM stays its own and limited, and new threads go back to VMs with everything.
+    settings.set("repoRules", []);
+    const shared = (await placeThread()).vmId;
+    expect(shared).not.toBe(own);
+    expect(store.vm(shared)?.own).toBeNull();
+  });
+
+  test("it never shares when it can have no VM of its own, and never takes a machine others used", async () => {
+    const { primary, driver, store, placeThread } = await separated();
+    const create = driver.create;
+    driver.create = async () => {
+      throw new SandboxError("Machine limit reached.", { code: "quota" });
+    };
+    await expect(placeThread()).rejects.toThrow("Machine limit reached.");
+    expect(store.project("p1")?.vms.map((entry) => entry.vmId)).toEqual([primary]);
+    driver.create = create;
+    // A branch only the VM it left has.
+    await placeThread();
+    await expect(placeThread(new Set([primary]))).rejects.toThrow("This branch is only on a VM");
+    const definition = providers.boxd;
+    definition.existingMachines = true;
+    try {
+      for (const vm of store.vms()) if (vm.own) store.deleteVm(vm.id);
+      await expect(placeThread()).rejects.toThrow("can hold files of other repositories");
+    } finally {
+      delete definition.existingMachines;
+    }
+  });
+
+  test("a repository with variables of its own gets its own VMs, which alone have them, over the shared ones", async () => {
+    const { primary, turns, fleet, store, settings, secrets, files, given, keep, placeThread } = await separated();
+    keep();
+    saveRepoEnvVars(settings, secrets, "acme/app", { DATABASE_URL: "postgres://side" });
+    const own = (await placeThread()).vmId;
+    expect(own).not.toBe(primary);
+    expect(store.vm(own)?.own).toEqual({ repo: "acme/app" });
+    expect(files[envPath]).toContain("export DATABASE_URL='postgres://side'");
+    expect(given()).toEqual(["ghp_secret", "claude-token", "opencode-key"]);
+
+    // Another repository does not join it, and its VM does not get them.
+    turns.set(primary, 4);
+    store.insertProject({ id: "p2", url: "https://github.com/acme/web.git", branch: null, title: "web", createdAt: 0 });
+    expect([primary, own]).not.toContain(await fleet.place("p2"));
+    expect(files[envPath]).toContain("export DATABASE_URL='postgres://main'");
+
+    // Kept separate too, it moves to a clean VM, with only its own variables.
+    keep({ github: false, agent: "claude" });
+    saveRepoEnvVars(settings, secrets, "acme/app", { API_KEY: "side-key" });
+    const separate = (await placeThread()).vmId;
+    expect(separate).not.toBe(own);
+    expect(files[envPath]).toContain("export API_KEY='side-key'");
+    expect(given()).toEqual(["claude-token"]);
+
+    // Without any, it goes on using the VM it has.
+    keep();
+    saveRepoEnvVars(settings, secrets, "acme/app", {});
+    expect((await placeThread()).vmId).toBe(own);
+  });
+
+  test("a changed variable of one repository marks only its VMs as behind", async () => {
+    const { primary, fleet, store, settings, secrets, keep, placeThread } = await separated();
+    keep();
+    saveRepoEnvVars(settings, secrets, "acme/app", { API_KEY: "one" });
+    const own = (await placeThread()).vmId;
+    await fleet.shareCredentials();
+    for (const id of [primary, own]) await fleet.sleep(id);
+    saveRepoEnvVars(settings, secrets, "acme/app", { API_KEY: "two" });
+    const before = fleet.behind(store.vm(primary)!);
+    await fleet.shareCredentials();
+    expect(fleet.behind(store.vm(own)!)).toBe(true);
+    expect(fleet.behind(store.vm(primary)!)).toBe(before);
+  });
+
+  test("a Codex sign-in that refreshes does not reach a VM limited to another agent", async () => {
+    const { primary, fleet, agents, codex, placeThread } = await separated();
+    await placeThread();
+    await fleet.sleep(primary);
+    Object.assign(agents, { codexDue: () => true, refreshCodex: async () => "refreshed" });
+    await fleet.syncCodexAuth();
+    expect(codex()).toBeUndefined();
   });
 
   test("a repository named like one already on the VM goes in under its owner's name", async () => {
@@ -3140,6 +3426,262 @@ describe("Codex on a VM", () => {
     expect(await remove("claude", { old: true })).toMatchObject({ removed: true });
     claude.prompt = null;
     expect(await remove("claude")).toEqual({ removed: true });
+  });
+});
+
+describe("limited internet access", () => {
+  const rule = (hosts: string[], provider: "daytona" | null = null) => [{ repo: "acme/app", provider, size: null, limitInternet: { hosts } }];
+
+  /** A repository with limited access, and what the provider says its VMs reach. */
+  function limited() {
+    const context = setup();
+    const { store, settings, fleet, driver, signIns } = context;
+    fleet.onConnect = async () => {};
+    signIns.claudeOAuthToken = "claude-token";
+    settings.set("repoRules", rule(["api.example.com"]));
+    store.insertProject({ id: "p1", url: "https://github.com/acme/app.git", branch: null, title: "app", createdAt: 0 });
+    const asked: (string[] | undefined)[] = [];
+    const provider = { reach: undefined as string[] | null | undefined };
+    Object.assign(driver, {
+      create: async (input: CreateVm) => (asked.push(input.hosts), context.box),
+      reachableHosts: async () => (provider.reach === undefined ? [...asked.at(-1)!, "8.8.8.8/32"] : provider.reach),
+    });
+    return { ...context, asked, provider };
+  }
+
+  test("its VMs are made with the usual hosts, its own and the Claude service in use, and belong to it alone", async () => {
+    const { store, fleet, asked, signIns } = limited();
+    signIns.anthropicBaseUrl = "https://claude.internal.example.org/v1";
+    const own = await fleet.place("p1");
+    expect(asked).toHaveLength(1);
+    for (const host of ["github.com", "registry.npmjs.org", "*.anthropic.com", "*.openai.com", "opencode.ai", "api.example.com", "claude.internal.example.org"]) {
+      expect(asked[0]).toContain(host);
+    }
+    expect(store.vm(own)?.own).toEqual({ repo: "acme/app", internet: { hosts: asked[0]!, added: ["api.example.com"] } });
+    store.insertProject({ id: "p2", url: "https://github.com/acme/web.git", branch: null, title: "web", createdAt: 0 });
+    expect(await fleet.place("p2")).not.toBe(own);
+    expect(asked[1]).toBeUndefined();
+  });
+
+  test("another list of hosts, or none, is for new threads on another VM", async () => {
+    const { settings, fleet, asked } = limited();
+    const launch = async () => (await fleet.placeThread("p1", { progress: () => {}, placed: () => {} })).vmId;
+    const first = await launch();
+    expect(await launch()).toBe(first);
+    settings.set("repoRules", rule(["api.example.com", "other.example.com"]));
+    const second = await launch();
+    expect(second).not.toBe(first);
+    expect(asked[1]).toContain("other.example.com");
+    settings.set("repoRules", []);
+    expect([first, second]).not.toContain(await launch());
+  });
+
+  test("a VM whose provider does not confirm the limit gets no sign-in and goes back to sleep", async () => {
+    for (const reach of [null, ["*"], ["github.com", "evil.example.com"]]) {
+      const { store, fleet, provider, files, events } = limited();
+      provider.reach = reach;
+      await expect(fleet.place("p1")).rejects.toThrow("does not confirm this VM's limited internet access");
+      expect(files[envPath]).toBeUndefined();
+      expect(events).toContain("sleep");
+      expect(store.vms()[0]?.state).toBe("error");
+    }
+    // Lost while it slept, such as when a wake restores it as another sandbox.
+    const { fleet, store, provider } = limited();
+    const own = await fleet.place("p1");
+    await fleet.sleep(own);
+    await Bun.sleep(2);
+    provider.reach = null;
+    await expect(fleet.ensure(own)).rejects.toThrow("does not confirm");
+    expect(store.vm(own)?.state).toBe("error");
+  });
+
+  test("a provider that cannot limit it makes no VM", async () => {
+    const { settings, fleet, store, asked } = limited();
+    settings.set("providers", ["boxd", "daytona"]);
+    settings.set("repoRules", rule([], "daytona"));
+    await expect(fleet.place("p1")).rejects.toThrow("which Daytona cannot do");
+    expect(asked).toEqual([]);
+    expect(store.vms()).toEqual([]);
+  });
+});
+
+describe("a VM made for one thread", () => {
+  /** A repository with a rule for a VM per thread, on its shared VM, and what the VMs answer when asked for unsaved work. */
+  async function perThread() {
+    const context = setup();
+    const { store, settings, db, fleet, box, t3 } = context;
+    const traffic = new Traffic(db);
+    const hub = new Hub(store, settings, fleet, traffic, unmeasured);
+    fleet.onConnect = async () => {};
+    settings.set("repoRules", [{ repo: "acme/app", provider: null, size: null, vmPerThread: true }]);
+    store.insertProject({ id: "p1", url: "https://github.com/acme/app.git", branch: null, title: "app", createdAt: 0 });
+    const home = await fleet.place("p1");
+    const unsaved = { answer: "clear", asked: 0, during: () => {} };
+    const run = box.run.bind(box);
+    box.run = (async (command: string, options?: { stdin?: string }) => {
+      if (!options?.stdin?.includes("has changes that are not committed")) return run(command, options);
+      unsaved.asked++;
+      unsaved.during();
+      return unsaved.answer === "fail" ? failed : ok(unsaved.answer);
+    }) as typeof box.run;
+    const launch = (threadId: string, options: { forOpenCode?: boolean; only?: ReadonlySet<string> } = {}) =>
+      fleet.placeThread("p1", { ...options, progress: () => {}, placed: (vmId) => store.setThreadVm(threadId, vmId) });
+    /** The one T3 all the fake VMs share reports the thread. As T3 does, it lists an archived one only when asked for those. */
+    const listed = { archived: [] as Wire[] };
+    const answer = t3.state.answer;
+    t3.state.answer = (tag, payload, id) => (tag === "orchestration.getArchivedShellSnapshot" ? { threads: listed.archived } : answer(tag, payload, id));
+    const report = (vmId: string, archived: boolean, thread: Wire = {}) => {
+      const row = { id: "t1", status: "idle", projectId: "p1", ...thread };
+      // A subagent's thread stays open when the thread that started it is archived.
+      const child = { id: "t1-child", status: "idle", projectId: "p1", lineage: { parentThreadId: "t1", relationshipToParent: "subagent" } };
+      listed.archived = archived ? [row] : [];
+      hub["schedules"].set(vmId, { tasks: [] });
+      t3.state.shell = { threads: archived ? [child] : [row, child], archivedThreads: [], projects: [] } as Shell;
+      store.setThreadVm("t1", vmId);
+      hub["applyShell"](vmId, { kind: "snapshot", snapshot: t3.state.shell });
+    };
+    const problem = (vmId: string) => traffic.problems().vms.get(vmId);
+    return { ...context, traffic, hub, home, unsaved, launch, report, listed, problem };
+  }
+  const later = () => Date.now() + 24 * 60 * 60_000;
+
+  test("each new thread gets a new one, while OpenCode, automations and a branch's threads do not", async () => {
+    const { store, settings, fleet, home, driver, launch } = await perThread();
+    const first = (await launch("a")).vmId;
+    const second = (await launch("b")).vmId;
+    expect(new Set([home, first, second]).size).toBe(3);
+    expect(store.vm(first)?.own).toEqual({ repo: "acme/app", thread: true });
+    expect(store.vm(home)?.own).toBeNull();
+    expect((await launch("c", { forOpenCode: true })).vmId).toBe(home);
+    expect(await fleet.place("p1")).toBe(home);
+    expect((await launch("d", { only: new Set([first]) })).vmId).toBe(first);
+    // Nothing else goes on one either, even once the rule is off.
+    store.insertProject({ id: "p2", url: "https://github.com/acme/web.git", branch: null, title: "web", createdAt: 0 });
+    await fleet.destroy(home);
+    expect([first, second]).not.toContain(await fleet.place("p2"));
+    settings.set("repoRules", []);
+    expect([first, second]).not.toContain((await launch("e")).vmId);
+    // When none can be added, the thread shares, and says so.
+    settings.set("repoRules", [{ repo: "acme/app", provider: null, size: null, vmPerThread: true }]);
+    driver.create = async () => {
+      throw new SandboxError("Machine limit reached.", { code: "quota" });
+    };
+    const shared = await launch("f");
+    expect([first, second]).not.toContain(shared.vmId);
+    expect(shared.notice).toBe("VM Bridge could not add a VM for this thread, so it shares one.");
+  });
+
+  test("is deleted once its thread is archived, idle and has nothing to lose, and no other VM ever is", async () => {
+    const { store, hub, home, events, unsaved, launch, report } = await perThread();
+    const own = (await launch("t1")).vmId;
+    report(own, false);
+    await hub.sweep();
+    expect(unsaved.asked).toBe(0);
+    report(own, true);
+    // Not before it is idle.
+    await hub.sweep();
+    expect(unsaved.asked).toBe(0);
+    await hub.sweep(later());
+    expect(unsaved.asked).toBe(1);
+    expect(store.vm(own)).toBeNull();
+    expect(events.filter((event) => event.startsWith("destroy"))).toHaveLength(1);
+    expect(store.vm(home)).not.toBeNull();
+  });
+
+  test("stays and says why while anything on it would be lost, or that cannot be told", async () => {
+    const { store, fleet, hub, events, unsaved, launch, report, problem } = await perThread();
+    const own = (await launch("t1")).vmId;
+    report(own, true);
+    unsaved.answer = "app has commits that are not pushed.";
+    await hub.sweep(later());
+    expect(problem(own)).toBe("Not deleted: app has commits that are not pushed.");
+    expect(store.vm(own)?.state).toBe("sleeping");
+    // Not woken again for it, by this VM Bridge or the next.
+    await hub.sweep(later());
+    const restarted = new Hub(store, new Settings(store.db), fleet, new Traffic(store.db), unmeasured);
+    fleet.onConnect = async () => {};
+    await restarted.sweep(later());
+    expect(store.vm(own)?.state).toBe("sleeping");
+    expect(unsaved.asked).toBe(1);
+
+    // Used again, the reason goes. Archived again, it is looked at again.
+    await fleet.ensure(own);
+    report(own, false);
+    await hub.sweep();
+    expect(problem(own)).toBeUndefined();
+    report(own, true);
+    unsaved.answer = "fail";
+    await hub.sweep(later());
+    expect(problem(own)).toStartWith("Not deleted: It could not be checked.");
+    expect(events.filter((event) => event.startsWith("destroy"))).toEqual([]);
+  });
+
+  test("stays for an automation, OpenCode, a linked agent, a task still waited for, or when its thread was deleted instead", async () => {
+    const { store, settings, fleet, hub, unsaved, launch, report, listed, problem } = await perThread();
+    const own = (await launch("t1")).vmId;
+    const checked = async (thread?: Wire) => {
+      await fleet.ensure(own);
+      report(own, true, thread);
+      if (!thread) listed.archived = [];
+      await hub.sweep(later());
+      return problem(own);
+    };
+    const tied = async (schedule?: { tasks: { id: string }[] }) => {
+      await fleet.ensure(own);
+      report(own, true);
+      if (schedule) hub["schedules"].set(own, schedule);
+      else hub["schedules"].delete(own);
+      await hub.sweep(later());
+      return problem(own);
+    };
+    expect(await tied({ tasks: [{ id: "nightly" }] })).toBe("Not deleted: It has an automation.");
+    expect(await tied()).toBe("Not deleted: T3 on it did not say whether it has automations.");
+    settings.set("peerRoutes", [{ source: "other", target: own, environmentId: "e", port: 1, bearerHash: "x" }]);
+    expect(await checked()).toBe("Not deleted: Agents on another VM are linked to it.");
+    settings.set("peerRoutes", []);
+    store.updateVm(own, { opencodePassword: "secret" });
+    expect(await checked()).toStartWith("Not deleted: OpenCode was used on it");
+    store.updateVm(own, { opencodePassword: null });
+    expect(await checked({ pendingBackgroundTasks: [{ id: "task" }] })).toBe("Not deleted: Its thread still waits for a task.");
+    expect(await checked()).toBe("Not deleted: It has no archived thread.");
+    expect(unsaved.asked).toBe(0);
+    expect(store.vm(own)).not.toBeNull();
+  });
+
+  test("stays when the thread comes back, or a request takes the VM, while it is being checked", async () => {
+    const { store, fleet, hub, unsaved, launch, report } = await perThread();
+    const own = (await launch("t1")).vmId;
+    report(own, true);
+    unsaved.during = () => report(own, false);
+    await hub.sweep(later());
+    expect(unsaved.asked).toBe(1);
+    expect(store.vm(own)).not.toBeNull();
+
+    await fleet.ensure(own);
+    report(own, true);
+    let release = () => {};
+    unsaved.during = () => void (release = fleet.lease(own));
+    await hub.sweep(later());
+    expect(unsaved.asked).toBe(2);
+    expect(store.vm(own)).not.toBeNull();
+    release();
+  });
+
+  test("archived while it slept, it is woken once to be checked, and a provider that cannot delete it leaves it asleep", async () => {
+    const { store, fleet, hub, driver, unsaved, launch, report, problem } = await perThread();
+    const own = (await launch("t1")).vmId;
+    await fleet.sleep(own);
+    await Bun.sleep(2);
+    report(own, true);
+    driver.destroy = async () => {
+      throw new Error("Try again later.");
+    };
+    await hub.sweep();
+    await until(() => Boolean(fleet.backend(own)));
+    await hub.sweep(later());
+    expect(unsaved.asked).toBe(1);
+    expect(problem(own)).toBe("Not deleted: The provider could not delete it. Try again later.");
+    expect(store.vm(own)?.state).toBe("sleeping");
   });
 });
 

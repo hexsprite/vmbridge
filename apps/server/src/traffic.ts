@@ -5,6 +5,8 @@ type Listener = (event: TrafficEvent) => void;
 
 /** How many provider and system failures stay on record across restarts. */
 export const keptErrors = 200;
+/** The operation under which `Hub.deleteFinished` records why it kept a VM. */
+export const finishedCheck = "check whether a finished VM can go";
 /** How long a failure nothing has put right flags its VM or provider in the dashboard. */
 export const problemMs = 24 * 60 * 60_000;
 /** How often requests without a device session show up in the log, as one entry per path and reason with their count. */
@@ -140,7 +142,8 @@ export class Traffic {
   /**
    * The latest failure of each VM and provider in the last `problemMs` that the same operation has not since worked
    * again for. Only provider calls flag anything: they are what can leave a machine running or a snapshot behind.
-   * A failed base snapshot build does not: Setup shows it on its own, in plainer words, and a build VM left behind is
+   * A VM kept although its thread is archived says why for as long as it is (see `Hub.deleteFinished`).
+   * A failed snapshot build does not: Setup, or the repository's settings, shows it on its own, in plainer words, and a build VM left behind is
    * flagged by its own failed delete.
    */
   problems(now = Date.now()) {
@@ -148,12 +151,12 @@ export class Traffic {
     const providers = new Map<ProviderId, string>();
     if (!this.db) return { vms, providers };
     const rows = this.db.all<Omit<ErrorRow, "vmName">>(
-      "SELECT at, kind, operation, reason, vm_id AS vmId, provider FROM errors WHERE resolved = 0 AND kind = 'provider' AND at >= ? ORDER BY id",
-      now - problemMs,
+      "SELECT at, kind, operation, reason, vm_id AS vmId, provider FROM errors WHERE resolved = 0 AND kind = 'provider' AND (at >= ? OR operation = ?) ORDER BY id",
+      now - problemMs, finishedCheck,
     );
     for (const row of rows) {
-      if (/^build \w+ base snapshot$/.test(row.operation)) continue;
-      const text = `${row.operation[0]?.toUpperCase() ?? ""}${row.operation.slice(1)} failed${row.reason ? `: ${row.reason}` : ""}`;
+      if (/^build \w+ (?:base snapshot|snapshot for .+)$/.test(row.operation)) continue;
+      const text = row.operation === finishedCheck ? `Not deleted: ${row.reason}` : `${row.operation[0]?.toUpperCase() ?? ""}${row.operation.slice(1)} failed${row.reason ? `: ${row.reason}` : ""}`;
       if (row.vmId) vms.set(row.vmId, text);
       else if (row.provider) providers.set(row.provider, text);
     }

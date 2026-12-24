@@ -28,6 +28,11 @@ function openBefore(text: string) {
   return db;
 }
 
+/** A VM as every version so far has it. The store writes columns an older database does not have yet. */
+function insertVm(db: BunSql, vm: { id: string; provider: string; name: string; size: string; state: string }) {
+  db.run("INSERT INTO vms (id, provider, name, size, state, created_at) VALUES (?, ?, ?, ?, ?, 0)", vm.id, vm.provider, vm.name, vm.size, vm.state);
+}
+
 // placement.test.ts covers a database from before some migrations, which then run.
 test("migrations an older version applied by PRAGMA user_version are recorded, not run again", () => {
   const dir = mkdtempSync(join(tmpdir(), "vmbridge-db-"));
@@ -148,14 +153,15 @@ test("the upgrade enables existing devices and pending links once, then preserve
 test("the move to each provider's own sizes keeps every VM's machine, and one base snapshot where sizes merged", () => {
   const db = openBefore("CREATE TABLE size_moves");
   const store = new Store(db, testEncryption);
-  store.insertVm({ id: "a", provider: "boxd", name: "a", size: "large", state: "ready", createdAt: 0 });
-  store.insertVm({ id: "b", provider: "freestyle", name: "b", size: "small", state: "ready", createdAt: 0 });
+  insertVm(db, { id: "a", provider: "boxd", name: "a", size: "large", state: "ready" });
+  insertVm(db, { id: "b", provider: "freestyle", name: "b", size: "small", state: "ready" });
   store.recordVmEvent({ id: "a", provider: "boxd", size: "large" }, "create");
-  store.saveBase("boxd", "medium", { snapshot: "boxd-base", createdAt: 1 });
+  const base = "INSERT INTO base_snapshots (provider, size, snapshot, created_at, builder) VALUES (?, ?, ?, ?, ?)";
+  db.run(base, "boxd", "medium", "boxd-base", 1, null);
   // Freestyle's three sizes were one machine: the newest snapshot stays, and an older one is deleted at Freestyle.
-  store.saveBase("freestyle", "small", { snapshot: "older", createdAt: 1 });
-  store.saveBase("freestyle", "medium", { builder: "build-vm" });
-  store.saveBase("freestyle", "large", { snapshot: "newest", createdAt: 2 });
+  db.run(base, "freestyle", "small", "older", 1, null);
+  db.run(base, "freestyle", "medium", null, null, "build-vm");
+  db.run(base, "freestyle", "large", "newest", 2, null);
 
   migrate(db);
 
@@ -165,7 +171,7 @@ test("the move to each provider's own sizes keeps every VM's machine, and one ba
   expect(db.all("SELECT size, snapshot FROM base_snapshots WHERE provider = 'freestyle'")).toEqual([{ size: "4x8", snapshot: "newest" }]);
   expect(store.retiredSnapshots("freestyle")).toEqual(["older"]);
   // The build VM of a merged size is still deleted on start.
-  expect(store.builders("freestyle")).toEqual([{ provider: "freestyle", size: "4x8", builder: "build-vm" }]);
+  expect(store.builders("freestyle")).toEqual([{ provider: "freestyle", size: "4x8", repo: "", builder: "build-vm" }]);
   db.close();
 });
 
@@ -189,7 +195,7 @@ test("starts from before their steps were kept still show, without steps", () =>
 test("failures from before names were kept get their VM's, also when it is deleted", () => {
   const db = openBefore("ALTER TABLE errors ADD COLUMN vm_name");
   const store = new Store(db, testEncryption);
-  store.insertVm({ id: "a", provider: "boxd", name: "here", size: "2x8", state: "sleeping", createdAt: 0 });
+  insertVm(db, { id: "a", provider: "boxd", name: "here", size: "2x8", state: "sleeping" });
   const usage = "INSERT INTO vm_usage (vm_id, name, provider, size, state, repos, started_at, ended_at, open) VALUES ('b', ?, 'boat', '4x8', 'awake', '[]', ?, ?, 0)";
   db.run(usage, "old name", 0, 1);
   db.run(usage, "deleted", 1, 2);
@@ -262,7 +268,7 @@ function withKubi() {
 test("an install with Kubi VMs starts without them and keeps the rest", () => {
   const { db, store, settings } = withKubi();
   const secrets = new Secrets(db, testEncryption);
-  store.insertVm({ id: "i", provider: "instabox", name: "i", size: "4x8", state: "sleeping", createdAt: 1 });
+  insertVm(db, { id: "i", provider: "instabox", name: "i", size: "4x8", state: "sleeping" });
   store.addProjectVm("p", "i");
   store.setThreadVm("t-i", "i");
   store.saveSnapshot("i", "config", { from: "i" });

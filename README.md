@@ -22,6 +22,7 @@ On a budget? Agent37 is the cheapest provider VM Bridge supports.
   threads, repositories and unpushed files.
 - VMs sleep when idle and wake when you send a message, so you only pay for what runs.
 - Repositories share VMs with room, and VM Bridge makes a new one only when none has room.
+- Add a `vb-init.sh` to a repository and its new VMs start with the tools it installs, the code and its packages.
 - One dashboard for providers, GitHub, agent sign-ins, devices and your VMs.
 - Environment variables, skills and your `AGENTS.md` / `CLAUDE.md` reach every VM.
 - Monthly spending budget with a warning at 80%.

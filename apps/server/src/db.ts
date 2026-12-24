@@ -617,6 +617,27 @@ export const migrations = [
   `ALTER TABLE opencode_worktrees ADD COLUMN agent TEXT NOT NULL DEFAULT 'opencode';`,
   // Whether its VM last said that nobody prompted an agent in it and it holds no work, so `vmbridge resume` leaves it out.
   `ALTER TABLE opencode_worktrees ADD COLUMN unused INTEGER NOT NULL DEFAULT 0;`,
+  // Base snapshots can also be one repository's, with its tools installed (see vm/init-script.ts). '' is any VM's.
+  // `repo_init_files` keeps each repository's vb-init.sh as last read from GitHub, null when it has none.
+  `
+  CREATE TABLE new_base_snapshots (
+    provider TEXT NOT NULL,
+    size TEXT NOT NULL,
+    repo TEXT NOT NULL DEFAULT '',
+    snapshot TEXT,
+    stamp TEXT,
+    created_at INTEGER,
+    builder TEXT,
+    PRIMARY KEY (provider, size, repo)
+  );
+  INSERT INTO new_base_snapshots (provider, size, snapshot, stamp, created_at, builder)
+    SELECT provider, size, snapshot, stamp, created_at, builder FROM base_snapshots;
+  DROP TABLE base_snapshots;
+  ALTER TABLE new_base_snapshots RENAME TO base_snapshots;
+  CREATE TABLE repo_init_files (repo TEXT PRIMARY KEY, script TEXT, checked_at INTEGER NOT NULL);
+  `,
+  // The one repository a VM was made for and may hold, as JSON (see `OwnVm`). Null: any may join it.
+  `ALTER TABLE vms ADD COLUMN own TEXT;`,
 ];
 
 /**

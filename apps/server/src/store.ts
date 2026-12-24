@@ -1,6 +1,6 @@
 import { EventEmitter } from "node:events";
 import type { Sql, SqlValue } from "./sql.ts";
-import type { AgentKind, LaunchKind, MoveStep, PastProviderId, ProviderId, SpotCapacity, StartStep, Usage, VmPeak, VmSize, VmStart, VmState } from "@vmbridge/contracts";
+import type { AgentKind, LaunchKind, MoveStep, PastProviderId, ProviderId, SeparateRepo, SpotCapacity, StartStep, Usage, VmPeak, VmSize, VmStart, VmState } from "@vmbridge/contracts";
 import { Encryption, EncryptionKeyError } from "./encryption.ts";
 import type { ScheduledTasks } from "./gateway/types.ts";
 import type { Plaintext } from "./settings.ts";
@@ -8,6 +8,18 @@ import type { Plaintext } from "./settings.ts";
 const dayMs = 86_400_000;
 /** How many days of each VM's highest readings are kept. */
 const peakDays = 7;
+
+/** What a VM made for one repository is kept to. Set as it is made and never changed, whatever the repository's rule says later. */
+export interface OwnVm {
+  /** The only repository it may hold: `owner/name`, in lower case. */
+  repo: string;
+  /** The sign-ins the rule allowed then, for a repository kept separate. */
+  separate?: SeparateRepo;
+  /** Made for one thread, so no other work is placed there, and it may go once that thread is done (see `Hub.deleteFinished`). */
+  thread?: true;
+  /** The only hosts its provider lets it reach, and those of them the rule had `added` to the usual ones. */
+  internet?: { hosts: string[]; added: string[] };
+}
 
 export interface VmRow {
   id: string;
@@ -44,6 +56,8 @@ export interface VmRow {
   movedTo: string | null;
   /** When the user said they do not trust it. Nothing is sent to it and nothing wakes it (see `Fleet.distrust`). */
   distrustedAt: number | null;
+  /** Null for a VM any repository may join. */
+  own: OwnVm | null;
 }
 
 /** A move of a VM to another provider (see moves.ts), kept so a restart of VM Bridge can put things right. */
@@ -67,8 +81,8 @@ export interface GivenCredential {
   fingerprint: string;
 }
 
-/** A VM as its row holds it: the spot capacity as JSON, and a yes or no as 1 or 0. */
-type StoredVm = Omit<VmRow, "spotCapacity" | "sleepWhenDone" | "named"> & { spotCapacity: string | null; sleepWhenDone: number; named: number };
+/** A VM as its row holds it: the spot capacity and what it is kept to as JSON, and a yes or no as 1 or 0. */
+type StoredVm = Omit<VmRow, "spotCapacity" | "sleepWhenDone" | "named" | "own"> & { spotCapacity: string | null; sleepWhenDone: number; named: number; own: string | null };
 
 /** One VM holding a project. */
 export interface ProjectVm {
@@ -114,7 +128,7 @@ export const primaryVm = (project: ProjectRow): ProjectVm | undefined => project
 const vmColumns = `id, provider, sandbox_id AS sandboxId, name, named, size, state, error, t3_token AS t3Token, opencode_password AS opencodePassword,
   t3_version AS t3Version, t3_credentials AS t3Credentials, skills, checkpoint, created_at AS createdAt, last_activity_at AS lastActivityAt,
   last_connected_at AS lastConnectedAt, last_slept_at AS lastSleptAt, sleep_when_done AS sleepWhenDone, machine, running_hourly AS runningHourly, asleep_hourly AS asleepHourly,
-  spot_capacity AS spotCapacity, (SELECT moved_to FROM old_vms WHERE vm_id = vms.id) AS movedTo,
+  spot_capacity AS spotCapacity, own, (SELECT moved_to FROM old_vms WHERE vm_id = vms.id) AS movedTo,
   (SELECT at FROM distrusted_vms WHERE vm_id = vms.id AND trusted_at IS NULL) AS distrustedAt`;
 
 const moveColumns = "vm_id AS vmId, new_vm_id AS newVmId, provider, size, step, note, started_at AS startedAt";
@@ -156,10 +170,10 @@ const projectFields = { branch: "branch", title: "title" } as const;
 
 type ProjectUpdate = Partial<Pick<ProjectRow, keyof typeof projectFields>>;
 
-/** The snapshot new VMs of one provider and size start from. */
+/** The snapshot new VMs of one provider and size start from: any VM's, or one repository's with its tools installed. */
 export interface BaseSnapshot {
   snapshot: string | null;
-  /** `setupStamp` of what the snapshot holds. */
+  /** `baseStamp` of what the snapshot holds. */
   stamp: string | null;
   createdAt: number | null;
   /** The sandbox building the next snapshot, kept until it is deleted so a build cut short by a restart is cleaned up. */
@@ -261,6 +275,12 @@ export class Store extends EventEmitter<{ openCodeRevoked: [projectId: string] }
     return vm ? this.openVm(vm) : null;
   }
 
+  /** What a VM is kept to, without opening its secrets as `vm` does. Null too for one that is gone. */
+  vmOwn(id: string): OwnVm | null {
+    const own = this.db.one<{ own: string | null }>("SELECT own FROM vms WHERE id = ?", id)?.own;
+    return own ? (JSON.parse(own) as OwnVm) : null;
+  }
+
   /** A VM's state alone, without opening its secrets as `vm` does: cheap enough to check on every read. */
   vmState(id: string): VmState | null {
     return this.db.one<{ state: VmState }>("SELECT state FROM vms WHERE id = ?", id)?.state ?? null;
@@ -273,6 +293,7 @@ export class Store extends EventEmitter<{ openCodeRevoked: [projectId: string] }
       sleepWhenDone: vm.sleepWhenDone === 1,
       named: vm.named === 1,
       spotCapacity: vm.spotCapacity ? (JSON.parse(vm.spotCapacity) as SpotCapacity) : null,
+      own: vm.own ? (JSON.parse(vm.own) as OwnVm) : null,
       t3Token: vm.t3Token && this.encryption.open(vm.t3Token, `vm:${vm.id}:t3Token`),
       opencodePassword: vm.opencodePassword && this.encryption.open(vm.opencodePassword, `vm:${vm.id}:opencodePassword`),
     };
@@ -302,10 +323,10 @@ export class Store extends EventEmitter<{ openCodeRevoked: [projectId: string] }
     ];
   }
 
-  insertVm(vm: Pick<VmRow, "id" | "provider" | "name" | "size" | "state" | "createdAt">) {
+  insertVm(vm: Pick<VmRow, "id" | "provider" | "name" | "size" | "state" | "createdAt"> & { own?: OwnVm | null }) {
     this.db.run(
-      "INSERT INTO vms (id, provider, name, size, state, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-      vm.id, vm.provider, vm.name, vm.size, vm.state, vm.createdAt,
+      "INSERT INTO vms (id, provider, name, size, state, created_at, own) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      vm.id, vm.provider, vm.name, vm.size, vm.state, vm.createdAt, vm.own ? JSON.stringify(vm.own) : null,
     );
   }
 
@@ -353,36 +374,54 @@ export class Store extends EventEmitter<{ openCodeRevoked: [projectId: string] }
     return this.db.all<GivenCredential>("SELECT kind, name, method, fingerprint FROM vm_credentials WHERE vm_id = ? ORDER BY rowid", vmId);
   }
 
-  base(provider: ProviderId, size: VmSize): BaseSnapshot | null {
+  /** `repo` is `owner/name` in lower case, or empty for the snapshot of any VM, here and below. */
+  base(provider: ProviderId, size: VmSize, repo = ""): BaseSnapshot | null {
     return this.db.one<BaseSnapshot>(
-      "SELECT snapshot, stamp, created_at AS createdAt, builder FROM base_snapshots WHERE provider = ? AND size = ?",
-      provider, size,
+      "SELECT snapshot, stamp, created_at AS createdAt, builder FROM base_snapshots WHERE provider = ? AND size = ? AND repo = ?",
+      provider, size, repo,
     ) ?? null;
   }
 
-  bases(provider: ProviderId): (BaseSnapshot & { size: VmSize })[] {
-    return this.db.all<BaseSnapshot & { size: VmSize }>(
-      "SELECT size, snapshot, stamp, created_at AS createdAt, builder FROM base_snapshots WHERE provider = ?",
+  bases(provider: ProviderId): (BaseSnapshot & { size: VmSize; repo: string })[] {
+    return this.db.all<BaseSnapshot & { size: VmSize; repo: string }>(
+      "SELECT size, repo, snapshot, stamp, created_at AS createdAt, builder FROM base_snapshots WHERE provider = ?",
       provider,
     );
   }
 
+  /** Which providers and sizes have a repository's own snapshot on record. */
+  repoBases(): { provider: ProviderId; size: VmSize; repo: string }[] {
+    return this.db.all<{ provider: ProviderId; size: VmSize; repo: string }>("SELECT provider, size, repo FROM base_snapshots WHERE repo != ''");
+  }
+
   /** Build VMs on record, of one provider or all. */
-  builders(provider?: ProviderId): { provider: ProviderId; size: VmSize; builder: string }[] {
-    return this.db.all<{ provider: ProviderId; size: VmSize; builder: string }>(
-      "SELECT provider, size, builder FROM base_snapshots WHERE builder IS NOT NULL AND (?1 IS NULL OR provider = ?1)",
+  builders(provider?: ProviderId): { provider: ProviderId; size: VmSize; repo: string; builder: string }[] {
+    return this.db.all<{ provider: ProviderId; size: VmSize; repo: string; builder: string }>(
+      "SELECT provider, size, repo, builder FROM base_snapshots WHERE builder IS NOT NULL AND (?1 IS NULL OR provider = ?1)",
       provider ?? null,
     );
   }
 
-  saveBase(provider: ProviderId, size: VmSize, update: Partial<BaseSnapshot>) {
+  saveBase(provider: ProviderId, size: VmSize, update: Partial<BaseSnapshot>, repo = "") {
     const { sql, values } = assignments(baseFields, update);
-    this.db.run("INSERT INTO base_snapshots (provider, size) VALUES (?, ?) ON CONFLICT DO NOTHING", provider, size);
-    if (sql) this.db.run(`UPDATE base_snapshots SET ${sql} WHERE provider = ? AND size = ?`, ...values, provider, size);
+    this.db.run("INSERT INTO base_snapshots (provider, size, repo) VALUES (?, ?, ?) ON CONFLICT DO NOTHING", provider, size, repo);
+    if (sql) this.db.run(`UPDATE base_snapshots SET ${sql} WHERE provider = ? AND size = ? AND repo = ?`, ...values, provider, size, repo);
   }
 
-  deleteBase(provider: ProviderId, size: VmSize) {
-    this.db.run("DELETE FROM base_snapshots WHERE provider = ? AND size = ?", provider, size);
+  deleteBase(provider: ProviderId, size: VmSize, repo = "") {
+    this.db.run("DELETE FROM base_snapshots WHERE provider = ? AND size = ? AND repo = ?", provider, size, repo);
+  }
+
+  /** A repository's vb-init.sh as last read, with a null script when it had none. Null when it was never read. */
+  initFile(repo: string): { script: string | null; checkedAt: number } | null {
+    return this.db.one<{ script: string | null; checkedAt: number }>("SELECT script, checked_at AS checkedAt FROM repo_init_files WHERE repo = ?", repo) ?? null;
+  }
+
+  saveInitFile(repo: string, script: string | null, checkedAt: number) {
+    this.db.run(
+      "INSERT INTO repo_init_files (repo, script, checked_at) VALUES (?, ?, ?) ON CONFLICT (repo) DO UPDATE SET script = excluded.script, checked_at = excluded.checked_at",
+      repo, script, checkedAt,
+    );
   }
 
   retiredSnapshots(provider: ProviderId): string[] {
@@ -588,6 +627,16 @@ export class Store extends EventEmitter<{ openCodeRevoked: [projectId: string] }
   addProjectVm(projectId: string, vmId: string) {
     this.db.run("INSERT OR IGNORE INTO project_vms (project_id, vm_id, added_at) VALUES (?, ?, ?)", projectId, vmId, Date.now());
     this.projectCache = null;
+  }
+
+  /** Makes one of a project's VMs its primary. What clients have open on the one before ends, so they come back to this one. */
+  setPrimaryVm(projectId: string, vmId: string) {
+    this.db.run(
+      "UPDATE project_vms SET added_at = (SELECT MIN(added_at) - 1 FROM project_vms WHERE project_id = ?1) WHERE project_id = ?1 AND vm_id = ?2",
+      projectId, vmId,
+    );
+    this.projectCache = null;
+    this.revokeOpenCode(projectId);
   }
 
   setCheckout(projectId: string, vmId: string, checkoutPath: string) {

@@ -154,6 +154,35 @@ export async function connectedGitHubRepos(secrets: Secrets) {
 }
 
 /**
+ * A text file on the default branch of `repository` (`owner/name`), or null when it is not there. GitHub gives the same
+ * answer for a repository the token cannot see: with `confirm`, one more request tells them apart. Throws when GitHub
+ * does not say, and for a file over `maxBytes`, of which it reads no more than that.
+ */
+export async function fetchRepoFile(repository: string, path: string, maxBytes: number, token?: string, confirm = false): Promise<string | null> {
+  const get = (url: string, accept: string) =>
+    fetch(url, { headers: { ...githubHeaders(token), accept }, signal: AbortSignal.timeout(10_000) }).catch(() => {
+      throw new GitHubRejected("Could not reach GitHub.");
+    });
+  const response = await get(`https://api.github.com/repos/${repository}/contents/${path}`, "application/vnd.github.raw+json");
+  if (response.status === 404) {
+    if (confirm && !(await get(`https://api.github.com/repos/${repository}`, "application/vnd.github+json")).ok) {
+      throw new GitHubRejected(`GitHub does not show ${repository} to VM Bridge. Check the GitHub token's access.`);
+    }
+    return null;
+  }
+  if (!response.ok) throw new GitHubRejected(`GitHub answered ${response.status} for ${path} in ${repository}.`);
+  const chunks: Uint8Array[] = [];
+  let bytes = 0;
+  for await (const chunk of response.body ?? []) {
+    bytes += chunk.byteLength;
+    // Leaving the loop cancels the rest of the download.
+    if (bytes > maxBytes) throw new GitHubRejected(`${path} in ${repository} is over ${maxBytes / 1024} KB.`);
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks).toString();
+}
+
+/**
  * The pull request from `branch` of `repository` (`owner/name`), the newest when there were several, or null when it
  * has none or GitHub did not answer in time.
  */

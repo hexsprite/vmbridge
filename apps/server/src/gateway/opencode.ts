@@ -3,7 +3,7 @@ import type { OpenCodeWorktreeStatus, PullRequestStatus } from "@vmbridge/contra
 import { BudgetReached } from "../budget.ts";
 import { message, NoProvider, type Fleet } from "../fleet.ts";
 import { providers } from "../providers/index.ts";
-import { primaryVm, type ProjectRow, type Store } from "../store.ts";
+import type { ProjectRow, Store } from "../store.ts";
 import type { Traffic } from "../traffic.ts";
 import { previewTarget } from "../vm/backend.ts";
 import { openCodeCliVersion } from "../vm/runtime.ts";
@@ -800,7 +800,7 @@ export class OpenCodeGateway {
       (webPath(pathname) || pathname === "/sw.js") &&
       (request.method === "GET" || request.method === "HEAD")
     ) {
-      const vmId = primaryVm(project)?.vmId;
+      const vmId = this.fleet.home(project)?.vmId;
       const running = vmId && (await this.fleet.runningOpenCode(vmId));
       if (vmId && running) return this.forward(request, project.id, running, target.path, seen, { authenticateVm: false, activity: false });
     }
@@ -858,7 +858,8 @@ export class OpenCodeGateway {
       else void this.wakeVm(vmId).catch(() => {});
       return new Response(null, { status: 202, headers: { "cache-control": "no-store" } });
     }
-    const primary = primaryVm(project);
+    // None yet once its rule keeps it separate: the next request makes it one.
+    const primary = this.fleet.home(project);
     const known = target.worktree?.vmId ?? primary?.vmId;
     if (issued && known !== issued.vmId) return unauthorized(request);
     if (issued && ticket && upgrade) this.tickets.delete(ticket);

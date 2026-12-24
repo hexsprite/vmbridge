@@ -83,6 +83,9 @@ export function threadActivity(thread: Wire): SessionActivity {
 /** Nothing runs in the thread itself, but a task it started does, or it waits for another thread. */
 export const inBackground = (thread: Wire) => threadActivity(thread).state === "waiting";
 
+/** Threads apart from agents' subagents, which go with the thread that started them. */
+export const mainThreads = (rows: Row[] | undefined) => (rows ?? []).filter((row) => (row.lineage as Wire | undefined)?.relationshipToParent !== "subagent");
+
 /** Working threads keep a VM awake. Open UIs do not. */
 export const hasLiveWork = (shell: Shell) => threadsOf(shell).some((thread) => {
   const state = (thread.handoff as Wire | undefined)?.state;

@@ -2,6 +2,7 @@ import {
   agentFeedbackModes,
   agentKinds,
   envUndoMs,
+  hostPattern,
   machineNameMaxLength,
   vmNameMaxLength,
   notificationKinds,
@@ -30,7 +31,7 @@ import { InvalidSignIn, type AgentAuth, type TokenInput } from "./agent-auth/pro
 import { accessEvents, browserName, recordAccess } from "./auth/access-log.ts";
 import { InvalidPassword, publicMinLength, TooManyAttempts, type DashboardAuth } from "./auth/dashboard.ts";
 import { testAddress } from "./connection-test.ts";
-import { connectedGitHubRepos, fetchGitHubAccount, githubOwner, githubOwners, githubTokenFor, GitHubRejected, saveGitHubOwner, type PullRequests } from "./github.ts";
+import { connectedGitHubRepos, fetchGitHubAccount, fetchRepoFile, githubOwner, githubOwners, githubTokenFor, GitHubRejected, saveGitHubOwner, type PullRequests } from "./github.ts";
 import type { Clients } from "./auth/clients.ts";
 import { FolderNotListed, message, providerValues, type Fleet, type Notice } from "./fleet.ts";
 import type { Hub } from "./gateway/hub.ts";
@@ -48,7 +49,7 @@ import { str, threadActivity } from "./gateway/types.ts";
 import { BoatSignInError, type BoatSignIn } from "./providers/boat-sign-in.ts";
 import { defaultIdleMinutes, hasSize, isProvider, providerEnabled, providers, sizeOf } from "./providers/index.ts";
 import type { Notifications } from "./notifications.ts";
-import { envVars, machineName, saveEnvVars, type Secrets, type Settings } from "./settings.ts";
+import { envVars, machineName, repoEnvVars, saveEnvVars, saveRepoEnvVars, type Secrets, type Settings } from "./settings.ts";
 import { InstructionsError, isInstructionName } from "./instructions.ts";
 import { SkillError, type Skills } from "./skills.ts";
 import { MoveRefused, type Moves } from "./moves.ts";
@@ -60,6 +61,7 @@ import { usualWake } from "./wake-times.ts";
 import { spotRisk, spotRiskWindowMs } from "./spot-risk.ts";
 import type { Budget } from "./budget.ts";
 import { heldBy } from "./given.ts";
+import { initFileName, initMaxBytes } from "./vm/init-script.ts";
 import { envNameProblem, envValueProblem } from "./vm/runtime.ts";
 import type { SkillsState } from "./vm/skills.ts";
 import { vmSkill } from "./vm/vm-skill.ts";
@@ -158,6 +160,19 @@ export function vmChoice({ provider, size }: Record<string, unknown>) {
   if (provider !== undefined && !isProvider(provider)) throw new BadRequest("Unknown provider.");
   if (size !== undefined && typeof size !== "string") throw new BadRequest("Pick a size.");
   return { provider, size };
+}
+
+/** Environment variables as sent, each with a name and value VMs can have. */
+function checkedVars(vars: unknown): Record<string, string> {
+  if (!vars || typeof vars !== "object" || Array.isArray(vars)) throw new BadRequest("Send the variables.");
+  const checked: Record<string, string> = {};
+  for (const [name, value] of Object.entries(vars)) {
+    const problem = envNameProblem(name) ?? (typeof value === "string" ? envValueProblem(value) : "The value must be text.");
+    // Reserved-name problems already say the name.
+    if (problem) throw new BadRequest(problem.startsWith(name) ? problem : `${name}: ${problem}`);
+    checked[name] = value as string;
+  }
+  return checked;
 }
 
 /** The dashboard sends its own range, such as the start of the month in its time zone. */
@@ -537,11 +552,60 @@ export class Admin {
         const size = rule.size;
         const known = typeof size === "string" && (rule.provider ? hasSize(rule.provider, size) : providerIds.some((id) => hasSize(id, size)));
         if (size !== null && !known) throw new BadRequest("Pick one of the provider's sizes.");
-        return { repo, provider: rule.provider, size: rule.size };
+        // Kept as typed, spaces at the end included: bash can give them a meaning.
+        if (rule.setupScript !== undefined && typeof rule.setupScript !== "string") throw new BadRequest("The setup script must be text.");
+        const script = (rule.setupScript ?? "").replaceAll("\r\n", "\n");
+        if (Buffer.byteLength(script) > initMaxBytes) throw new BadRequest(`Keep the setup script under ${initMaxBytes / 1024} KB.`);
+        const separate = rule.separate;
+        if (separate !== undefined && (typeof separate?.github !== "boolean" || (separate.agent !== null && !agentKinds.includes(separate.agent)))) {
+          throw new BadRequest("Say which sign-ins a repository kept separate gets.");
+        }
+        let hosts: string[] | undefined;
+        if (rule.limitInternet !== undefined) {
+          const sent: unknown = rule.limitInternet?.hosts;
+          if (!Array.isArray(sent) || sent.length > 50) throw new BadRequest("Send up to 50 hosts.");
+          hosts = [...new Set(sent.map((host) => text(host, "Each host").toLowerCase()))].sort();
+          const wrong = hosts.find((host) => !hostPattern.test(host));
+          if (wrong !== undefined) throw new BadRequest(`${wrong || "An empty line"} is not a host. Use one like example.com, or *.example.com for its subdomains.`);
+        }
+        return {
+          repo,
+          provider: rule.provider,
+          size: rule.size,
+          ...(script.trim() ? { setupScript: script } : {}),
+          ...(separate ? { separate: { github: separate.github, agent: separate.agent } } : {}),
+          ...(rule.vmPerThread === true ? { vmPerThread: true } : {}),
+          ...(hosts ? { limitInternet: { hosts } } : {}),
+        };
       });
+      const before = settings.get("repoRules");
+      for (const rule of parsed) {
+        const names = Object.keys(repoEnvVars(secrets, rule.repo));
+        if (names.length) rule.env = names;
+      }
+      // Their values cannot be read back, and a page open since before they were added sends a list without the rule.
+      const kept = before.find((rule) => rule.env && !seen.has(rule.repo.toLowerCase()));
+      if (kept) throw new BadRequest(`${kept.repo} has environment variables of its own. Remove them first.`);
+      const signIns = (list: RepoRule[]) => JSON.stringify(list.flatMap((rule) => (rule.separate || rule.env ? [[rule.repo.toLowerCase(), rule.separate, rule.env]] : [])).sort());
+      const changed = signIns(before) !== signIns(parsed);
       settings.set("repoRules", parsed);
       fleet.emit("changed");
+      if (changed) void hub.credentialsChanged().catch(() => {});
+      // A new or changed script gets its snapshot now, before the next new VM needs it.
+      void fleet.prepareRepos().catch(() => {});
       return json(parsed);
+    }
+    // What the repository itself holds, read now: the dashboard shows it, and it can be edited from there.
+    if (path === "/repo-setup" && method === "GET") {
+      const repo = githubName(new URL(request.url).searchParams.get("repo") ?? "");
+      if (!repo) throw new BadRequest("Name the repository as owner/name.");
+      return json({ file: await fetchRepoFile(repo, initFileName, initMaxBytes, await fleet.githubToken(repo), true) });
+    }
+    if (path === "/repo-setup/retry" && method === "POST") {
+      const repo = githubName(text((await body(request)).repo, "The repository"));
+      if (!repo) throw new BadRequest("Name the repository as owner/name.");
+      fleet.retryRepo(repo);
+      return json({ ok: true });
     }
 
     // Older servers ignore query parameters on /github. Keep owner writes on a separate route.
@@ -568,17 +632,22 @@ export class Admin {
       return json(account ?? { ok: true });
     }
 
+    // Variables only one repository's VMs get. As below, values go in and never come out.
+    if (section === "repo-env" && ((!id && method === "PUT") || (id && !action && method === "DELETE"))) {
+      const input = id ? null : await body(request);
+      const added = input ? checkedVars(input.vars) : {};
+      const repo = githubName(input ? text(input.repo, "The repository") : (new URL(request.url).searchParams.get("repo") ?? ""));
+      if (!repo) throw new BadRequest("Name the repository as owner/name.");
+      const { [id ? decodeURIComponent(id) : ""]: _removed, ...rest } = repoEnvVars(secrets, repo);
+      saveRepoEnvVars(settings, secrets, repo, { ...rest, ...added });
+      fleet.emit("changed");
+      void hub.credentialsChanged().catch(() => {});
+      return json(settings.get("repoRules"));
+    }
+
     // Several at once, as pasted: every one is checked before any is saved, so VMs get them in a single update.
     if (path === "/env" && method === "PUT") {
-      const { vars } = await body(request);
-      if (!vars || typeof vars !== "object" || Array.isArray(vars)) throw new BadRequest("Send the variables.");
-      const added: Record<string, string> = {};
-      for (const [name, value] of Object.entries(vars)) {
-        const problem = envNameProblem(name) ?? (typeof value === "string" ? envValueProblem(value) : "The value must be text.");
-        // Reserved-name problems already say the name.
-        if (problem) throw new BadRequest(problem.startsWith(name) ? problem : `${name}: ${problem}`);
-        added[name] = value as string;
-      }
+      const added = checkedVars((await body(request)).vars);
       saveEnvVars(secrets, { ...envVars(secrets), ...added });
       for (const name of Object.keys(added)) {
         this.removedEnv.delete(name);
@@ -1181,7 +1250,7 @@ export class Admin {
             problem: "Marked as not trusted. VM Bridge does not wake it or send it anything.",
             distrusted: {
               at: vm.distrustedAt,
-              held: heldBy(store.given(vm.id), { github: secrets.get("github.token"), githubOwners: Object.fromEntries(githubOwners(secrets).map(({ owner, token }) => [owner, token])), env: envVars(secrets), agents: this.deps.agents.values() }, store.encryption),
+              held: heldBy(store.given(vm.id), { github: secrets.get("github.token"), githubOwners: Object.fromEntries(githubOwners(secrets).map(({ owner, token }) => [owner, token])), env: { ...envVars(secrets), ...(vm.own && repoEnvVars(secrets, vm.own.repo)) }, agents: this.deps.agents.values() }, store.encryption),
             },
           }),
         };
@@ -1196,6 +1265,7 @@ export class Admin {
       providers: settings.get("providers").map((id) => this.providerInfo(id, problems)),
       defaultProvider,
       repoRules: settings.get("repoRules"),
+      repoSetups: this.deps.fleet.repoSetups(),
       github: secrets.has("github.token") ? settings.get("github") : null,
       githubOwners: githubOwners(secrets).map(({ owner, account }) => ({ owner, account })),
       githubApps: fleet.githubApps.list(),

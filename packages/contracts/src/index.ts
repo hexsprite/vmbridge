@@ -72,6 +72,8 @@ export interface ProviderFeatures {
   keepsDisk: boolean;
   /** Memory and running processes survive sleep. */
   keepsMemory: boolean;
+  /** It can limit which hosts a VM reaches, and says which it does, so VM Bridge can check. */
+  limitsInternet?: boolean;
 }
 
 export interface ProviderInfo {
@@ -155,12 +157,79 @@ export type ProviderSetup =
   | { state: "ready"; updatingSince: number | null }
   | { state: "failed"; reason: string };
 
-/** Where new VMs for one GitHub repository go. Null fields fall back to the defaults. */
+/** Where new threads of one GitHub repository go. Null fields fall back to the defaults. */
 export interface RepoRule {
   /** `owner/name` */
   repo: string;
   provider: ProviderId | null;
   size: VmSize | null;
+  /** Installs the repository's tools on its VMs, instead of the `vb-init.sh` it may hold. Missing: that file, if any. */
+  setupScript?: string;
+  /** Its new threads get VMs of its own, which no other repository joins. Missing: it shares VMs. */
+  separate?: SeparateRepo;
+  /**
+   * Names of the variables only its VMs get, over those of every VM. It has VMs of its own while it has any, as everything
+   * on a VM starts with the same ones. Set through `/repo-env`: the values never leave VM Bridge's server.
+   */
+  env?: string[];
+  /**
+   * Each new thread gets a new VM, which VM Bridge deletes once the thread is archived and nothing on it would be lost.
+   * Missing: threads share VMs.
+   */
+  vmPerThread?: true;
+  /** Its VMs reach only `allowedHosts` and these, on providers that can limit it. Missing: every host. */
+  limitInternet?: { hosts: string[] };
+}
+
+/**
+ * What a VM with limited internet access always reaches: what VM Bridge's setup and T3 download, GitHub, npm, PyPI and
+ * system packages, and the agents' own services. `*.` stands for any subdomain.
+ */
+export const allowedHosts = [
+  "github.com",
+  "*.github.com",
+  "*.githubusercontent.com",
+  "registry.npmjs.org",
+  "registry.yarnpkg.com",
+  "nodejs.org",
+  "pypi.org",
+  "files.pythonhosted.org",
+  "deb.debian.org",
+  "security.debian.org",
+  "archive.ubuntu.com",
+  "security.ubuntu.com",
+  "ports.ubuntu.com",
+  "claude.ai",
+  "*.claude.ai",
+  "*.claude.com",
+  "*.anthropic.com",
+  "chatgpt.com",
+  "*.chatgpt.com",
+  "*.openai.com",
+  "opencode.ai",
+  "*.opencode.ai",
+  "models.dev",
+];
+
+/** A host name, or `*.` and one for its subdomains. */
+export const hostPattern = /^(?:\*\.)?(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+
+/** The sign-ins the VMs of a repository kept separate get. They never get the environment variables of every VM. */
+export interface SeparateRepo {
+  /** VM Bridge's GitHub token. */
+  github: boolean;
+  /** The one agent whose sign-in they get. Null: every agent's. */
+  agent: AgentKind | null;
+}
+
+/** A repository with a setup script, which gets VMs of its own. */
+export interface RepoSetup {
+  /** `owner/name` */
+  repo: string;
+  /** `file`: the `vb-init.sh` on the repository's default branch. */
+  source: "dashboard" | "file";
+  /** The snapshot its new VMs start from, with its tools installed. Without one the script runs on each new VM. */
+  snapshot: ProviderSetup;
 }
 
 export interface SelectOption {
@@ -845,6 +914,7 @@ export interface Overview {
   providers: ProviderInfo[];
   defaultProvider: ProviderId | null;
   repoRules: RepoRule[];
+  repoSetups: RepoSetup[];
   github: GitHubAccount | null;
   githubOwners: { owner: string; account: GitHubAccount }[];
   githubApps: GitHubAppInfo[];

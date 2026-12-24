@@ -22,7 +22,7 @@ import { sshProvider } from "./ssh-machine.ts";
 import { vastProvider } from "./vast.ts";
 import { sleep } from "../runtime.ts";
 import { notFound, retryNotFound, sdkDriver } from "./sdk.ts";
-import { bySize, regionField, required, shape, type Box, type Driver, type ProviderDefinition } from "./types.ts";
+import { bySize, everywhere, regionField, required, shape, type Box, type Driver, type ProviderDefinition } from "./types.ts";
 
 export type { Box, Driver, ProviderDefinition, ProviderState } from "./types.ts";
 
@@ -137,6 +137,16 @@ function boxdGrpcDriver(apiKey: string) {
     provider,
     sleep: "pause",
     create: { idleTimeoutMs: boxdIdleTimeoutMs },
+    // boxd takes an empty list as no limit.
+    async reachableHosts(id) {
+      const client = new Boxd({ apiKey });
+      try {
+        const { egressAllow } = await client.machines.get(id);
+        return egressAllow.length ? egressAllow : null;
+      } finally {
+        await client.close();
+      }
+    },
     // Listing would otherwise skip sleeping machines, and reading their labels wakes them.
     listSleeping: async () => (await provider.listSleeping()).map(({ id, state }) => ({ id, state })),
     // The SDK has no snapshot delete for boxd, so this uses boxd's own client.
@@ -198,6 +208,8 @@ const boxdProvider: ProviderDefinition = {
     sleep: "pause",
     keepsDisk: true,
     keepsMemory: true,
+    // The driver for Workers sets none.
+    limitsInternet: !useBoxdWeb(),
   },
   // Each with 100 GB of disk.
   sizes: [shape(1, 4), shape(2, 8), shape(4, 16), shape(8, 32)],
@@ -208,6 +220,12 @@ const boxdProvider: ProviderDefinition = {
     return { ...driver, create: (input, from) => retryNotFound(() => driver.create(input, from), { signal: input.signal }) };
   },
 };
+
+/**
+ * How long Instabox may take to save a snapshot. It copies the whole disk: about 4 minutes in a live run with 1 GB of a
+ * repository's tools, close to the SDK's 5 minute limit, past which the snapshot is still saved but nobody deletes it.
+ */
+const instaboxSnapshotMs = minutes(20);
 
 const instaboxProvider: ProviderDefinition = {
   id: "instabox",
@@ -224,9 +242,11 @@ const instaboxProvider: ProviderDefinition = {
   sizes: [shape(2, 4), shape(4, 8), shape(8, 16), shape(16, 32), shape(32, 64)],
   defaultSize: "4x8",
   open(config) {
+    const apiKey = required(config, "apiKey", "Instabox API key");
+    const patient = sdkDriver({ id: "instabox", provider: instabox({ apiKey, operationTimeoutMs: instaboxSnapshotMs }), sleep: "pause" });
     const driver = sdkDriver({
       id: "instabox",
-      provider: instabox({ apiKey: required(config, "apiKey", "Instabox API key") }),
+      provider: instabox({ apiKey }),
       sleep: "pause",
       // Instabox allows 5 to 30 minutes. Use the longest as a safety net behind VM Bridge's own sleep.
       create: { idleTimeoutMs: minutes(30) },
@@ -237,6 +257,7 @@ const instaboxProvider: ProviderDefinition = {
         driver.create(input, from).catch((error: unknown) => {
           throw instaboxError(error);
         }),
+      snapshot: async (box) => patient.snapshot!(await patient.connect(box.id)),
     };
   },
 };
@@ -365,6 +386,7 @@ const superserveProvider: ProviderDefinition = {
     sleep: "pause",
     keepsDisk: true,
     keepsMemory: true,
+    limitsInternet: true,
   },
   // Superserve's own templates all have this machine. Others would need a template built for each size.
   sizes: [shape(2, 4)],
@@ -381,6 +403,10 @@ const superserveProvider: ProviderDefinition = {
       id: "superserve",
       provider,
       sleep: "pause",
+      async reachableHosts(sandboxId) {
+        const { network } = await provider.api.request<{ network?: { allow_out?: string[]; deny_out?: string[] } }>("GET", "/sandboxes/{sandboxId}", { params: { sandboxId } });
+        return network?.deny_out?.includes(everywhere) ? (network.allow_out ?? []) : null;
+      },
       // The SDK has no snapshot delete for Superserve.
       deleteCheckpoint: (snapshotId) => ignoreNotFound(provider.api.request("DELETE", `/snapshots/${encodeURIComponent(snapshotId)}`)),
     });

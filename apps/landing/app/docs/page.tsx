@@ -49,6 +49,7 @@ const groups: DocsGroup[] = [
     sections: [
       { id: "flow", title: "How a request flows" },
       { id: "placement", title: "Where repositories run" },
+      { id: "setup-scripts", title: "Setup scripts" },
       { id: "sleep", title: "Sleep and wake" },
       { id: "providers", title: "Providers" },
       { id: "move", title: "Move to another provider" },
@@ -275,7 +276,7 @@ bun run compile        # dist/vmbridge
                 on it until a newer release is 3 days old. A VM updates T3 just before it sleeps, so you never wait for it. When a new model needs a
                 newer Claude Code or Codex, VMs update that once their threads stop. New VMs get the Claude Code, Codex and OpenCode versions that came
                 with your VM Bridge release, and an agent already on a VM is never moved back. Under{" "}
-                <strong>Repositories</strong> you can send a repository to a given provider and VM size.
+                <strong>Repositories</strong> you can send a repository to a given provider and VM size, give it a setup script or variables of its own, give each of its threads a new VM, limit what it reaches on the internet, or keep it separate.
               </p>
             </Section>
 
@@ -444,7 +445,7 @@ bun run compile        # dist/vmbridge
                   <>
                     <strong>Running threads stay put.</strong> A thread&apos;s worktree, branch and unpushed changes live on its VM, so it stays there.
                     Branch lists show branches from all of a project&apos;s VMs, and a new thread from a branch only one VM has starts on that VM.
-                    Extra VMs sleep like any other and are never deleted on their own.
+                    Extra VMs sleep like any other. Only one made for a single thread is ever deleted on its own, as described below.
                   </>,
                 ]}
               />
@@ -466,7 +467,39 @@ bun run compile        # dist/vmbridge
                   "If a provider is down or full, a new VM goes to another provider you added, and the thread says so. A repository rule that names a provider is kept to.",
                   "If no VM can be added, the thread runs on the least loaded VM and says it may be slow. VM Bridge tries adding a VM again after 10 minutes.",
                   "A thread's worktree, branch and unpushed changes live on its VM, so a thread stays there unless you move the whole VM. A new thread from a branch only one VM has starts on that VM.",
+                  "Give a repository another provider or size under Settings, and its new threads go to a VM like that. Older threads and automations stay on the VM they are on.",
+                  "A repository with a setup script gets VMs of its own, and shares one only when no VM can be added.",
+                  "Turn on Keep separate for a repository you do not trust. Its new threads get a new VM that no other repository ever joins, without your GitHub token or environment variables, and with one agent sign-in. You can allow the token or every sign-in. If no VM can be added, its threads fail instead of sharing one. Its VMs cannot be linked to others.",
+                  "Turn on New VM for each thread for a repository whose threads must not share ports, databases or tools. VM Bridge deletes a thread's VM, with its conversation, once the thread is archived and the VM itself confirms that every commit is pushed and no file is left uncommitted. In doubt it keeps the VM and its card says why. Files Git ignores do not count and go with the VM. OpenCode worktrees, automations and threads in the project's own folder share the repository's VM.",
+                  "Limit internet access lets a repository's new VMs reach only GitHub, npm, PyPI, system packages, the agents' own services and the hosts you add. It works on E2B, Superserve and boxd (not when VM Bridge runs on Cloudflare), and VM Bridge asks the provider on every wake whether the limit still holds. It narrows what a tricked agent can send away but does not close it, since GitHub can also receive data. A missing host can make an install fail.",
+                  "Give a repository environment variables of its own, and only its VMs get them, on top of the ones every VM gets. Its new threads then go to VMs no other repository uses.",
                   "Deleting a VM on the dashboard names every repository on it first.",
+                ]}
+              />
+            </Section>
+
+            <Section id="setup-scripts" title="Setup scripts">
+              <p>
+                A setup script installs the tools a repository needs, so its agents do not spend their first turn on it. Add it to the root of the
+                repository&apos;s default branch as <Code>vb-init.sh</Code>:
+              </p>
+              <Block>{`sudo apt-get update
+sudo apt-get install -y ffmpeg
+npm install -g --prefix ~/.local vercel`}</Block>
+              <p>
+                Or write one under <strong>Settings</strong>, <strong>Repositories</strong>, which is then used instead of the file. Only
+                repositories on GitHub can have one. <strong>Copy prompt</strong> there gives you a prompt for an agent working on the
+                repository: it writes the file, tests it, tells later agents to add the tools they miss, and opens a pull request.
+              </p>
+              <List
+                items={[
+                  "On providers with snapshots, VM Bridge runs the script once, clones the repository, installs its packages, saves the result, and starts the repository's new VMs from it. A new VM then only fetches newer commits. A snapshot over a week old is made again when the repository next needs a VM. On Kubi, Vast.ai and AWS it runs once on each new VM, before the first thread starts.",
+                  "It runs before the repository is cloned, so it cannot use its files, and it is not given your sign-ins or environment variables. Leave passwords and keys out of it.",
+                  "Packages are installed when the repository has a bun, pnpm, Yarn or npm lockfile in its root and the VM has that package manager, so install bun, pnpm or Yarn in the script. They are left out when the lockfile has changed since. For those, for worktrees and for other languages, use a project script in T3 Code.",
+                  "The snapshot holds the repository's code but not your GitHub token, and only this repository's VMs start from it. It is kept in your account at the provider, where members of the same organization may be able to use it.",
+                  "It runs with bash, stops at the first command that fails, and has 30 minutes. sudo works on every provider, and agents find what is in ~/.local/bin.",
+                  "When it fails, the dashboard shows why, and new VMs start without the tools. When the clone or the packages fail, the snapshot has the tools only. When only the snapshot could not be made, as on a plan with no VM to spare, the script runs on each new VM instead.",
+                  "A change to the file is read within the hour, or when the repository next needs a VM. It reaches new VMs, not the ones a repository already has.",
                 ]}
               />
             </Section>

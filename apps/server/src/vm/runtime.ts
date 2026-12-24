@@ -20,6 +20,12 @@ export const claimFile = "claim.json";
  */
 export const listenHost = `"$([ -e ${root}/${claimFile} ] && echo 127.0.0.1 || echo 0.0.0.0)"`;
 
+/**
+ * PATH on every VM, for its env file. `~/.local/bin` is where installers put tools without root, and most add it only to
+ * shells' own files, which T3 and its agents never read. Last, so nothing there hides a tool the VM has.
+ */
+export const vmPath = `${root}/node/bin:${root}/npm/bin:${root}/gh/bin:$PATH:$HOME/.local/bin`;
+
 /** `value` as one word for any POSIX shell, whatever it holds. A shell word cannot hold a NUL byte. */
 export const quote = (value: string) => `'${value.replaceAll("'", `'\\''`)}'`;
 
@@ -36,6 +42,9 @@ export function killTagged(tag: string) {
   const pattern = quote(`[${tag.slice(0, 1)}]${tag.slice(1)}`);
   return `for p in $(pgrep -f ${pattern}); do kill -9 -"$p" 2>/dev/null; kill -9 "$p" 2>/dev/null; done; true`;
 }
+
+/** Written as a repository's checkout is ready on a VM, so files made since can be told from what its setup left (see unsaved.ts). */
+export const clonedPath = `${root}/cloned`;
 
 /**
  * Clones one branch, `branch` or the default one, with its whole history: a repository's other branches can take longer
@@ -213,7 +222,7 @@ export function envValueProblem(value: string) {
 }
 
 /** Puts what setup installs before what the image has. */
-export const toolPath = `export PATH="${root}/node/bin:${root}/npm/bin:${root}/gh/bin:$PATH"`;
+export const toolPath = `export PATH="${vmPath}"`;
 
 function envFile(credentials: VmCredentials, fingerprint: string) {
   const lines = [
@@ -1106,9 +1115,9 @@ timeout 180 sudo -n "$t3" browser setup --base-dir ${t3DataDir} >&2`;
  * Sets up a VM to save as a base snapshot for new VMs: the tools only, with no sign-ins, variables or GitHub token.
  * Checks that T3 starts, then stops it and removes its data, so each VM made from the base gets its own T3 server. Only
  * T3's browser stays (see `browserScript`).
- * The setup stamp stays, so those VMs skip setup when they first connect.
+ * The setup stamp stays, so those VMs skip setup when they first connect. `install` adds a repository's tools.
  */
-export async function prepareBase(box: Box, t3Version: string) {
+export async function prepareBase(box: Box, t3Version: string, install: () => Promise<void> = async () => {}) {
   // No sign-ins, so nothing to fingerprint; the env file goes before the snapshot anyway.
   await prepareVm(box, t3Version, {}, "");
   // Beside T3's start, to take less time. Without it the base is as good as before: T3 gets its browser on first use.
@@ -1118,6 +1127,7 @@ export async function prepareBase(box: Box, t3Version: string) {
   await startT3(box, null);
   await box.process("t3").stop();
   await browser;
+  await install();
   // Providers snapshot a running VM like a power cut (Instabox says so), so writes still in memory would be lost.
   await check(
     box,

@@ -5,7 +5,7 @@ import { openSocket } from "../src/bun/socket.ts";
 import type { Fleet } from "../src/fleet.ts";
 import { matchOpenCodeRequest, OpenCodeGateway, promptText } from "../src/gateway/opencode.ts";
 import { issueSession, projectHost, projectLabel, renewedSession, sessionSeconds } from "../src/gateway/opencode-auth.ts";
-import { Store } from "../src/store.ts";
+import { Store, type ProjectRow } from "../src/store.ts";
 import { Traffic } from "../src/traffic.ts";
 import { OpenCodeServer } from "../src/vm/opencode.ts";
 import { openCodeCliVersion } from "../src/vm/runtime.ts";
@@ -114,6 +114,7 @@ function setup({ awake = true, wakeMs = 0, wakeWaitMs = 1_000, port = vm.port, s
   };
   const fleet = Object.assign(new EventEmitter(), {
     machineReady: () => up,
+    home: (project: ProjectRow) => project.vms[0],
     place: async (projectId: string) => {
       calls.place.push(projectId);
       return "vm1";
