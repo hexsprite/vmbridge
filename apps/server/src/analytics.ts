@@ -159,7 +159,7 @@ export function analyticsReport(store: Store, usage: Usage, from: number, until:
   }
 
   const costs = usage.report(from, to, now);
-  const repos = new Map<string, RepoActivity>(costs.repos.map((repo) => [repo.repo, { repo: repo.repo, awakeMs: repo.awakeMs, threads: 0, turns: 0 }]));
+  const repos = new Map<string, RepoActivity>(costs.repos.flatMap(({ repo, awakeMs }) => (repo === null ? [] : [[repo, { repo, awakeMs, threads: 0, turns: 0 }]])));
   for (const [repo, entry] of repoTurns) {
     repos.set(repo, { repo, awakeMs: repos.get(repo)?.awakeMs ?? 0, threads: entry.threads.size, turns: entry.turns });
   }

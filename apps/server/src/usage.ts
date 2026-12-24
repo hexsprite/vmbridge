@@ -1,5 +1,5 @@
 import type { Sql } from "./sql.ts";
-import { providerIds, type Estimate, type PastProviderId, type ProviderId, type SnapshotUsage, type UsageReport, type VmCost, type VmSize } from "@vmbridge/contracts";
+import { providerIds, type Estimate, type PastProviderId, type ProviderId, type SnapshotUsage, type ThreadUsage, type UsageReport, type VmCost, type VmSize } from "@vmbridge/contracts";
 import { githubName } from "./gateway/repos.ts";
 import { mayBeAwake } from "./fleet.ts";
 import { asleepDiskOnly, cost, estimate, pricing } from "./pricing.ts";
@@ -232,42 +232,57 @@ export class Usage {
     });
   }
 
-  /** Usage and estimated costs from `from` to `to`, which ends at `now` at the latest. */
-  report(from: number, until: number, now = Date.now()): UsageReport {
+  /** Usage and estimated costs from `from` to `to`, which ends at `now` at the latest. Only the hub knows thread titles. */
+  report(from: number, until: number, now = Date.now()): Omit<UsageReport, "threads"> & { threads: Omit<ThreadUsage, "title">[] } {
     const to = Math.min(until, now);
     const intervals = this.intervals(from, to, now);
 
-    const vms = new Map<string, { name: string; provider: PastProviderId; size: VmSize; machine: string | null; awakeMs: number; asleepMs: number; estimates: Estimate[] }>();
-    const repos = new Map<string, { awakeMs: number; vms: Set<string> }>();
+    const vms = new Map<string, { name: string; provider: PastProviderId; size: VmSize; machine: string | null; awakeMs: number; asleepMs: number; repos: Set<string>; estimates: Estimate[] }>();
     for (const interval of intervals) {
       const length = interval.endedAt - interval.startedAt;
-      const vm = vms.get(interval.vmId) ?? { name: interval.name, provider: interval.provider, size: interval.size, machine: null, awakeMs: 0, asleepMs: 0, estimates: [] };
+      const vm = vms.get(interval.vmId) ?? { name: interval.name, provider: interval.provider, size: interval.size, machine: null, awakeMs: 0, asleepMs: 0, repos: new Set(), estimates: [] };
       vms.set(interval.vmId, vm);
       // The latest machine, as an AWS VM can claim another instance after its first is released.
       vm.machine = interval.machine ?? vm.machine;
       const asleep = interval.state === "asleep";
       vm.estimates.push(intervalCost(interval, asleep ? 0 : length, asleep ? length : 0));
-      if (asleep) {
-        vm.asleepMs += length;
-        continue;
-      }
-      vm.awakeMs += length;
-      for (const url of interval.repos) {
-        const repo = githubName(url) ?? url;
-        const entry = repos.get(repo) ?? { awakeMs: 0, vms: new Set() };
-        entry.awakeMs += length;
-        entry.vms.add(interval.vmId);
-        repos.set(repo, entry);
-      }
+      if (asleep) vm.asleepMs += length;
+      else vm.awakeMs += length;
+      for (const url of interval.repos) vm.repos.add(githubName(url) ?? url);
     }
 
-    const vmUsage = [...vms].map(([vmId, { estimates, ...vm }]) => ({
+    const vmUsage = [...vms].map(([vmId, { estimates, repos: _, ...vm }]) => ({
       vmId,
       ...vm,
       sizeLabel: vm.machine ?? pastSizeLabel(vm.provider, vm.size),
       deleted: !this.store.vm(vmId),
       estimate: combine(estimates),
     }));
+
+    // Each VM's cost in equal parts, one per turn, or one per repository it held when it ran none.
+    const turns = Map.groupBy(this.store.turns(from, to), (turn) => turn.vmId);
+    const repos = new Map<string | null, { awakeMs: number; vms: Set<string>; estimates: Estimate[] }>();
+    const threads = new Map<string, { repo: string | null; turns: number; estimates: Estimate[] }>();
+    for (const { vmId, awakeMs, estimate } of vmUsage) {
+      const ran = (turns.get(vmId) ?? []).map(({ threadId, repo }) => ({ threadId, repo: repo && (githubName(repo) ?? repo) }));
+      const held = [...vms.get(vmId)!.repos];
+      const parts = ran.length ? ran.map((turn) => turn.repo) : held.length ? held : [null];
+      const part = { amount: estimate.amount / parts.length, partial: estimate.partial };
+      for (const repo of parts) {
+        const entry = repos.get(repo) ?? { awakeMs: 0, vms: new Set(), estimates: [] };
+        entry.awakeMs += awakeMs / parts.length;
+        entry.vms.add(vmId);
+        entry.estimates.push(part);
+        repos.set(repo, entry);
+      }
+      for (const { threadId, repo } of ran) {
+        const entry = threads.get(threadId) ?? { repo, turns: 0, estimates: [] };
+        entry.turns++;
+        entry.estimates.push(part);
+        threads.set(threadId, entry);
+      }
+    }
+
     const providers = [...new Set<PastProviderId>([...providerIds, ...vmUsage.map((vm) => vm.provider)])].flatMap((provider) => {
       const own = vmUsage.filter((vm) => vm.provider === provider);
       if (!own.length) return [];
@@ -296,8 +311,12 @@ export class Usage {
       providers,
       vms: vmUsage.sort((a, b) => b.awakeMs - a.awakeMs),
       repos: [...repos]
-        .map(([repo, entry]) => ({ repo, awakeMs: entry.awakeMs, vms: entry.vms.size }))
-        .sort((a, b) => b.awakeMs - a.awakeMs),
+        .map(([repo, entry]) => ({ repo, awakeMs: entry.awakeMs, vms: entry.vms.size, estimate: combine(entry.estimates) }))
+        .sort((a, b) => b.estimate.amount - a.estimate.amount || b.awakeMs - a.awakeMs),
+      threads: [...threads]
+        .map(([threadId, { estimates, ...entry }]) => ({ threadId, ...entry, estimate: combine(estimates) }))
+        .sort((a, b) => b.estimate.amount - a.estimate.amount || b.turns - a.turns)
+        .slice(0, 10),
       snapshots: [...snapshots.values()].map(({ names, ...entry }) => entry),
       total: combine(providers.map((provider) => provider.estimate)),
     };

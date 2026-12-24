@@ -165,7 +165,61 @@ describe("VM intervals", () => {
     store.insertProject({ id: "p", url: "https://github.com/acme/app.git", branch: null, title: "app", createdAt: 0 });
     store.addProjectVm("p", "a");
     sleep("a", 3 * hour);
-    expect(usage.report(0, 4 * hour, 4 * hour).repos).toEqual([{ repo: "acme/app", awakeMs: 3 * hour, vms: 1 }]);
+    expect(usage.report(0, 4 * hour, 4 * hour).repos).toEqual([{ repo: "acme/app", awakeMs: 3 * hour, vms: 1, estimate: { amount: expect.closeTo(3 * 0.036, 9), partial: false } }]);
+  });
+
+  /** VM `id` holding these repositories, awake for 10 hours. */
+  const shared = (bridge: ReturnType<typeof setup>, id: string, repos: string[], provider?: "boat" | "railway") => {
+    bridge.addVm(id, provider);
+    for (const repo of repos) {
+      if (!bridge.store.project(repo)) bridge.store.insertProject({ id: repo, url: `https://github.com/acme/${repo}.git`, branch: null, title: repo, createdAt: 0 });
+      bridge.store.addProjectVm(repo, id);
+    }
+    bridge.wake(id, 0);
+    bridge.sleep(id, 10 * hour);
+  };
+  const turn = (bridge: ReturnType<typeof setup>, vmId: string, threadId: string, runId: string, repo: string | null) =>
+    bridge.store.recordTurn({ threadId, runId, at: hour, vmId, provider: "boat", repo: repo && `https://github.com/acme/${repo}.git`, agent: null, model: null });
+
+  test("a VM no thread ran on is split evenly over its repositories, instead of counting in full for each", () => {
+    const bridge = setup();
+    shared(bridge, "a", ["one", "two", "three"]);
+    const report = bridge.usage.report(0, 10 * hour, 10 * hour);
+    expect(report.repos.map((entry) => [entry.repo, entry.awakeMs, entry.vms])).toEqual(["one", "two", "three"].map((repo) => [`acme/${repo}`, (10 * hour) / 3, 1]));
+    for (const entry of report.repos) expect(entry.estimate.amount).toBeCloseTo(0.36 / 3, 9);
+    expect(report.threads).toEqual([]);
+  });
+
+  test("cost follows the turns, and repositories add up to the total", () => {
+    const bridge = setup();
+    shared(bridge, "a", ["one", "two", "idle"]);
+    shared(bridge, "b", ["one"], "railway");
+    shared(bridge, "none", []);
+    for (const run of ["r1", "r2"]) turn(bridge, "a", "t1", run, "one");
+    turn(bridge, "a", "t2", "r3", "two");
+    turn(bridge, "a", "t3", "r4", null);
+    // The same thread on a second VM, as after a handoff, adds that VM's share.
+    turn(bridge, "b", "t1", "r5", "one");
+    const { repos, threads, total, vms } = bridge.usage.report(0, 12 * hour, 12 * hour);
+    const boat = 0.36;
+    const railway = vms.find((vm) => vm.vmId === "b")!.estimate.amount;
+    // Railway does not publish what a sleeping VM costs, so its part of any total is partial.
+    expect(repos).toEqual([
+      { repo: "acme/one", awakeMs: 15 * hour, vms: 2, estimate: { amount: expect.closeTo(boat / 2 + railway, 9), partial: true } },
+      { repo: null, awakeMs: 12.5 * hour, vms: 2, estimate: { amount: expect.closeTo(boat / 4 + boat, 9), partial: false } },
+      { repo: "acme/two", awakeMs: 2.5 * hour, vms: 1, estimate: { amount: expect.closeTo(boat / 4, 9), partial: false } },
+    ]);
+    expect(repos.reduce((sum, repo) => sum + repo.estimate.amount, 0)).toBeCloseTo(total.amount, 9);
+    expect(threads.map(({ threadId, repo, turns }) => [threadId, repo, turns])).toEqual([["t1", "acme/one", 3], ["t2", "acme/two", 1], ["t3", null, 1]]);
+    expect(threads[0]!.estimate.amount).toBeCloseTo(boat / 2 + railway, 9);
+  });
+
+  test("only the ten most expensive threads are listed", () => {
+    const bridge = setup();
+    shared(bridge, "a", ["one"]);
+    for (let thread = 1; thread <= 12; thread++) for (let run = 0; run < thread; run++) turn(bridge, "a", `t${thread}`, `r${run}`, "one");
+    const { threads } = bridge.usage.report(0, 10 * hour, 10 * hour);
+    expect(threads.map((entry) => entry.threadId)).toEqual([12, 11, 10, 9, 8, 7, 6, 5, 4, 3].map((thread) => `t${thread}`));
   });
 });
 

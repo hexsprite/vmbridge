@@ -12,6 +12,7 @@ import {
   type ProviderId,
   type ProviderInfo,
   type RepoRule,
+  type UsageReport,
   type VmInfo,
   type VmSize,
   type BridgeUpdate,
@@ -252,7 +253,9 @@ export class Admin {
     if (path === "/traffic" && method === "GET") return json(this.deps.traffic.recent);
     if (path === "/usage" && method === "GET") {
       const { from, to } = timeRange(request);
-      return json(this.deps.usage.report(from, to));
+      const report = this.deps.usage.report(from, to);
+      const titles = new Map(store.vms().flatMap((vm) => hub.vmThreads(vm.id).map((thread) => [thread.id, str(thread.title)])));
+      return json({ ...report, threads: report.threads.map((thread) => ({ ...thread, title: titles.get(thread.threadId) ?? null })) } satisfies UsageReport);
     }
     if (path === "/budget" && method === "PUT") {
       const input = await body(request);

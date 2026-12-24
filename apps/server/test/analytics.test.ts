@@ -130,7 +130,8 @@ describe("report", () => {
       [3, 3],
     ]);
     expect(result.threads).toBe(3);
-    expect(result.repos).toEqual([{ repo: "acme/app", awakeMs: hour, threads: 2, turns: 4 }]);
+    // Four of the five turns, so four fifths of the VM's hour (see Usage.report).
+    expect(result.repos).toEqual([{ repo: "acme/app", awakeMs: 0.8 * hour, threads: 2, turns: 4 }]);
     expect(result.agents).toEqual([
       { agent: "Codex", model: "gpt-5.5", threads: 1, turns: 3 },
       { agent: "Claude", model: "opus", threads: 1, turns: 1 },

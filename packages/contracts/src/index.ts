@@ -783,12 +783,23 @@ export interface ProviderUsage {
   estimate: Estimate;
 }
 
-/** Awake time of the VMs holding a repository. A VM holding several counts for each. */
+/** A repository's share of its VMs' time and cost: by the turns each VM ran for it, or even when a VM ran none. */
 export interface RepoUsage {
-  /** `owner/name` for GitHub, else the URL. */
-  repo: string;
+  /** `owner/name` for GitHub, else the URL. Null: turns without a repository, and VMs that held none. */
+  repo: string | null;
   awakeMs: number;
   vms: number;
+  estimate: Estimate;
+}
+
+/** A thread's share of its VMs' cost, by its share of the turns they ran. */
+export interface ThreadUsage {
+  threadId: string;
+  /** Null: the thread or its VM was deleted since. */
+  title: string | null;
+  repo: string | null;
+  turns: number;
+  estimate: Estimate;
 }
 
 /** Base snapshots or sleep checkpoints kept on one provider. */
@@ -807,7 +818,10 @@ export interface UsageReport {
   prices: ProviderPricing[];
   providers: ProviderUsage[];
   vms: VmUsage[];
+  /** Most expensive first. Together they cost `total`. */
   repos: RepoUsage[];
+  /** The ten most expensive. */
+  threads: ThreadUsage[];
   snapshots: SnapshotUsage[];
   total: Estimate;
 }

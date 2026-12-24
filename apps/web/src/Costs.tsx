@@ -76,6 +76,7 @@ function Report({ report, added }: { report: UsageReport; added: string[] }) {
           Estimate from each provider's published prices, at full use of each VM's size
           {report.vms.some((vm) => vm.machine) && ", or from the machine's own price on AWS and Vast.ai"}. Storage billed per GiB is not included
           {report.total.partial && ", and + marks time without a known price"}.
+          {report.repos.length > 0 && " A VM's cost is split over its repositories and threads by the turns they ran."}
         </p>
       </div>
 
@@ -132,11 +133,27 @@ function Report({ report, added }: { report: UsageReport; added: string[] }) {
               <Section title="Repositories">
                 <Bars
                   rows={report.repos.map((repo) => ({
-                    key: repo.repo,
-                    title: <span className="truncate font-mono text-xs">{repo.repo}</span>,
+                    key: repo.repo ?? "",
+                    title: repo.repo ? <span className="truncate font-mono text-xs">{repo.repo}</span> : "No repository",
                     detail: repo.vms === 1 ? "1 VM" : `${repo.vms} VMs`,
-                    value: repo.awakeMs,
+                    value: repo.estimate.amount,
                     figure: `${hours(repo.awakeMs)} awake`,
+                    extra: money(repo.estimate),
+                  }))}
+                />
+              </Section>
+            )}
+
+            {report.threads.length > 0 && (
+              <Section title="Most expensive threads">
+                <Bars
+                  rows={report.threads.map((thread) => ({
+                    key: thread.threadId,
+                    title: <span className="truncate">{thread.title ?? "Deleted thread"}</span>,
+                    detail: thread.repo ?? "No repository",
+                    value: thread.estimate.amount,
+                    figure: thread.turns === 1 ? "1 turn" : `${thread.turns} turns`,
+                    extra: money(thread.estimate),
                   }))}
                 />
               </Section>
