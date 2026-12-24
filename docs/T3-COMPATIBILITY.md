@@ -21,10 +21,10 @@ On the released 1.1.33 baseline against nightly 6120, 51 of 274 RPC methods were
 <!-- t3-compat:totals:start -->
 | Surface | Compatible | Partial | Unsupported | Total |
 | --- | --- | --- | --- | --- |
-| RPC methods | 84 | 88 | 103 | 275 |
+| RPC methods | 92 | 93 | 90 | 275 |
 | HTTP and media routes | 13 | 21 | 66 | 100 |
 
-- RPC methods: 84 of 275 compatible (31%), 172 of 275 at least partly (63%).
+- RPC methods: 92 of 275 compatible (33%), 185 of 275 at least partly (67%).
 - HTTP and media routes: 13 of 100 compatible (13%), 34 of 100 at least partly (34%).
 <!-- t3-compat:totals:end -->
 
@@ -260,6 +260,24 @@ Forwarding a prefix is not support. VM Bridge forwards whole prefixes such as `o
 | `pullRequests.reportState` | Partial | Broadcasts to awake VMs. Others read the host when they wake. |
 | `pullRequests.routingIdentity` | Partial | Uses the first awake VM that answers for the host. Fails if none can answer. |
 
+### Issues
+
+| Method | Status | Notes |
+| --- | --- | --- |
+| `issues.list` | Partial | Merged from the awake primary VMs. Projects on sleeping VMs are listed as errors. |
+| `issues.summaries` | Partial | Awake only. |
+| `issues.detail` | Partial | Awake only, as T3 reads it for every linked issue its sidebar shows. A refresh someone asks for wakes. |
+| `issues.comments` | Compatible | Wakes. |
+| `issues.templates` | Compatible | Wakes. |
+| `issues.candidates` | Partial | Awake only. |
+| `issues.linkedThreads` | Compatible | Live results for awake VMs, and the links in the saved thread list for sleeping ones. |
+| `issues.create` | Compatible | Wakes the owning VM and keeps it awake until T3 replies. |
+| `issues.comment` | Compatible | Wakes the owning VM and keeps it awake until T3 replies. |
+| `issues.update` | Compatible | Wakes the owning VM and keeps it awake until T3 replies. |
+| `issues.setState` | Compatible | Wakes the owning VM and keeps it awake until T3 replies. |
+| `issues.react` | Compatible | Wakes the owning VM and keeps it awake until T3 replies. |
+| `issueTrackers.list` | Partial | Answers with none: trackers with their own sign-in, such as Linear, cannot be connected through VM Bridge. |
+
 ### Preview
 
 | Method | Status | Notes |
@@ -375,19 +393,6 @@ The gateway refuses the methods below, including device management and workflow 
 | `device.detail` | Unsupported | Refused. |
 | `device.action` | Unsupported | Refused. |
 | `guestShare.create` | Unsupported | Refused. |
-| `issues.list` | Unsupported | Refused. |
-| `issues.summaries` | Unsupported | Refused. |
-| `issues.detail` | Unsupported | Refused. |
-| `issues.comments` | Unsupported | Refused. |
-| `issues.templates` | Unsupported | Refused. |
-| `issues.candidates` | Unsupported | Refused. |
-| `issues.linkedThreads` | Unsupported | Refused. |
-| `issues.create` | Unsupported | Refused. |
-| `issues.comment` | Unsupported | Refused. |
-| `issues.update` | Unsupported | Refused. |
-| `issues.setState` | Unsupported | Refused. |
-| `issues.react` | Unsupported | Refused. |
-| `issueTrackers.list` | Unsupported | Refused. |
 | `issueTrackers.connect` | Unsupported | Refused. |
 | `issueTrackers.bindProject` | Unsupported | Refused. |
 | `provider.consumeResetCredit` | Unsupported | Refused. |

@@ -5,14 +5,15 @@ import type { ServerConfig, Wire } from "./types.ts";
  * descriptor names them with. A fleet can mix T3 releases: a VM installs T3 as it wakes, so one that has not woken
  * since a release still runs the one before, and its config says so.
  *
- * - `every`: a read the client does another way where the capability is absent, a way every T3 serves. Advertised
- *   only while every VM serves it, as a client given it relies on it for every thread.
+ * - `every`: a read the client does another way where the capability is absent, a way every T3 serves, or a page it
+ *   leaves out. Advertised only while every VM serves it, as a client given it relies on it for every thread.
  * - `any`: an action the client hides where absent. Advertised while any VM serves it, and refused on a VM that does
  *   not, whose T3 would ignore the request's flag and do something else.
  */
 const relayed = {
   commandOutputStreaming: "every",
   pullRequestChecks: "every",
+  issues: "every",
   threadForceStop: "any",
   sideChats: "any",
   freshContext: "any",
@@ -23,12 +24,13 @@ type Relayed = keyof typeof relayed;
 const unsupported: Record<Relayed, string> = {
   commandOutputStreaming: "This thread's VM runs a T3 release that cannot stream command output.",
   pullRequestChecks: "This project's VM runs a T3 release that cannot read pull request checks.",
+  issues: "This project's VM runs a T3 release without issues.",
   threadForceStop: "This thread's VM runs a T3 release without Force stop.",
   sideChats: "This thread's VM runs a T3 release without side chats.",
   freshContext: "This thread's VM runs a T3 release that cannot start a fresh context.",
 };
 
-const fleetWide = ["threadStop", "pullRequests", "threadPullRequests", "threadPullRequestLinking"] as const;
+const fleetWide = ["threadStop", "pullRequests", "threadPullRequests", "threadPullRequestLinking", "issueLinkedThreads"] as const;
 type Capability = Relayed | (typeof fleetWide)[number];
 
 const serves = (config: ServerConfig | undefined, capability: Capability) => (config?.environment?.capabilities as Wire | undefined)?.[capability] === true;
@@ -52,6 +54,7 @@ function needed(tag: string, payload: Wire): Relayed | undefined {
   if (tag === "orchestration.forceStopThread") return "threadForceStop";
   if (tag === "orchestration.subscribeCommandOutput") return "commandOutputStreaming";
   if (tag === "pullRequests.checks") return "pullRequestChecks";
+  if (tag.startsWith("issues.")) return "issues";
   if (tag !== "orchestration.dispatchCommand") return undefined;
   if (payload.type === "thread.fork" && payload.sideChat === true) return "sideChats";
   if (payload.type === "message.dispatch" && payload.freshContext === true) return "freshContext";

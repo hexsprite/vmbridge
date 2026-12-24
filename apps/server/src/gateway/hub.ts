@@ -1516,7 +1516,9 @@ export class Hub extends EventEmitter<HubEvents> {
     const previous = commandId ? this.store.command(commandId) : null;
     if (previous && previous.fingerprint !== fingerprint) throw new Error("This commandId was already used for another request.");
     if (tag === "threads.moveWorkspace") this.checkMove(payload);
-    const { vms, projects } = this.targets(payload);
+    // An issue link names the project its issue is read through, which can be on another VM than the thread it goes to.
+    const target = payload.type === "thread.issue.link" ? { threadId: payload.threadId } : payload;
+    const { vms, projects } = this.targets(target);
     if (projects.length > 1 || vms.size > 1) throw new Error("This request mixes projects from different VMs.");
     const [project] = projects;
     const launching = tag === "orchestration.launchThread";
@@ -1535,7 +1537,7 @@ export class Hub extends EventEmitter<HubEvents> {
     // A thread asking for the checkout itself rather than a worktree of its own.
     const inCheckout = (payload.workspaceStrategy as Wire | undefined)?.type === "root";
     let vmId: string;
-    if (previous || vms.size) vmId = this.route(payload, previous?.vmId);
+    if (previous || vms.size) vmId = this.route(target, previous?.vmId);
     else if (homeMethods.has(tag)) vmId = this.homeVm() ?? (await this.fleet.any());
     else if (project && allocate) {
       const listener = (projectId: string, detail: string) => projectId === project.id && progress?.(detail);
