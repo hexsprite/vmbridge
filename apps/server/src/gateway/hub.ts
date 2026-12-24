@@ -2083,7 +2083,9 @@ export class Hub extends EventEmitter<HubEvents> {
 
   /** Why a VM is still needed although its thread is done, apart from its files. */
   private tied(vmId: string) {
-    if (this.schedules.get(vmId)?.tasks.length) return "It has an automation.";
+    const schedule = this.schedules.get(vmId);
+    if (!schedule) return "T3 on it did not say whether it has automations.";
+    if (schedule.tasks.length) return "It has an automation.";
     if (this.store.openCodeVm(vmId)?.opencodePassword) return "OpenCode was used on it, which does not say when it is done.";
     if (this.settings.get("peerRoutes").some((route) => route.target === vmId)) return "Agents on another VM are linked to it.";
     return null;

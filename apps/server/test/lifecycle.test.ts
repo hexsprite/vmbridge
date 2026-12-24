@@ -1772,6 +1772,7 @@ describe("a VM made for one thread", () => {
       // A subagent's thread stays open when the thread that started it is archived.
       const child = { id: "t1-child", status: "idle", projectId: "p1", lineage: { parentThreadId: "t1", relationshipToParent: "subagent" } };
       listed.archived = archived ? [row] : [];
+      hub["schedules"].set(vmId, { tasks: [] });
       t3.state.shell = { threads: archived ? [child] : [row, child], archivedThreads: [], projects: [] } as Shell;
       store.setThreadVm("t1", vmId);
       hub["applyShell"](vmId, { kind: "snapshot", snapshot: t3.state.shell });
@@ -1862,9 +1863,16 @@ describe("a VM made for one thread", () => {
       await hub.sweep(later());
       return problem(own);
     };
-    hub["schedules"].set(own, { tasks: [{ id: "nightly", enabled: false }] });
-    expect(await checked()).toBe("Not deleted: It has an automation.");
-    hub["schedules"].delete(own);
+    const tied = async (schedule?: { tasks: { id: string }[] }) => {
+      await fleet.ensure(own);
+      report(own, true);
+      if (schedule) hub["schedules"].set(own, schedule);
+      else hub["schedules"].delete(own);
+      await hub.sweep(later());
+      return problem(own);
+    };
+    expect(await tied({ tasks: [{ id: "nightly" }] })).toBe("Not deleted: It has an automation.");
+    expect(await tied()).toBe("Not deleted: T3 on it did not say whether it has automations.");
     settings.set("peerRoutes", [{ source: "other", target: own, environmentId: "e", port: 1, bearerHash: "x" }]);
     expect(await checked()).toBe("Not deleted: Agents on another VM are linked to it.");
     settings.set("peerRoutes", []);
