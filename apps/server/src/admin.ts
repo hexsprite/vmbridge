@@ -2,6 +2,7 @@ import {
   agentFeedbackModes,
   agentKinds,
   machineNameMaxLength,
+  notificationKinds,
   providerIds,
   type AddressKind,
   type LiveMessage,
@@ -34,6 +35,7 @@ import { agentKind, agentName } from "./gateway/agents.ts";
 import { str, threadActivity } from "./gateway/types.ts";
 import { BoatSignInError, type BoatSignIn } from "./providers/boat-sign-in.ts";
 import { hasSize, isProvider, providerEnabled, providers, sizeOf } from "./providers/index.ts";
+import type { Notifications } from "./notifications.ts";
 import { envVars, machineName, saveEnvVars, type Secrets, type Settings } from "./settings.ts";
 import { InstructionsError, isInstructionName } from "./instructions.ts";
 import { SkillError, type Skills } from "./skills.ts";
@@ -92,6 +94,7 @@ export interface AdminDeps {
   skills: Skills;
   usage: Usage;
   budget: Budget;
+  notifications: Notifications;
 }
 
 export class BadRequest extends Error {}
@@ -588,6 +591,29 @@ export class Admin {
       return json(this.overview().settings);
     }
 
+    if (path === "/notifications" && (method === "PUT" || method === "DELETE")) {
+      const { notifications } = this.deps;
+      if (method === "DELETE") notifications.remove();
+      else {
+        const input = await body(request);
+        const kind = notificationKinds.find((entry) => entry === input.kind);
+        if (!kind) throw new BadRequest("Pick ntfy, Slack or a webhook.");
+        try {
+          notifications.save(kind, text(input.url, "The address"));
+        } catch (error) {
+          throw new BadRequest(message(error));
+        }
+      }
+      fleet.emit("changed");
+      return json(notifications.address());
+    }
+    if (path === "/notifications/test" && method === "POST") {
+      await this.deps.notifications.test().catch((error) => {
+        throw new BadRequest(message(error));
+      });
+      return json({ ok: true });
+    }
+
     if (section === "pairing") {
       if (!id && method === "GET") return json(clients.links());
       if (!id && method === "POST") {
@@ -928,6 +954,7 @@ export class Admin {
       machine: this.deps.skills.hasMachine,
       passwordSource: this.deps.passwordSource,
       budget: this.deps.budget.status(),
+      notifications: this.deps.notifications.address(),
     };
   }
 

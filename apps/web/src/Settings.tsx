@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { parseAsStringLiteral, useQueryState } from "nuqs";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { toast } from "sonner";
-import { Add01Icon, Cancel01Icon, CommandLineIcon, ComputerIcon, Delete02Icon, GitBranchIcon, GithubIcon, GlobalIcon, Key01Icon, LaptopIcon, Tick02Icon, UnfoldMoreIcon } from "@hugeicons/core-free-icons";
+import { Add01Icon, Cancel01Icon, CommandLineIcon, ComputerIcon, Delete02Icon, GitBranchIcon, GithubIcon, GlobalIcon, Key01Icon, LaptopIcon, Notification01Icon, Tick02Icon, UnfoldMoreIcon } from "@hugeicons/core-free-icons";
 import { agentFeedbackModes, machineNameMaxLength, type AddressTest, type AgentFeedbackMode, type BridgeNetworkInfo, type BridgeSettings, type CloudflareInfo, type Overview, type ProviderId, type RepoRule, type TrafficEvent } from "@vmbridge/contracts";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -21,15 +21,17 @@ import { ProviderLogo } from "./brand.tsx";
 import { CopyButton } from "./CopyButton.tsx";
 import { Devices } from "./Devices.tsx";
 import { Environment } from "./Environment.tsx";
+import { Notifications } from "./Notifications.tsx";
 import { Page, Section, type Tab } from "./Page.tsx";
 
-export type SettingsTab = "vms" | "repos" | "env" | "devices" | "addresses" | "password";
+export type SettingsTab = "vms" | "repos" | "env" | "devices" | "notifications" | "addresses" | "password";
 
 const tabs: Tab<SettingsTab>[] = [
   { id: "vms", label: "VMs", icon: ComputerIcon },
   { id: "repos", label: "Repositories", icon: GitBranchIcon },
   { id: "env", label: "Environment", icon: CommandLineIcon },
   { id: "devices", label: "Devices", icon: LaptopIcon },
+  { id: "notifications", label: "Notifications", icon: Notification01Icon },
   { id: "addresses", label: "Addresses", icon: GlobalIcon },
   { id: "password", label: "Password", icon: Key01Icon },
 ];
@@ -42,30 +44,10 @@ export function Settings({ overview, traffic, onLoggedOut }: { overview: Overvie
       {tab === "repos" && <RepoRules overview={overview} />}
       {tab === "env" && <Environment overview={overview} />}
       {tab === "devices" && <Devices overview={overview} traffic={traffic} />}
+      {tab === "notifications" && <Notifications address={overview.notifications} />}
       {tab === "addresses" && <Addresses />}
       {tab === "password" && <Password source={overview.passwordSource} onLoggedOut={onLoggedOut} />}
     </Page>
-  );
-}
-
-/** Asks this browser to show notifications, such as when a VM that could not start is up. Hidden where it cannot. */
-function Notifications() {
-  const [permission, setPermission] = useState(() => (typeof Notification === "undefined" ? null : Notification.permission));
-  if (!permission) return null;
-  return (
-    <Field>
-      <FieldLabel>Notifications</FieldLabel>
-      {permission === "default" ? (
-        <div>
-          <Button type="button" variant="outline" className="h-9" onClick={() => void Notification.requestPermission().then(setPermission)}>
-            Turn on
-          </Button>
-        </div>
-      ) : (
-        <p className="text-sm">{permission === "granted" ? "On" : "Blocked. Allow them in this site's browser settings."}</p>
-      )}
-      <FieldDescription>Tells you when a VM that could not start is up, while this page is open.</FieldDescription>
-    </Field>
   );
 }
 
@@ -155,7 +137,6 @@ function VmSettings({ overview }: { overview: Overview }) {
             </Select>
             <FieldDescription>{feedbackDescriptions[form.agentFeedback]}</FieldDescription>
           </Field>
-          <Notifications />
         </FieldGroup>
         {action.error && <FieldError>{action.error}</FieldError>}
         <div>

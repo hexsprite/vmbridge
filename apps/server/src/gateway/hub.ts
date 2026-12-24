@@ -45,6 +45,8 @@ import {
 
 type HubEvents = {
   shell: [];
+  /** A VM reported a thread, with the row it last reported for it. Not for a VM's first report, which has only old news. */
+  thread: [vmId: string, thread: Row, before: Row | undefined];
   config: [];
   scheduledTasks: [];
   clones: [];
@@ -364,6 +366,9 @@ export class Hub extends EventEmitter<HubEvents> {
   private applyShell(vmId: string, item: ShellItem) {
     // T3 follows its snapshot with one that only fills in repositories: its threads are always empty.
     const enrichment = item.kind === "snapshot" && Array.isArray(item.resolvedRepositoryIdentityRoots);
+    const last = this.reported.get(vmId);
+    // Taken now: an update changes the shell in place.
+    const before = last && new Map(threadsOf(last).map((row) => [row.id, row]));
     if (item.kind === "snapshot" && item.snapshot && !enrichment) this.reported.set(vmId, item.snapshot);
     else {
       const shell = this.reported.get(vmId);
@@ -396,6 +401,8 @@ export class Hub extends EventEmitter<HubEvents> {
     const updated = item.kind === "thread.updated" && item.thread && this.store.threadVm(item.thread.id) === vmId ? item.thread : undefined;
     if (updated) this.recordTurn(vmId, updated);
     else if (item.kind === "snapshot" && !enrichment) for (const thread of threadsOf(shell)) this.recordTurn(vmId, thread);
+    const told = updated ? [updated] : item.kind === "snapshot" && !enrichment ? threadsOf(reported) : [];
+    if (before) for (const thread of told) this.emit("thread", vmId, thread, before.get(thread.id));
     if (updated) this.refreshProjectionSoon(vmId, updated.id);
     const backend = this.fleet.backend(vmId);
     if (item.kind === "snapshot" && !enrichment && backend) void this.saveThreads(vmId, backend, reported, connectSaveMs);

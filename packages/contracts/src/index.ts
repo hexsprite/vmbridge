@@ -662,6 +662,16 @@ export interface Overview {
   /** Where the password is changed instead of the dashboard, such as a Worker's secret. Null when the dashboard changes it. */
   passwordSource: string | null;
   budget: BudgetStatus;
+  notifications: NotificationAddress | null;
+}
+
+export const notificationKinds = ["ntfy", "slack", "webhook"] as const;
+export type NotificationKind = (typeof notificationKinds)[number];
+
+/** Where VM Bridge tells the user about threads. The address is a secret: only its host leaves VM Bridge's server. */
+export interface NotificationAddress {
+  kind: NotificationKind;
+  host: string;
 }
 
 /** The monthly budget and this month's estimated spend against it. */

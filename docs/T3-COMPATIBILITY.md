@@ -30,6 +30,8 @@ On the released 1.1.33 baseline against nightly 6120, 51 of 274 RPC methods were
 
 The first percentage counts compatible methods or routes. The second includes partial support. Every entry has the same weight, so the score does not measure how much of a typical session works.
 
+T3's own phone alerts do not arrive through VM Bridge: they need T3 Connect, whose routes it refuses. VM Bridge sends its own instead, to the address under Settings, Notifications.
+
 These ratings describe how the gateway handles a request. The client may hide a feature when a capability flag is missing. Live command output and PR checks require support from every reporting VM. Force stop, side chats and fresh context are checked again on the target VM. The checker verifies names and totals. It does not run each method or assign its rating.
 
 ## Verification

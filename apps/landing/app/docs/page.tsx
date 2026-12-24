@@ -38,6 +38,7 @@ const groups: DocsGroup[] = [
       { id: "run", title: "Run" },
       { id: "setup", title: "Set up the dashboard" },
       { id: "pair", title: "Pair T3 Code" },
+      { id: "notifications", title: "Notifications" },
       { id: "opencode", title: copy.opencode.title },
       { id: "terminal", title: "VMs from a terminal" },
       { id: "exec", title: "Run a command on a VM" },
@@ -279,6 +280,32 @@ bun run compile        # dist/vmbridge
                   "Remove a device under Settings, Devices to sign it out right away.",
                 ]}
               />
+            </Section>
+
+            <Section id="notifications" title="Notifications">
+              <p>
+                T3&apos;s own phone alerts do not work through VM Bridge: they need T3 Connect on the machine T3 runs on. Instead, under{" "}
+                <strong>Settings</strong>, <strong>Notifications</strong>, give VM Bridge an address. It sends one message when a thread needs an
+                approval or an answer, finishes or fails.
+              </p>
+              <Table
+                head={["Send to", "Address"]}
+                rows={[
+                  ["ntfy, a free phone app", <Code key="n">https://ntfy.sh/your-topic</Code>],
+                  ["Slack", "An incoming webhook"],
+                  [
+                    "Webhook",
+                    <>
+                      Any address that takes a POST with JSON: <Code key="t">title</Code>, <Code key="x">text</Code> and <Code key="u">url</Code>
+                    </>,
+                  ],
+                ]}
+              />
+              <p>
+                A message holds the project&apos;s name, the thread&apos;s title and a link that opens the thread in T3 Code, on any device paired
+                with VM Bridge. Messages and code are never sent. Anyone who knows an ntfy topic can read it, so pick a long, random name. The
+                address is encrypted, and the dashboard shows only its host. A message that could not be sent shows up in Logs.
+              </p>
             </Section>
 
             <Section id="opencode" title={copy.opencode.title}>

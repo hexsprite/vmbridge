@@ -23,6 +23,7 @@ On a budget? Agent37 is the cheapest provider VM Bridge supports.
 - One dashboard for providers, GitHub, agent sign-ins, devices and your VMs.
 - Environment variables, skills and your `AGENTS.md` / `CLAUDE.md` reach every VM.
 - Monthly spending budget with a warning at 80%.
+- A message on your phone or in Slack when a thread needs you, finishes or fails.
 - Secrets are encrypted at rest.
 - Reach it over Tailscale, Cloudflare Tunnel or your local network, or deploy it to Cloudflare
   Workers or Railway.

@@ -18,6 +18,7 @@ import { Hub } from "./gateway/hub.ts";
 import { RemoteBranches } from "./gateway/repos.ts";
 import type { PeerRoutes } from "./gateway/peer-links.ts";
 import { Rpc } from "./gateway/rpc.ts";
+import { Notifications } from "./notifications.ts";
 import { Terminals } from "./gateway/terminals.ts";
 import type { OpenSocket } from "./runtime.ts";
 import { Secrets, Settings } from "./settings.ts";
@@ -77,6 +78,9 @@ export function openBridge(runtime: BridgeRuntime) {
     fleet.emit("changed");
     void hub.credentialsChanged().catch(() => {});
   };
+  const notifications = new Notifications(secrets, settings, store, traffic);
+  hub.on("thread", (vmId, thread, before) => notifications.threadChanged(vmId, thread, before));
+  hub.on("close", () => notifications.close());
   const clones = new Clones(hub);
   const clients = new Clients(db);
   // What a VM's agents pushed before it slept is what the "@" menu lists while it sleeps, when the VM gave no list.
@@ -95,7 +99,7 @@ export function openBridge(runtime: BridgeRuntime) {
     runtime.openCodeDomain,
   );
   const auth = new DashboardAuth(db, secrets, runtime.passwords);
-  return { settings, encryption, key, secrets, store, traffic, agents, skills, fleet, boat, stats, openCodeSessions, pullRequests, usage, budget, hub, gateway, commands, opencode, clients, auth };
+  return { settings, encryption, key, secrets, store, traffic, agents, skills, fleet, boat, stats, openCodeSessions, pullRequests, usage, budget, hub, notifications, gateway, commands, opencode, clients, auth };
 }
 
 export type Bridge = ReturnType<typeof openBridge>;
