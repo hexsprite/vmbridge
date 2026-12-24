@@ -28,6 +28,7 @@ import { accessLabel, failingReason, sinceText } from "@/lib/devices";
 import { Access } from "./Access.tsx";
 import { ago, api, useTick } from "./api.ts";
 import { CopyButton } from "./CopyButton.tsx";
+import { Row, useList } from "./motion.tsx";
 import { Section } from "./Page.tsx";
 
 export function Devices({ overview, traffic }: { overview: Overview; traffic: TrafficEvent[] }) {
@@ -38,6 +39,7 @@ export function Devices({ overview, traffic }: { overview: Overview; traffic: Tr
   const refresh = () => api<PairingLink[]>("/pairing").then(setLinks);
   useEffect(() => void refresh().catch(() => {}), [overview.clients.length]);
 
+  const devices = useList(overview.clients, (client) => client.id);
   const pending = links.filter((link) => !link.redeemedAt && link.expiresAt > now);
 
   return (
@@ -45,7 +47,7 @@ export function Devices({ overview, traffic }: { overview: Overview; traffic: Tr
       <Pair clients={overview.clients} projects={overview.projects} links={links} onCreated={refresh} />
 
       <Section title="Paired devices" actions={overview.clients.length > 0 && <Badge variant="secondary">{overview.clients.length}</Badge>}>
-        {overview.clients.length === 0 ? (
+        {devices.length === 0 ? (
           <Empty className="border border-dashed">
             <EmptyHeader>
               <EmptyMedia variant="icon">
@@ -57,18 +59,22 @@ export function Devices({ overview, traffic }: { overview: Overview; traffic: Tr
           </Empty>
         ) : (
           <ItemGroup className="gap-2">
-            {overview.clients.map((client) => (
-              <Device
-                key={client.id}
-                client={client}
-                access={accessLabel(client.access, overview.projects)}
-                failing={failingReason(client.id, traffic, now)}
-                now={now}
-                busy={manage.busy}
-                onManageLinks={(manageLinks) => void manage.run(() => api(`/clients/${client.id}`, { method: "PUT", body: { manageLinks } }))}
-                onRemove={() => void manage.run(() => api(`/clients/${client.id}`, { method: "DELETE" }))}
-              />
-            ))}
+            {devices.map((row) => {
+              const client = row.item;
+              return (
+                <Row key={row.id} row={row}>
+                  <Device
+                    client={client}
+                    access={accessLabel(client.access, overview.projects)}
+                    failing={failingReason(client.id, traffic, now)}
+                    now={now}
+                    busy={manage.busy}
+                    onManageLinks={(manageLinks) => void manage.run(() => api(`/clients/${client.id}`, { method: "PUT", body: { manageLinks } }))}
+                    onRemove={() => void manage.run(() => api(`/clients/${client.id}`, { method: "DELETE" }))}
+                  />
+                </Row>
+              );
+            })}
           </ItemGroup>
         )}
         {manage.error && <FieldError>{manage.error}</FieldError>}
@@ -221,7 +227,7 @@ export function PairingLinks({ created }: { created: CreatedPairing }) {
   const [selected, setSelected] = useState(() => created.urls.toSorted((a, b) => reach.indexOf(a.kind) - reach.indexOf(b.kind))[0]?.url ?? "");
   const url = created.urls.find((option) => option.url === selected);
   return (
-    <div className="flex flex-col gap-4 rounded-xl border p-4">
+    <div className="rise flex flex-col gap-4 rounded-xl border p-4">
       <FieldDescription>
         Link for <span className="text-foreground">{created.link.name}</span>. Works once, for 15 minutes. Scan it with T3 Code, or copy it into a remote environment.
       </FieldDescription>

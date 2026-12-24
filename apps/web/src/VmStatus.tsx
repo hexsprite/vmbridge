@@ -3,6 +3,7 @@ import { vmStatus, type VmStatus } from "@/lib/vm-status";
 import { cn } from "@/lib/utils";
 import { useTick } from "./api.ts";
 import { money } from "./Costs.tsx";
+import { useChanges } from "./motion.tsx";
 
 const looks: Record<VmStatus["kind"], { dot: string; text: string }> = {
   "needs-you": { dot: "bg-warning", text: "text-warning" },
@@ -17,10 +18,14 @@ const looks: Record<VmStatus["kind"], { dot: string; text: string }> = {
 export const monthCost = ({ month }: VmCost) => (month.partial && month.amount < 0.005 ? "Unknown" : money(month));
 
 export function StatusDot({ dot, text, className, children }: { dot: string; text: string; className?: string; children: string }) {
+  // New words slide in with a new state, and not each time the minutes in them count up.
+  const changes = useChanges(dot);
   return (
-    <span className={cn("flex min-w-0 items-center gap-2 text-[13px]", text, className)}>
-      <span className={cn("size-2 shrink-0 rounded-full", dot)} />
-      <span className="truncate">{children}</span>
+    <span className={cn("flex min-w-0 items-center gap-2 text-[13px] transition-colors duration-300", text, className)}>
+      <span className={cn("size-2 shrink-0 rounded-full transition-colors duration-300", dot)} />
+      <span key={changes} className={cn("truncate", changes > 0 && "swap")}>
+        {children}
+      </span>
     </span>
   );
 }

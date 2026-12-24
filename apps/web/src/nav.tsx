@@ -120,8 +120,8 @@ export function NavIndicator({ box, shown = true, slide, className }: { box: Box
     <span
       aria-hidden
       className={cn(
-        "pointer-events-none absolute top-0 left-0 ease-out motion-reduce:transition-none",
-        slide ? "transition-[transform,width,height,opacity] duration-200" : "transition-opacity duration-150",
+        "pointer-events-none absolute top-0 left-0 motion-reduce:transition-none",
+        slide ? "transition-[transform,width,height,opacity] duration-350 ease-spring" : "transition-opacity duration-150",
         !shown && "opacity-0",
         className,
       )}

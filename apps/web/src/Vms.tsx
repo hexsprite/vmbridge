@@ -17,8 +17,10 @@ import {
 import { Button } from "@/components/ui/button";
 import { ButtonGroup } from "@/components/ui/button-group";
 import { interrupts, isAwake, removeLabel, restartInterrupts, vmTitle, works, type VmAction } from "@/lib/vm-status";
+import { cn } from "@/lib/utils";
 import { api, ApiError } from "./api.ts";
 import { Canvas, NewVm, VmDetails } from "./Canvas.tsx";
+import { usePresence } from "./motion.tsx";
 import { VmList } from "./VmList.tsx";
 
 const views = [
@@ -102,6 +104,9 @@ export function Vms({ overview, traffic, onPair }: { overview: Overview; traffic
   const opener = useRef<Element | null>(null);
   const asker = useRef<Element | null>(null);
   const vm = overview.vms.find((entry) => entry.id === selected) ?? null;
+  const details = usePresence(vm, 200);
+  const panel = useRef<HTMLElement>(null);
+  useEffect(() => panel.current?.focus({ preventScroll: true }), [vm?.id]);
 
   const select = useCallback((id: string | null) => {
     if (id) opener.current = document.activeElement;
@@ -196,7 +201,21 @@ export function Vms({ overview, traffic, onPair }: { overview: Overview; traffic
       ) : (
         <Canvas overview={overview} traffic={traffic} selected={selected} controls={controls} onSelect={select} onAct={act} onPair={onPair} />
       )}
-      {vm && <VmDetails key={vm.id} vm={vm} overview={overview} busy={pending.has(vm.id)} onAct={act} onClose={() => select(null)} />}
+      {details.shown && (
+        // One panel for every VM: picking another changes what is in it, and the panel stays.
+        <aside
+          ref={panel}
+          tabIndex={-1}
+          aria-label={vmTitle(details.shown, overview.projects)}
+          inert={details.leaving}
+          className={cn(
+            details.leaving ? "panel-out" : "panel-in",
+            "absolute inset-x-2 bottom-2 z-10 flex max-h-[65%] flex-col rounded-xl border bg-card shadow-2xl shadow-black outline-none sm:inset-x-auto sm:top-3 sm:right-3 sm:bottom-3 sm:max-h-none sm:w-[400px]",
+          )}
+        >
+          <VmDetails key={details.shown.id} vm={details.shown} overview={overview} busy={pending.has(details.shown.id)} onAct={act} onClose={() => select(null)} />
+        </aside>
+      )}
       <Confirm
         action={asking.action}
         open={asking.open}

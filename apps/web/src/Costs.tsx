@@ -12,6 +12,7 @@ import { hoursPerMonth, isAwake, removeLabel, unusedVms, vmTitle } from "@/lib/v
 import { ago, api, useTick } from "./api.ts";
 import { ProviderLogo } from "./brand.tsx";
 import { BudgetSection } from "./Budget.tsx";
+import { Rolling } from "./motion.tsx";
 import { Section } from "./Page.tsx";
 import { rate, unitPrice } from "./price.tsx";
 import { Confirm } from "./Vms.tsx";
@@ -267,11 +268,13 @@ function Report({ report, added }: { report: UsageReport; added: string[] }) {
   );
 }
 
-export function Tile({ label, className, children }: { label: string; className?: string; children: React.ReactNode }) {
+export function Tile({ label, className, children }: { label: string; className?: string; children: string | number }) {
   return (
     <div className={cn("flex flex-col gap-1 rounded-xl border p-4", className)}>
       <span className="text-xs text-muted-foreground">{label}</span>
-      <span className="text-xl font-semibold tabular-nums">{children}</span>
+      <span className="text-xl font-semibold">
+        <Rolling>{children}</Rolling>
+      </span>
     </div>
   );
 }
@@ -307,14 +310,14 @@ export function Bars({ rows }: { rows: { key: string; title: React.ReactNode; de
   const max = Math.max(1, ...rows.map((row) => row.value));
   return (
     <div className="flex flex-col gap-4">
-      {rows.map((row) => (
+      {rows.map((row, index) => (
         <div key={row.key} className="flex flex-col gap-1.5">
           <div className="flex items-baseline justify-between gap-3 text-sm">
             <span className="flex min-w-0 items-center gap-2 font-medium">{row.title}</span>
             <span className="shrink-0 tabular-nums">{row.extra ?? row.figure}</span>
           </div>
           <div className="h-1.5 overflow-hidden rounded-full bg-muted">
-            <div className="h-full rounded-full bg-primary" style={{ width: `${(row.value / max) * 100}%` }} />
+            <div className="fill h-full rounded-full bg-primary" style={{ transform: `translateX(${(row.value / max) * 100 - 100}%)`, animationDelay: `${Math.min(index, 8) * 45}ms` }} />
           </div>
           <div className="flex justify-between gap-3 text-xs text-muted-foreground">
             <span className="truncate">{row.detail}</span>

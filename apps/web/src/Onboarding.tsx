@@ -14,6 +14,7 @@ import { AgentLogo, Logo, ProviderLogo } from "./brand.tsx";
 import { agentNames, AgentSection, githubTokenHint, GitHubTokenRisks, githubTokenUrl, Providers, ProviderStatus } from "./Accounts.tsx";
 import { CopyButton } from "./CopyButton.tsx";
 import { PairingLinks } from "./Devices.tsx";
+import { shake } from "./motion.tsx";
 
 const steps = [
   { id: "password", label: "Password", icon: SquareLock02Icon },
@@ -202,14 +203,6 @@ function ActionButton({ busy = false, disabled, className, children, ...props }:
       {children}
     </Button>
   );
-}
-
-const reducedMotion = () => matchMedia("(prefers-reduced-motion: reduce)").matches;
-
-/** A short shake for a refused form. */
-function shake(element: HTMLElement | null) {
-  if (!element || reducedMotion()) return;
-  element.animate({ transform: ["translateX(0)", "translateX(-6px)", "translateX(5px)", "translateX(-3px)", "translateX(0)"] }, { duration: 320, easing: "ease-out" });
 }
 
 // The setup code rides in the fragment, which never reaches the server or its logs. It is read once as the page loads
