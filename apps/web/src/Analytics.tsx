@@ -133,7 +133,7 @@ function Report({ report, label }: { report: AnalyticsReport; label: (id: PastPr
         )}
       </Section>
 
-      <div className="grid items-start gap-10 xl:grid-cols-2">
+      <div className="grid grid-cols-1 items-start gap-10 xl:grid-cols-2">
         {report.sizes.length > 0 && (
           <Section title="Sizes">
             <Rows

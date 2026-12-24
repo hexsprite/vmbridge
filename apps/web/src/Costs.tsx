@@ -81,7 +81,7 @@ function Report({ report, added }: { report: UsageReport; added: string[] }) {
         </p>
       </div>
 
-      <div className="grid items-start gap-10 xl:grid-cols-2">
+      <div className="grid grid-cols-1 items-start gap-10 xl:grid-cols-2">
         {report.vms.length === 0 ? (
           <Empty className="border border-dashed xl:col-span-2">
             <EmptyHeader>
