@@ -1,6 +1,6 @@
 // What `vmbridge opencode`, `codex`, `claude`, `pi` and `grok` share: a worktree of this repository on one of VM Bridge's
 // VMs with an agent ready in it, the agent's app in this terminal, then tidying up.
-import type { LaunchKind, OpenCodeLaunchEvent, OpenCodeWorktrees } from "@vmbridge/contracts";
+import type { LaunchKind, OpenCodeLaunchEvent, OpenCodeWorktree, OpenCodeWorktrees } from "@vmbridge/contracts";
 import { launchView, oneLine, type LaunchView, type Prompt, type Ready } from "./launch-view.ts";
 import { ask, type SignIn } from "./sign-in.ts";
 import { pickWorktree, worktreeList } from "./worktree-picker.ts";
@@ -74,33 +74,42 @@ export async function launch(agent: TerminalAgent, options: { branch?: string })
 }
 
 /**
- * Opens one of this repository's worktrees made for this agent again: the one named, or one picked from those VM Bridge
- * noted, last used first. Listing wakes no VM.
+ * Opens one of this repository's sessions again, in the agent it was made for: the one named, or one picked from those
+ * VM Bridge noted, last used first. With one agent it is only among that one's. Listing wakes no VM.
  */
-export async function resume(agent: TerminalAgent, name: string | undefined) {
+export async function resume(agents: TerminalAgent[], name: string | undefined) {
+  const only = agents.length === 1 ? agents[0]! : null;
   const found = await repository();
-  if (!name) {
-    const list = async (noted: boolean) => {
-      const { response } = await ask(`/api/vmbridge/${agent.kind}?${new URLSearchParams({ remote: found.remote, ...(noted ? { noted: "1" } : {}) })}`, { method: "GET" });
-      return (await response.json()) as OpenCodeWorktrees;
-    };
-    const interactive = process.stdin.isTTY && process.stdout.isTTY;
-    // What VM Bridge noted shows at once. What the VMs and GitHub say about it follows into the open list.
-    const checked = list(false);
-    checked.catch(() => {});
-    let shown = await (interactive ? list(true) : checked);
-    if (interactive && !shown.worktrees.length) shown = await checked;
-    const { project, worktrees } = shown;
-    if (!project || worktrees.length === 0) {
-      return console.log(`No worktrees of ${project ?? "this repository"} to open again. Start one with \`vb ${agent.kind}\`.`);
-    }
-    if (!interactive) return console.log(worktreeList(agent.kind, project, worktrees, Date.now()).join("\n"));
-    const picked = await pickWorktree(project, worktrees, checked.then((fresh) => fresh.worktrees));
-    if (!picked) return;
-    name = picked;
+  const again = (agent: TerminalAgent, name: string) => open(agent, Promise.resolve(found), () => ({ branch: null, resume: name }), []);
+  if (only && name) return again(only, name);
+
+  const list = async (noted: boolean) => {
+    const { response } = await ask(`/api/vmbridge/${only?.kind ?? "worktrees"}?${new URLSearchParams({ remote: found.remote, ...(noted ? { noted: "1" } : {}) })}`, { method: "GET" });
+    return (await response.json()) as OpenCodeWorktrees;
+  };
+  const inItsAgent = ({ agent, name }: Pick<OpenCodeWorktree, "agent" | "name">) => again(only ?? agents.find(({ kind }) => kind === agent)!, name);
+  if (name) {
+    const named = async (noted: boolean) => (await list(noted)).worktrees.find((worktree) => worktree.name === name);
+    const worktree = (await named(true)) ?? (await named(false));
+    if (!worktree) throw new Error(`No session ${name} in this repository. \`vb resume\` lists those there are.`);
+    return inItsAgent(worktree);
   }
-  const resumed = name;
-  await open(agent, Promise.resolve(found), () => ({ branch: null, resume: resumed }), []);
+
+  const interactive = process.stdin.isTTY && process.stdout.isTTY;
+  // What VM Bridge noted shows at once. What the VMs and GitHub say about it follows into the open list.
+  const checked = list(false);
+  checked.catch(() => {});
+  let shown = await (interactive ? list(true) : checked);
+  if (interactive && !shown.worktrees.length) shown = await checked;
+  const { project, worktrees } = shown;
+  if (!project || worktrees.length === 0) {
+    return console.log(`No sessions in ${project ?? "this repository"} to open again. Start one with \`vb ${only?.kind ?? "claude"}\`.`);
+  }
+  const labels = Object.fromEntries(agents.map(({ kind, label }) => [kind, label])) as Record<LaunchKind, string>;
+  const listed = { project, labels, only: only?.kind ?? null };
+  if (!interactive) return console.log(worktreeList(listed, worktrees, Date.now()).join("\n"));
+  const picked = await pickWorktree(listed, worktrees, checked.then((fresh) => fresh.worktrees));
+  if (picked) await inItsAgent(picked);
 }
 
 /** Launches the agent on a VM as `target` says, runs its app here, then tidies the worktree up. */
@@ -133,7 +142,7 @@ async function open(
   } finally {
     // The terminal is still the view's when the agent never took it, with a prompt that would be lost.
     view.fail();
-    // VM Bridge answers at once and removes the worktree in the background, unless it holds work.
+    // VM Bridge answers at once and removes the worktree in the background, unless it was used.
     await fetch(new URL(path, session.url), {
       method: "DELETE",
       headers: { authorization: `Bearer ${session.token}`, "content-type": "application/json" },
@@ -141,6 +150,6 @@ async function open(
       signal: AbortSignal.timeout(5_000),
     }).catch(() => {});
     process.off("SIGINT", ignore);
-    console.log(oneLine(`Cleaning up ${ready.branch} in the background. If it has work, \`vb ${agent.kind} resume ${ready.name}\` opens it again.`));
+    console.log(oneLine(`Open this session again with \`vb resume ${ready.name}\`. If you never used it, it is removed.`));
   }
 }

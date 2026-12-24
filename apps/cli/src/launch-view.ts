@@ -100,6 +100,21 @@ export type Paint = ReturnType<typeof painter>;
 /** Text that came from a VM, such as a prompt or an error, may hold control characters, which would act on this terminal. */
 export const oneLine = (text: string) => text.replace(/\p{Cc}/gu, " ");
 
+const graphemes = new Intl.Segmenter();
+
+/** Text cut to `width` columns with an ellipsis. Emoji and many Asian letters take two. */
+export function cut(text: string, width: number) {
+  if (Bun.stringWidth(text) <= width) return text;
+  let room = width - 1;
+  let out = "";
+  for (const { segment } of graphemes.segment(text)) {
+    room -= Bun.stringWidth(segment);
+    if (room < 0) break;
+    out += segment;
+  }
+  return width > 0 ? `${out}…` : "";
+}
+
 /** Joins segments into one line no wider than `width`, cutting the text, never the colours, with an ellipsis. */
 export function line(segments: Segment[], width: number, paint: Paint) {
   let room = width;
@@ -107,10 +122,9 @@ export function line(segments: Segment[], width: number, paint: Paint) {
   for (const [tone, given] of segments) {
     if (room <= 0) break;
     const text = oneLine(given);
-    const chars = [...text];
-    const fits = chars.length <= room;
-    out += paint(tone, fits ? text : `${chars.slice(0, Math.max(0, room - 1)).join("")}…`);
-    room -= fits ? chars.length : room;
+    const shown = cut(text, room);
+    out += paint(tone, shown);
+    room = shown === text ? room - Bun.stringWidth(text) : 0;
   }
   return out;
 }
@@ -196,6 +210,7 @@ export function summary(launch: Launch, ready: Ready, now: number, width: number
 export interface Output {
   isTTY?: boolean;
   columns?: number;
+  rows?: number;
   write(text: string): unknown;
   getColorDepth?(): number;
 }

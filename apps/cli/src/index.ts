@@ -39,6 +39,7 @@ Usage:
   vmbridge pi resume [<id>]                            Open a worktree again, picked from a list
   vmbridge grok [--branch <name>]                      Open Grok Build on a VM, in a new worktree of this repository
   vmbridge grok resume [<id>]                          Open a worktree again, picked from a list
+  vmbridge resume [<id>]                               Open any agent's session again, picked from a list
   vmbridge login <pairing link>                        Sign this terminal in to VM Bridge on another machine
 
 \`vb\` is a short name for \`vmbridge\`.
@@ -243,7 +244,7 @@ async function main() {
 
   const agent = terminalAgents.find((entry) => entry.kind === command);
   if (agent) {
-    if (subcommand === "resume") return resume(agent, positionals[2]);
+    if (subcommand === "resume") return resume([agent], positionals[2]);
     if (subcommand) throw new Error(`Unknown command: vmbridge ${command} ${subcommand}. Run vmbridge --help.`);
     return launch(agent, { branch: values.branch });
   }
@@ -251,6 +252,8 @@ async function main() {
   switch (command) {
     case "run":
       return run(serverOptions(values));
+    case "resume":
+      return resume(terminalAgents, subcommand);
     case "stop":
       return stop();
     case "update":
