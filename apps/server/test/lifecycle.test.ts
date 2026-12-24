@@ -141,8 +141,10 @@ function setup(skillRoots?: string[]) {
   };
   /** What Codex's server on the VM says of its turns, and how often VM Bridge started and stopped it. */
   const codex = { answer: "down", starts: 0, stops: 0, startGate: undefined as ReturnType<typeof gate> | undefined };
+  /** The worktrees in the VM's checkout, as `listWorktreesProgram` prints them. */
+  const worktrees = { list: "" };
   /** What Claude Code does in vb's terminals on the VM. */
-  const claude = { open: false, busy: false };
+  const claude = { open: false, busy: false, prompt: null as { text: string; at: number } | null };
   /** What each skills sync sent, and the order skill syncs and T3 starts happened in. */
   const synced: { skills: { name: string; files?: unknown[] }[]; instructions: { agent: string; text: string }[] }[] = [];
   const order: string[] = [];
@@ -185,12 +187,19 @@ function setup(skillRoots?: string[]) {
       return ok();
     }
     if (program.includes("-terminals")) {
+      // What each worktree asked about does, as the only session on the VM does it.
+      if (program.includes("lastPrompt(worktree)")) {
+        const asked = program.match(/"worktree":/g) ?? [];
+        return ok(JSON.stringify(asked.map(() => ({ state: claude.busy ? "working" : "waiting", prompt: claude.prompt }))));
+      }
       if (!program.includes("printf open")) return ok(claude.busy ? "busy" : "idle");
       // It answers once one that was left has ended.
       if (!claude.open) claude.busy = false;
       return ok(claude.open ? "open" : "");
     }
     if (program.includes("git worktree remove")) return ok("removed");
+    if (program.includes('for path in')) return ok(worktrees.list);
+    if (program.includes("branch --show-current") || program.includes("rev-parse --abbrev-ref HEAD")) return ok("fix/login");
     Object.assign(files, programFiles(program));
     for (const [, paths] of program.matchAll(/^rm -f (.+)$/gm)) for (const path of paths!.split(" ")) delete files[path];
     const incoming = Object.entries(files).find(([path]) => path.startsWith("/workspace/.vmbridge/codex/auth.json.incoming-"));
@@ -292,7 +301,7 @@ function setup(skillRoots?: string[]) {
     return fleet;
   };
   const fleet = newFleet();
-  return { t3, db, store, settings, secrets, fleet, newFleet, driver, box, events, traffic, recorded, signIns, agents, files, server, t3Install, opencode, codex, claude, skills, synced, order, calls };
+  return { t3, db, store, settings, secrets, fleet, newFleet, driver, box, events, traffic, recorded, signIns, agents, files, server, t3Install, opencode, codex, claude, worktrees, skills, synced, order, calls };
 }
 
 describe("cancelling project setup", () => {
@@ -1881,6 +1890,25 @@ describe("Codex on a VM", () => {
     codex.answer = "idle";
     expect(await fleet.removeWorktree(vm.id, "p1", "ab12cd34", "codex")).toEqual({ removed: true });
   });
+
+  test("keeps a worktree with a conversation to go back to until it is old, whether VM Bridge noted the prompt or the VM has it", async () => {
+    const { fleet, store, codex, claude } = setup();
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    store.insertProject({ id: "p1", url: "https://github.com/acme/app.git", branch: null, title: "app", createdAt: 0 });
+    store.addProjectVm("p1", vm.id);
+    store.setCheckout("p1", vm.id, "/workspace/app");
+    codex.answer = "idle";
+    const remove = (agent: "codex" | "claude", options?: { prompted?: boolean; old?: boolean }) => fleet.removeWorktree(vm.id, "p1", "ab12cd34", agent, options);
+    expect(await remove("codex", { prompted: true })).toEqual({ removed: false, branch: "fix/login" });
+    expect(await remove("codex", { prompted: true, old: true })).toEqual({ removed: true });
+
+    claude.prompt = { text: "why does it wake twice?", at: 1 };
+    expect(await remove("claude")).toEqual({ removed: false, branch: "fix/login", prompt: "why does it wake twice?" });
+    expect(await remove("claude", { old: true })).toMatchObject({ removed: true });
+    claude.prompt = null;
+    expect(await remove("claude")).toEqual({ removed: true });
+  });
 });
 
 describe("idle sleep", () => {
@@ -1983,6 +2011,21 @@ describe("idle sleep", () => {
     claude.busy = true;
     await fleet.ensure(vm.id);
     expect(await fleet.removeWorktree(vm.id, "p1", "ab12cd34", "claude")).toEqual({ removed: true });
+  });
+
+  test("notes the last prompt and branch of each session on the way, for the resume list, and sleeps all the same", async () => {
+    const { fleet, hub, store, events, claude, worktrees } = idleFleet();
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    store.insertProject({ id: "p1", url: "https://github.com/acme/app.git", branch: null, title: "app", createdAt: 0 });
+    store.addProjectVm("p1", vm.id);
+    store.setCheckout("p1", vm.id, "/workspace/app");
+    store.addOpenCodeWorktree({ projectId: "p1", vmId: vm.id, agent: "claude", name: "ab12cd34", branch: "claude/ab12cd34", base: "main" }, 1);
+    worktrees.list = "ab12cd34\tfix/login\t1\n";
+    claude.prompt = { text: "fix the\n login", at: 5 };
+    await hub.sweep(later());
+    expect(events).toEqual(["create", "wake", "sleep"]);
+    expect(store.openCodeWorktrees("p1")).toMatchObject([{ branch: "fix/login", lastPrompt: "fix the login", lastUsedAt: 5, unused: 0 }]);
   });
 
   test("a failed scheduled wake retries and starts OpenCode without waiting for T3", async () => {

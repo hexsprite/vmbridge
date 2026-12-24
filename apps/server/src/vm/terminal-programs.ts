@@ -31,7 +31,12 @@ export interface TerminalProgram {
    * `children` and `environment` (see `helpers` and `busyScript`).
    */
   idle: string;
-  /** A JavaScript function of a worktree: the last prompt the user sent there. It can use `read`, `newest` and `lastEntry`. */
+  /**
+   * A JavaScript function of its process ID: whether it stopped at a question for the user, such as for a permission.
+   * Without one, a question shows as work.
+   */
+  asks?: string;
+  /** A JavaScript function of a worktree: the last prompt the user sent there, as `lastEntry` answers it. It can use `read` and `newest` too. */
   lastPrompt: string;
 }
 
@@ -84,14 +89,17 @@ if (pid) {
   process.stdout.write(pid);
 }`;
 
-/** Prints `idle` when none of these agents is working on the VM, else `busy`. */
-const busyScript = `${helpers}
+/** What an agent's `idle` and `asks` look with. */
+const lookers = `${helpers}
 const [proc] = process.argv.slice(1);
 const children = (pid) => list(proc).flatMap((id) => {
   const stat = read(proc + "/" + id + "/stat");
   const [state, parent, group] = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
   return parent === pid && state !== "Z" ? [{ id, group }] : [];
-});
+});`;
+
+/** Prints `idle` when none of these agents is working on the VM, else `busy`. */
+const busyScript = `${lookers}
 const isIdle = (base, variable, idle) => list(base).every((repo) => list(base + "/" + repo).every((name) => {
   const folder = base + "/" + repo + "/" + name;
   const pid = running(proc, variable, folder);
@@ -132,28 +140,52 @@ node -e ${quote(joinScript)} /proc ${variable(program)} ${quote(folder)} ${progr
   return pid ? Number(pid) : null;
 }
 
-/** Prints the last prompt the user sent in a worktree, or nothing. */
-const promptScript = (program: TerminalProgram) => `${helpers}
+/** What an agent's `lastPrompt` reads with. */
+const logs = `
 // The log last written in a folder. A conversation opened again goes on in its old one.
 const newest = (folder) => list(folder).map((name) => folder + "/" + name).filter((path) => path.endsWith(".jsonl"))
   .sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs)[0] ?? "";
-// What "pick" makes of the last entry of a log it takes. The very last may be half written.
+// Commands that only look something up or change a setting are no prompts.
+const aside = /^\\/(autocompact|clear|compact|config|effort|exit|help|login|logout|model|new|plugins|quit|resume|status|theme|usage)\\b/;
+// What "pick" makes of the last entry of a log it takes, and when that was. The very last may be half written.
 const lastEntry = (path, pick) => {
   const lines = read(path).split("\\n");
   for (let at = lines.length - 1; at >= 0; at--) {
     try {
-      const found = pick(JSON.parse(lines[at]));
-      if (found) return found;
+      const entry = JSON.parse(lines[at]);
+      const text = pick(entry);
+      if (text && !aside.test(text)) return { text, at: new Date(entry.timestamp).getTime() || 0 };
     } catch {}
   }
-};
-process.stdout.write((${program.lastPrompt})(process.argv[1]) ?? "");`;
+};`;
 
-/** The last prompt the user sent to the agent in a worktree, from the agent's own files, or undefined when there is none. */
-export async function lastPrompt(box: Box, program: TerminalProgram, worktree: string) {
+/** Whether an agent goes on by itself, or waits for its user: at its prompt, at a question, or because it has ended. */
+export type SessionState = "working" | "waiting";
+
+export interface ProgramSession {
+  state: SessionState;
+  /** The last prompt the user sent there, from the agent's own files, and when, in ms. Null when there is none. */
+  prompt: { text: string; at: number } | null;
+}
+
+/** Prints a `ProgramSession` for each worktree given, in order. */
+const sessionsScript = `${lookers}
+${logs}
+const programs = { ${terminalPrograms.map(({ kind, idle, asks, lastPrompt }) => `${kind}: { idle: ${idle}, asks: ${asks ?? "() => false"}, lastPrompt: ${lastPrompt} }`).join(",\n")} };
+process.stdout.write(JSON.stringify(JSON.parse(process.argv[2]).map(({ kind, variable, folder, worktree }) => {
+  const { idle, asks, lastPrompt } = programs[kind];
+  const pid = running(proc, variable, folder);
+  return { state: pid === null || asks(pid) || idle(pid, folder) ? "waiting" : "working", prompt: lastPrompt(worktree) ?? null };
+})));`;
+
+/** What these agents do in their worktrees on this VM, by worktree. */
+export async function programSessions(box: Box, worktrees: { program: TerminalProgram; worktree: string }[]) {
+  if (!worktrees.length) return new Map<string, ProgramSession>();
+  const asked = worktrees.map(({ program, worktree }) => ({ kind: program.kind, variable: variable(program), folder: folderOf(program, worktree), worktree }));
   const script = `. ${root}/env
-node -e ${quote(promptScript(program))} ${quote(worktree)}`;
-  return (await runProgram(box, script, `Reading ${program.label}'s last prompt`, 30_000)) || undefined;
+node -e ${quote(sessionsScript)} /proc ${quote(JSON.stringify(asked))}`;
+  const sessions = JSON.parse(await runProgram(box, script, "Reading agents' sessions", 30_000)) as ProgramSession[];
+  return new Map(worktrees.map(({ worktree }, at) => [worktree, sessions[at]!]));
 }
 
 /** Whether one of these agents is working in a terminal on this VM, so it must not sleep or restart now. */

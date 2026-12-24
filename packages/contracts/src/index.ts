@@ -952,15 +952,19 @@ export interface OpenCodeWorktreeStatus {
   ports: number[];
 }
 
-/** A worktree `vmbridge opencode resume` can open again, as `GET /api/vmbridge/opencode?remote=` lists them. */
+/** A worktree `vmbridge resume` can open again, as `GET /api/vmbridge/worktrees?remote=` lists them. */
 export interface OpenCodeWorktree {
   name: string;
+  /** The agent it was made for, which opens it again. */
+  agent: LaunchKind;
   /** The branch it is on, as its VM last said. It starts as `<agent>/<name>`, and an agent may switch it. */
   branch: string;
   base: string | null;
   vm: string;
   /** Whether its VM sleeps, so opening it wakes the VM first. */
   asleep: boolean;
+  /** Whether the agent works on its own now or waits for the user. Null while the VM sleeps or has not said. */
+  state: "working" | "waiting" | null;
   /** The branch's pull request on GitHub, when it has one and VM Bridge could ask. */
   pullRequest: PullRequest | null;
   /** The start of the last prompt in it. */
@@ -970,7 +974,7 @@ export interface OpenCodeWorktree {
   lastUsedAt: string;
 }
 
-/** `GET /api/vmbridge/opencode?remote=`: the repository's project and its worktrees, last used first. */
+/** `GET /api/vmbridge/worktrees?remote=`: the repository's project and its worktrees, last used first. `/api/vmbridge/opencode` and its like answer one agent's. */
 export interface OpenCodeWorktrees {
   project: string | null;
   worktrees: OpenCodeWorktree[];

@@ -478,6 +478,8 @@ export const migrations = [
   moveLegacySizes(),
   // `vmbridge codex` and `vmbridge claude` make worktrees too. Those from before are all OpenCode's.
   `ALTER TABLE opencode_worktrees ADD COLUMN agent TEXT NOT NULL DEFAULT 'opencode';`,
+  // Whether its VM last said that nobody prompted an agent in it and it holds no work, so `vmbridge resume` leaves it out.
+  `ALTER TABLE opencode_worktrees ADD COLUMN unused INTEGER NOT NULL DEFAULT 0;`,
 ];
 
 /**

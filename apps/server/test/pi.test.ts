@@ -5,7 +5,7 @@ import type { Hub } from "../src/gateway/hub.ts";
 import { isAgentReport, terminalAgents } from "../src/gateway/terminal-launch.ts";
 import { claude } from "../src/vm/claude.ts";
 import { pi } from "../src/vm/pi.ts";
-import { forgetProgram, installProgram, lastPrompt, markerOf, prepareProgram, programsBusy } from "../src/vm/terminal-programs.ts";
+import { forgetProgram, installProgram, markerOf, prepareProgram, programsBusy, programSessions } from "../src/vm/terminal-programs.ts";
 import { vm, worktree } from "./terminal-vm.ts";
 
 const root = "/workspace/.vmbridge";
@@ -193,24 +193,39 @@ describe("whether Pi is working", () => {
   });
 });
 
-describe("the last prompt in a worktree", () => {
+describe("what an agent does in a worktree", () => {
   const lines = (...entries: unknown[]) => entries.map((entry) => `${JSON.stringify(entry)}\n`).join("");
+  const at10 = Date.parse("2026-12-01T10:00:00Z");
+  const session = async (box: Parameters<typeof programSessions>[0], program: typeof pi) => (await programSessions(box, [{ program, worktree }])).get(worktree)!;
 
-  test("is read from the conversation Pi last wrote to", async () => {
+  test("comes with the last prompt of the conversation Pi last wrote to", async () => {
     const { at, box, write } = vm(pi);
-    expect(await lastPrompt(box, pi, worktree)).toBeUndefined();
+    expect(await session(box, pi)).toEqual({ state: "waiting", prompt: null });
     const folder = `${root}/pi/sessions/--${at(worktree).slice(1).replaceAll("/", "-")}--`;
-    const said = (role: string, ...texts: string[]) => ({ type: "message", message: { role, content: texts.map((text) => ({ type: "text", text })) } });
+    const said = (role: string, ...texts: string[]) => ({ type: "message", timestamp: new Date(at10).toISOString(), message: { role, content: texts.map((text) => ({ type: "text", text })) } });
     write(`${folder}/2026-01-01_a.jsonl`, lines({ type: "session" }, said("user", "first"), said("user", "fix the 'login'\npage"), said("assistant", "Done.")) + '{"type":"mess');
     write(`${folder}/2026-01-02_b.jsonl`, lines({ type: "session" }, said("user", "older")));
     utimesSync(at(`${folder}/2026-01-02_b.jsonl`), 1, 1);
-    expect(await lastPrompt(box, pi, worktree)).toBe("fix the 'login'\npage");
+    expect(await session(box, pi)).toEqual({ state: "waiting", prompt: { text: "fix the 'login'\npage", at: at10 } });
   });
 
-  test("is read from Claude Code's own history, past the prompts of other worktrees", async () => {
+  test("comes with the last prompt in Claude Code's own history, past other worktrees' and its own app commands", async () => {
     const { at, box, write } = vm(claude);
-    expect(await lastPrompt(box, claude, worktree)).toBeUndefined();
-    write(`${root}/claude/history.jsonl`, lines({ display: "first", project: at(worktree) }, { display: "second", project: at(worktree) }, { display: "elsewhere", project: "/other" }));
-    expect(await lastPrompt(box, claude, worktree)).toBe("second");
+    expect((await session(box, claude)).prompt).toBeNull();
+    const here = (display: string, timestamp: number) => ({ display, timestamp, project: at(worktree) });
+    const other = { display: "elsewhere", timestamp: at10 + 5, project: "/other" };
+    write(`${root}/claude/history.jsonl`, lines(here("/model", at10), other));
+    expect((await session(box, claude)).prompt).toBeNull();
+    write(`${root}/claude/history.jsonl`, lines(here("first", at10), here("/review the login", at10 + 1), here("/usage", at10 + 2), here("/model opus", at10 + 3), other));
+    expect((await session(box, claude)).prompt).toEqual({ text: "/review the login", at: at10 + 1 });
+  });
+
+  test("says whether Claude Code works, or waits for its user at the prompt or at a question", async () => {
+    const { box, open, write } = vm(claude);
+    open(42);
+    for (const [status, state] of [["busy", "working"], ["idle", "waiting"], ["waiting", "waiting"]] as const) {
+      write(`${root}/claude/sessions/42.json`, JSON.stringify({ status }));
+      expect((await session(box, claude)).state).toBe(state);
+    }
   });
 });

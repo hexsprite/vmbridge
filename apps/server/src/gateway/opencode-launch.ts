@@ -3,13 +3,16 @@
 import { launchKinds, type AgentTerminal, type LaunchKind, type OpenCodeLaunchEvent, type OpenCodeWorktrees, type PullRequest } from "@vmbridge/contracts";
 import { newToken } from "../auth/tokens.ts";
 import { message, WorktreeGone } from "../fleet.ts";
+import type { SessionState } from "../vm/terminal-programs.ts";
 import { fetchPullRequest } from "../github.ts";
 import { providers } from "../providers/index.ts";
+import { sleep } from "../runtime.ts";
 import type { Store } from "../store.ts";
 import type { Traffic } from "../traffic.ts";
 import type { Clones } from "./clones.ts";
 import type { Hub } from "./hub.ts";
 import { githubName } from "./repos.ts";
+import { madeFor, syncWorktrees } from "./worktree-sessions.ts";
 import { openCodePrefix, promptText } from "./opencode.ts";
 import { issueSession } from "./opencode-auth.ts";
 
@@ -78,6 +81,9 @@ function openCodeAgent({ store, hub }: Deps): LaunchAgent {
   };
 }
 
+/** Where the worktrees of a repository made for any agent are listed. */
+export const worktreesPath = "/api/vmbridge/worktrees";
+
 /** The agent an address under `/api/vmbridge/` launches, or null when it names none. */
 export function launchedAgent(path: string): LaunchKind | null {
   return launchKinds.find((agent) => path === `/api/vmbridge/${agent}`) ?? null;
@@ -85,13 +91,15 @@ export function launchedAgent(path: string): LaunchKind | null {
 
 /**
  * `/api/vmbridge/<agent>`, such as `/api/vmbridge/opencode`. POST starts the agent in a new worktree, or one made before
- * (see `launch`). DELETE, sent when the terminal app closes, removes that worktree unless it holds work. GET lists the
- * worktrees of a repository made for that agent.
+ * (see `launch`). DELETE, sent when the terminal app closes, removes that worktree unless it was used. GET lists the
+ * worktrees of a repository made for that agent, or for any agent at `worktreesPath`.
  */
 export function openCodeLauncher(deps: Deps) {
   const agents: Partial<Record<LaunchKind, LaunchAgent>> = { ...deps.agents, opencode: openCodeAgent(deps) };
   return async (request: Request, clientId?: string): Promise<Response> => {
-    const kind = launchedAgent(new URL(request.url).pathname);
+    const { pathname } = new URL(request.url);
+    if (pathname === worktreesPath && request.method === "GET") return await list(deps, null, request);
+    const kind = launchedAgent(pathname);
     const agent = kind && agents[kind];
     if (!agent) return new Response("Not Found", { status: 404 });
     if (request.method === "GET") return await list(deps, kind, request);
@@ -224,18 +232,40 @@ async function launch({ store, hub, clones, traffic }: Deps, kind: LaunchKind, a
   return new Response(stream, { headers: { "content-type": "application/x-ndjson", "cache-control": "no-store" } });
 }
 
+/** How long a worktree whose work is all pushed stays without use, for its conversation. */
+const keptMs = 14 * 24 * 60 * 60_000;
+
+/** Removes a project's worktrees on an awake VM that nobody used for `keptMs`, but none that holds work which is nowhere else. */
+async function removeOld({ store, hub, traffic }: Deps, projectId: string, vmId: string) {
+  const old = () => store.openCodeWorktrees(projectId).filter((row) => row.vmId === vmId && row.lastUsedAt < Date.now() - keptMs);
+  const unsaved = await hub.fleet.unsavedOn(vmId, projectId, old());
+  if (!unsaved) return;
+  for (const { name, agent } of old().filter((row) => !unsaved.has(row.name))) {
+    // Someone may have opened it while the ones before it were removed.
+    if (!old().some((row) => row.name === name)) continue;
+    const { removed } = await hub.fleet.removeWorktree(vmId, projectId, name, agent, { old: true });
+    if (!removed) continue;
+    store.removeOpenCodeWorktree(projectId, name);
+    traffic.record({ kind: "system", operation: `Worktree ${name} removed after 14 days without use`, vmId, status: "ok" });
+  }
+}
+
 /**
- * Removes a worktree `launch` made, once the terminal app closes, unless it holds work or an agent may be using it. It
- * answers at once and removes in the background, so the terminal does not wait on the VM. On Cloudflare the Durable
- * Object keeps running after it answers, as it does for VM Bridge's other background work.
+ * Removes a worktree `launch` made, once the terminal app closes, unless it holds work, a prompt was sent in it or an
+ * agent may be using it. Then those nobody used for long go too. It answers at once and removes in the background, so
+ * the terminal does not wait on the VM. On Cloudflare the Durable Object keeps running after it answers, as it does for
+ * VM Bridge's other background work.
  */
-async function finish({ store, hub, traffic }: Deps, kind: LaunchKind, agent: LaunchAgent, request: Request) {
+async function finish(deps: Deps, kind: LaunchKind, agent: LaunchAgent, request: Request) {
+  const { store, hub, traffic } = deps;
   const body = (await request.json().catch(() => null)) as { projectId?: unknown; vmId?: unknown; name?: unknown } | null;
   const { projectId, vmId, name } = body ?? {};
   if (typeof projectId !== "string" || typeof vmId !== "string" || typeof name !== "string" || !store.project(projectId)) {
     return Response.json({ error: "No such worktree." }, { status: 404 });
   }
-  void hub.fleet.removeWorktree(vmId, projectId, name, kind).then(
+  const noted = store.openCodeWorktrees(projectId).find((row) => row.name === name);
+  const prompted = Boolean(noted && (noted.sessionId ?? noted.lastPrompt));
+  const removal = hub.fleet.removeWorktree(vmId, projectId, name, kind, { prompted }).then(
     ({ removed, branch, prompt }) => {
       if (removed) store.removeOpenCodeWorktree(projectId, name);
       else {
@@ -246,56 +276,28 @@ async function finish({ store, hub, traffic }: Deps, kind: LaunchKind, agent: La
     },
     (error: unknown) => traffic.record({ kind: "system", operation: `Removing ${agent.label} worktree ${name}: ${message(error)}`, vmId, status: "error" }),
   );
+  void removal.then(() => removeOld(deps, projectId, vmId)).catch(() => {});
   return new Response(null, { status: 202 });
 }
 
-/** The agent an unnoted worktree was made for, from the branch it started on. Undefined once an agent switched it away. */
-const madeFor = (name: string, branch: string) => launchKinds.find((agent) => branch === `${agent}/${name}`);
-
 /**
- * Brings what VM Bridge noted of a project's worktrees in line with its awake VMs: every worktree on one is listed, even
- * one VM Bridge never noted or forgot, and one whose folder is gone is not. Sleeping VMs are not woken for it.
+ * How long the list waits for the awake VMs to say what they have. With 30 worktrees that takes about a second, and longer
+ * on one that just woke, while its disk is still slow. Past this the list answers from
+ * what VM Bridge noted, and the check still finishes for the next one. The terminal shows what is noted meanwhile.
  */
-export async function syncWorktrees(store: Store, hub: Pick<Hub, "fleet">, projectId: string) {
-  const started = Date.now();
-  const project = store.project(projectId);
-  if (!project) return;
-  await Promise.all(
-    project.vms.map(async ({ vmId }) => {
-      const found = await hub.fleet.worktreesOn(vmId, projectId).catch(() => null);
-      if (!found) return;
-      const noted = store.openCodeWorktrees(projectId);
-      for (const worktree of found) {
-        const row = noted.find((entry) => entry.name === worktree.name);
-        // One whose branch does not say counts as OpenCode's.
-        if (!row) store.addOpenCodeWorktree({ projectId, vmId, agent: madeFor(worktree.name, worktree.branch) ?? "opencode", name: worktree.name, branch: worktree.branch, base: null }, worktree.changedAt);
-        else if (row.vmId === vmId && row.branch !== worktree.branch) store.setOpenCodeWorktreeBranch(projectId, worktree.name, worktree.branch);
-      }
-      // Not one made while this looked: it was not there to be found yet.
-      for (const row of noted) {
-        if (row.vmId === vmId && row.createdAt < started && !found.some((worktree) => worktree.name === row.name)) store.removeOpenCodeWorktree(projectId, row.name);
-      }
-    }),
-  );
-}
+export const syncWaitMs = 3_000;
 
 /**
- * How long the list waits for the awake VMs to say which worktrees they have. A VM just resumed after a long sleep can
- * take seconds while its disk is still being restored, so past this the list answers from what VM Bridge noted, and
- * the check still finishes for the next one.
- */
-export const syncWaitMs = 500;
-
-/**
- * The worktrees of the repository at `?remote=` made for an agent that are on its VMs: from what VM Bridge noted,
- * checked against the VMs that are awake, waking none. Each comes with its branch's pull request when the repository is on GitHub.
+ * The worktrees of the repository at `?remote=` made for an agent, or for any, that are on its VMs and were used: from
+ * what VM Bridge noted, checked against the VMs that are awake, waking none. Each comes with its branch's pull request
+ * when the repository is on GitHub.
  * With `&noted=1` it is only what VM Bridge noted, which answers at once.
  */
-async function list({ store, hub, clones, githubToken }: Deps, kind: LaunchKind, request: Request) {
+async function list({ store, hub, clones, githubToken }: Deps, kind: LaunchKind | null, request: Request) {
   const query = new URL(request.url).searchParams;
   const remote = query.get("remote") ?? "";
   const notedOnly = query.has("noted");
-  const rows = (projectId: string) => store.openCodeWorktrees(projectId).filter((row) => row.agent === kind);
+  const rows = (projectId: string) => store.openCodeWorktrees(projectId).filter((row) => (!kind || row.agent === kind) && !row.unused);
   let project: ReturnType<Clones["find"]> = null;
   try {
     project = clones.find(remote);
@@ -316,10 +318,10 @@ async function list({ store, hub, clones, githubToken }: Deps, kind: LaunchKind,
     }
     return lookup;
   };
+  const states = new Map<string, SessionState>();
   if (project && !notedOnly) {
     for (const row of rows(project.id)) void pullRequest(row.branch);
-    const synced = syncWorktrees(store, hub, project.id).catch(() => {});
-    await Promise.race([synced, new Promise((resolve) => setTimeout(resolve, syncWaitMs))]);
+    await Promise.race([syncWorktrees(store, hub.fleet, project.id, { states }), sleep(syncWaitMs)]);
   }
   const answer: OpenCodeWorktrees = {
     project: project?.title ?? null,
@@ -327,10 +329,12 @@ async function list({ store, hub, clones, githubToken }: Deps, kind: LaunchKind,
       const vm = store.vm(row.vmId);
       return {
         name: row.name,
+        agent: row.agent,
         branch: row.branch,
         base: row.base,
         vm: vm?.name ?? row.vmId,
         asleep: vm?.state !== "ready" && vm?.state !== "busy",
+        state: states.get(row.name) ?? null,
         pullRequest: await pullRequest(row.branch),
         lastPrompt: row.lastPrompt,
         createdAt: new Date(row.createdAt).toISOString(),

@@ -66,9 +66,9 @@ test("the upgrade enables existing devices and pending links once, then preserve
   const clients = new Clients(db);
   const device = clients.exchange(clients.createLink("Laptop").token)!;
   const pending = clients.createLink("Phone");
-  // Roll back the worktree agent, OpenCode timer and device permissions before replaying their migrations.
+  // Roll back the worktree columns, OpenCode timer and device permissions before replaying their migrations.
   db.exec(
-    "ALTER TABLE opencode_worktrees DROP COLUMN agent; ALTER TABLE vm_snapshots DROP COLUMN opencode_due; ALTER TABLE clients DROP COLUMN manage_links; ALTER TABLE pairing_links DROP COLUMN manage_links;",
+    "ALTER TABLE opencode_worktrees DROP COLUMN agent; ALTER TABLE opencode_worktrees DROP COLUMN unused; ALTER TABLE vm_snapshots DROP COLUMN opencode_due; ALTER TABLE clients DROP COLUMN manage_links; ALTER TABLE pairing_links DROP COLUMN manage_links;",
   );
   db.run(
     "DELETE FROM migrations WHERE version > ?",
@@ -89,7 +89,7 @@ test("the upgrade enables existing devices and pending links once, then preserve
 test("the move to each provider's own sizes keeps every VM's machine, and one base snapshot where sizes merged", () => {
   const db = openDatabase(":memory:");
   const store = new Store(db, testEncryption);
-  db.exec("ALTER TABLE opencode_worktrees DROP COLUMN agent");
+  db.exec("ALTER TABLE opencode_worktrees DROP COLUMN agent; ALTER TABLE opencode_worktrees DROP COLUMN unused");
   db.run("DELETE FROM migrations WHERE version > ?", migrations.findIndex((sql) => sql.includes("CREATE TABLE size_moves")));
   store.insertVm({ id: "a", provider: "boxd", name: "a", size: "large", state: "ready", createdAt: 0 });
   store.insertVm({ id: "b", provider: "freestyle", name: "b", size: "small", state: "ready", createdAt: 0 });

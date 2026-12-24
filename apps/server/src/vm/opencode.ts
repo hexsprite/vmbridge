@@ -213,6 +213,27 @@ export function readWorktreeState(output: string): WorktreeState | null {
 }
 
 /**
+ * Defines `saved <path> <branch ref>`: whether nothing would be lost with a worktree and the branch it started on. No
+ * uncommitted or untracked files, and no commit that is not on the remote. Work counts as saved only when git says so.
+ */
+const savedFunction = `pushed() { local ahead; ahead="$(git -C "$1" rev-list -1 "$2" --not --remotes 2>/dev/null)" && [ -z "$ahead" ]; }
+saved() {
+  local status
+  status="$(git -C "$1" status --porcelain 2>/dev/null)" && [ -z "$status" ] || return 1
+  pushed "$1" HEAD || return 1
+  ! git -C "$1" show-ref -q --verify "$2" || pushed "$1" "$2"
+}`;
+
+/**
+ * Prints the name of each of these worktrees that holds work which is nowhere else, one per line, in any order. It looks
+ * at eight at once, as each reads much from a disk that is slow right after the VM wakes.
+ */
+export function unsavedWorktreesProgram(checkout: string, worktrees: readonly { name: string; agent: LaunchKind }[]) {
+  const checks = worktrees.map(({ name, agent }, at) => `{ saved ${quote(worktreePath(checkout, name))} ${quote(`refs/heads/${agent}/${name}`)} || echo ${quote(name)}; } &${at % 8 === 7 ? "\nwait" : ""}`);
+  return `${savedFunction}\n${checks.join("\n")}\nwait`;
+}
+
+/**
  * Removes a worktree and its `<agent>/<name>` branch once nothing would be lost: no uncommitted or untracked files,
  * and no commit that is not on the remote. Prints `removed`, or `kept` and the branch it is on, which an agent may have
  * changed.
@@ -221,14 +242,11 @@ export function removeWorktreeProgram(checkout: string, name: string, agent: Lau
   const path = quote(worktreePath(checkout, name));
   const branch = quote(`refs/heads/${agent}/${name}`);
   const keep = `{ printf 'kept %s' "$(git -C ${path} branch --show-current)"; exit 0; }`;
-  // Work counts as safe only when git says so: a check git cannot run keeps the worktree.
-  return `pushed() { local ahead; ahead="$(git -C "$1" rev-list -1 "$2" --not --remotes 2>/dev/null)" && [ -z "$ahead" ]; }
+  return `${savedFunction}
 cd ${quote(checkout)}
 if [ -d ${path} ]; then
   ${fixWorktreeLinks(quote(checkout), path)}
-  status="$(git -C ${path} status --porcelain)" && [ -z "$status" ] || ${keep}
-  pushed ${path} HEAD || ${keep}
-  ! git show-ref -q --verify ${branch} || pushed . ${branch} || ${keep}
+  saved ${path} ${branch} || ${keep}
   git worktree remove --force ${path}
 fi
 git worktree prune

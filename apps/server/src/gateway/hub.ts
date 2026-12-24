@@ -28,6 +28,7 @@ import { supported as supportsInbound } from "./peer-target.ts";
 import { isPathKey, projectForPath, projectRoot, translate, vmForPath, within, type Environments } from "./paths.ts";
 import { repositoryIdentity } from "./repos.ts";
 import { threadStamp } from "./saved.ts";
+import { syncWorktrees } from "./worktree-sessions.ts";
 import {
   hasLiveWork,
   isWorking,
@@ -2048,15 +2049,15 @@ export class Hub extends EventEmitter<HubEvents> {
 
   /**
    * Keeps what a VM going away has, for while it is away: its changed threads, its branches, so the project's branch
-   * list and placement still know them, and its worktrees' files, for the "@" menu.
+   * list and placement still know them, its worktrees' files, for the "@" menu, and the sessions `vmbridge resume` lists.
    */
   private async keepForAway(vmId: string, live: Backend, shell: Shell) {
+    const projects = this.store.projects().filter((project) => project.vms.some((entry) => entry.vmId === vmId));
     const listing = this.keepFiles(vmId, shell);
+    const syncing = Promise.race([Promise.all(projects.map(({ id }) => syncWorktrees(this.store, this.fleet, id, { only: vmId }))), sleep(this.sleepSaveMs)]);
     await this.saveThreads(vmId, live, this.owned(vmId, shell), this.sleepSaveMs);
-    for (const project of this.store.projects()) {
-      if (project.vms.some((entry) => entry.vmId === vmId)) await this.readBranches(live, project.id, vmId);
-    }
-    await listing;
+    for (const { id } of projects) await this.readBranches(live, id, vmId);
+    await Promise.all([listing, syncing]);
   }
 
   /**

@@ -66,6 +66,8 @@ export interface OpenCodeWorktreeRow {
   sessionId: string | null;
   /** The start of that prompt, to tell worktrees apart. */
   lastPrompt: string | null;
+  /** 1 when its VM last said that nobody prompted an agent in it and it holds no work. */
+  unused: 0 | 1;
   createdAt: number;
   lastUsedAt: number;
 }
@@ -454,7 +456,7 @@ export class Store extends EventEmitter<{ openCodeRevoked: [projectId: string] }
   /** A project's worktrees, of every agent, last used first. */
   openCodeWorktrees(projectId: string): OpenCodeWorktreeRow[] {
     return this.db.all<OpenCodeWorktreeRow>(
-      `SELECT project_id AS projectId, vm_id AS vmId, agent, name, branch, base, session_id AS sessionId, last_prompt AS lastPrompt,
+      `SELECT project_id AS projectId, vm_id AS vmId, agent, name, branch, base, session_id AS sessionId, last_prompt AS lastPrompt, unused,
         created_at AS createdAt, last_used_at AS lastUsedAt
       FROM opencode_worktrees WHERE project_id = ? ORDER BY last_used_at DESC`,
       projectId,
@@ -465,10 +467,18 @@ export class Store extends EventEmitter<{ openCodeRevoked: [projectId: string] }
   touchOpenCodeWorktree(projectId: string, name: string, prompt?: { sessionId?: string; text: string | null }) {
     if (prompt) {
       this.db.run(
-        "UPDATE opencode_worktrees SET last_used_at = ?, session_id = COALESCE(?, session_id), last_prompt = COALESCE(?, last_prompt) WHERE project_id = ? AND name = ?",
+        "UPDATE opencode_worktrees SET last_used_at = ?, unused = 0, session_id = COALESCE(?, session_id), last_prompt = COALESCE(?, last_prompt) WHERE project_id = ? AND name = ?",
         Date.now(), prompt.sessionId ?? null, prompt.text, projectId, name,
       );
-    } else this.db.run("UPDATE opencode_worktrees SET last_used_at = ? WHERE project_id = ? AND name = ?", Date.now(), projectId, name);
+    } else this.db.run("UPDATE opencode_worktrees SET last_used_at = ?, unused = 0 WHERE project_id = ? AND name = ?", Date.now(), projectId, name);
+  }
+
+  /** Notes what a VM said of a worktree on it: the last prompt sent there and when, or that there was none and it holds no work. */
+  noteOpenCodeWorktree(projectId: string, name: string, { prompt, unused }: { prompt: { text: string | null; at: number } | null; unused: boolean }) {
+    this.db.run(
+      "UPDATE opencode_worktrees SET unused = ?, last_prompt = COALESCE(?, last_prompt), last_used_at = MAX(last_used_at, ?) WHERE project_id = ? AND name = ?",
+      unused ? 1 : 0, prompt?.text ?? null, prompt?.at ?? 0, projectId, name,
+    );
   }
 
   /** The branch a worktree is on, as its VM last said. An agent may switch it from the one it started on. */

@@ -70,9 +70,12 @@ ${answers(60_000)} || { echo "Codex did not start within a minute." >&2; tail -n
 /**
  * Asks the server on the VM itself, as a client of its own. Prints busy while a turn runs in any thread it has open,
  * which goes on after the app that started it disconnects, and waits for an approval too. Prints idle when none does,
- * down when nothing listens, or unknown when it could not tell.
+ * down when nothing listens, or unknown when it could not tell. With `threads`, it prints each open thread's folder and
+ * whether it works on its own instead of busy or idle.
  */
-const activityScript = `const answer=(text)=>{process.stdout.write(text);process.exit(0)};
+const activityScript = `const listing=process.argv[1]==="threads";
+const threads=[];
+const answer=(text)=>{process.stdout.write(text);process.exit(0)};
 setTimeout(()=>answer("unknown"),10000);
 const token=require("fs").readFileSync(${JSON.stringify(tokenPath)},"utf8");
 fetch("http://127.0.0.1:${codexPort}/readyz").then(()=>{
@@ -88,24 +91,38 @@ fetch("http://127.0.0.1:${codexPort}/readyz").then(()=>{
     if(id==="hello"){socket.send('{"method":"initialized"}');return ask("threads","thread/loaded/list",{})}
     if(id==="threads"){
       left=result.data.length;
-      if(!left)return answer("idle");
+      if(!left)return answer(listing?"[]":"idle");
       for(const threadId of result.data)ask(threadId,"thread/read",{threadId});
       return;
     }
-    if(result.thread.status.type==="active")return answer("busy");
-    if(!--left)answer("idle");
+    const {cwd,status}=result.thread;
+    if(status.type==="active"&&!listing)return answer("busy");
+    threads.push({cwd,working:status.type==="active"&&!status.activeFlags?.length});
+    if(!--left)answer(listing?JSON.stringify(threads):"idle");
   };
 },(error)=>answer(error?.cause?.code==="ECONNREFUSED"?"down":"unknown"))`;
+
+// Node 20 has WebSocket only behind the flag. Later versions take the flag and ignore it.
+async function ask(box: Box, what: "activity" | "threads") {
+  const program = `. ${root}/env && node --experimental-websocket -e ${quote(activityScript)} ${what}`;
+  const { stdout } = await box.run(`if [ -f ${tokenPath} ]; then ${program}; else echo down; fi`, { timeoutMs: 20_000 });
+  return stdout.trim();
+}
 
 /**
  * Whether Codex may be working for `vb codex` on the VM now. As with OpenCode, only an idle answer or nothing
  * listening says no.
  */
 export async function codexBusy(box: Box) {
-  // Node 20 has WebSocket only behind the flag. Later versions take the flag and ignore it.
-  const ask = `. ${root}/env && node --experimental-websocket -e ${quote(activityScript)}`;
-  const { stdout } = await box.run(`if [ -f ${tokenPath} ]; then ${ask}; else echo down; fi`, { timeoutMs: 20_000 });
-  return !["idle", "down"].includes(stdout.trim());
+  return !["idle", "down"].includes(await ask(box, "activity"));
+}
+
+/** The folders Codex works in now. A turn that waits for an approval or an answer does not count. */
+export async function codexFolders(box: Box) {
+  const answer = await ask(box, "threads");
+  if (answer === "down") return new Set<string>();
+  if (!answer.startsWith("[")) throw new Error("Codex did not say what it works on.");
+  return new Set((JSON.parse(answer) as { cwd: string; working: boolean }[]).flatMap(({ cwd, working }) => (working ? [cwd] : [])));
 }
 
 /** Stops Codex's server, so the next connection starts it again with the env file as it is now. */

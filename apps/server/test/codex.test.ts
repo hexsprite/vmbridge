@@ -15,7 +15,7 @@ import type { Rpc } from "../src/gateway/rpc.ts";
 import type { Box } from "../src/providers/index.ts";
 import { Store } from "../src/store.ts";
 import { Traffic } from "../src/traffic.ts";
-import { codexBusy, codexPort, startCodex, stopCodex } from "../src/vm/codex.ts";
+import { codexBusy, codexFolders, codexPort, startCodex, stopCodex } from "../src/vm/codex.ts";
 import type { Viewer } from "../src/watch/watch.ts";
 import { testEncryption } from "./key.ts";
 
@@ -240,8 +240,9 @@ Bun.serve({
       const threads = JSON.parse(readFileSync(dir + "/threads.json", "utf8"));
       if (method === "thread/loaded/list") socket.send(JSON.stringify({ id, result: { data: Object.keys(threads) } }));
       else if (method === "thread/read") {
-        const type = threads[params.threadId];
-        socket.send(JSON.stringify(type === "error" ? { id, error: { code: 1, message: "no" } } : { id, result: { thread: { id: params.threadId, status: { type } } } }));
+        const [type, ...activeFlags] = threads[params.threadId].split(" ");
+        const thread = { id: params.threadId, cwd: "/work/" + params.threadId, status: type === "active" ? { type, activeFlags } : { type } };
+        socket.send(JSON.stringify(type === "error" ? { id, error: { code: 1, message: "no" } } : { id, result: { thread } }));
       } else if (id !== undefined) socket.send(JSON.stringify({ id, result: {} }));
     },
   },
@@ -329,6 +330,16 @@ describe("Codex's server on the VM", () => {
     expect(await codexBusy(box)).toBe(true);
     await stopCodex(box);
     expect(await codexBusy(box)).toBe(false);
+  }, 20_000);
+
+  test("says which folders it works in, but not those where it waits for the user", async () => {
+    expect(await codexFolders(box)).toEqual(new Set());
+    await startCodex(box, "secret");
+    expect(await codexFolders(box)).toEqual(new Set());
+    threads({ a: "active", b: "idle", c: "active waitingOnApproval", d: "active waitingOnUserInput", e: "active" });
+    expect(await codexFolders(box)).toEqual(new Set(["/work/a", "/work/e"]));
+    threads({ a: "active", b: "error" });
+    await expect(codexFolders(box)).rejects.toThrow("did not say");
   }, 20_000);
 
   test("stopping leaves alone what took its process ID after the VM slept", async () => {

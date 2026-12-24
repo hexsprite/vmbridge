@@ -30,6 +30,7 @@ import {
   devRelayProgram,
   readWorktreeState,
   removeWorktreeProgram,
+  unsavedWorktreesProgram,
   startOpenCode,
   stopOpenCode,
   worktreeName,
@@ -37,9 +38,10 @@ import {
   worktreeStateProgram,
   type WorktreeState,
 } from "./vm/opencode.ts";
-import { codexBusy, codexPort, startCodex, stopCodex } from "./vm/codex.ts";
+import { readOpenCodeSessions } from "./vm/opencode-sessions.ts";
+import { codexBusy, codexFolders, codexPort, startCodex, stopCodex } from "./vm/codex.ts";
 import { syncSkills } from "./vm/skills.ts";
-import { forgetProgram, lastPrompt, programsBusy, terminalPrograms } from "./vm/terminal-programs.ts";
+import { forgetProgram, programSessions, programsBusy, terminalPrograms, type ProgramSession, type SessionState } from "./vm/terminal-programs.ts";
 import { checkoutRoot, cloneProgram, credentialsFingerprint, prepareVm, quote, readCodexAuth, root, runProgram, resolveT3Version, startT3, t3Port, writeCodexAuth, writeCredentials, type VmCredentials } from "./vm/runtime.ts";
 
 type FleetEvents = {
@@ -1897,22 +1899,65 @@ ${makeWorktreeProgram(checkout, name, branch, base)}`,
 
   /**
    * The worktrees `worktree` made that are on this VM, read from the VM itself, or null when it is not awake. Links git
-   * cannot follow are mended on the way (see `fixWorktreeLinks`).
+   * cannot follow are mended on the way (see `fixWorktreeLinks`). It holds no lease, as a VM is also asked while it is
+   * put to sleep.
    */
   async worktreesOn(vmId: string, projectId: string): Promise<{ name: string; branch: string; changedAt: number }[] | null> {
     const box = this.machineReady(vmId) ? this.boxes.get(vmId) : undefined;
     const checkout = this.project(projectId).vms.find((entry) => entry.vmId === vmId)?.checkoutPath;
     if (!box || !checkout) return null;
-    const release = this.lease(vmId);
-    try {
-      const lines = (await runProgram(box, listWorktreesProgram(checkout), "Listing worktrees", 30_000)).split("\n");
-      return lines.flatMap((line) => {
-        const [name = "", branch = "", changed = ""] = line.split("\t");
-        return worktreeName.test(name) && branch ? [{ name, branch, changedAt: Number(changed) * 1000 || Date.now() }] : [];
-      });
-    } finally {
-      release();
-    }
+    const lines = (await runProgram(box, listWorktreesProgram(checkout), "Listing worktrees", 30_000)).split("\n");
+    return lines.flatMap((line) => {
+      const [name = "", branch = "", changed = ""] = line.split("\t");
+      return worktreeName.test(name) && branch ? [{ name, branch, changedAt: Number(changed) * 1000 || Date.now() }] : [];
+    });
+  }
+
+  /**
+   * What agents do in these worktrees on an awake VM, by worktree, with the last prompt sent to those that run in a
+   * terminal. OpenCode's and Codex's prompts pass through VM Bridge, which notes them on the way. An agent that could
+   * not be asked is left out. Like `worktreeState`, it holds no lease and notes no activity.
+   */
+  async sessionsOn(vmId: string, projectId: string, worktrees: readonly { name: string; agent: LaunchKind }[]) {
+    const sessions = new Map<string, { state: SessionState; prompt?: ProgramSession["prompt"] }>();
+    const box = this.machineReady(vmId) ? this.boxes.get(vmId) : undefined;
+    const checkout = this.project(projectId).vms.find((entry) => entry.vmId === vmId)?.checkoutPath;
+    if (!box || !checkout) return sessions;
+    const path = (name: string) => worktreePath(checkout, name);
+    const inTerminals = worktrees.flatMap(({ name, agent }) => {
+      const program = terminalPrograms.find(({ kind }) => kind === agent);
+      return program ? [{ name, program, worktree: path(name) }] : [];
+    });
+    /** Of an agent whose one server on the VM says which folders it works in. */
+    const served = async (agent: LaunchKind, working: () => Promise<Set<string>>) => {
+      const made = worktrees.filter((worktree) => worktree.agent === agent);
+      if (!made.length) return;
+      const folders = await working();
+      for (const { name } of made) sessions.set(name, { state: folders.has(path(name)) ? "working" : "waiting" });
+    };
+    const asked = await Promise.allSettled([
+      programSessions(box, inTerminals).then((found) => {
+        for (const { name, worktree } of inTerminals) sessions.set(name, found.get(worktree)!);
+      }),
+      served("codex", () => codexFolders(box)),
+      served("opencode", async () => {
+        const server = await this.runningOpenCode(vmId);
+        const open = server ? await readOpenCodeSessions(server) : [];
+        return new Set(open.flatMap(({ directory, workingSince }) => (workingSince ? [directory] : [])));
+      }),
+    ]);
+    for (const result of asked) if (result.status === "rejected") this.failed("read sessions", result.reason, { vmId });
+    return sessions;
+  }
+
+  /** Which of these worktrees on an awake VM hold work that is nowhere else, or null when the VM did not say. */
+  async unsavedOn(vmId: string, projectId: string, worktrees: readonly { name: string; agent: LaunchKind }[]) {
+    const box = this.machineReady(vmId) ? this.boxes.get(vmId) : undefined;
+    const checkout = this.project(projectId).vms.find((entry) => entry.vmId === vmId)?.checkoutPath;
+    if (!box || !checkout) return null;
+    if (!worktrees.length) return new Set<string>();
+    const names = await runProgram(box, unsavedWorktreesProgram(checkout, worktrees), "Looking for unsaved work", 30_000);
+    return new Set(names.split("\n").filter(Boolean));
   }
 
   /**
@@ -1969,10 +2014,17 @@ ${makeWorktreeProgram(checkout, name, branch, base)}`,
   /**
    * Removes a worktree `worktree` made once nothing in it would be lost (see `removeWorktreeProgram`). It stays while an
    * agent works on the VM, which may be in it, while its own agent is open in a terminal, as after the user's terminal
-   * closed, and when the VM is asleep, which is not worth waking for. Answers whether it is gone, and of a kept one the
-   * branch it is on and the last prompt in it, when the VM said.
+   * closed, and when the VM is asleep, which is not worth waking for. One with a conversation to go back to stays too,
+   * unless `old`: `prompted` says whether VM Bridge noted a prompt in it. Answers whether it is gone, and of a kept one
+   * the branch it is on and the last prompt in it, when the VM said.
    */
-  async removeWorktree(vmId: string, projectId: string, name: string, agent: LaunchKind = "opencode"): Promise<{ removed: boolean; branch?: string; prompt?: string }> {
+  async removeWorktree(
+    vmId: string,
+    projectId: string,
+    name: string,
+    agent: LaunchKind = "opencode",
+    { prompted = false, old = false } = {},
+  ): Promise<{ removed: boolean; branch?: string; prompt?: string }> {
     const box = this.boxes.get(vmId);
     const checkout = this.project(projectId).vms.find((entry) => entry.vmId === vmId)?.checkoutPath;
     if (!box || !checkout || !worktreeName.test(name)) return { removed: false };
@@ -1981,14 +2033,19 @@ ${makeWorktreeProgram(checkout, name, branch, base)}`,
       const path = worktreePath(checkout, name);
       const program = terminalPrograms.find(({ kind }) => kind === agent);
       // OpenCode's and Codex's prompts pass through VM Bridge, which notes them on the way.
-      const prompt = program ? lastPrompt(box, program, path).catch(() => undefined) : undefined;
-      const kept = async (branch?: string) => ({ removed: false, branch, prompt: await prompt });
+      const session = program ? programSessions(box, [{ program, worktree: path }]).then((found) => found.get(path)!) : undefined;
+      session?.catch(() => {});
+      const kept = async (branch?: string) => ({ removed: false, branch: branch || undefined, prompt: (await session?.catch(() => undefined))?.prompt?.text });
       // One the user left while it was starting still runs commands, which must not count as an agent at work.
       if (program && !(await forgetProgram(box, program, path))) return kept();
+      // An agent whose prompts cannot be read fails this, which keeps the worktree.
+      if (!old && (prompted || (await session)?.prompt)) {
+        return kept((await runProgram(box, findWorktreeProgram(checkout, name), "Reading a worktree's branch", 30_000)).trim());
+      }
       if (await agentBusy(box)) return kept();
       const answer = await runProgram(box, removeWorktreeProgram(checkout, name, agent), "Removing a worktree");
       if (answer === "removed") return { removed: true };
-      return kept(answer.replace(/^kept ?/, "").trim() || undefined);
+      return kept(answer.replace(/^kept ?/, "").trim());
     } finally {
       release();
     }

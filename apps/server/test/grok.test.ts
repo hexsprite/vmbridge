@@ -4,7 +4,7 @@ import { portableGrokSettings } from "@vmbridge/contracts";
 import type { Hub } from "../src/gateway/hub.ts";
 import { quitsAgent, terminalAgents } from "../src/gateway/terminal-launch.ts";
 import { grok, toml } from "../src/vm/grok.ts";
-import { installProgram, lastPrompt, markerOf, prepareProgram, programsBusy } from "../src/vm/terminal-programs.ts";
+import { installProgram, markerOf, prepareProgram, programsBusy, programSessions } from "../src/vm/terminal-programs.ts";
 import { vm, worktree } from "./terminal-vm.ts";
 
 const root = "/workspace/.vmbridge";
@@ -236,8 +236,13 @@ describe("whether Grok Build is working", () => {
 
 test("the last prompt in a worktree is not a command the user ran", async () => {
   const { at, box, write } = vm(grok);
-  expect(await lastPrompt(box, grok, worktree)).toBeUndefined();
-  const history = [{ prompt: "first", is_bash: false }, { prompt: "fix the 'login'\npage", is_bash: false }, { prompt: "git status", is_bash: true }];
+  const last = async () => (await programSessions(box, [{ program: grok, worktree }])).get(worktree)!.prompt;
+  expect(await last()).toBeNull();
+  const history = [
+    { timestamp: "2026-12-01T10:00:00Z", prompt: "first", is_bash: false },
+    { timestamp: "2026-12-01T10:05:00Z", prompt: "fix the 'login'\npage", is_bash: false },
+    { timestamp: "2026-12-01T10:06:00Z", prompt: "git status", is_bash: true },
+  ];
   write(`${root}/grok/sessions/${encodeURIComponent(at(worktree))}/prompt_history.jsonl`, `${history.map((entry) => JSON.stringify(entry)).join("\n")}\n{"prom`);
-  expect(await lastPrompt(box, grok, worktree)).toBe("fix the 'login'\npage");
+  expect(await last()).toEqual({ text: "fix the 'login'\npage", at: Date.parse("2026-12-01T10:05:00Z") });
 });

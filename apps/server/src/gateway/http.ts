@@ -10,7 +10,7 @@ import { mcpUpPrefix, mcpUpstream } from "./mcp-upstream.ts";
 import { InboundPeers, managerPath, peerPath } from "./inbound-peers.ts";
 import { iconOwner, keptIconHeaders } from "./icons.ts";
 import { keptOwner } from "./kept-images.ts";
-import { launchedAgent } from "./opencode-launch.ts";
+import { launchedAgent, worktreesPath } from "./opencode-launch.ts";
 import { prepareRunRequest } from "./peer-runs.ts";
 import {
   downloadPreview,
@@ -346,7 +346,7 @@ export class T3Gateway {
       return json({ ticket, expiresAt: new Date(expiresAt).toISOString() });
     }
     if (path === "/api/vmbridge/links/prepare" && (request.method === "POST" || request.method === "GET")) return prepareRunRequest(this.hub, client.id, request);
-    if (launchedAgent(path) && this.openCodeWorktrees) return this.openCodeWorktrees(request, client.id);
+    if ((launchedAgent(path) || path === worktreesPath) && this.openCodeWorktrees) return this.openCodeWorktrees(request, client.id);
     if (path === "/api/orchestration/shell" && request.method === "GET") return json(this.hub.shell());
     if (path === "/api/projects" && request.method === "GET") {
       const projects = (this.hub.shell().projects ?? []).map((project) => ({ ...project, deletedAt: null }));

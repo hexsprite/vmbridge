@@ -42,5 +42,8 @@ exec claude --settings ${quote(`${folder}/settings.json`)} "$@"`;
   try { session = JSON.parse(read(process.env.CLAUDE_CONFIG_DIR + "/sessions/" + pid + ".json")); } catch {}
   return session.status === "idle" || (session.status === "waiting" && session.waitingFor === "dialog open" && !children(pid).length);
 }`,
+  asks: `(pid) => {
+  try { return JSON.parse(read(process.env.CLAUDE_CONFIG_DIR + "/sessions/" + pid + ".json")).status === "waiting"; } catch { return false; }
+}`,
   lastPrompt: `(worktree) => lastEntry(process.env.CLAUDE_CONFIG_DIR + "/history.jsonl", (entry) => entry.project === worktree && entry.display)`,
 };

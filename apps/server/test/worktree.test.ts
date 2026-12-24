@@ -2,16 +2,25 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { devRelayHeaders, devRelayScript, findWorktreeProgram, fixWorktreeLinks, listWorktreesProgram, makeWorktreeProgram, readWorktreeState, removeWorktreeProgram, worktreePath, worktreeStateProgram } from "../src/vm/opencode.ts";
+import { devRelayHeaders, devRelayScript, findWorktreeProgram, fixWorktreeLinks, listWorktreesProgram, makeWorktreeProgram, readWorktreeState, removeWorktreeProgram, unsavedWorktreesProgram, worktreePath, worktreeStateProgram } from "../src/vm/opencode.ts";
 import { cloneProgram, quote } from "../src/vm/runtime.ts";
 import { openDatabase } from "../src/bun/sqlite.ts";
 import type { OpenCodeLaunchEvent, OpenCodeWorktrees } from "@vmbridge/contracts";
 import type { Clones } from "../src/gateway/clones.ts";
 import type { Hub } from "../src/gateway/hub.ts";
-import { openCodeLauncher, syncWaitMs, syncWorktrees, type LaunchAgent } from "../src/gateway/opencode-launch.ts";
+import { openCodeLauncher, syncWaitMs, type LaunchAgent } from "../src/gateway/opencode-launch.ts";
+import { syncWorktrees } from "../src/gateway/worktree-sessions.ts";
 import { Traffic } from "../src/traffic.ts";
 import { Store } from "../src/store.ts";
 import { testEncryption } from "./key.ts";
+
+type FoundWorktrees = Awaited<ReturnType<Hub["fleet"]["worktreesOn"]>>;
+type Sessions = Awaited<ReturnType<Hub["fleet"]["sessionsOn"]>>;
+type Session = NonNullable<ReturnType<Sessions["get"]>>;
+
+/** A fleet whose awake VMs have these worktrees, what agents do in them, and those with work that is nowhere else. */
+const fleetWith = (worktreesOn: (vmId: string) => FoundWorktrees | Promise<FoundWorktrees>, sessions: Sessions = new Map(), unsaved: Set<string> | null = new Set()) =>
+  ({ worktreesOn: async (vmId: string) => worktreesOn(vmId), sessionsOn: async () => sessions, unsavedOn: async () => unsaved }) as unknown as Hub["fleet"];
 
 /** Runs a shell program as runProgram does on a VM, here against real git repositories. */
 function sh(program: string, cwd?: string) {
@@ -121,6 +130,23 @@ describe("removing a vmbridge opencode worktree", () => {
 
 /** As on a Boat VM that resumed while git made the worktree: its `.git` file names a folder that is gone later. */
 const breakLink = (path: string, name: string) => writeFileSync(join(path, ".git"), `gitdir: /var/lib/ascii-lazy/retired/workspace/app/.git/worktrees/${name}\n`);
+
+test("work that is nowhere else is a change, a commit no remote has, on any branch of the worktree, or a folder git cannot read", () => {
+  const { checkout } = setUp("clean001");
+  const git = "git -c user.name=t -c user.email=t@t";
+  const add = (name: string, then = "true") => {
+    const path = worktreePath(checkout, name);
+    sh(`git worktree add --quiet --no-track -b claude/${name} ${path} origin/main`, checkout);
+    sh(then, path);
+  };
+  add("changed1", "touch notes.md");
+  add("commit01", `${git} commit --quiet --allow-empty -m commit01`);
+  add("switched", `${git} commit --quiet --allow-empty -m switched && git switch --quiet -c fix/other origin/main`);
+  add("pushed01", `${git} commit --quiet --allow-empty -m pushed01 && git push --quiet origin HEAD`);
+  const worktrees = ["changed1", "commit01", "switched", "pushed01", "missing1"].map((name) => ({ name, agent: "claude" as const }));
+  const unsaved = sh(unsavedWorktreesProgram(checkout, [{ name: "clean001", agent: "opencode" }, ...worktrees]));
+  expect(unsaved.trim().split("\n").sort()).toEqual(["changed1", "commit01", "missing1", "switched"]);
+});
 
 describe("finding vmbridge opencode worktrees", () => {
   test("points a new worktree's link at the checkout by the path it was given", () => {
@@ -272,8 +298,7 @@ describe("the resume list", () => {
       { name: "kept0001", branch: "fix/login", changedAt: old },
       { name: "found001", branch: "opencode/found001", changedAt: 1_000 },
     ];
-    const fleet = { worktreesOn: async (vmId: string) => (vmId === "awake" ? onVm : null) } as unknown as Hub["fleet"];
-    await syncWorktrees(store, { fleet }, "p1");
+    await syncWorktrees(store, fleetWith((vmId) => (vmId === "awake" ? onVm : null)), "p1");
     const rows = store.openCodeWorktrees("p1").map(({ name, vmId, branch, lastUsedAt }) => ({ name, vmId, branch, lastUsedAt }));
     expect(rows.sort((a, b) => a.name.localeCompare(b.name))).toEqual([
       { name: "found001", vmId: "awake", branch: "opencode/found001", lastUsedAt: 1_000 },
@@ -292,7 +317,7 @@ describe("the resume list", () => {
     store.setCheckout("p1", "vm1", "/workspace/app");
     store.addOpenCodeWorktree({ projectId: "p1", vmId: "vm1", name: "kept0001", branch: "opencode/kept0001", base: "main" }, Date.now() - 60_000);
     const onVm = Promise.withResolvers<{ name: string; branch: string; changedAt: number }[]>();
-    const fleet = { worktreesOn: () => onVm.promise } as unknown as Hub["fleet"];
+    const fleet = fleetWith(() => onVm.promise);
     const clones = { find: () => project } as unknown as Clones;
     const handle = openCodeLauncher({ store, hub: { fleet } as Hub, clones, traffic: new Traffic(db), githubToken: () => undefined });
     const ask = async () => {
@@ -307,8 +332,61 @@ describe("the resume list", () => {
       { name: "kept0001", branch: "opencode/kept0001", changedAt: 1_000 },
       { name: "found001", branch: "opencode/found001", changedAt: 2_000 },
     ]);
-    await Bun.sleep(0);
+    await Bun.sleep(1);
     expect((await ask()).sort()).toEqual(["found001", "kept0001"]);
+  });
+
+  /** A project on one awake VM with these worktrees, all noted, and the lists the terminal gets. */
+  function listed(names: Record<string, "claude" | "codex" | "opencode">, sessions: Record<string, Session>, unsaved: Set<string> | null) {
+    const db = openDatabase(":memory:");
+    const store = new Store(db, testEncryption);
+    const project = { id: "p1", url: "https://example.com/acme/app.git", branch: null, title: "app", createdAt: 0 };
+    store.insertProject(project);
+    store.insertVm({ id: "vm1", provider: "boat", name: "vm1", size: "2x4", state: "ready", createdAt: 0 });
+    store.addProjectVm("p1", "vm1");
+    for (const [name, agent] of Object.entries(names)) store.addOpenCodeWorktree({ projectId: "p1", vmId: "vm1", agent, name, branch: `${agent}/${name}`, base: "main" }, 1_000);
+    const fleet = fleetWith(() => Object.entries(names).map(([name, agent]) => ({ name, branch: `${agent}/${name}`, changedAt: 1_000 })), new Map(Object.entries(sessions)), unsaved);
+    const handle = openCodeLauncher({ store, hub: { fleet } as Hub, clones: { find: () => project } as unknown as Clones, traffic: new Traffic(db), githubToken: () => undefined });
+    const ask = async (path: string) => {
+      const { worktrees } = (await (await handle(new Request(`http://bridge.test/api/vmbridge/${path}remote=x`))).json()) as OpenCodeWorktrees;
+      return Object.fromEntries(worktrees.map(({ name, agent, state, lastPrompt }) => [name, [agent, state, lastPrompt]]));
+    };
+    return { store, fleet, ask };
+  }
+
+  test("lists every agent's sessions with what each does now, and one agent's alone at its own address", async () => {
+    const { store, ask } = listed(
+      { aaaa1111: "claude", bbbb2222: "codex", cccc3333: "opencode" },
+      { aaaa1111: { state: "working", prompt: { text: "fix the\n login", at: 9_000 } }, bbbb2222: { state: "waiting" } },
+      new Set(),
+    );
+    store.touchOpenCodeWorktree("p1", "bbbb2222", { sessionId: "t1", text: "why?" });
+    store.touchOpenCodeWorktree("p1", "cccc3333", { sessionId: "s1", text: "dark theme" });
+    expect(await ask("worktrees?noted=1&")).toEqual({ aaaa1111: ["claude", null, null], bbbb2222: ["codex", null, "why?"], cccc3333: ["opencode", null, "dark theme"] });
+    expect(await ask("worktrees?")).toEqual({ aaaa1111: ["claude", "working", "fix the login"], bbbb2222: ["codex", "waiting", "why?"], cccc3333: ["opencode", null, "dark theme"] });
+    expect(store.openCodeWorktrees("p1").find((row) => row.name === "aaaa1111")?.lastUsedAt).toBe(9_000);
+    expect(await ask("opencode?")).toEqual({ cccc3333: ["opencode", null, "dark theme"] });
+  });
+
+  test("still says what each does, with its prompt, when a VM is slow to say which hold work", async () => {
+    const { fleet, ask } = listed({ aaaa1111: "claude", bbbb2222: "claude" }, { aaaa1111: { state: "working", prompt: { text: "fix it", at: 9_000 } }, bbbb2222: { state: "waiting", prompt: null } }, new Set());
+    fleet.unsavedOn = () => new Promise(() => {});
+    expect(await ask("worktrees?")).toEqual({ aaaa1111: ["claude", "working", "fix it"], bbbb2222: ["claude", "waiting", null] });
+  });
+
+  test("leaves out those nobody prompted an agent in, but not one that works, holds work, or could not be read", async () => {
+    const waiting: Session = { state: "waiting", prompt: null };
+    const names = { unused01: "claude", working1: "claude", changed1: "claude", unread01: "claude", unused02: "codex" } as const;
+    const sessions: Record<string, Session> = { unused01: waiting, working1: { state: "working", prompt: null }, changed1: waiting, unused02: { state: "waiting" } };
+    const { store, ask } = listed(names, sessions, new Set(["changed1"]));
+    expect(Object.keys(await ask("worktrees?")).sort()).toEqual(["changed1", "unread01", "working1"]);
+    // Sleeping, it stays out, until a prompt comes.
+    expect(Object.keys(await ask("worktrees?noted=1&"))).not.toContain("unused01");
+    store.touchOpenCodeWorktree("p1", "unused02", { sessionId: "t1", text: "why?" });
+    expect(Object.keys(await ask("worktrees?"))).toContain("unused02");
+
+    // A VM that does not say which hold work hides none.
+    expect(Object.keys(await listed(names, sessions, null).ask("worktrees?"))).toHaveLength(5);
   });
 });
 
@@ -321,11 +399,20 @@ describe("closing vmbridge opencode", () => {
     store.addProjectVm("p1", "vm1");
     store.addOpenCodeWorktree({ projectId: "p1", vmId: "vm1", name: "ab12cd34", branch: "opencode/ab12cd34", base: "main" });
     const removal = Promise.withResolvers<Awaited<ReturnType<Hub["fleet"]["removeWorktree"]>>>();
-    const fleet = { removeWorktree: () => removal.promise } as unknown as Hub["fleet"];
+    const asked: unknown[][] = [];
+    /** Those that hold work which is nowhere else. */
+    const unsaved = new Set<string>();
+    const fleet = {
+      removeWorktree: (_vmId: string, _projectId: string, name: string, ...rest: unknown[]) => {
+        asked.push([name, ...rest]);
+        return name === "ab12cd34" ? removal.promise : Promise.resolve({ removed: true });
+      },
+      unsavedOn: async () => unsaved,
+    } as unknown as Hub["fleet"];
     const handle = openCodeLauncher({ store, hub: { fleet } as Hub, clones: {} as never, traffic: new Traffic(db), githubToken: () => undefined });
     const body = JSON.stringify({ projectId: "p1", vmId: "vm1", name: "ab12cd34" });
     const close = () => handle(new Request("http://bridge.test/api/vmbridge/opencode", { method: "DELETE", body }));
-    return { store, removal, close };
+    return { store, removal, close, asked, unsaved };
   };
 
   test("answers before the VM removes the worktree, then forgets it once removed", async () => {
@@ -345,6 +432,32 @@ describe("closing vmbridge opencode", () => {
     await Bun.sleep(0);
     expect(store.openCodeWorktrees("p1")).toMatchObject([{ branch: "login", lastPrompt: "fix the login page", sessionId: "ses_1" }]);
   });
+
+  test("says whether a prompt was sent, which keeps the worktree", async () => {
+    const { store, close, asked } = setup();
+    await close();
+    store.touchOpenCodeWorktree("p1", "ab12cd34", { sessionId: "ses_1", text: "why?" });
+    await close();
+    expect(asked).toEqual([["ab12cd34", "opencode", { prompted: false }], ["ab12cd34", "opencode", { prompted: true }]]);
+  });
+
+  test("then removes the VM's worktrees nobody used for 14 days, but none that holds work or is on another VM", async () => {
+    const { store, removal, close, asked, unsaved } = setup();
+    const day = 24 * 60 * 60_000;
+    const note = (name: string, days: number, vmId = "vm1") => store.addOpenCodeWorktree({ projectId: "p1", vmId, agent: "codex", name, branch: `codex/${name}`, base: "main" }, Date.now() - days * day);
+    store.insertVm({ id: "vm2", provider: "boat", name: "vm2", size: "2x4", state: "ready", createdAt: 0 });
+    store.addProjectVm("p1", "vm2");
+    note("old00001", 15);
+    note("work0001", 15);
+    note("fresh001", 13);
+    note("else0001", 15, "vm2");
+    unsaved.add("work0001");
+    await close();
+    removal.resolve({ removed: false, branch: "login" });
+    await Bun.sleep(5);
+    expect(asked.slice(1)).toEqual([["old00001", "codex", { old: true }]]);
+    expect(store.openCodeWorktrees("p1").map(({ name }) => name).sort()).toEqual(["ab12cd34", "else0001", "fresh001", "work0001"]);
+  });
 });
 
 describe("launching other agents", () => {
@@ -357,11 +470,11 @@ describe("launching other agents", () => {
     store.addProjectVm("p1", "vm1");
     const calls: unknown[][] = [];
     const fleet = {
+      ...fleetWith(() => null),
       worktree: async (...args: unknown[]) => {
         calls.push(["worktree", ...args]);
         return { name: "ab12cd34", path: "/workspace/.worktrees/app/ab12cd34", branch: "codex/ab12cd34", base: "main" };
       },
-      worktreesOn: async () => null,
     } as unknown as Hub["fleet"];
     const hub = { fleet, placeOpenCode: async () => ({ vmId: "vm1" }) } as unknown as Hub;
     const clones = { add: () => project, find: () => project } as unknown as Clones;
@@ -464,7 +577,7 @@ describe("launching other agents", () => {
       { name: "aaaa1111", branch: "claude/aaaa1111", changedAt: 1 },
       { name: "bbbb2222", branch: "fix/login", changedAt: 1 },
     ];
-    await syncWorktrees(store, { fleet: { worktreesOn: async () => found } as unknown as Hub["fleet"] }, "p1");
+    await syncWorktrees(store, fleetWith(() => found), "p1");
     expect(Object.fromEntries(store.openCodeWorktrees("p1").map((row) => [row.name, row.agent]))).toEqual({ aaaa1111: "claude", bbbb2222: "opencode" });
   });
 });
