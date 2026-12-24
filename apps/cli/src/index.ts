@@ -5,6 +5,7 @@ import { parseArgs } from "node:util";
 import { compiled, linkManager, dashboardKey, dataDir, defaultPort, start, version } from "@vmbridge/server";
 import { pidFile, restartSignal, runningPid, stopProcess } from "./process.ts";
 import { protectLog, service, serviceAddresses } from "./service.ts";
+import { menubar } from "./menubar.ts";
 import { login, openCode, resumeOpenCode } from "./opencode.ts";
 import { placementMcp } from "./placement-mcp.ts";
 import { prepareLink } from "./peer-runs.ts";
@@ -18,6 +19,7 @@ Usage:
   vmbridge update [--check]                            Install the latest release and restart VM Bridge
   vmbridge service install [--host] [--port]           Run VM Bridge in the background at login
   vmbridge service uninstall                           Remove the background service
+  vmbridge menubar                                     Add VM Bridge to the menu bar (macOS)
   vmbridge mcp                                         Serve the VM preparation tool over stdio
   vmbridge links [allow|remove <device>]                List or change who can approve T3 environment links
   vmbridge links prepare [provider] <thread-id> [--create]  Reserve a VM for an active run. Creation may incur charges.
@@ -230,6 +232,8 @@ async function main() {
       return stop();
     case "update":
       return update({ check: values.check === true });
+    case "menubar":
+      return menubar();
     case "mcp":
       return placementMcp();
     case "links":

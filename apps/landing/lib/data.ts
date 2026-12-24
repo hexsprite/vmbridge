@@ -246,6 +246,7 @@ export const commands = [
   { command: "vmbridge stop", args: "", does: "Stop, including the background service" },
   { command: "vmbridge service install", args: "[--host] [--port]", does: "Run in the background at login (launchd or systemd)" },
   { command: "vmbridge service uninstall", args: "", does: "Remove the background service" },
+  { command: "vmbridge menubar", args: "", does: "Add VM Bridge to the menu bar (macOS)" },
   { command: "vmbridge password", args: "", does: "Set a new dashboard password" },
   { command: "vmbridge update", args: "[--check]", does: "Install the latest release and restart the background service" },
   { command: "vmbridge opencode", args: "[--branch <name>]", does: "Open OpenCode here, working in a new worktree on a VM" },
@@ -270,7 +271,7 @@ export const stepLogs: string[][] = [
 
 /**
  * What each command in `commands` really prints, index-matched. Every output line is copied from
- * apps/cli/src (index.ts, service.ts, update.ts, opencode.ts and the launch and worktree views), on macOS
+ * apps/cli/src (index.ts, service.ts, menubar.ts, update.ts, opencode.ts and the launch and worktree views), on macOS
  * with home /Users/you. `vmbridge opencode` prints its last line once OpenCode closes.
  */
 export const cliScripts: string[][] = [
@@ -295,6 +296,11 @@ export const cliScripts: string[][] = [
   ],
   ["$ vmbridge service install", "VM Bridge now runs in the background on port 3774. Logs: /Users/you/.vmbridge/vmbridge.log"],
   ["$ vmbridge service uninstall", "Background service removed."],
+  [
+    "$ vmbridge menubar",
+    "Downloading the menu bar app...",
+    "VM Bridge is in your menu bar. `vmbridge update` keeps it up to date.",
+  ],
   [
     "$ vmbridge password",
     "Choose a dashboard password (at least 8 characters): ********",

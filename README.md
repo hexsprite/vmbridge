@@ -65,6 +65,7 @@ vmbridge stop                                     Stop, including the background
 vmbridge update [--check]                         Install the latest release and restart
 vmbridge service install [--host] [--port]        Run in the background at login
 vmbridge service uninstall                        Remove the background service
+vmbridge menubar                                  Add VM Bridge to the menu bar (macOS)
 vmbridge password                                 Set a new dashboard password
 vmbridge opencode [--branch <name>]               Open OpenCode on a VM, in a new worktree
 vmbridge opencode resume [<id>]                   Open a worktree again, picked from a list
@@ -80,15 +81,18 @@ VM Bridge starts with `--enable-aws-provider` (on `run` or `service install`) or
 ## Menu bar app
 
 On a Mac, VM Bridge can live in the menu bar: your VMs, sessions, secrets and devices, and notifications when a
-session needs you or a VM has trouble. It finds the VM Bridge running on the same Mac, and connects to deployments on
-Cloudflare, Railway or another machine by their address. It asks for the dashboard password once and keeps it in the
-Keychain until you sign out.
-
-It needs [Rust](https://rustup.rs) and Xcode's command line tools to build:
+session needs you or a VM has trouble.
 
 ```sh
-apps/menubar/bundle.sh --install
+vmbridge menubar
 ```
+
+This puts the app in `~/Applications` and opens it, and `vmbridge update` keeps it up to date. It finds the VM Bridge
+running on the same Mac, and connects to deployments on Cloudflare, Railway or another machine by their address. It
+asks for the dashboard password once and keeps it in the Keychain until you sign out.
+
+To build it from source, with [Rust](https://rustup.rs) and Xcode's command line tools, run
+`apps/menubar/bundle.sh --install`.
 
 ## OpenCode connections
 

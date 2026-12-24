@@ -1,5 +1,5 @@
-# Builds VM Bridge for macOS and Linux and attaches the files to a GitHub release.
-# install.sh downloads from the latest release and checks it against SHA256SUMS.
+# Builds VM Bridge for macOS and Linux, and its menu bar app for macOS, and attaches the files to a GitHub release.
+# install.sh, `vmbridge update` and `vmbridge menubar` download from it and check against SHA256SUMS.
 #
 # Every merge to main is released: once checks pass, the patch version in
 # package.json goes up by one (1.1.14 -> 1.1.15), a "chore: release X.Y.Z"
@@ -112,11 +112,29 @@ jobs:
           name: ${{ matrix.target }}
           path: dist/vmbridge-*
 
+  # The menu bar app, one build for both kinds of Mac.
+  menubar:
+    needs: version
+    runs-on: instabox-macos
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ needs.version.outputs.tag }}
+          persist-credentials: false
+      - run: |
+          command -v rustup || curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - run: apps/menubar/bundle.sh --release
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: menubar
+          path: apps/menubar/target/vmbridge-menubar-darwin.zip
+
   # The only job with write access to releases. It never checks out the repo or
   # runs package code: it downloads the built files, signs their provenance and
   # publishes them.
   release:
-    needs: [version, build]
+    needs: [version, build, menubar]
     runs-on: instabox-medium
     permissions:
       contents: write

@@ -1,7 +1,9 @@
 import { readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { checksumFor, childEnv, compiled, dataDir, isNewer, latestVersion, releaseRepo, version } from "@vmbridge/server";
+import { childEnv, compiled, dataDir, isNewer, latestVersion, version } from "@vmbridge/server";
+import { updateMenubar } from "./menubar.ts";
 import { pidFile, restartSignal, runningPid, stopProcess } from "./process.ts";
+import { downloadRelease, verifyAttestation } from "./release.ts";
 import { service } from "./service.ts";
 
 /** The release file for this machine, named as install.sh names it. */
@@ -13,33 +15,6 @@ function releaseFile() {
   const translated = process.platform === "darwin" && Bun.spawnSync(["sysctl", "-n", "sysctl.proc_translated"], { env: childEnv() }).stdout.toString().trim() === "1";
   if (translated) arch = "arm64";
   return `vmbridge-${process.platform}-${arch}`;
-}
-
-async function download(url: string) {
-  const response = await fetch(url, { headers: { "user-agent": "vmbridge" }, signal: AbortSignal.timeout(10 * 60_000) });
-  if (!response.ok) throw new Error(`Downloading ${url} failed (${response.status}). Nothing was changed.`);
-  return response;
-}
-
-/** Checks the build attestation with the GitHub CLI when it is installed and signed in. Without it the checksum is the check. */
-function verifyAttestation(file: string) {
-  const gh = Bun.which("gh");
-  if (!gh || Bun.spawnSync([gh, "auth", "status"], { env: childEnv() }).exitCode !== 0) return;
-  const result = Bun.spawnSync([gh, "attestation", "verify", file, "--repo", releaseRepo], { env: childEnv() });
-  if (result.exitCode !== 0) {
-    const reason = result.stderr.toString().trim().split("\n").at(-1) || "no details";
-    throw new Error(`The download's build attestation did not verify (${reason}). Nothing was changed.`);
-  }
-  console.log("Build attestation verified.");
-}
-
-/** Throws unless SHA256SUMS lists `file` with the SHA-256 of `bytes`. */
-export function verifyChecksum(bytes: Uint8Array, sums: string, file: string) {
-  const expected = checksumFor(sums, file);
-  if (!expected) throw new Error(`The release has no checksum for ${file}. Nothing was changed.`);
-  if (new Bun.CryptoHasher("sha256").update(bytes).digest("hex") !== expected) {
-    throw new Error("The download does not match its checksum. Nothing was changed.");
-  }
 }
 
 async function restart(latest: string) {
@@ -68,11 +43,8 @@ export async function update({ check }: { check: boolean }) {
   if (check) return console.log(`VM Bridge ${latest} is available (this is ${version}). Install it with \`vmbridge update\`.`);
 
   const file = releaseFile();
-  const base = `https://github.com/${releaseRepo}/releases/download/v${latest}`;
   console.log(`Downloading VM Bridge ${latest} for ${file.replace("vmbridge-", "")}...`);
-  const sums = await (await download(`${base}/SHA256SUMS`)).text();
-  const bytes = new Uint8Array(await (await download(`${base}/${file}`)).arrayBuffer());
-  verifyChecksum(bytes, sums, file);
+  const bytes = await downloadRelease(latest, file);
 
   // Beside the installed file, so the rename that replaces it is atomic: a running VM Bridge keeps the old file open.
   const target = realpathSync(process.execPath);
@@ -93,6 +65,7 @@ export async function update({ check }: { check: boolean }) {
   }
   console.log(`Updated VM Bridge from ${version} to ${latest}.`);
   await restart(latest);
+  await updateMenubar(latest);
 }
 
 /**
