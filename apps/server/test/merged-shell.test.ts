@@ -4,7 +4,7 @@ import { openDatabase } from "../src/bun/sqlite.ts";
 import type { Fleet } from "../src/fleet.ts";
 import { Hub } from "../src/gateway/hub.ts";
 import { translate } from "../src/gateway/paths.ts";
-import { frameText, Rpc, type RpcClient } from "../src/gateway/rpc.ts";
+import { frameText, Rpc, shellEveryMs, type RpcClient } from "../src/gateway/rpc.ts";
 import { threadsOf, type Shell, type Wire } from "../src/gateway/types.ts";
 import { Settings } from "../src/settings.ts";
 import { Store } from "../src/store.ts";
@@ -143,10 +143,41 @@ describe("the merged shell", () => {
     expect(row(value(first!).snapshot as Shell, "t9")?.title).toBe("New thread");
 
     report({ kind: "thread.removed", threadId: "t9", location: "active", sequence: 4 });
+    await Bun.sleep(shellEveryMs + 50);
     const next = clients[0]!.sent.at(-1)!;
     expect(value(next)).not.toBe(value(first!));
     expect(frameText(next)).toBe(JSON.stringify(next));
     expect(row(value(next).snapshot as Shell, "t9")).toBeUndefined();
+  });
+
+  test("a burst of changes is sent at once, then twice a second at most, and always ends on the latest", async () => {
+    const { rpc, connect, report, client } = setup();
+    await connect("env-a");
+    const follow = async (clientId: string) => {
+      const { sent, rpcClient } = client(clientId);
+      await rpc.handle(rpcClient, { _tag: "Request", id: 1, tag: "orchestration.subscribeShell", payload: {} });
+      return { rpcClient, titles: () => sent.map((frame) => row(((frame.values as Wire[])[0]!.snapshot as Shell), "t1")?.title) };
+    };
+    const rename = (title: string, sequence: number) => report({ kind: "thread.updated", thread: { id: "t1", projectId: "p1", title }, location: "active", sequence });
+    const early = await follow("early");
+    const gone = await follow("gone");
+    for (let step = 1; step <= 20; step++) rename(`Step ${step}`, step + 1);
+    expect(early.titles()).toEqual(["Fix login", "Step 1"]);
+    // One that connects in between starts from the latest, and is not sent it twice.
+    const late = await follow("late");
+    gone.rpcClient.cancels.get("1")!();
+
+    await Bun.sleep(shellEveryMs + 50);
+    expect(early.titles()).toEqual(["Fix login", "Step 1", "Step 20"]);
+    expect(late.titles()).toEqual(["Step 20"]);
+    expect(gone.titles()).toEqual(["Fix login", "Step 1"]);
+
+    // Nothing more is sent until the next change, which goes out at once.
+    await Bun.sleep(shellEveryMs + 50);
+    expect(early.titles()).toHaveLength(3);
+    rename("Done", 30);
+    expect(early.titles().at(-1)).toBe("Done");
+    expect(late.titles().at(-1)).toBe("Done");
   });
 
   test("a VM reporting hundreds of threads keeps its own and new ones, not another VM's", async () => {

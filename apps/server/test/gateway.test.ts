@@ -194,7 +194,7 @@ describe("machine name", () => {
 describe("rpc", () => {
   test("answers with the request ID's own type, as T3 clients match replies by value", async () => {
     const traffic = { record: () => {} } as unknown as Traffic;
-    const rpc = new Rpc({} as never, {} as never, {} as never, traffic, () => false);
+    const rpc = new Rpc(new EventEmitter() as never, {} as never, {} as never, traffic, () => false);
     const sent: unknown[] = [];
     const client: RpcClient = { clientId: "c1", cancels: new Map(), send: (frame) => sent.push(frame), open: () => true };
     await rpc.handle(client, { _tag: "Request", id: 0, tag: "server.probe", payload: {} });

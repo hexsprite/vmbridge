@@ -77,7 +77,7 @@ Forwarding a prefix is not support. VM Bridge forwards whole prefixes such as `o
 | --- | --- | --- |
 | `orchestration.dispatchCommand` | Partial | Side chats follow their source VM. Fresh context and side chats require support there. Ordinary stop is advertised when the fleet supports it. VM Bridge can acknowledge metadata changes and messages before replaying them on wake. A later rejection can appear as a reverted change. |
 | `orchestration.launchThread` | Partial | Honors root on the primary VM. A managed repository defaults to a worktree when no strategy is supplied. Scratch threads stay on the home VM. |
-| `orchestration.subscribeShell` | Compatible | Answered by VM Bridge with every VM's projects and threads merged. Always a full snapshot; resume cursors are not used. |
+| `orchestration.subscribeShell` | Compatible | Answered by VM Bridge with every VM's projects and threads merged, at most twice a second. Always a full snapshot; resume cursors are not used. |
 | `orchestration.subscribeThread` | Compatible | Live from the VM while it is awake, the saved copy while it sleeps. |
 | `orchestration.getThreadProjection` | Partial | Asleep: the saved copy, which ignores `fields` and `subagentId`. |
 | `orchestration.getArchivedShellSnapshot` | Compatible | Answered by VM Bridge from the merged shell. |

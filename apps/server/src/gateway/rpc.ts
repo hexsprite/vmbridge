@@ -63,6 +63,9 @@ const tagged = (requestId: RequestId, error: Wire) => ({
 /** Stream values that go to many clients alike, with their text once a first client was sent one. See `frameText`. */
 const sharedValues = new WeakMap<object, string | undefined>();
 
+/** The least time between two sends of the merged shell, as on the dashboard: working agents change it many times a second. */
+export const shellEveryMs = 500;
+
 /** The shell stream's snapshot of each merged shell, one value for every client following it. */
 const shellSnapshots = new WeakMap<object, Wire>();
 
@@ -82,7 +85,7 @@ export function frameText(frame: Wire): string {
   return `{"_tag":"Chunk","requestId":${JSON.stringify(frame.requestId)},"values":[${text}]}`;
 }
 
-type StreamEvent = "shell" | "config" | "scheduledTasks" | "clones";
+type StreamEvent = "config" | "scheduledTasks" | "clones";
 
 type SearchMatch = Wire & { threadId: string; source?: string; quality?: number; messageCreatedAt?: string | null };
 
@@ -181,6 +184,12 @@ export class Rpc {
   /** Message search and find in threads saved from VMs that are not connected. */
   private readonly savedSearch: SavedThreadSearch;
   private readonly savedFind = new SavedThreadFind();
+  /** Sends the merged shell to each client following it. */
+  private readonly shellFollowers = new Set<() => void>();
+  /** Runs from a send of the merged shell until the next may go out. */
+  private shellPause?: ReturnType<typeof setTimeout>;
+  /** The merged shell changed during the pause. */
+  private shellDue = false;
 
   constructor(
     private readonly hub: Hub,
@@ -228,7 +237,7 @@ export class Rpc {
       "server.refreshProviders": async (call) => this.reply(call, { providers: await hub.refreshAgents(call.payload) }),
       "server.updateProvider": async (call) => this.reply(call, { providers: await hub.updateAgent(call.payload) }),
       subscribeServerConfig: (call) => this.serverConfig(call),
-      "orchestration.subscribeShell": (call) => this.stream(call, "shell", () => this.shellSnapshot()),
+      "orchestration.subscribeShell": (call) => this.followShell(call),
       "scheduledTasks.subscribe": (call) => this.stream(call, "scheduledTasks", () => hub.scheduledTasks()),
       subscribeProjectClones: (call) => this.stream(call, "clones", () => clones.list()),
       "projectClone.start": (call) => {
@@ -360,6 +369,8 @@ export class Rpc {
     for (const [tag, card] of Object.entries(cards)) this.local[tag] = (call) => this.answerCard(call, card);
     this.localServers = new LocalServers(hub);
     this.previews = new PreviewTabs(hub, this.localServers);
+    hub.on("shell", () => this.sendShell());
+    hub.on("close", () => clearTimeout(this.shellPause));
   }
 
   async handle(client: RpcClient, frame: Frame) {
@@ -452,6 +463,49 @@ export class Rpc {
       sharedValues.set(value, undefined);
     }
     return value;
+  }
+
+  /**
+   * Sends the merged shell to every client following it: at once, or with what else changes until the pause after the
+   * last send is over. All in one go, so it is built and made text once for them all.
+   */
+  private sendShell() {
+    if (this.shellPause) {
+      this.shellDue = true;
+      return;
+    }
+    if (!this.shellFollowers.size) return;
+    for (const send of this.shellFollowers) send();
+    this.shellPause = setTimeout(() => {
+      this.shellPause = undefined;
+      if (!this.shellDue) return;
+      this.shellDue = false;
+      this.sendShell();
+    }, shellEveryMs);
+  }
+
+  /** Sends the merged shell now and as it changes (see `sendShell`), until the client interrupts. */
+  private followShell(call: Call) {
+    const id = String(call.id);
+    let sent = this.shellSnapshot();
+    const send = () => {
+      try {
+        const next = this.shellSnapshot();
+        // This client subscribed after the change, and has it.
+        if (next === sent) return;
+        sent = next;
+        this.chunk(call, next);
+      } catch (error) {
+        // End this stream, not the send to the other clients.
+        this.shellFollowers.delete(send);
+        call.client.cancels.delete(id);
+        this.fail(call, error);
+      }
+    };
+    this.shellFollowers.add(send);
+    call.client.cancels.set(id, () => this.shellFollowers.delete(send));
+    this.chunk(call, sent);
+    if (call.payload.requestCompletionMarker) this.chunk(call, { kind: "synchronized" });
   }
 
   /** Sends `value()` now and again on every `event`, until the client interrupts. */
