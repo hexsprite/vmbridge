@@ -14,7 +14,6 @@ import { cn } from "@/lib/utils";
 import { api, onLoggedOut, useLive, useTick } from "./api.ts";
 import { Logo } from "./brand.tsx";
 import { Accounts } from "./Accounts.tsx";
-import { Canvas } from "./Canvas.tsx";
 import { BudgetBanner } from "./Budget.tsx";
 import { Logs } from "./Logs.tsx";
 import { boxStyle, NavIndicator, useSlidingNav } from "./nav.tsx";
@@ -22,9 +21,10 @@ import { Onboarding } from "./Onboarding.tsx";
 import { Settings, type SettingsTab } from "./Settings.tsx";
 import { Skills } from "./Skills.tsx";
 import { Usage, type UsageTab } from "./Usage.tsx";
+import { Vms } from "./Vms.tsx";
 
 const views = [
-  { id: "canvas", label: "Canvas", icon: FlowConnectionIcon },
+  { id: "canvas", label: "VMs", icon: FlowConnectionIcon },
   { id: "logs", label: "Logs", icon: File01Icon },
   { id: "usage", label: "Usage", icon: Analytics01Icon },
   { id: "accounts", label: "Accounts", icon: UserAccountIcon },
@@ -180,7 +180,7 @@ function Dashboard({ onLoggedOut }: { onLoggedOut: () => void }) {
             </div>
           )}
           <main className="relative min-h-0 flex-1 overflow-hidden rounded-xl border bg-background [view-transition-name:panel]">
-            {overview && view === "canvas" && <Canvas overview={overview} traffic={traffic} onPair={() => go({ view: "settings", tab: "devices" })} />}
+            {overview && view === "canvas" && <Vms overview={overview} traffic={traffic} onPair={() => go({ view: "settings", tab: "devices" })} />}
             {overview && view === "logs" && <Logs overview={overview} traffic={traffic} />}
             {overview && view === "usage" && <Usage overview={overview} />}
             {overview && view === "accounts" && <Accounts overview={overview} />}

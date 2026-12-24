@@ -1,0 +1,166 @@
+import type { ProjectInfo, SessionActivity, VmCost, VmInfo } from "@vmbridge/contracts";
+
+type StatusKind = "needs-you" | "failed" | "working" | "idle" | "starting" | "asleep";
+
+export interface VmStatus {
+  kind: StatusKind;
+  /** Such as "Waiting for you, 9 h" or "Idle, sleeps in 2 min". */
+  label: string;
+  /** What it is about: a thread, an error, or what holds the VM awake. */
+  detail: string | null;
+}
+
+interface Session {
+  title: string;
+  activity: SessionActivity;
+  updatedAt: number;
+}
+
+const sessionsOf = (vm: VmInfo): Session[] => [
+  ...vm.sessions.map(({ title, activity, updatedAt }) => ({ title, activity, updatedAt: updatedAt ? Date.parse(updatedAt) : 0 })),
+  ...vm.openCodeSessions,
+];
+
+const asksUser = ({ activity }: Session) => activity.state === "approval" || activity.state === "input";
+const runs = ({ activity }: Session) => activity.state === "working" || activity.state === "starting" || activity.state === "waiting";
+
+export const isAwake = (vm: VmInfo) => vm.state === "ready" || vm.state === "busy";
+
+/** It failed while awake, as when its provider refused to stop it, so it may still run, and bill. */
+const mayStillRun = (vm: VmInfo) => vm.state === "error" && (vm.lastConnectedAt ?? 0) > (vm.lastSleptAt ?? 0);
+
+/** Awake with no idle timer: a terminal command, a clone or another request holds it. */
+const inUse = (vm: VmInfo) => vm.state === "ready" && vm.sleepsAt === null;
+
+/** "4 min", "9 h" or "6 d". Null under a minute, or when the start is not known. */
+function span(since: number | null, now: number) {
+  if (since === null) return null;
+  const minutes = Math.floor((now - since) / 60_000);
+  if (minutes < 1) return null;
+  if (minutes < 60) return `${minutes} min`;
+  if (minutes < 1440) return `${Math.floor(minutes / 60)} h`;
+  return `${Math.floor(minutes / 1440)} d`;
+}
+
+const timed = (label: string, since: number | null, now: number) => [label, span(since, now)].filter(Boolean).join(", ");
+
+/** The session that has been in its state longest. One with no known start comes last. */
+const longest = (sessions: Session[]) => sessions.toSorted((a, b) => (a.activity.since ?? Infinity) - (b.activity.since ?? Infinity))[0];
+
+/** Memory nearly full, or tasks waiting on it. */
+function highMemory({ stats }: VmInfo) {
+  if (!stats?.highMemory) return null;
+  const gb = (bytes: number) => Number((bytes / 2 ** 30).toFixed(1));
+  return stats.memory ? `High memory, ${gb(stats.memory.used)} of ${gb(stats.memory.total)} GB` : "High memory";
+}
+
+const quoted = (title: string) => `“${title}”`;
+
+/** Why a VM is in its state. The list, the canvas and the details all show this. */
+export function vmStatus(vm: VmInfo, now: number): VmStatus {
+  const sessions = sessionsOf(vm);
+  const latest = sessions.toSorted((a, b) => b.updatedAt - a.updatedAt)[0]?.title ?? (vm.projects.length === 0 ? "No repository yet" : null);
+  switch (vm.state) {
+    case "provisioning":
+      // A VM on a machine the user already has (AWS) is started, never created.
+      return { kind: "starting", label: vm.existingMachine ? "Starting" : "Creating", detail: latest };
+    case "starting":
+      return { kind: "starting", label: "Starting", detail: latest };
+    case "error":
+      return { kind: "failed", label: mayStillRun(vm) ? "Failed" : "Failed to start", detail: vm.error };
+    case "gone":
+      return { kind: "failed", label: "Gone", detail: vm.error };
+    case "sleeping":
+      return { kind: "asleep", label: timed("Asleep", vm.lastSleptAt, now), detail: vm.problem ?? latest };
+  }
+  const asking = longest(sessions.filter(asksUser));
+  if (asking) {
+    const verb = asking.activity.state === "input" ? "Answer" : "Approve";
+    return { kind: "needs-you", label: timed("Waiting for you", asking.activity.since, now), detail: `${verb} ${quoted(asking.title)}` };
+  }
+  if (vm.state === "busy") {
+    const running = sessions.filter(runs);
+    const first = longest(running);
+    return {
+      kind: "working",
+      label: timed("Working", first?.activity.since ?? null, now),
+      detail: first ? (running.length > 1 ? `${first.title}, and ${running.length - 1} more` : first.title) : null,
+    };
+  }
+  if (inUse(vm)) return { kind: "working", label: "In use", detail: "A command or request is running" };
+  const minutes = Math.ceil(((vm.sleepsAt ?? now) - now) / 60_000);
+  return { kind: "idle", label: minutes > 0 ? `Idle, sleeps in ${minutes} min` : "Idle, sleeps soon", detail: vm.problem ?? highMemory(vm) ?? latest };
+}
+
+/** The user has to do something before it can go on. */
+export const needsYou = (vm: VmInfo) => vm.state === "error" || (isAwake(vm) && sessionsOf(vm).some(asksUser));
+
+export const vmFilters = {
+  all: { label: "All", match: () => true },
+  "needs-you": { label: "Needs you", match: needsYou },
+  awake: { label: "Awake", match: isAwake },
+  asleep: { label: "Asleep", match: (vm) => vm.state === "sleeping" },
+} satisfies Record<string, { label: string; match: (vm: VmInfo) => boolean }>;
+
+export type VmFilter = keyof typeof vmFilters;
+
+/** Its repositories, numbered when several VMs hold the same one. A VM without any goes by its own name. */
+export function vmTitle(vm: VmInfo, projects: ProjectInfo[]) {
+  const own = projects.filter((project) => vm.projects.includes(project.id));
+  if (own.length === 0) return vm.name;
+  const names = own.map((project) => project.title).join(", ");
+  const place = own.length === 1 ? own[0]!.vmIds.indexOf(vm.id) + 1 : 0;
+  return place > 1 ? `${names} ${place}` : names;
+}
+
+/** Waiting VMs first, then failed, then awake, then asleep. By name within each, so a VM that starts or stops working keeps its place. */
+export function vmRank(vm: VmInfo) {
+  if (vm.state === "error") return 1;
+  if (needsYou(vm)) return 0;
+  return vm.state === "sleeping" ? 3 : 2;
+}
+
+/** What putting the VM to sleep would interrupt, one sentence each. Empty when nothing runs on it. */
+export function interrupts(vm: VmInfo, title: string): string[] {
+  if (!isAwake(vm) && !mayStillRun(vm)) return [];
+  const lines = sessionsOf(vm).flatMap((session) => {
+    if (asksUser(session)) return [`${quoted(session.title)} is waiting for your answer on ${title}.`];
+    return runs(session) ? [`${quoted(session.title)} is still running on ${title}.`] : [];
+  });
+  if (lines.length === 0 && (vm.state === "busy" || inUse(vm))) return [`Something is still running on ${title}.`];
+  return lines;
+}
+
+/** Without a sandbox there is nothing to wake or put to sleep: the provider refused to create it. */
+const failedWithSandbox = (vm: VmInfo) => vm.state === "error" && vm.sandboxId !== null;
+export const canSleep = (vm: VmInfo) => isAwake(vm) || failedWithSandbox(vm);
+export const canWake = (vm: VmInfo) => vm.state === "sleeping" || failedWithSandbox(vm);
+export const wakeLabel = (vm: VmInfo) => (vm.state === "error" && !mayStillRun(vm) ? "Try again" : "Wake");
+
+/** Deleting a VM on a machine the user already has (AWS) keeps the machine, so it is a release. */
+export const removeLabel = (vms: VmInfo[]) => (vms.length > 0 && vms.every((vm) => vm.existingMachine) ? "Release" : "Delete");
+
+export type VmAction = "sleep" | "wake" | "delete";
+
+/** The one most useful thing to do with the VM now. Null while it starts. */
+export function nextAction(vm: VmInfo): VmAction | null {
+  if (isAwake(vm) || mayStillRun(vm)) return "sleep";
+  if (canWake(vm)) return "wake";
+  return vm.state === "error" ? "delete" : null;
+}
+
+const hourly = new Intl.NumberFormat(undefined, { style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: 3 });
+
+/** Such as "$0.034/h". */
+export function costNow(cost: VmCost) {
+  if (cost.diskOnly) return "Disk only";
+  if (cost.hourly === null) return "Unknown";
+  if (cost.hourly === 0) return "Free";
+  return cost.hourly < 0.001 ? "<$0.001/h" : `${hourly.format(cost.hourly)}/h`;
+}
+
+/** What the fleet costs per hour now. `unknown` VMs have no known price and are not in `hourly`. */
+export function fleetCost(vms: VmInfo[]) {
+  const unknown = vms.filter((vm) => vm.cost.hourly === null).length;
+  return { hourly: vms.reduce((total, vm) => total + (vm.cost.hourly ?? 0), 0), unknown };
+}

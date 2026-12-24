@@ -1,0 +1,129 @@
+import { expect, test } from "bun:test";
+import type { ProjectInfo, SessionActivity, VmInfo, VmSession } from "@vmbridge/contracts";
+import { costNow, fleetCost, interrupts, nextAction, vmFilters, vmRank, vmStatus, vmTitle, wakeLabel } from "./vm-status.ts";
+
+const now = 1_800_000_000_000;
+const min = 60_000;
+const session = (title: string, state: SessionActivity["state"], minutesAgo: number | null = null): VmSession => ({
+  threadId: title,
+  title,
+  projectId: "p1",
+  model: null,
+  agent: null,
+  activity: { state, since: minutesAgo === null ? null : now - minutesAgo * min },
+  updatedAt: new Date(now - (minutesAgo ?? 0) * min).toISOString(),
+  pullRequest: null,
+});
+const vm = (over: Partial<VmInfo>): VmInfo => ({
+  id: "a",
+  name: "vm-a",
+  provider: "boat",
+  providerLabel: "Boat",
+  sandboxId: "sb",
+  size: "4x8",
+  sizeLabel: "4 vCPU, 8 GB",
+  existingMachine: false,
+  state: "ready",
+  error: null,
+  createdAt: 0,
+  lastActivityAt: now,
+  lastConnectedAt: now - 60 * min,
+  lastSleptAt: null,
+  sleepsAt: now + 2 * min,
+  projects: ["p1"],
+  sessions: [],
+  openCodeSessions: [],
+  t3Version: null,
+  updatePending: false,
+  t3Update: null,
+  stats: null,
+  skillsPending: false,
+  problem: null,
+  spotRisk: null,
+  cost: { hourly: 0.036, diskOnly: false, month: { amount: 1, partial: false } },
+  ...over,
+});
+const busy = (...sessions: VmSession[]) => vm({ state: "busy", sleepsAt: null, sessions });
+const status = (over: VmInfo) => {
+  const { label, detail } = vmStatus(over, now);
+  return [label, detail];
+};
+
+test("a VM that waits for the user says so, since when and for what, even while another thread works", () => {
+  expect(status(busy(session("Fix the cart", "working", 4), session("Move the API", "approval", 9 * 60)))).toEqual(["Waiting for you, 9 h", "Approve “Move the API”"]);
+  // The longest wait first. One T3 gave no time for has none to show.
+  expect(status(busy(session("New", "approval", 3), session("Old", "input", 50)))).toEqual(["Waiting for you, 50 min", "Answer “Old”"]);
+  expect(status(busy(session("Move the API", "approval")))).toEqual(["Waiting for you", "Approve “Move the API”"]);
+});
+
+test("a working VM names its longest running thread", () => {
+  expect(status(busy(session("B", "working", 4), session("A", "starting", 1), session("C", "done", 90)))).toEqual(["Working, 4 min", "B, and 1 more"]);
+  expect(status(busy(session("B", "working", 0)))).toEqual(["Working", "B"]);
+  // Busy with something T3 does not list as a session, such as a thread moving away.
+  expect(status(busy())).toEqual(["Working", null]);
+});
+
+test("an idle VM counts down to its sleep, and one a command holds awake does not", () => {
+  expect(status(vm({ sessions: [session("Old", "done", 90), session("New", "done", 3)] }))).toEqual(["Idle, sleeps in 2 min", "New"]);
+  expect(status(vm({ sleepsAt: now - min }))).toEqual(["Idle, sleeps soon", null]);
+  expect(status(vm({ sleepsAt: null }))).toEqual(["In use", "A command or request is running"]);
+  expect(status(vm({ problem: "Could not write the sign-ins.", sessions: [session("New", "done", 3)] }))[1]).toBe("Could not write the sign-ins.");
+});
+
+test("sleeping, starting and failed VMs", () => {
+  // A thread that was waiting when the VM went to sleep does not make it wait for the user: it costs nothing to leave.
+  const asleep = vm({ state: "sleeping", sleepsAt: null, lastSleptAt: now - 3 * 24 * 60 * min, sessions: [session("Old", "approval", 9)] });
+  expect(status(asleep)).toEqual(["Asleep, 3 d", "Old"]);
+  expect(vmFilters["needs-you"].match(asleep)).toBe(false);
+  expect(status(vm({ state: "provisioning", projects: [] }))).toEqual(["Creating", "No repository yet"]);
+  expect(status(vm({ state: "provisioning", existingMachine: true }))[0]).toBe("Starting");
+  expect(status(vm({ state: "error", error: "No room.", lastConnectedAt: null }))).toEqual(["Failed to start", "No room."]);
+  // It was awake, as after a sleep the provider refused.
+  expect(status(vm({ state: "error", error: "No answer." }))).toEqual(["Failed", "No answer."]);
+});
+
+test("VMs that need the user come first, then the awake ones, whether they work or not", () => {
+  const vms = [vm({ id: "asleep", state: "sleeping" }), vm({ id: "idle" }), busy(session("A", "working")), vm({ id: "failed", state: "error" }), busy(session("A", "input"))];
+  expect(vms.map(vmRank)).toEqual([3, 2, 2, 1, 0]);
+  expect(vms.map(vmFilters["needs-you"].match)).toEqual([false, false, false, true, true]);
+  expect(vms.map(vmFilters.awake.match)).toEqual([false, true, true, false, true]);
+});
+
+test("sleep would interrupt running and waiting threads, and nothing on an idle VM", () => {
+  expect(interrupts(busy(session("Fix the cart", "working"), session("Move the API", "approval"), session("Old", "done")), "storefront")).toEqual([
+    "“Fix the cart” is still running on storefront.",
+    "“Move the API” is waiting for your answer on storefront.",
+  ]);
+  expect(interrupts(vm({ sessions: [session("Old", "done", 3)] }), "storefront")).toEqual([]);
+  // Background work does not hold the VM awake, but a sleep still ends it.
+  expect(interrupts(vm({ sessions: [session("Deploy", "waiting")] }), "storefront")).toEqual(["“Deploy” is still running on storefront."]);
+  expect(interrupts(vm({ sleepsAt: null }), "storefront")).toEqual(["Something is still running on storefront."]);
+  expect(interrupts(vm({ state: "sleeping", sessions: [session("Old", "working")] }), "storefront")).toEqual([]);
+  // Its connection dropped mid-turn, and the turn may go on.
+  expect(interrupts(vm({ state: "error", sessions: [session("Fix the cart", "working")] }), "storefront")).toEqual(["“Fix the cart” is still running on storefront."]);
+});
+
+test("a failed VM offers what helps: sleep when it may still run, a new try when it has a disk, delete when it was never made", () => {
+  const failed = (over: Partial<VmInfo>) => vm({ state: "error", ...over });
+  expect(nextAction(failed({}))).toBe("sleep");
+  expect(wakeLabel(failed({}))).toBe("Wake");
+  expect(nextAction(failed({ lastSleptAt: now }))).toBe("wake");
+  expect(wakeLabel(failed({ lastSleptAt: now }))).toBe("Try again");
+  expect(nextAction(failed({ lastConnectedAt: null, sandboxId: null }))).toBe("delete");
+  expect(["ready", "busy", "sleeping", "starting"].map((state) => nextAction(vm({ state: state as VmInfo["state"] })))).toEqual(["sleep", "sleep", "wake", null]);
+});
+
+test("a VM is named by its repositories, numbered from the second VM of the same one", () => {
+  const project = (id: string, title: string, vmIds: string[]) => ({ id, title, vmIds }) as ProjectInfo;
+  const projects = [project("p1", "storefront", ["a", "b"]), project("p2", "docs", ["b"])];
+  expect(vmTitle(vm({}), projects)).toBe("storefront");
+  expect(vmTitle(vm({ id: "b" }), projects)).toBe("storefront 2");
+  expect(vmTitle(vm({ id: "b", projects: ["p1", "p2"] }), projects)).toBe("storefront, docs");
+  expect(vmTitle(vm({ projects: [] }), projects)).toBe("vm-a");
+});
+
+test("a price VM Bridge does not know is never shown or added up as zero", () => {
+  const cost = (hourly: number | null, diskOnly = false) => ({ hourly, diskOnly, month: { amount: 0, partial: false } });
+  expect([cost(0.0342), cost(0.33), cost(0), cost(null), cost(0.001, true), cost(0.0004)].map(costNow)).toEqual(["$0.034/h", "$0.33/h", "Free", "Unknown", "Disk only", "<$0.001/h"]);
+  expect(fleetCost([vm({ cost: cost(0.25) }), vm({ cost: cost(null) }), vm({ cost: cost(0.5) })])).toEqual({ hourly: 0.75, unknown: 1 });
+});

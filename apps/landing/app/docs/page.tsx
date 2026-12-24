@@ -688,7 +688,7 @@ bun run compile        # dist/vmbridge
                 rows={[
                   ["An agent shows as signed out on a VM", "Add its sign-in under Accounts, or in your provider's dashboard if it supplies them."],
                   ["The pairing link does not work", "Links work once and expire after 15 minutes. Create a new one."],
-                  ["The T3 server on a VM did not answer", "The VM may be busy or the provider slow. Check the VM on the dashboard canvas, then retry."],
+                  ["The T3 server on a VM did not answer", "The VM may be busy or the provider slow. Check the VM on the dashboard, then retry."],
                   ["Waking takes longer than usual", "Stopped VMs (Daytona, Boat, Vast.ai) start T3 cold, which adds a few seconds over a paused VM."],
                   ["You forgot the dashboard password", <>Run <Code key="k">vmbridge password</Code> on the machine to set a new one.</>],
                 ]}
