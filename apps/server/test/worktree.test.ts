@@ -36,7 +36,7 @@ ${git} clone --quiet origin.git app 2>/dev/null
 cd app && ${git} commit --quiet --allow-empty -m first && git push --quiet origin main`, dir);
   const checkout = join(dir, "app");
   const path = worktreePath(checkout, name);
-  sh(`git worktree add --quiet -b opencode/${name} ${path} origin/main`, checkout);
+  sh(`git worktree add --quiet --no-track -b opencode/${name} ${path} origin/main`, checkout);
   const commit = (message: string) => sh(`${git} commit --quiet --allow-empty -m ${message}`, path);
   return { checkout, path, commit, remove: () => sh(removeWorktreeProgram(checkout, name)) };
 }
@@ -141,7 +141,7 @@ describe("finding vmbridge opencode worktrees", () => {
 
   test("lists every worktree git can open, and finds nothing for one that is gone", () => {
     const { checkout } = setUp("ab12cd34");
-    sh(`git worktree add --quiet -b opencode/ef56ab78 ${worktreePath(checkout, "ef56ab78")} origin/main`, checkout);
+    sh(`git worktree add --quiet --no-track -b opencode/ef56ab78 ${worktreePath(checkout, "ef56ab78")} origin/main`, checkout);
     mkdirSync(worktreePath(checkout, "notgit00"));
     const names = sh(listWorktreesProgram(checkout)).trim().split("\n").map((line) => line.split("\t")[0]);
     expect(names.sort()).toEqual(["ab12cd34", "ef56ab78"]);

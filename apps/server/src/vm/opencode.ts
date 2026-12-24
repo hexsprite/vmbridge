@@ -70,6 +70,7 @@ export function makeWorktreeProgram(checkout: string, name: string, branch: stri
   const path = worktreePath(checkout, name);
   const named = base ? `git rev-parse --verify --quiet ${quote(`refs/remotes/origin/${base}`)} >/dev/null && base=${quote(base)}` : "";
   // Of two fetches at once, as by two launches, git fails the one that finds a branch already moved. Again, it works.
+  // Two worktrees at once cannot both write to the repository's config, so neither notes there what its branch follows.
   return `cd ${quote(checkout)}
 export GIT_TERMINAL_PROMPT=0
 git fetch --quiet origin 2>/dev/null || git fetch --quiet origin
@@ -78,7 +79,7 @@ ${named}
 [ -n "$base" ] || base="$(git symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's|^origin/||')"
 [ -n "$base" ] || base="$(git rev-parse --abbrev-ref HEAD)"
 mkdir -p ${quote(path.slice(0, path.lastIndexOf("/")))}
-git worktree add --quiet -b ${quote(branch)} ${quote(path)} "origin/$base" >&2
+git worktree add --quiet --no-track -b ${quote(branch)} ${quote(path)} "origin/$base" >&2
 ${fixWorktreeLinks(quote(checkout), quote(path))}
 printf '%s' "$base"`;
 }
