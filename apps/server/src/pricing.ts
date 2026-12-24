@@ -1,4 +1,5 @@
 import type { Estimate, PastProviderId, PricedSize, ProviderId, ProviderInfo, ProviderPricing, VmShape, VmSize } from "@vmbridge/contracts";
+import { agent37Rates } from "./providers/agent37.ts";
 import { isProvider, providers, sizeOf } from "./providers/index.ts";
 import { microsandboxRates } from "./providers/microsandbox.ts";
 
@@ -29,19 +30,18 @@ interface Published {
 
 const hoursPerMonth = 730;
 
-const agent37DiskGibHour = 0.08 / hoursPerMonth;
-
 const published: Record<ProviderId, Published> = {
-  // Default (gVisor) instances. Agent37 publishes monthly rates and meters them per minute over 730 hours.
+  // Default (gVisor) instances, which the US has. A VM elsewhere has its own price (see Driver.machine).
   agent37: {
     source: "https://www.agent37.com/pricing?ref=vmbridge",
     asOf: "2026-12-24",
-    running: { vcpuHour: 0.8 / hoursPerMonth, gibHour: 0.7 / hoursPerMonth, diskGibHour: agent37DiskGibHour },
-    asleep: { diskGibHour: agent37DiskGibHour },
+    running: agent37Rates,
+    asleep: { diskGibHour: agent37Rates.diskGibHour },
     storageGibMonth: 0.08,
     sleeping: "Sleeping VMs pay for their reserved disk only.",
     snapshots: "A snapshot is a stopped copy of the VM, which pays for its reserved disk.",
     plans: "Prepaid wallet, billed per minute. $5 free credit when a card is added, and up to 32 GB of memory awake at once until the first top-up.",
+    caveat: "These are US prices. In Europe and Mumbai CPU and memory cost 2.5 times as much, and your costs use that for the VMs there.",
   },
   // The user's own instances: VM Bridge reads each one's price from AWS when it wakes (see providers/aws.ts).
   aws: {

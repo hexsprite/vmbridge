@@ -68,13 +68,13 @@ export interface WakeVm extends CreateVm {
   checkpoint: string | null;
 }
 
-/** The machine a VM runs on, for providers that price each VM (AWS, Vast.ai). */
+/** The machine a VM runs on, for providers that price each VM (AWS, Vast.ai) or some of them (Agent37). */
 export interface MachineInfo {
   /** The machine's own name, such as an EC2 instance's Name tag. Null: it has none, and the VM keeps its name. */
   name: string | null;
-  /** Such as "t3.large, spot". */
-  machine: string;
-  /** USD per hour awake, or null when the price could not be read. */
+  /** Such as "t3.large, spot". Null: an ordinary one, shown by its size. */
+  machine: string | null;
+  /** USD per hour awake. Null when the price could not be read, or is the published one. */
   runningHourly: number | null;
   /** USD per hour asleep, for the disk kept. */
   asleepHourly: number | null;
@@ -139,13 +139,13 @@ export function bySize<T extends { size: VmShape }>(entries: T[], size: VmShape)
 }
 
 /** Where a provider starts new VMs. Its key is what `Admin` watches to build base snapshots again (see `Bases.move`). */
-export const regionField = (options: SelectOption[]): ProviderField => ({
+export const regionField = (options: SelectOption[], prices = ""): ProviderField => ({
   key: "region",
   label: "Region",
   kind: "select",
   required: false,
   options,
-  help: "For new VMs. VMs you already have stay where they are.",
+  help: `For new VMs. VMs you already have stay where they are.${prices}`,
 });
 
 export interface ProviderDefinition {
