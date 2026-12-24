@@ -2,7 +2,7 @@ import { connectSandbox } from "@opencoredev/sandbox-sdk";
 import { daytona } from "@opencoredev/sandbox-sdk/daytona";
 import { sleep } from "../runtime.ts";
 import { notFound, sdkDriver } from "./sdk.ts";
-import { bySize, required, shape, type Box, type ProviderDefinition } from "./types.ts";
+import { bySize, regionField, required, shape, type Box, type ProviderDefinition } from "./types.ts";
 
 interface DaytonaSandbox {
   id: string;
@@ -30,7 +30,14 @@ export const daytonaProvider: ProviderDefinition = {
   id: "daytona",
   label: "Daytona",
   website: "https://daytona.io",
-  fields: [{ key: "apiKey", label: "API key", kind: "secret", required: true, placeholder: "dtn_..." }],
+  fields: [
+    { key: "apiKey", label: "API key", kind: "secret", required: true, placeholder: "dtn_..." },
+    regionField([
+      { value: "", label: "Your organization's default" },
+      { value: "us", label: "US" },
+      { value: "eu", label: "Europe" },
+    ]),
+  ],
   features: {
     // Container sandboxes cannot pause. Stop keeps the filesystem and clears memory.
     sleep: "stop",
@@ -75,11 +82,12 @@ export const daytonaProvider: ProviderDefinition = {
 
       // The SDK sends `target: "us"` unless told otherwise, which fails for orgs without that region, and it
       // resizes non-default sizes with a stop, resize and start. Creating through the API leaves out the
-      // target (Daytona uses the org's default region) and picks a snapshot of the right size.
+      // target unless a region is picked (Daytona uses the org's default region) and picks a snapshot of the right size.
       async create(input, from) {
         const sandbox = await api.request<DaytonaSandbox>("POST", "/sandbox", {
           body: {
             snapshot: from ?? bySize(snapshots, input.size).name,
+            target: config.values.region,
             // The SDK's label encoding, so `connectSandbox` and `listSandboxes` treat it as its own.
             labels: { ...input.labels, "sandbox-sdk": "1", "sandbox-sdk-key": input.key },
             public: false,

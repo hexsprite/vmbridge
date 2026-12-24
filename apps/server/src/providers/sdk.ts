@@ -17,8 +17,8 @@ export type SleepStyle = "pause" | "checkpoint";
 export interface SdkDriverOptions {
   id: ProviderId;
   provider: Provider;
-  /** A provider instance for one size, when the size is fixed per instance (Railway) or per template (E2B). */
-  sized?: (size: VmShape) => Provider | Promise<Provider>;
+  /** A provider instance for one size, when the size is fixed per instance (Railway) or per template (E2B). `from`: see `Driver.create`. */
+  sized?: (size: VmShape, from?: string) => Provider | Promise<Provider>;
   sleep: SleepStyle;
   /** Extra create options, such as a provider idle timeout used as a safety net. */
   create?: Partial<CreateOptions>;
@@ -59,7 +59,7 @@ export function sdkDriver(options: SdkDriverOptions): Driver {
     connectSandbox(provider, sandboxId, { recoverSecrets: false });
 
   const create = async (input: CreateVm, from?: string): Promise<Box> => {
-    const sized = await options.sized?.(input.size);
+    const sized = await options.sized?.(input.size, from);
     input.signal?.throwIfAborted();
     return createSandbox(sized ?? provider, {
       ...options.create,

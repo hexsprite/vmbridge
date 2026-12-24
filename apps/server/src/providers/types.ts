@@ -119,6 +119,16 @@ export function bySize<T extends { size: VmShape }>(entries: T[], size: VmShape)
   return entry;
 }
 
+/** Where a provider starts new VMs. Its key is what `Admin` watches to build base snapshots again (see `Bases.move`). */
+export const regionField = (options: SelectOption[]): ProviderField => ({
+  key: "region",
+  label: "Region",
+  kind: "select",
+  required: false,
+  options,
+  help: "For new VMs. VMs you already have stay where they are.",
+});
+
 export interface ProviderDefinition {
   id: ProviderId;
   label: string;

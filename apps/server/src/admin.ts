@@ -346,10 +346,12 @@ export class Admin {
           } else if (trimmed) options[field.key] = trimmed;
           else delete options[field.key];
         }
+        const moved = options.region !== settings.get("providerOptions")[id]?.region;
         settings.set("providerOptions", { ...settings.get("providerOptions"), [id]: options });
         // New values, such as a key replacing one the provider refused, try a failed setup again, and recheck the
         // provider at once so a failure from the old key clears (or shows again) now, not at the next check.
         if (settings.get("providers").includes(id)) {
+          if (moved) fleet.bases.move(id);
           fleet.prepareBase(id, true);
           void fleet.reconcile(id);
         }

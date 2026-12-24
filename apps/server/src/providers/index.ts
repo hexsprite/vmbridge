@@ -20,7 +20,7 @@ import { microsandboxProvider } from "./microsandbox.ts";
 import { vastProvider } from "./vast.ts";
 import { sleep } from "../runtime.ts";
 import { notFound, retryNotFound, sdkDriver } from "./sdk.ts";
-import { bySize, required, shape, type Box, type Driver, type ProviderDefinition } from "./types.ts";
+import { bySize, regionField, required, shape, type Box, type Driver, type ProviderDefinition } from "./types.ts";
 
 export type { Box, Driver, ProviderDefinition, ProviderState } from "./types.ts";
 
@@ -267,6 +267,13 @@ const railwayProvider: ProviderDefinition = {
       required: true,
       help: "The Railway environment that holds the sandboxes.",
     },
+    regionField([
+      { value: "", label: "Your workspace's default" },
+      { value: "us-west2", label: "US West (California)" },
+      { value: "us-east4-eqdc4a", label: "US East (Virginia)" },
+      { value: "europe-west4-drams3a", label: "Europe (Amsterdam)" },
+      { value: "asia-southeast1-eqsg3a", label: "Southeast Asia (Singapore)" },
+    ]),
   ],
   features: {
     sleep: "checkpoint",
@@ -286,8 +293,10 @@ const railwayProvider: ProviderDefinition = {
     return sdkDriver({
       id: "railway",
       provider: railway(auth),
-      // Railway sets CPU and memory per client, not per create.
-      sized: (size) => railway({ ...auth, resources: { cpu: size.vcpus, memoryGB: size.memoryGb } }),
+      // Railway sets CPU, memory and region per client, not per create. A checkpoint starts in the region it was made
+      // in, and Railway refuses it any other, so a VM asleep since before the region changed wakes where it was.
+      sized: (size, from) =>
+        railway({ ...auth, resources: { cpu: size.vcpus, memoryGB: size.memoryGb }, region: from ? undefined : config.values.region }),
       sleep: "checkpoint",
       // Railway keeps checkpoints until deleted, and deletes them by ID, not by the key the SDK returns.
       async deleteCheckpoint(key) {

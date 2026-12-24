@@ -591,10 +591,11 @@ function ProviderForm({ provider, overview, onSaved }: { provider: ProviderInfo;
               );
             }
             if (field.kind === "select") {
-              // Fixed choices need no Load, and the first stands for an unset value.
+              // Fixed choices need no Load, and the first stands for an unset value. The select shows nothing for an empty
+              // one, so that goes in as `defaultOption`.
               const fixed = field.options;
               const choices = fixed ?? options[field.key] ?? [];
-              const current = values[field.key] || (fixed?.[0]?.value ?? defaultOption);
+              const current = values[field.key] || fixed?.[0]?.value || defaultOption;
               return (
                 <Field key={field.key}>
                   <FieldLabel htmlFor={id}>{field.label}</FieldLabel>
@@ -607,7 +608,7 @@ function ProviderForm({ provider, overview, onSaved }: { provider: ProviderInfo;
                         {!fixed && <SelectItem value={defaultOption}>{field.required ? "Choose one" : "Default"}</SelectItem>}
                         {current !== defaultOption && !choices.some((choice) => choice.value === current) && <SelectItem value={current}>{current}</SelectItem>}
                         {choices.map((choice) => (
-                          <SelectItem key={choice.value} value={choice.value}>
+                          <SelectItem key={choice.value} value={choice.value || defaultOption}>
                             {choice.label}
                             {choice.detail && <span className="text-muted-foreground">({choice.detail})</span>}
                           </SelectItem>
