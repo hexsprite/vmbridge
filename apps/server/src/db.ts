@@ -505,6 +505,11 @@ export const migrations = [
   DROP TABLE IF EXISTS watch_links;
   DELETE FROM settings WHERE key = 'workerOrigin';
   `,
+  // How long each step of a create, first start or wake took, as JSON (see `StartStep`), and why a failed one failed.
+  `
+  ALTER TABLE vm_events ADD COLUMN steps TEXT;
+  ALTER TABLE vm_events ADD COLUMN error TEXT;
+  `,
 ];
 
 /**

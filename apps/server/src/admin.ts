@@ -704,6 +704,7 @@ export class Admin {
       }
       // A fresh reading for an open details panel. It never wakes the VM.
       if (action === "stats" && method === "GET") return json(await this.deps.stats.sample(id));
+      if (action === "starts" && method === "GET") return json(store.starts(id));
       if (action === "sleep" && method === "POST") {
         await hub.sleepNow(id);
         return json({ ok: true });

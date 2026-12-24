@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { SandboxError, type Preview } from "@opencoredev/sandbox-sdk";
-import type { ProviderId, ProviderSetup, VmSize, VmState } from "@vmbridge/contracts";
+import type { ProviderId, ProviderSetup, StartPart, StartStep, VmSize, VmState } from "@vmbridge/contracts";
 import { hasSize, providers, sizeOf, type Box, type Driver } from "./providers/index.ts";
 import { isNoCapacity, isTakenBack, type CreateVm, type SignIn } from "./providers/types.ts";
 import { BudgetReached } from "./budget.ts";
@@ -9,7 +9,7 @@ import { envVars, type Settings, type Secrets } from "./settings.ts";
 import { busyNotice, choose, maxVmsPerProject, overflowRetryMs, roomiest, type VmLoad } from "./placement.ts";
 import { primaryVm, type ProjectRow, type Store, type VmRow } from "./store.ts";
 import { sleep, type OpenSocket } from "./runtime.ts";
-import type { Traffic } from "./traffic.ts";
+import { shortReason, type Traffic } from "./traffic.ts";
 import { Backend, TokenRejected } from "./vm/backend.ts";
 import type { AgentAuth } from "./agent-auth/profiles.ts";
 import { githubName } from "./gateway/repos.ts";
@@ -49,7 +49,7 @@ type FleetEvents = {
   offline: [vmId: string];
   /** VM Bridge started waking a VM (`fromSleep`), or connecting again to one that kept running. `awake` or `wakeFailed` follows. */
   waking: [vmId: string, fromSleep: boolean];
-  /** What a wake or reconnect started with `waking` is doing now, in a few plain words. */
+  /** What a create, wake or reconnect is doing now, in a few plain words (see `step`). */
   wakeDetail: [vmId: string, detail: string];
   /** A wake or reconnect started with `waking` failed. */
   wakeFailed: [vmId: string, reason: string];
@@ -222,6 +222,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
   private readonly waiting = new Map<string, { at: number; tries: number }>();
   /** VMs whose machine the provider took back, or is about to, recorded once each until the VM connects again. */
   private readonly reclaimed = new Set<string>();
+  /** The steps so far of each VM being created, woken or connected to (see `step`). */
+  private readonly steps = new Map<string, { name: string; part: StartPart; startedAt: number }[]>();
   private closed = false;
   readonly bases: Bases;
 
@@ -342,6 +344,22 @@ export class Fleet extends EventEmitter<FleetEvents> {
     this.emit("changed");
   }
 
+  /**
+   * Says what a VM on its way up does from now on, in a few plain words, and what that waits on. The step before it ends
+   * here, so a call goes right before the work it names. How long each took is saved with the create or wake.
+   */
+  private step(vmId: string, part: StartPart, name: string) {
+    this.steps.set(vmId, [...(this.steps.get(vmId) ?? []), { name, part, startedAt: Date.now() }]);
+    this.emit("wakeDetail", vmId, name);
+  }
+
+  /** Ends the last step, and gives how long each one took. */
+  private endSteps(vmId: string): StartStep[] {
+    const steps = this.steps.get(vmId) ?? [];
+    this.steps.delete(vmId);
+    return steps.map(({ name, part, startedAt }, index) => ({ name, part, ms: (steps[index + 1]?.startedAt ?? Date.now()) - startedAt }));
+  }
+
   private labels() {
     return { vmbridge: this.settings.get("bridgeId").slice(0, 12) };
   }
@@ -405,6 +423,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
         ({ box, based } = await this.createBox(provider, driver, { key: id, size: sizeOf(provider, size), labels: this.labels(), ports: vmPorts, signal: choice.signal }));
         watch.lap(based ? "provider create from base snapshot" : "provider create");
       } catch (error) {
+        const steps = this.endSteps(id);
+        if (!choice.signal?.aborted) this.store.recordStart({ id, provider, size }, "create", Math.round(performance.now() - started), steps, shortReason(message(error)));
         this.traffic.record({ kind: "provider", operation: "create VM", vmId: id, status: "error" });
         // A refused create leaves nothing at the provider, so a caller with its own error report drops the row.
         if (choice.discardOnError || choice.signal?.aborted) {
@@ -413,6 +433,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
         } else this.setState(id, "error", message(error));
         throw error;
       }
+      const steps = this.endSteps(id);
       // A provider create cannot be interrupted. Discard a late result before exposing it to placement,
       // unless another caller already queued a wake for this VM. Keep a failed deletion tracked.
       if (choice.signal?.aborted && !this.connecting.has(id) && !this.leased(id)) {
@@ -438,7 +459,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       const operation = based ? "create VM from base snapshot" : "create VM";
       const durationMs = Math.round(performance.now() - started);
       this.traffic.record({ kind: "provider", operation, vmId: id, status: "ok", durationMs });
-      this.store.recordVmEvent(vm, "create", durationMs);
+      this.store.recordStart(vm, "create", durationMs, steps);
       return vm;
     });
   }
@@ -448,9 +469,10 @@ export class Fleet extends EventEmitter<FleetEvents> {
    * building a new snapshot when one is due.
    */
   private async createBox(provider: ProviderId, driver: Driver, input: CreateVm): Promise<{ box: Box; based: boolean }> {
-    const { signal } = input;
+    const { signal, key: vmId } = input;
     // Leftover VMs can hold the last VM the provider allows.
     signal?.throwIfAborted();
+    this.step(vmId, "provider", "Checking for leftover VMs");
     await this.bases.reap(provider);
     signal?.throwIfAborted();
     if (Date.now() - (this.reconciledAt.get(provider) ?? -Infinity) >= reconcileEveryMs) await this.reconcile(provider);
@@ -458,6 +480,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
     // Without the t3 version there is no telling which snapshot is current. Opening the VM will report the failure.
     const version = await this.t3Version().catch(() => null);
     signal?.throwIfAborted();
+    this.step(vmId, "provider", `Waiting for ${providers[provider].label}`);
     if (!version) return { box: await driver.create(input), based: false };
     const choice = this.bases.choose(provider, input.size.id, version);
     let rebuild = choice.rebuild;
@@ -479,6 +502,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
     }
     if (!created) {
       signal?.throwIfAborted();
+      if (choice.from) this.step(vmId, "provider", "Trying without the base snapshot");
       created = { box: await driver.create(input), based: false };
     }
     if (rebuild && !signal?.aborted) this.bases.rebuild(provider, input.size.id, version);
@@ -670,6 +694,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
     if (wasAsleep) this.refuse();
     this.setState(vmId, "starting");
     this.emit("waking", vmId, wasAsleep);
+    const kind = vm.lastConnectedAt === null ? "start" : "wake";
     const started = performance.now();
     const watch = stopwatch("wake", vmId);
     let box: Box | undefined;
@@ -682,7 +707,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
     version.catch(() => {});
     try {
       const driver = this.driver(vm.provider);
-      this.emit("wakeDetail", vmId, `Waiting for ${providers[vm.provider].label}`);
+      this.step(vmId, "provider", `Waiting for ${providers[vm.provider].label}`);
       if (signal?.aborted) {
         box = this.boxes.get(vmId);
         signal.throwIfAborted();
@@ -721,11 +746,12 @@ export class Fleet extends EventEmitter<FleetEvents> {
         return Boolean(shell && !hasLiveWork(shell)) && !(await openCodeBusy(woken).catch(() => true));
       }, watch, wake);
       watch.done();
+      const steps = this.endSteps(vmId);
       this.touch(vmId);
       const durationMs = Math.round(performance.now() - started);
       this.traffic.record({ kind: "provider", operation: "wake VM", vmId, status: "ok", durationMs });
       // A reconnect to a VM that kept running is not a start.
-      if (wasAsleep) this.store.recordVmEvent(vm, vm.lastConnectedAt === null ? "start" : "wake", durationMs);
+      if (wasAsleep) this.store.recordStart(vm, kind, durationMs, steps);
       this.reclaimed.delete(vmId);
       if (this.waiting.delete(vmId)) {
         this.emit("back", vmId);
@@ -733,6 +759,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       }
       return backend;
     } catch (error) {
+      const steps = this.endSteps(vmId);
       if (signal?.aborted && (box || isNoCapacity(error))) {
         // A provider wake can still return a replacement sandbox. Its ID is already on record.
         try {
@@ -749,6 +776,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
       }
       this.failed("wake VM", error, { vmId, provider: vm.provider });
       const reason = isNoCapacity(error) ? `${error.message} ${error.hint}` : message(error);
+      // Once per wait for a machine: `retryWaiting` tries for as long as it takes.
+      if (wasAsleep && !(isNoCapacity(error) && this.waiting.has(vmId))) this.store.recordStart(vm, kind, Math.round(performance.now() - started), steps, shortReason(reason));
       // For how likely the provider is to take the VM back (see spot-risk.ts): each time it took the machine back, once,
       // even when the warning was missed, and each time it had no machine to start, once per wait.
       if (isTakenBack(error) && !this.reclaimed.has(vmId)) {
@@ -795,6 +824,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       preview.catch(() => {});
       this.openCodePreviews.set(box, preview);
     }
+    this.step(vm.id, "vm", vm.t3Version && vm.t3Version !== version ? `Updating T3 to ${version}` : "Preparing the VM");
     // Codex on this VM may have refreshed its own tokens while VM Bridge could not reach it. Refreshing here with the
     // refresh token that retired would fail, so take the VM's first. Otherwise `prepareVm` keeps the newer file.
     if (this.agents.codexDue()) {
@@ -804,7 +834,6 @@ export class Fleet extends EventEmitter<FleetEvents> {
     }
     const credentials = await this.credentials();
     const fingerprint = credentialsFingerprint(credentials, this.store.encryption);
-    this.emit("wakeDetail", vm.id, vm.t3Version && vm.t3Version !== version ? `Updating T3 to ${version}` : "Preparing the VM");
     signal?.throwIfAborted();
     // Woken for OpenCode on a VM it ran on before, so its files and sign-ins are there: it starts beside the preparing.
     const early = this.openCodeWakes.has(vm.id) && vm.opencodePassword && !this.opencodes.has(vm.id) ? this.openCodeFlight(vm.id, () => {}, box) : undefined;
@@ -855,7 +884,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       wake.prepared.resolve(box);
     }
     this.emit("prepared", vm.id);
-    this.emit("wakeDetail", vm.id, "Starting T3");
+    this.step(vm.id, "t3", "Starting T3");
     let server = await startT3(box, vm.t3Token, restart, setup.t3);
     watch.lap("start T3, session");
     if (server.descriptor.orchestrationProtocolVersion !== 2) {
@@ -864,7 +893,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
     if (restart && server.credentials !== fingerprint) this.unrestartable.set(vm.id, fingerprint);
     if (restart && server.version && server.version !== version) this.notUpdated.set(vm.id, version);
     let backend = new Backend(vm.id, preview, server.token, this.openSocket, server.descriptor.environmentId);
-    this.emit("wakeDetail", vm.id, "Waiting for T3 to answer");
+    this.step(vm.id, "t3", "Waiting for T3 to answer");
     try {
       try {
         await backend.connect();
@@ -875,7 +904,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
         await backend.connect();
       }
       watch.lap("open T3 socket");
-      this.emit("wakeDetail", vm.id, "Reading T3's settings");
+      this.step(vm.id, "t3", "Reading T3's settings");
       // The version the server runs, which stays the older one while a busy VM waits to restart.
       this.store.updateVm(vm.id, { t3Token: server.token, t3Version: server.version ?? version, t3Credentials: server.credentials, lastConnectedAt: Date.now() });
       await this.onConnect(vm.id, backend);
@@ -955,6 +984,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
         this.traffic.record({ kind: "system", operation, vmId, status: "error" });
         this.emit("offline", vmId);
         throw error;
+      } finally {
+        this.endSteps(vmId);
       }
     });
   }

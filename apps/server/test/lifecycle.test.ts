@@ -726,6 +726,49 @@ describe("creating and deleting VMs", () => {
     expect(recorded.every((event) => event.vmId === vm.id && event.provider === "boxd")).toBe(true);
     expect(recorded.find((event) => event.kind === "wake")?.durationMs).toBeNumber();
   });
+
+  test("keeps how long each step of a create and wake took, and where and why one failed", async () => {
+    const { fleet, store, driver, box } = setup();
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    await fleet.sleep(vm.id);
+    await Bun.sleep(2);
+    driver.wake = async () => (await Bun.sleep(40), box);
+    await fleet.ensure(vm.id);
+    const [wake, start, create] = store.starts(vm.id);
+    expect(create).toMatchObject({ kind: "create", error: null });
+    expect(create?.steps.map((step) => step.name)).toEqual(["Checking for leftover VMs", "Waiting for boxd"]);
+    expect(start).toMatchObject({ kind: "start", error: null });
+    expect(wake).toMatchObject({ kind: "wake", error: null });
+    expect(wake?.steps.map((step) => [step.part, step.name])).toEqual([
+      ["provider", "Waiting for boxd"],
+      ["vm", "Preparing the VM"],
+      ["t3", "Starting T3"],
+      ["t3", "Waiting for T3 to answer"],
+      ["t3", "Reading T3's settings"],
+    ]);
+    expect(wake?.steps[0]?.ms).toBeGreaterThanOrEqual(35);
+    expect(wake?.steps[1]?.ms).toBeLessThan(35);
+
+    await fleet.sleep(vm.id);
+    await Bun.sleep(2);
+    box.start = async () => {
+      throw new Error("T3 did not start.\nthe rest of its log");
+    };
+    Object.assign(box, { run: async (command: string) => (command.includes("well-known") ? failed : ok()) });
+    await expect(fleet.ensure(vm.id)).rejects.toThrow("T3 did not start.");
+    const [broken] = store.starts(vm.id);
+    // Only the first line: the rest can be a command's output.
+    expect(broken).toMatchObject({ kind: "wake", error: "T3 did not start." });
+    expect(broken?.steps.at(-1)?.name).toBe("Starting T3");
+
+    driver.create = async () => {
+      throw new Error("Your plan allows 5 VMs.");
+    };
+    await expect(fleet.create()).rejects.toThrow("Your plan");
+    const refused = store.vms().find((entry) => entry.id !== vm.id)!;
+    expect(store.starts(refused.id)).toMatchObject([{ kind: "create", error: "Your plan allows 5 VMs.", steps: [{}, { name: "Waiting for boxd" }] }]);
+  });
 });
 
 describe("a VM made for one command", () => {
@@ -1132,6 +1175,8 @@ describe("machines that stop and start without VM Bridge", () => {
     fleet.retryWaiting(Date.now() + 5_000);
     await Bun.sleep(5);
     expect(store.vmEventTimes(vm.id, "no_capacity", 0)).toHaveLength(1);
+    // Nor do its tries fill the VM's latest starts.
+    expect(store.starts(vm.id).map((entry) => [entry.kind, entry.error === null])).toEqual([["wake", false], ["start", true], ["create", true]]);
   });
 
   test("a sleeping VM whose machine was started outside VM Bridge shows as awake, unless VM Bridge was putting it to sleep", async () => {

@@ -1,6 +1,6 @@
 import { EventEmitter } from "node:events";
 import type { Sql } from "./sql.ts";
-import type { PastProviderId, ProviderId, SpotCapacity, VmSize, VmState } from "@vmbridge/contracts";
+import type { PastProviderId, ProviderId, SpotCapacity, StartStep, VmSize, VmStart, VmState } from "@vmbridge/contracts";
 import { Encryption, EncryptionKeyError } from "./encryption.ts";
 import type { Plaintext } from "./settings.ts";
 
@@ -117,7 +117,7 @@ export interface BaseSnapshot {
 const baseFields = { snapshot: "snapshot", stamp: "stamp", createdAt: "created_at", builder: "builder" } as const;
 
 /** `start` is a new VM's first start, `wake` a start from sleep. */
-export type VmEventKind = "create" | "start" | "wake" | "sleep" | "delete" | "reclaim" | "no_capacity";
+export type VmEventKind = VmStart["kind"] | `${VmStart["kind"]}_failed` | "sleep" | "delete" | "reclaim" | "no_capacity";
 
 export interface VmEvent {
   at: number;
@@ -625,6 +625,26 @@ export class Store extends EventEmitter<{ openCodeRevoked: [projectId: string] }
       "INSERT INTO vm_events (at, vm_id, provider, size, kind, duration_ms) VALUES (?, ?, ?, ?, ?, ?)",
       at, vm.id, vm.provider, vm.size, kind, durationMs,
     );
+  }
+
+  /** Records a create, first start or wake, with how long each step took. With an `error`, it failed during the last one. */
+  recordStart(vm: Pick<VmRow, "id" | "provider" | "size">, kind: VmStart["kind"], durationMs: number, steps: StartStep[], error: string | null = null) {
+    this.db.run(
+      "INSERT INTO vm_events (at, vm_id, provider, size, kind, duration_ms, steps, error) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      Date.now(), vm.id, vm.provider, vm.size, error === null ? kind : `${kind}_failed`, durationMs, JSON.stringify(steps), error,
+    );
+  }
+
+  /** A VM's latest creates, first starts and wakes, failed ones too, newest first. */
+  starts(vmId: string, limit = 10): VmStart[] {
+    return this.db
+      .all<Omit<VmStart, "steps"> & { steps: string | null }>(
+        `SELECT at, REPLACE(kind, '_failed', '') AS kind, duration_ms AS durationMs, steps, error FROM vm_events
+           WHERE vm_id = ? AND kind IN ('create', 'start', 'wake', 'create_failed', 'start_failed', 'wake_failed') AND duration_ms IS NOT NULL
+           ORDER BY at DESC, id DESC LIMIT ?`,
+        vmId, limit,
+      )
+      .map((row) => ({ ...row, steps: row.steps ? (JSON.parse(row.steps) as StartStep[]) : [] }));
   }
 
   /** How long the provider's latest wakes from sleep took, newest first. */

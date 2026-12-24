@@ -430,6 +430,28 @@ export type VmActionEvent = { step: string } | { detail: string } | { error: str
  */
 export type ExecEvent = { step: string } | { detail: string } | { notice: string } | { stdout: string } | { stderr: string } | { exit: number } | { error: string };
 
+/** What a step of a VM's start waits on: its provider, the setup on the VM, or T3. */
+export type StartPart = "provider" | "vm" | "t3";
+
+export interface StartStep {
+  /** In a few plain words, such as "Starting T3". */
+  name: string;
+  part: StartPart;
+  ms: number;
+}
+
+/** A create, first start or wake of a VM that ended. */
+export interface VmStart {
+  /** When it ended. */
+  at: number;
+  kind: "create" | "start" | "wake";
+  durationMs: number;
+  /** In order. Empty for one from before VM Bridge kept them. */
+  steps: StartStep[];
+  /** Why it failed, during its last step. Null when it worked. */
+  error: string | null;
+}
+
 /** Where an installed skill comes from: skills.sh, a folder on the machine running VM Bridge, or the dashboard. */
 export type SkillSource = "skills.sh" | "local" | "upload";
 

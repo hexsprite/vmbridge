@@ -1,8 +1,9 @@
+import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { compactDatabase, compactEveryMs, openDatabase } from "../src/bun/sqlite.ts";
+import { BunSql, compactDatabase, compactEveryMs, openDatabase } from "../src/bun/sqlite.ts";
 import { Clients } from "../src/auth/clients.ts";
 import { migrate, migrations } from "../src/db.ts";
 import { analyticsReport } from "../src/analytics.ts";
@@ -10,6 +11,19 @@ import { Secrets, Settings } from "../src/settings.ts";
 import { Store } from "../src/store.ts";
 import { Usage } from "../src/usage.ts";
 import { testEncryption } from "./key.ts";
+
+/** A database as the version before the migration with `text` in it left it. `migrate` brings it up to date. */
+function openBefore(text: string) {
+  const db = new BunSql(new Database(":memory:"));
+  db.exec("PRAGMA foreign_keys = ON");
+  const done = migrations.slice(0, migrations.findIndex((sql) => sql.includes(text)));
+  db.exec("CREATE TABLE migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL)");
+  done.forEach((sql, index) => {
+    db.exec(sql);
+    db.run("INSERT INTO migrations (version, applied_at) VALUES (?, 0)", index + 1);
+  });
+  return db;
+}
 
 // placement.test.ts covers a database from before some migrations, which then run.
 test("migrations an older version applied by PRAGMA user_version are recorded, not run again", () => {
@@ -114,9 +128,10 @@ test("the upgrade enables existing devices and pending links once, then preserve
   const clients = new Clients(db);
   const device = clients.exchange(clients.createLink("Laptop").token)!;
   const pending = clients.createLink("Phone");
-  // Roll back the OpenCode timer and device permissions before replaying both migrations.
+  // Roll back the device permissions and every column added since before replaying their migrations.
   db.exec(
-    "ALTER TABLE vm_snapshots DROP COLUMN opencode_due; ALTER TABLE clients DROP COLUMN manage_links; ALTER TABLE pairing_links DROP COLUMN manage_links;",
+    `ALTER TABLE vm_snapshots DROP COLUMN opencode_due; ALTER TABLE clients DROP COLUMN manage_links; ALTER TABLE pairing_links DROP COLUMN manage_links;
+     ALTER TABLE vm_events DROP COLUMN steps; ALTER TABLE vm_events DROP COLUMN error;`,
   );
   db.run(
     "DELETE FROM migrations WHERE version > ?",
@@ -135,9 +150,8 @@ test("the upgrade enables existing devices and pending links once, then preserve
 });
 
 test("the move to each provider's own sizes keeps every VM's machine, and one base snapshot where sizes merged", () => {
-  const db = openDatabase(":memory:");
+  const db = openBefore("CREATE TABLE size_moves");
   const store = new Store(db, testEncryption);
-  db.run("DELETE FROM migrations WHERE version > ?", migrations.findIndex((sql) => sql.includes("CREATE TABLE size_moves")));
   store.insertVm({ id: "a", provider: "boxd", name: "a", size: "large", state: "ready", createdAt: 0 });
   store.insertVm({ id: "b", provider: "freestyle", name: "b", size: "small", state: "ready", createdAt: 0 });
   store.recordVmEvent(store.vm("a")!, "create");
@@ -156,6 +170,23 @@ test("the move to each provider's own sizes keeps every VM's machine, and one ba
   expect(store.retiredSnapshots("freestyle")).toEqual(["older"]);
   // The build VM of a merged size is still deleted on start.
   expect(store.builders("freestyle")).toEqual([{ provider: "freestyle", size: "4x8", builder: "build-vm" }]);
+  db.close();
+});
+
+test("starts from before their steps were kept still show, without steps", () => {
+  const db = openBefore("ALTER TABLE vm_events ADD COLUMN steps");
+  const store = new Store(db, testEncryption);
+  const vm = { id: "a", provider: "boxd", size: "2x8" } as const;
+  store.recordVmEvent(vm, "wake", 5000, 1);
+  store.recordVmEvent(vm, "sleep", 500, 2);
+  migrate(db);
+  store.recordStart(vm, "wake", 7000, [{ name: "Waiting for boxd", part: "provider", ms: 7000 }], "No room.");
+  expect(store.starts("a")).toEqual([
+    { at: expect.any(Number), kind: "wake", durationMs: 7000, steps: [{ name: "Waiting for boxd", part: "provider", ms: 7000 }], error: "No room." },
+    { at: 1, kind: "wake", durationMs: 5000, steps: [], error: null },
+  ]);
+  // A failed wake does not count towards how long wakes usually take.
+  expect(store.recentWakeMs("boxd")).toEqual([5000]);
   db.close();
 });
 
@@ -182,10 +213,9 @@ const hour = 3_600_000;
 
 /** A database from before Kubi was removed, with a Kubi VM asleep for the last of its two hours. */
 function withKubi() {
-  const db = openDatabase(":memory:");
+  const db = openBefore("DELETE FROM vms WHERE provider = 'kubi'");
   const store = new Store(db, testEncryption);
   const settings = new Settings(db);
-  db.run("DELETE FROM migrations WHERE version > ?", migrations.findIndex((sql) => sql.includes("DELETE FROM vms WHERE provider = 'kubi'")));
   db.run("INSERT INTO vms (id, provider, name, size, state, created_at) VALUES ('k', 'kubi', 'k', '4x8', 'sleeping', 0)");
   db.run("INSERT INTO vm_events (at, vm_id, provider, size, kind) VALUES (0, 'k', 'kubi', '4x8', 'create')");
   for (const [state, start, end, open] of [["awake", 0, hour, 0], ["asleep", hour, 2 * hour, 1]] as const) {

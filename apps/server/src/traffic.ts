@@ -15,6 +15,9 @@ const keptRequests = 500;
 const keptEvents = 300;
 const operationLength = 200;
 
+/** A failure's first line, short enough to show next to a VM or provider. What follows it can be a command's output. */
+export const shortReason = (reason: string) => reason.trim().split("\n")[0]!.slice(0, 300);
+
 interface ErrorRow {
   at: number;
   kind: "provider" | "system";
@@ -66,8 +69,7 @@ export class Traffic {
 
   record(event: Omit<TrafficEvent, "id" | "at">): void {
     const entry: TrafficEvent = { ...event, id: this.nextId++, at: Date.now(), operation: event.operation.slice(0, operationLength) };
-    // Short enough to show next to a VM or provider.
-    if (entry.reason) entry.reason = entry.reason.trim().split("\n")[0]!.slice(0, 300);
+    if (entry.reason) entry.reason = shortReason(entry.reason);
     const request = entry.kind === "rpc" || entry.kind === "http";
     const list = request ? this.requests : this.events;
     list.push(entry);

@@ -47,6 +47,7 @@ import { Logo, ProjectIcon, ProviderLogo } from "./brand.tsx";
 import { CopyButton } from "./CopyButton.tsx";
 import { ConnectOpenCode } from "./OpenCode.tsx";
 import { AgentAvatar, OpenCodeSessionItem, T3SessionItem } from "./SessionRow.tsx";
+import { RecentStarts } from "./VmStarts.tsx";
 import { monthCost, StatusDot, VmStatusLabel } from "./VmStatus.tsx";
 
 /** A connection animates while it carried a request this recently. */
@@ -884,6 +885,7 @@ export function VmDetails({
             ))}
           </ItemGroup>
         </section>
+        <RecentStarts vm={vm} />
       </div>
       <Separator />
       <footer className="flex gap-2 p-4">
