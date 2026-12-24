@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, readdirSync, readlinkSync, symlinkSync, utimesSync } from "node:fs";
+import { existsSync, readdirSync, readlinkSync, statSync, symlinkSync, utimesSync } from "node:fs";
 import { portableDroidSettings } from "@vmbridge/contracts";
 import { quitsAgent } from "../src/gateway/terminal-launch.ts";
 import { droid } from "../src/vm/droid.ts";
@@ -218,11 +218,17 @@ test("with hooks off, a conversation the user asked something in still counts an
   conversation("newer", {}, false);
   expect([await last(), resumed()]).toEqual([{ text: "", at: askedAt }, "--resume asked"]);
   conversation("helper", { callingSessionId: "asked" }, true);
-  expect(resumed()).toBe("--resume asked");
-  // What the hooks noted counts more.
+  expect([await last(), resumed()]).toEqual([{ text: "", at: askedAt }, "--resume asked"]);
+  // What the hooks noted counts, until they are off and the user asks something in a newer one.
   hook("UserPromptSubmit", { prompt: "hi" });
+  const noted = at(`${root}/droid/.factory/sessions/x/s1.jsonl`);
   write(`${root}/droid/.factory/sessions/x/s1.jsonl`, "{}\n");
   expect([(await last())!.text, resumed()]).toEqual(["hi", "--resume s1"]);
+  written = statSync(noted).mtimeMs / 1000 + 60;
+  conversation("opened", {}, false);
+  expect([(await last())!.text, resumed()]).toEqual(["hi", "--resume s1"]);
+  conversation("latest", {}, true);
+  expect([(await last())!.text, resumed()]).toEqual(["", "--resume latest"]);
 });
 
 describe("installing Droid", () => {

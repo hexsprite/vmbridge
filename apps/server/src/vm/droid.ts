@@ -21,6 +21,8 @@ const config = `${home}/.factory`;
 const askedIn = (worktree: string) => `${home}/asked/${worktree.split("/").slice(-2).join("/")}`;
 /** In one of Droid's conversations, once the user asked something. A new one has a line about itself only. */
 const message = '"type":"message"';
+/** In the first line of a helper's conversation. It names the one that called it. */
+const caller = '"callingSessionId"';
 
 /**
  * Droid is one program that needs nothing else. Setup does not install it, as most VMs never run it. Two launches at once
@@ -92,7 +94,7 @@ function hooks(worktree: string, folder: string) {
     { matcher, hooks: [{ type: "command", command: `${command}; echo '{"suppressOutput":true}'; exit 0`, timeout: 10 }] },
   ];
   const prompt = `${note("busy")}
-printf '%s\\n' "$session_id" "$transcript_path" > ${quote(`${asked}/session`)}
+printf '%s\\n' "$transcript_path" > ${quote(`${asked}/conversation`)}
 { printf '{"timestamp":"%s","hook":' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"; tr -d '\\n'; echo '}'; } >> ${quote(`${asked}/prompts.jsonl`)}`;
   return {
     SessionStart: hook(`grep -q '"calling_session_id"' || ${note("idle")}`, "startup|resume|clear"),
@@ -116,19 +118,19 @@ node -e ${quote(runtimeScript)} ${quote(`${folder}/settings.json`)} ${quote(`${f
 node -e ${quote(settingsScript)} ${config}/settings.json ${quote(`${folder}/settings.json`)} ${config}/vmbridge-settings.json ${quote(dirname(worktree))} >&2 || echo "Droid starts without the user's settings." >&2`,
   /**
    * It goes on with the conversation the user last asked something in. Not with `--last`, which ends with an error when
-   * Droid has not listed that one yet, as an ID does when its conversation is gone. With hooks off nothing noted the ID,
-   * so it is the newest one the user asked something in, never a helper's. Without a key it shows a code to sign in with.
+   * Droid has not listed that one yet, as an ID does when its conversation is gone. A hook noted which one. With hooks
+   * off since then, a newer one the user asked something in counts, but never a helper's. Droid names the file after the
+   * ID. Without a key it shows a code to sign in with.
    */
   start: (worktree, folder, ready) => `export FACTORY_HOME_OVERRIDE=${home} FACTORY_DROID_AUTO_UPDATE_ENABLED=false
 rm -f ${quote(`${folder}/state`)}
-{ read -r session; read -r transcript; } 2>/dev/null < ${quote(`${askedIn(worktree)}/session`)}
-if [ ! -e "$transcript" ]; then
-  session=
-  while read -r transcript; do
-    if grep -q '${message}' "$transcript" && ! head -n 1 "$transcript" | grep -q '"callingSessionId"'; then session="$(basename "$transcript" .jsonl)"; break; fi
-  done < <(ls -t "${config}/sessions/\${PWD//\\//-}"/*.jsonl 2>/dev/null)
-fi
-if [ -n "$session" ]; then set -- --resume "$session"; fi
+noted="$(cat ${quote(`${askedIn(worktree)}/conversation`)} 2>/dev/null)"
+while read -r conversation; do
+  if [ "$conversation" = "$noted" ] || { grep -q '${message}' "$conversation" && ! head -n 1 "$conversation" | grep -q '${caller}'; }; then
+    set -- --resume "$(basename "$conversation" .jsonl)"
+    break
+  fi
+done < <(ls -t "$noted" "${config}/sessions/\${PWD//\\//-}"/*.jsonl 2>/dev/null)
 ${ready}
 exec ${app}/droid --settings ${quote(`${folder}/runtime.json`)} "$@"`,
   redraw: "SIGWINCH",
@@ -151,12 +153,17 @@ exec ${app}/droid --settings ${quote(`${folder}/runtime.json`)} "$@"`,
     return false;
   }
 }`,
-  /** A repository or an organization can turn hooks off. A conversation then still counts as one the user asked something in. */
+  /** A repository or an organization can turn hooks off. A newer conversation the user asked something in then still counts. */
   lastPrompt: `(worktree) => {
-  const noted = lastEntry("${home}/asked/" + worktree.split("/").slice(-2).join("/") + "/prompts.jsonl", ({ hook }) => hook.prompt);
-  if (noted) return noted;
+  const asked = "${home}/asked/" + worktree.split("/").slice(-2).join("/");
+  const noted = lastEntry(asked + "/prompts.jsonl", ({ hook }) => hook.prompt);
   const folder = "${config}/sessions/" + worktree.replaceAll("/", "-");
-  const used = list(folder).map((name) => folder + "/" + name).filter((path) => path.endsWith(".jsonl") && read(path).includes('${message}'));
-  return used.length ? { text: "", at: Math.max(...used.map((path) => fs.statSync(path).mtimeMs)) } : null;
+  const written = (path) => fs.statSync(path, { throwIfNoEntry: false })?.mtimeMs ?? 0;
+  const at = Math.max(0, ...list(folder).filter((name) => name.endsWith(".jsonl")).map((name) => folder + "/" + name).filter((path) => {
+    const log = read(path);
+    return log.includes('${message}') && !log.split("\\n", 1)[0].includes('${caller}');
+  }).map(written));
+  if (noted && at <= Math.max(noted.at, written(read(asked + "/conversation").trim()))) return noted;
+  return at ? { text: "", at } : null;
 }`,
 };
