@@ -1,7 +1,7 @@
 //! The live connection to one VM Bridge. A thread signs in, follows the event stream and reports what changes. It
 //! reconnects by itself, and falls back to asking every few seconds where a proxy holds the stream back.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -65,7 +65,8 @@ enum Next {
 
 /// A server's password in the Keychain. Signing out deletes it at once, even while the connection's thread waits for an
 /// answer, and a sign-in that was still under way then does not save it again. Each change has its own thread, as it waits
-/// while macOS asks the user about any password.
+/// while macOS asks the user about any password. A server removed and added again keeps the same one, so what is still under
+/// way for the old connection cannot touch the new one's password.
 struct Kept {
     origin: String,
     wanted: AtomicBool,
@@ -73,6 +74,22 @@ struct Kept {
 }
 
 impl Kept {
+    fn of(origin: &str) -> Arc<Self> {
+        static ALL: Mutex<BTreeMap<String, Arc<Kept>>> = Mutex::new(BTreeMap::new());
+        let mut all = ALL.lock().unwrap_or_else(PoisonError::into_inner);
+        let new = || Arc::new(Self { origin: origin.to_owned(), wanted: AtomicBool::new(false), changing: Mutex::default() });
+        all.entry(origin.to_owned()).or_insert_with(new).clone()
+    }
+
+    /// Deletes the password, unless someone has signed in since.
+    fn forget(self: &Arc<Self>) {
+        self.change(|kept| {
+            if !kept.wanted() {
+                saved::forget_password(&kept.origin);
+            }
+        });
+    }
+
     fn wanted(&self) -> bool {
         self.wanted.load(Ordering::Relaxed)
     }
@@ -94,10 +111,12 @@ pub struct Link {
 }
 
 impl Link {
-    pub fn open(origin: &str, notifies: bool, report: impl Fn(Event) + Send + Sync + 'static) -> Self {
+    /// `signed_out` when the user signed out of this server last. A password that could not be deleted then is not used.
+    pub fn open(origin: &str, signed_out: bool, notifies: bool, report: impl Fn(Event) + Send + Sync + 'static) -> Self {
         let (messages, inbox) = channel();
         let client = Arc::new(Client::new(origin));
-        let kept = Arc::new(Kept { origin: origin.to_owned(), wanted: AtomicBool::new(true), changing: Mutex::default() });
+        let kept = Kept::of(origin);
+        kept.wanted.store(!signed_out, Ordering::Relaxed);
         let worker = Worker {
             client: client.clone(),
             kept: kept.clone(),
@@ -142,11 +161,7 @@ impl Link {
 
     fn forget(&self) {
         self.kept.wanted.store(false, Ordering::Relaxed);
-        self.kept.change(|kept| {
-            if !kept.wanted() {
-                saved::forget_password(&kept.origin);
-            }
-        });
+        self.kept.forget();
     }
 
     fn send(&self, command: Command) {
@@ -172,10 +187,15 @@ struct Worker {
 
 impl Worker {
     fn run(mut self) {
-        let (origin, messages) = (self.client.origin.clone(), self.messages.clone());
-        thread::spawn(move || messages.send(Message::Saved(saved::password(&origin))));
-        if !self.wait(Some(KEYCHAIN)) {
-            return;
+        if self.kept.wanted() {
+            let (origin, messages) = (self.client.origin.clone(), self.messages.clone());
+            thread::spawn(move || messages.send(Message::Saved(saved::password(&origin))));
+            if !self.wait(Some(KEYCHAIN)) {
+                return;
+            }
+        } else {
+            // In case it could not be deleted when the user signed out.
+            self.kept.forget();
         }
         let mut failures = 0;
         loop {
@@ -464,6 +484,7 @@ mod tests {
             _ => {
                 let event = r#"data: {"type":"notice","tag":"vm1","title":"fern is up","body":""}"#;
                 write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{event}\n\n").unwrap();
+                seen.lock().unwrap().push(format!("open {request}"));
                 while stream.write_all(b": ping\n\n").is_ok() {
                     thread::sleep(Duration::from_millis(20));
                 }
@@ -475,10 +496,21 @@ mod tests {
     }
 
     fn open(origin: &str, notifies: bool) -> (Link, Receiver<Event>) {
+        open_after(false, origin, notifies)
+    }
+
+    fn open_after(signed_out: bool, origin: &str, notifies: bool) -> (Link, Receiver<Event>) {
         // SAFETY: every test sets the same value, before anything reads it. The Keychain is never touched.
         unsafe { std::env::set_var("RUNE_CREDENTIALS", "memory") };
         let (report, events) = channel();
-        (Link::open(origin, notifies, move |event| drop(report.send(event))), events)
+        (Link::open(origin, signed_out, notifies, move |event| drop(report.send(event))), events)
+    }
+
+    fn soon(what: impl Fn() -> bool) -> bool {
+        (0..250).any(|_| {
+            thread::sleep(Duration::from_millis(20));
+            what()
+        })
     }
 
     fn next(events: &Receiver<Event>) -> Event {
@@ -555,10 +587,43 @@ mod tests {
         let (link, events) = open(&origin, true);
         link.sign_in("right".into());
         while !matches!(next(&events), Event::Notice(_)) {}
+        let logo = |now: &str| seen.lock().unwrap().contains(&format!("{now} GET /logo"));
+        assert!(soon(|| logo("open")), "the logo is on its way");
         link.sign_out();
         while !matches!(next(&events), Event::SignedOut(None)) {}
-        let seen = seen.lock().unwrap();
-        assert!(seen.contains(&"GET /logo".to_owned()) && !seen.contains(&"closed GET /logo".to_owned()));
+        assert!(!logo("closed"), "and still is");
+    }
+
+    #[test]
+    fn a_password_left_behind_by_signing_out_is_not_used() {
+        let (origin, _) = bridge();
+        // The app quit, or the Keychain refused, before it was deleted.
+        let (_, events) = open_after(true, &origin, false);
+        saved::save_password(&origin, "right");
+        assert!(matches!(next(&events), Event::SignedOut(None)));
+        let (_, events) = open_after(true, &origin, false);
+        assert!(matches!(next(&events), Event::SignedOut(None)));
+        assert!(soon(|| saved::password(&origin).is_none()));
+    }
+
+    #[test]
+    fn a_server_added_again_keeps_the_password_typed_since() {
+        let (origin, _) = bridge();
+        let (removed, events) = open(&origin, false);
+        removed.sign_in("right".into());
+        while !matches!(next(&events), Event::Online) {}
+        assert!(soon(|| saved::password(&origin).is_some()));
+        {
+            // The Keychain is slow to delete the old one.
+            let _busy = removed.kept.changing.lock().unwrap();
+            removed.close();
+            let (added, events) = open_after(true, &origin, false);
+            assert!(matches!(next(&events), Event::SignedOut(None)));
+            added.sign_in("right".into());
+            while !matches!(next(&events), Event::Online) {}
+        }
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(saved::password(&origin).as_deref(), Some("right"));
     }
 
     #[test]

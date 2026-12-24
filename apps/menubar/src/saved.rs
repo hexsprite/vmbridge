@@ -47,6 +47,28 @@ impl Saved {
         self.set("servers", &serde_json::json!(origins).to_string());
     }
 
+    /// Whether the user signed out of a server, or removed it, and has not signed in since. Kept here as well, because the
+    /// Keychain may refuse to delete a password, and the app may quit before it has.
+    pub fn signed_out(&self, origin: &str) -> bool {
+        self.all_signed_out().iter().any(|out| out == origin)
+    }
+
+    pub fn set_signed_out(&mut self, origin: &str, out: bool) {
+        if self.signed_out(origin) == out {
+            return;
+        }
+        let mut all = self.all_signed_out();
+        all.retain(|other| other != origin);
+        if out {
+            all.push(origin.to_owned());
+        }
+        self.set("signed_out", &serde_json::json!(all).to_string());
+    }
+
+    fn all_signed_out(&self) -> Vec<String> {
+        self.0.get::<String>("signed_out").and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
+    }
+
     /// The server shown last.
     pub fn current(&self) -> Option<String> {
         self.0.get("current")

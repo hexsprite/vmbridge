@@ -282,7 +282,8 @@ impl State {
     fn open_link(&mut self, index: usize) {
         let Some(app) = self.app.clone() else { return };
         let id = self.servers[index].id;
-        let link = Link::open(&self.servers[index].origin, self.notifies(), move |event| {
+        let origin = &self.servers[index].origin;
+        let link = Link::open(origin, self.saved.signed_out(origin), self.notifies(), move |event| {
             app.update(move |state, tx| state.receive(id, event, tx));
         });
         self.servers[index].link = Some(link);
@@ -326,6 +327,7 @@ impl State {
             }
             Event::Online => {
                 server.status = Status::Online;
+                self.saved.set_signed_out(&server.origin, false);
                 if shown {
                     self.signing_in = false;
                     self.fields.password.clear();
@@ -567,6 +569,7 @@ impl State {
             return;
         }
         let server = self.servers.remove(self.current);
+        self.saved.set_signed_out(&server.origin, true);
         if let Some(link) = server.link {
             link.close();
         }
@@ -596,6 +599,7 @@ impl State {
         let current = self.current;
         let server = &mut self.servers[current];
         server.signed_out(None);
+        self.saved.set_signed_out(&server.origin, true);
         if let Some(link) = &server.link {
             server.leaving = true;
             link.sign_out();
@@ -824,6 +828,23 @@ mod tests {
             assert!(panel.state.pairing.is_none());
             assert_ne!(panel.state.visit(), before);
         }
+    }
+
+    #[test]
+    fn signing_out_is_remembered_until_the_next_sign_in() {
+        let mut panel = Runtime::new(State::new(None), ui::view, ui::SIZE, Env::new(true, 2.0));
+        assert!(!panel.state.saved.signed_out(LOCAL));
+        panel.update(|state, _| state.sign_out());
+        assert!(panel.state.saved.signed_out(LOCAL));
+        panel.update(|state, tx| state.receive(state.servers[0].id, Event::Online, tx));
+        assert!(!panel.state.saved.signed_out(LOCAL));
+        // A server that was removed asks for its password when it is added again.
+        panel.update(|state, _| {
+            state.fields.address.text = "vm.example.com".into();
+            state.add_server();
+            state.remove_server();
+        });
+        assert!(panel.state.saved.signed_out("https://vm.example.com"));
     }
 
     #[test]
