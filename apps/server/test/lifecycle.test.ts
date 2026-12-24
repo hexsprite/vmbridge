@@ -1687,6 +1687,7 @@ describe("picking the VM for a project", () => {
     fleet.emit("wantsMemory", vmId);
     await until(() => store.vm(vmId)?.size === "8x16" && Boolean(fleet.backend(vmId)));
     expect(events.filter((event) => event.startsWith("wake"))).toEqual(["wake computesdk 8x16"]);
+    expect(store.vm(vmId)?.reason).toBe("Moved up to 16 GB because its project needed more memory.");
     hub.close();
   });
 });

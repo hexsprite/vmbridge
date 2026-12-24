@@ -721,7 +721,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
       if (bigger) {
         try {
           box = await wakeAt(bigger);
-          this.store.updateVm(vmId, { size: bigger.id });
+          // The reason from its creation has the old size's price.
+          this.store.updateVm(vmId, { size: bigger.id, reason: `Moved up to ${bigger.memoryGb} GB because its project needed more memory.` });
         } catch (error) {
           this.failed(`wake VM with ${bigger.memoryGb} GB`, error, { vmId, provider: vm.provider });
           this.notResized.add(vmId);

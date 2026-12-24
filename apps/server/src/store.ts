@@ -106,6 +106,7 @@ const vmFields = {
   asleepHourly: "asleep_hourly",
   spotCapacity: "spot_capacity",
   size: "size",
+  reason: "reason",
 } as const satisfies Partial<Record<keyof VmRow, string>>;
 
 type VmUpdate = Partial<Pick<VmRow, keyof typeof vmFields>>;
