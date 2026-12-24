@@ -33,6 +33,8 @@ rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$binary" "$app/Contents/MacOS/VM Bridge"
 cp assets/AppIcon.icns "$app/Contents/Resources/"
+# The fonts are inside the binary, and their license asks for its text beside every copy.
+cp assets/fonts/MONA-SANS-LICENSE assets/fonts/FRAGMENT-MONO-LICENSE "$app/Contents/Resources/"
 cat > "$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
