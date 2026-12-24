@@ -1,5 +1,4 @@
 // VM Bridge's parts, wired together the same way on every runtime. Bun's entry is index.ts, a Worker's is workers/.
-import type { Address } from "@vmbridge/contracts";
 import { AgentAuth } from "./agent-auth/profiles.ts";
 import { Budget } from "./budget.ts";
 import { Clients } from "./auth/clients.ts";
@@ -28,8 +27,6 @@ import { Traffic } from "./traffic.ts";
 import { Usage } from "./usage.ts";
 import { OpenCodeSessions } from "./vm/opencode-sessions.ts";
 import { Stats } from "./vm/stats.ts";
-import { WatchLinks } from "./watch/links.ts";
-import { Watch } from "./watch/watch.ts";
 
 export interface BridgeRuntime {
   db: Sql;
@@ -41,11 +38,7 @@ export interface BridgeRuntime {
   /** Skills and instructions files on the machine VM Bridge runs on. Absent where there is none, such as on Workers. */
   machine?: Machine;
   peers?: (hub: Hub) => PeerRoutes;
-  /** Where VM Bridge can be reached now, for the watch links it gives out. Called only once the bridge is open. */
-  addresses: () => Promise<Address[]>;
   openCodeDomain?: string;
-  /** The watch page (see watch/). */
-  watchPage: () => Promise<Response>;
   /** Runs once encryption is open, before the fleet reads any saved value: moves older data in, seals or drops plain values. */
   prepare(parts: { encryption: Encryption; migrated: boolean; markMigrated: () => void; secrets: Secrets; store: Store; skills: Skills }): void;
 }
@@ -99,16 +92,7 @@ export function openBridge(runtime: BridgeRuntime) {
     runtime.openCodeDomain,
   );
   const auth = new DashboardAuth(db, secrets, runtime.passwords);
-  const watch = new Watch({
-    links: new WatchLinks(db, encryption),
-    store,
-    fleet,
-    traffic,
-    openSocket: runtime.openSocket,
-    addresses: runtime.addresses,
-    page: runtime.watchPage,
-  });
-  return { settings, encryption, key, secrets, store, traffic, agents, skills, fleet, boat, stats, openCodeSessions, pullRequests, usage, budget, hub, gateway, opencode, clients, auth, watch };
+  return { settings, encryption, key, secrets, store, traffic, agents, skills, fleet, boat, stats, openCodeSessions, pullRequests, usage, budget, hub, gateway, opencode, clients, auth };
 }
 
 export type Bridge = ReturnType<typeof openBridge>;

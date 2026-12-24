@@ -1,7 +1,10 @@
 // Types shared by the VM Bridge server and its web dashboard. The admin API returns these shapes.
 
-export const providerIds = ["agent37", "aws", "boat", "boxd", "cubicle", "daytona", "e2b", "freestyle", "instabox", "kubi", "microsandbox", "railway", "superserve", "vast", "bead"] as const;
+export const providerIds = ["agent37", "aws", "boat", "boxd", "cubicle", "daytona", "e2b", "freestyle", "instabox", "microsandbox", "railway", "superserve", "vast", "bead"] as const;
 export type ProviderId = (typeof providerIds)[number];
+
+/** A provider's ID in usage history, which outlives support for it: it can be one no longer in `providerIds`. */
+export type PastProviderId = string;
 
 /** One of a provider's sizes (see `VmShape`), such as "4x16". Each provider lists its own. */
 export type VmSize = string;
@@ -397,8 +400,6 @@ export interface VmInfo {
   skillsPending: boolean;
   /** The latest background failure on this VM not since put right, such as a failed sleep that may leave it running. */
   problem: string | null;
-  /** The link to watch the VM's screen live. Null for VMs without a screen; `url` is null while the link is off. */
-  watchLink: { url: string | null } | null;
   /** For VMs on spot instances: how likely the provider is to take it back. */
   spotRisk: SpotRisk | null;
 }
@@ -691,7 +692,7 @@ export interface Estimate {
 export interface VmUsage {
   vmId: string;
   name: string;
-  provider: ProviderId;
+  provider: PastProviderId;
   size: VmSize;
   /** The machine it ran on, when its provider prices each VM on its own, such as "t3.large, spot". */
   machine: string | null;
@@ -705,7 +706,7 @@ export interface VmUsage {
 }
 
 export interface ProviderUsage {
-  provider: ProviderId;
+  provider: PastProviderId;
   awakeMs: number;
   asleepMs: number;
   estimate: Estimate;
@@ -721,7 +722,7 @@ export interface RepoUsage {
 
 /** Base snapshots or sleep checkpoints kept on one provider. */
 export interface SnapshotUsage {
-  provider: ProviderId;
+  provider: PastProviderId;
   kind: "base" | "checkpoint";
   count: number;
   /** Total time they were kept. */
@@ -751,7 +752,7 @@ export interface ExchangeRate {
 
 /** One provider's time and estimated cost on one day. */
 export interface ProviderDay {
-  provider: ProviderId;
+  provider: PastProviderId;
   awakeMs: number;
   asleepMs: number;
   estimate: Estimate;
@@ -770,12 +771,12 @@ export interface AnalyticsDay {
   threads: number;
   turns: number;
   /** Provider null: the error names no provider or VM. */
-  errors: { provider: ProviderId | null; count: number }[];
+  errors: { provider: PastProviderId | null; count: number }[];
 }
 
 /** VMs created, woken and put to sleep on one provider. Times are medians, null when none was timed. */
 export interface ProviderActivity {
-  provider: ProviderId;
+  provider: PastProviderId;
   created: number;
   deleted: number;
   wakes: number;
@@ -789,7 +790,7 @@ export interface ProviderActivity {
 }
 
 export interface SizeActivity {
-  provider: ProviderId;
+  provider: PastProviderId;
   size: VmSize;
   /** Such as "4 vCPU, 16 GB". */
   label: string;

@@ -61,7 +61,7 @@ function Report({ report, added }: { report: UsageReport; added: string[] }) {
   const prices = [...report.prices]
     .filter((price) => added.includes(price.provider) || price.sizes.some((size) => size.runningHourly !== null))
     .sort((a, b) => Number(added.includes(b.provider)) - Number(added.includes(a.provider)));
-  const label = (id: string) => report.prices.find((price) => price.provider === id)?.label ?? id;
+  const label = (id: string) => report.prices.find((price) => price.provider === id)?.label ?? nameFromId(id);
 
   return (
     <>
@@ -313,6 +313,9 @@ export function days(ms: number) {
   const value = ms / 86_400_000;
   return value < 1 ? hours(ms) : `${value.toFixed(1)} d`;
 }
+
+/** For a provider VM Bridge no longer supports, whose usage history stays. */
+export const nameFromId = (id: string) => id[0]!.toUpperCase() + id.slice(1);
 
 const usd = (amount: number) => new Intl.NumberFormat(undefined, { style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: 3 }).format(amount);
 

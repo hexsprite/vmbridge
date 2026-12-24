@@ -7,16 +7,15 @@ import { openBridge, type Bridge } from "../bridge.ts";
 import { keyFromText, keyVariable } from "../encryption.ts";
 import { message } from "../fleet.ts";
 import type { Upgrade } from "../gateway/http.ts";
-import { dedicatedHost } from "../gateway/opencode-auth.ts";
 import { matchOpenCodeRequest } from "../gateway/opencode.ts";
 import { bridgeJobs } from "../jobs.ts";
 import { releaseCheck } from "../release.ts";
-import { isWatchPath, type WatchUpgrade } from "../watch/watch.ts";
+import type { RelayUpgrade } from "../gateway/relay.ts";
 import { workersFetchCompat } from "../providers/workers-fetch.ts";
 import { withSecurityHeaders } from "../security-headers.ts";
 import { passwordVariable, secretProblems, setupPage, type Env } from "./env.ts";
 import { AlarmJobs } from "./jobs.ts";
-import { openSocket, upgrader, watchUpgrader } from "./socket.ts";
+import { openSocket, upgrader, relayUpgrader } from "./socket.ts";
 import { openDoDatabase } from "./sql.ts";
 
 /** An HMAC of the password the dashboard hash was made from, so a new VMBRIDGE_PASSWORD replaces it. */
@@ -35,7 +34,7 @@ interface Running {
   bridge: Bridge;
   admin: Admin;
   upgrade: Upgrade;
-  watchUpgrade: WatchUpgrade;
+  relayUpgrade: RelayUpgrade;
   jobs: AlarmJobs;
 }
 
@@ -73,12 +72,6 @@ export class BridgeObject extends DurableObject<Env> {
       passwords: webPasswords,
       openCodeDomain: env.VMBRIDGE_OPENCODE_DOMAIN,
       openSocket,
-      // The Durable Object learns its address from the requests it gets: see `fetch`.
-      addresses: async () => {
-        const url = bridge.settings.get("workerOrigin");
-        return url ? [{ kind: "worker", label: "This Worker", url }] : [];
-      },
-      watchPage: () => env.ASSETS.fetch(new Request(new URL("/dashboard/watch.html", bridge.settings.get("workerOrigin") ?? "https://localhost").href)),
       // Left out: Workers' fetch cannot reach private addresses, which the lookup keeps branch reads away from on Bun.
       resolve: undefined,
       prepare: ({ migrated, markMigrated, secrets, store, skills }) => {
@@ -89,7 +82,7 @@ export class BridgeObject extends DurableObject<Env> {
         if (!migrated) markMigrated();
       },
     });
-    const { secrets, encryption, auth, hub, fleet, boat, stats, openCodeSessions, usage, budget, traffic, gateway, watch } = bridge;
+    const { secrets, encryption, auth, hub, fleet, boat, stats, openCodeSessions, usage, budget, traffic, gateway } = bridge;
 
     // The password is a Worker secret. Its hash is made again only when it changes, which also ends every session.
     const password = env.VMBRIDGE_PASSWORD ?? "";
@@ -103,36 +96,28 @@ export class BridgeObject extends DurableObject<Env> {
     const release = releaseCheck(bridge.settings, packageJson.version);
     const update = { available: release.available, how: "cloudflare" as const, install: null };
     const admin = new Admin({ ...bridge, version: packageJson.version, startedAt: Date.now(), network: workerNetwork, passwordSource: `the Worker's ${passwordVariable} secret`, update });
-    const jobs = new AlarmJobs(this.ctx.storage, [...bridgeJobs({ hub, fleet, boat, stats, openCodeSessions, usage, budget, traffic, watch }), release.job]);
-    // A recreated Durable Object already knows its address; without this, links would read as off until the next alarm.
-    await watch.refresh();
+    const jobs = new AlarmJobs(this.ctx.storage, [...bridgeJobs({ hub, fleet, boat, stats, openCodeSessions, usage, budget, traffic }), release.job]);
     void fleet.resume();
     traffic.record({ kind: "system", operation: "VM Bridge started" });
-    return { bridge, admin, upgrade: upgrader(gateway), watchUpgrade: watchUpgrader(), jobs };
+    return { bridge, admin, upgrade: upgrader(gateway), relayUpgrade: relayUpgrader(), jobs };
   }
 
   async fetch(request: Request): Promise<Response> {
     const running = this.running;
     if (!running) return setupPage(this.failure ? [this.failure] : secretProblems(this.env));
     const url = new URL(request.url);
-    const { settings, watch, opencode } = running.bridge;
-    // A dedicated project hostname must never replace the shared address used for watch links.
-    if (settings.get("workerOrigin") !== url.origin && !dedicatedHost(url, opencode.domain)) {
-      settings.set("workerOrigin", url.origin);
-      void watch.refresh();
-    }
+    const { opencode } = running.bridge;
     const repeated = opencode.repeat(request);
     if (repeated) return repeated;
     const matched = matchOpenCodeRequest(request, opencode.domain, url);
-    if (matched) return (await opencode.fetch(request, running.watchUpgrade, matched)) ?? new Response("Not found", { status: 404 });
-    if (isWatchPath(url.pathname)) return (await watch.fetch(request, running.watchUpgrade)) ?? new Response("Not found", { status: 404 });
+    if (matched) return (await opencode.fetch(request, running.relayUpgrade, matched)) ?? new Response("Not found", { status: 404 });
     if (url.pathname.startsWith("/admin/api/")) {
       // Cloudflare sets cf-connecting-ip itself, replacing any a client sent.
       const origin = { address: request.headers.get("cf-connecting-ip") ?? "unknown", secure: url.protocol === "https:" };
       return withSecurityHeaders(await running.admin.fetch(request, origin));
     }
     const address = request.headers.get("cf-connecting-ip") ?? undefined;
-    return (await running.bridge.gateway.fetch(request, running.upgrade, running.watchUpgrade, { address })) ?? new Response("Not found", { status: 404 });
+    return (await running.bridge.gateway.fetch(request, running.upgrade, running.relayUpgrade, { address })) ?? new Response("Not found", { status: 404 });
   }
 
   async alarm() {

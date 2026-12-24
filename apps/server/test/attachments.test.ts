@@ -63,7 +63,7 @@ function fakeVm() {
 
 function setup(backends: Record<string, Backend | undefined>, capabilities?: Wire) {
   const store = new Store(openDatabase(":memory:"), testEncryption);
-  for (const id of ["vm1", "vm2"]) store.insertVm({ id, provider: "kubi", name: id, size: "4x8", state: "ready", createdAt: 0 });
+  for (const id of ["vm1", "vm2"]) store.insertVm({ id, provider: "instabox", name: id, size: "4x8", state: "ready", createdAt: 0 });
   if (capabilities) store.saveSnapshot("vm1", "config", { environment: { environmentId: "env1", orchestrationProtocolVersion: 2, capabilities } });
   store.setThreadVm(threadUuid, "vm1");
   store.setThreadVm("Thread One", "vm2");

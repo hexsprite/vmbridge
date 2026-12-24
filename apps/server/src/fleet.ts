@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { SandboxError, type Preview } from "@opencoredev/sandbox-sdk";
 import type { ProviderId, ProviderSetup, VmSize, VmState } from "@vmbridge/contracts";
-import { hasScreen, hasSize, providers, sizeOf, type Box, type Driver } from "./providers/index.ts";
+import { hasSize, providers, sizeOf, type Box, type Driver } from "./providers/index.ts";
 import { isNoCapacity, isTakenBack, type CreateVm, type SignIn } from "./providers/types.ts";
 import { BudgetReached } from "./budget.ts";
 import { envVars, type Settings, type Secrets } from "./settings.ts";
@@ -201,8 +201,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
   private readonly drivers = new Map<ProviderId, { signature: string; driver: Driver }>();
   /** The first VM started to read T3's configuration, shared by everyone asking at once. */
   private bootstrapping?: Promise<string>;
-  /** Fingerprint of the sign-ins and variables VM Bridge last gave out on each provider's VMs, once it has. */
-  private readonly latest = new Map<ProviderId, string>();
+  /** Fingerprint of the sign-ins and variables VM Bridge last gave out, once it has. */
+  private latest?: string;
   /** VMs whose T3 server could not be restarted for these sign-ins, so the idle sweep stops trying. */
   private readonly unrestartable = new Map<string, string>();
   /** The T3 version VMs should run, as last looked up: the pinned one or npm's latest. */
@@ -784,7 +784,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       if (codexAuth) await this.agents.adoptCodex(codexAuth, vm.id);
       watch.lap("read Codex sign-in");
     }
-    const credentials = await this.credentials(vm.provider);
+    const credentials = await this.credentials();
     const fingerprint = credentialsFingerprint(credentials, this.store.encryption);
     this.emit("wakeDetail", vm.id, vm.t3Version && vm.t3Version !== version ? `Updating T3 to ${version}` : "Preparing the VM");
     signal?.throwIfAborted();
@@ -802,7 +802,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
     if (setup.codexAuth) {
       await this.agents.adoptCodex(setup.codexAuth, vm.id);
       // A file VM Bridge did not adopt, such as another account's, is replaced after all.
-      const ours = (await this.credentials(vm.provider)).codexAuthJson;
+      const ours = (await this.credentials()).codexAuthJson;
       if (ours && ours !== setup.codexAuth) await writeCodexAuth(box, ours);
       watch.lap("adopt Codex sign-in");
     }
@@ -878,14 +878,12 @@ export class Fleet extends EventEmitter<FleetEvents> {
   stale(vmId: string) {
     const vm = this.store.vm(vmId);
     if (!vm) return false;
-    const latest = this.latest.get(vm.provider);
-    return Boolean((latest && vm.t3Credentials !== latest && this.unrestartable.get(vmId) !== latest) || this.t3Update(vm));
+    return Boolean((this.latest && vm.t3Credentials !== this.latest && this.unrestartable.get(vmId) !== this.latest) || this.t3Update(vm));
   }
 
   /** True when a VM, awake or asleep, has yet to start T3 with the current sign-ins and variables. */
   behind(vm: VmRow) {
-    const latest = this.latest.get(vm.provider);
-    return Boolean(latest && vm.t3Credentials !== null && vm.t3Credentials !== latest);
+    return Boolean(this.latest && vm.t3Credentials !== null && vm.t3Credentials !== this.latest);
   }
 
   /**
@@ -900,7 +898,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       const backend = this.backend(vmId);
       const box = this.boxes.get(vmId);
       if (!vm || !backend || !box) return;
-      const credentials = await this.credentials(vm.provider);
+      const credentials = await this.credentials();
       const fingerprint = credentialsFingerprint(credentials, this.store.encryption);
       const update = this.t3Update(vm)?.version;
       if (vm.t3Credentials === fingerprint && !update) return;
@@ -954,18 +952,12 @@ export class Fleet extends EventEmitter<FleetEvents> {
       const current = await readCodexAuth(box);
       if (current) await this.agents.adoptCodex(current, vmId);
     }
-    // One after another, as reading them can refresh the Codex sign-in.
-    const byProvider = new Map<ProviderId, { credentials: VmCredentials; fingerprint: string }>();
-    for (const provider of new Set(awake.flatMap(({ vmId }) => this.store.vm(vmId)?.provider ?? []))) {
-      const credentials = await this.credentials(provider);
-      byProvider.set(provider, { credentials, fingerprint: credentialsFingerprint(credentials, this.store.encryption) });
-    }
+    const credentials = await this.credentials();
+    const fingerprint = credentialsFingerprint(credentials, this.store.encryption);
     await Promise.all(
       awake.map(({ vmId, box }) =>
         this.exclusive(vmId, async () => {
-          const vm = this.store.vm(vmId);
-          const given = vm && byProvider.get(vm.provider);
-          if (given && this.backend(vmId)) await writeCredentials(box, given.credentials, given.fingerprint);
+          if (this.backend(vmId)) await writeCredentials(box, credentials, fingerprint);
         }).catch(() => this.traffic.record({ kind: "provider", operation: "write sign-ins", vmId, status: "error" })),
       ),
     );
@@ -977,7 +969,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
    */
   private async syncSkills(vmId: string, box: Box, manifest?: string | null) {
     const vm = this.store.vm(vmId);
-    const state = this.skills.state(Boolean(vm && hasScreen(vm.provider)));
+    const state = this.skills.state();
     if (!state.skills.length && !state.instructions.length && !vm?.skills) return false;
     const started = performance.now();
     let changed: boolean;
@@ -1002,7 +994,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
         this.exclusive(vmId, async () => {
           const box = this.boxes.get(vmId);
           const vm = this.store.vm(vmId);
-          if (!box || !vm || !this.backend(vmId) || vm.skills === this.skills.state(hasScreen(vm.provider)).fingerprint) return;
+          if (!box || !vm || !this.backend(vmId) || vm.skills === this.skills.state().fingerprint) return;
           await this.syncSkills(vmId, box);
         }).catch(() => {}),
       ),
@@ -1968,7 +1960,7 @@ printf '%s' "$base"`,
     // Providers removed since still hold their VMs.
     const used = new Set([...this.settings.get("providers"), ...this.store.vms().map((vm) => vm.provider)]);
     // So the dashboard can tell sleeping VMs behind on sign-ins or variables before any VM wakes.
-    for (const provider of used) void this.credentials(provider).catch(() => {});
+    void this.credentials().catch(() => {});
     // Builds first, so `reap` leaves their VMs alone.
     this.prepareBases();
     void this.bases.reap().catch(() => {});
@@ -1983,22 +1975,20 @@ printf '%s' "$base"`,
     }
   }
 
-  /** What VM Bridge gives a VM on `provider`. Kubi VMs also get the agents' screen tools, and Kubi's key for agents when set. */
-  private async credentials(provider: ProviderId): Promise<VmCredentials> {
+  /** What VM Bridge gives every VM. */
+  private async credentials(): Promise<VmCredentials> {
     const token = this.secrets.get("github.token");
     const account = this.settings.get("github");
     const github = token && account ? { token, login: account.login, name: account.name ?? account.login, email: account.email } : undefined;
     const env = envVars(this.secrets);
-    const kubiKey = provider === "kubi" ? providerValues(this.settings, this.secrets, provider).agentKey : undefined;
     const credentials: VmCredentials = {
       ...(await this.agents.vmSecrets()),
       github,
       ...(Object.keys(env).length ? { env } : {}),
-      ...(provider === "kubi" ? { screen: kubiKey ? { kubiKey } : {} } : {}),
     };
     const fingerprint = credentialsFingerprint(credentials, this.store.encryption);
-    if (fingerprint !== this.latest.get(provider)) {
-      this.latest.set(provider, fingerprint);
+    if (fingerprint !== this.latest) {
+      this.latest = fingerprint;
       this.emit("changed");
     }
     return credentials;

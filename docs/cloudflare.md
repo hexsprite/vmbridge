@@ -56,14 +56,14 @@ Object, so nothing has to be set up again.
 ## What each part does
 
 - **Worker**: the front door. It sends plain HTTP to HTTPS, serves the dashboard's page and hands
-  every API, T3 and OpenCode request, and Kubi watch links, to the Durable Object. It holds no state.
+  every API, T3 and OpenCode request to the Durable Object. It holds no state.
 - **Durable Object with SQLite**: one object is the whole bridge. Its SQLite database holds what
   `~/.vmbridge/main.db` holds on Bun. It keeps the T3 WebSockets and the connections to awake VMs
   open, and starts, sleeps and wakes VMs.
 - **Alarms**: every 15 seconds an alarm runs the VM Bridge jobs that are due: putting idle VMs to
-  sleep and reading OpenCode sessions (every 15 seconds), VM memory and disk (every 30 seconds), Kubi
-  watch links (every 30 seconds), usage and the budget (every minute), and Codex and Boat sign-ins (every
-  hour). Alarms survive restarts, so the jobs keep running when nobody is connected.
+  sleep and reading OpenCode sessions (every 15 seconds), VM memory and disk (every 30 seconds),
+  usage and the budget (every minute), and Codex and Boat sign-ins (every hour). Alarms survive
+  restarts, so the jobs keep running when nobody is connected.
 - **Static Assets**: the dashboard's files, served by Cloudflare without running the Worker, with
   the same security headers as the dashboard on Bun.
 - **Secrets**: the two values above. Cloudflare keeps them encrypted and never shows them again.

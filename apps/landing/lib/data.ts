@@ -1,4 +1,4 @@
-export type ProviderId = "boxd" | "instabox" | "daytona" | "boat" | "railway" | "e2b" | "freestyle" | "superserve" | "kubi" | "vast" | "agent37" | "microsandbox" | "cubicle" | "bead";
+export type ProviderId = "boxd" | "instabox" | "daytona" | "boat" | "railway" | "e2b" | "freestyle" | "superserve" | "vast" | "agent37" | "microsandbox" | "cubicle" | "bead";
 
 export interface Provider {
   id: ProviderId;
@@ -160,20 +160,6 @@ export const providers: Provider[] = [
     reach: "Private preview with a token header",
     safetyNet: "Pauses after 12 h awake",
     measured: { ready: "55 s", wakeSeconds: [16, 16], browseMs: 320 },
-  },
-  {
-    id: "kubi",
-    name: "Kubi",
-    logo: "/providers/kubi.svg",
-    tile: "#000",
-    inset: "18%",
-    color: "#4ca464",
-    sleep: "Stop, disk kept",
-    wake: "Start (a reboot)",
-    sizes: ["4 vCPU, 8 GB"],
-    defaultSize: "4 vCPU, 8 GB",
-    reach: "Private port with a token header",
-    safetyNet: "None",
   },
   {
     id: "vast",
@@ -370,7 +356,7 @@ export const faq = [
   {
     question: "Which cloud providers does VM Bridge support?",
     answer:
-      "VM Bridge supports Instabox (recommended), Agent37 (cheapest), boxd, Daytona, Boat, Railway, E2B, Freestyle, Superserve, Kubi, Vast.ai, microsandbox, Cubicle and bead. You can add several at once, pick a default for new VMs, and send a repository to a given provider.",
+      "VM Bridge supports Instabox (recommended), Agent37 (cheapest), boxd, Daytona, Boat, Railway, E2B, Freestyle, Superserve, Vast.ai, microsandbox, Cubicle and bead. You can add several at once, pick a default for new VMs, and send a repository to a given provider.",
   },
   {
     question: "Which coding agents can I use?",

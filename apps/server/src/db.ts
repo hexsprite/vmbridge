@@ -7,7 +7,7 @@ export type LegacySize = "small" | "medium" | "large";
  * What each size was on each provider when sizes were small, medium and large everywhere, before each provider listed
  * its own. The migration below and the settings (see settings.ts) move to these. Never change it.
  */
-export const legacySizes: Readonly<Partial<Record<ProviderId, Record<LegacySize, VmSize>>>> = {
+export const legacySizes: Readonly<Partial<Record<ProviderId | "kubi", Record<LegacySize, VmSize>>>> = {
   agent37: { small: "2x4", medium: "4x8", large: "4x16" },
   aws: { small: "instance", medium: "instance", large: "instance" },
   boat: { small: "2x4", medium: "4x8", large: "8x16" },
@@ -476,6 +476,35 @@ export const migrations = [
   `,
   `ALTER TABLE vm_snapshots ADD COLUMN opencode_due TEXT;`,
   moveLegacySizes(),
+  // Kubi closed and is no longer supported. Its VMs go as if deleted in the dashboard: their projects stay and get a VM
+  // elsewhere when next used. Usage history stays, at Kubi's price ($20 a month, awake or asleep), now that no list has it.
+  // T3's config is kept when only Kubi VMs had one (see `Hub.forget`), or opening T3 would create a VM just to read it.
+  // Watch links and `workerOrigin` served only the live view of a Kubi VM's screen.
+  `
+  UPDATE vm_usage SET open = 0, hourly = COALESCE(hourly, 20.0 / 730) WHERE provider = 'kubi';
+  UPDATE snapshot_usage SET open = 0 WHERE provider = 'kubi';
+  INSERT INTO settings (key, value)
+    SELECT 'fallbackConfig', json_object('vmId', s.vm_id, 'config', json(s.config))
+      FROM vm_snapshots s JOIN vms v ON v.id = s.vm_id
+      WHERE v.provider = 'kubi' AND s.config IS NOT NULL
+        AND NOT EXISTS (SELECT 1 FROM vm_snapshots o JOIN vms w ON w.id = o.vm_id WHERE w.provider != 'kubi' AND o.config IS NOT NULL)
+      ORDER BY v.last_connected_at DESC LIMIT 1
+    ON CONFLICT (key) DO UPDATE SET value = excluded.value;
+  DELETE FROM vms WHERE provider = 'kubi';
+  DELETE FROM base_snapshots WHERE provider = 'kubi';
+  DELETE FROM retired_snapshots WHERE provider = 'kubi';
+  DELETE FROM secrets WHERE name LIKE 'provider.kubi.%';
+  UPDATE settings SET value = (SELECT json_group_array(p.value) FROM json_each(settings.value) p WHERE p.value != 'kubi') WHERE key = 'providers';
+  UPDATE settings SET value = COALESCE((SELECT json_quote(json_extract(p.value, '$[0]')) FROM settings p WHERE p.key = 'providers'), 'null')
+    WHERE key = 'defaultProvider' AND value = '"kubi"';
+  UPDATE settings SET value = json_remove(value, '$.kubi') WHERE key IN ('providerOptions', 'vmSizes');
+  UPDATE settings SET value = (
+      SELECT json_group_array(json(CASE WHEN json_extract(r.value, '$.provider') = 'kubi' THEN json_set(r.value, '$.provider', NULL, '$.size', NULL) ELSE r.value END))
+      FROM json_each(settings.value) r)
+    WHERE key = 'repoRules';
+  DROP TABLE IF EXISTS watch_links;
+  DELETE FROM settings WHERE key = 'workerOrigin';
+  `,
 ];
 
 /**

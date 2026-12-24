@@ -1,5 +1,5 @@
-import type { Currency, Estimate, ProviderId, ProviderPricing, VmShape, VmSize } from "@vmbridge/contracts";
-import { providers, sizeOf } from "./providers/index.ts";
+import type { Currency, Estimate, PastProviderId, ProviderId, ProviderPricing, VmShape, VmSize } from "@vmbridge/contracts";
+import { isProvider, providers, sizeOf } from "./providers/index.ts";
 import { microsandboxRates } from "./providers/microsandbox.ts";
 
 /**
@@ -17,7 +17,7 @@ interface Published {
    */
   running: { vcpuHour: number; gibHour: number; diskGibHour?: number } | { perSize: Record<VmSize, number> } | null;
   /** Per hour while VM Bridge has it asleep, before storage billed per GiB. Null: not published. */
-  asleep: { perHour: number } | { gibHour: number } | { diskGibHour: number } | 0 | null;
+  asleep: { gibHour: number } | { diskGibHour: number } | 0 | null;
   storageGibMonth: number | null;
   sleeping: string;
   snapshots: string;
@@ -144,19 +144,6 @@ const published: Record<ProviderId, Published> = {
     snapshots: "Free. Free plan: 5 snapshots.",
     plans: "Free: 1 VM at a time, 4 vCPU, 8 GiB, disk included. Pro: $20 a month, credits included, 200 GiB disk.",
   },
-  // Persistent screens, VM Bridge's default: one monthly price per screen, running or stopped.
-  kubi: {
-    currency: "USD",
-    source: "https://trykubi.com/pricing",
-    asOf,
-    running: { perSize: { "4x8": 20 / hoursPerMonth } },
-    asleep: { perHour: 20 / hoursPerMonth },
-    storageGibMonth: null,
-    sleeping: "A persistent VM costs the same asleep as awake. A disposable one pays $0.003 an hour for its disk.",
-    snapshots: "Not used by VM Bridge.",
-    plans: "Persistent: $20 a month per VM, running or asleep. Disposable: $0.035 an hour running, paid from usage credit.",
-    caveat: "The estimate is for persistent VMs. Disposable VMs, picked in the Kubi settings, cost $0.035 an hour running.",
-  },
   // Shared compute, VM Bridge's default. Performance compute (dedicated CPU) is selectable in microsandbox settings.
   microsandbox: {
     currency: "USD",
@@ -230,7 +217,6 @@ function runningHourly(provider: ProviderId, size: VmShape) {
 function asleepHourly(provider: ProviderId, size: VmShape) {
   const { asleep } = published[provider];
   if (asleep === null || asleep === 0) return asleep;
-  if ("perHour" in asleep) return asleep.perHour;
   if ("gibHour" in asleep) return size.memoryGb * asleep.gibHour;
   return asleep.diskGibHour * (size.diskGb ?? 0);
 }
@@ -255,16 +241,17 @@ const hourMs = 3_600_000;
 /**
  * Estimated cost of time awake and asleep on one provider and size at its published prices, in US dollars. Storage
  * billed per GiB is left out: VM Bridge does not know how much each VM or snapshot holds. `partial` when time passed
- * at a price that is not published.
+ * at a price that is not published, or on a provider VM Bridge no longer supports.
  */
-export function estimate(provider: ProviderId, size: VmSize, awakeMs: number, asleepMs: number): Estimate {
+export function estimate(provider: PastProviderId, size: VmSize, awakeMs: number, asleepMs: number): Estimate {
+  if (!isProvider(provider)) return cost(provider, awakeMs, null, asleepMs, null);
   const shape = sizeOf(provider, size);
   return cost(provider, awakeMs, runningHourly(provider, shape), asleepMs, asleepHourly(provider, shape));
 }
 
 /** Time awake and asleep at the given rates, in US dollars. `partial` when time passed at a rate that is unknown. */
-export function cost(provider: ProviderId, awakeMs: number, running: number | null, asleepMs: number, asleep: number | null): Estimate {
-  const toUsd = published[provider].currency === "EUR" ? eurUsd.rate : 1;
+export function cost(provider: PastProviderId, awakeMs: number, running: number | null, asleepMs: number, asleep: number | null): Estimate {
+  const toUsd = isProvider(provider) && published[provider].currency === "EUR" ? eurUsd.rate : 1;
   return {
     amount: ((awakeMs / hourMs) * (running ?? 0) + (asleepMs / hourMs) * (asleep ?? 0)) * toUsd,
     partial: (running === null && awakeMs > 0) || (asleep === null && asleepMs > 0),

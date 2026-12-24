@@ -8,7 +8,7 @@ import type { Traffic } from "../traffic.ts";
 import { previewTarget } from "../vm/backend.ts";
 import { openCodeCliVersion } from "../vm/runtime.ts";
 import { OpenCodeUnreachable, worktreeName, worktreePath, type OpenCodeServer } from "../vm/opencode.ts";
-import type { WatchUpgrade } from "../watch/watch.ts";
+import type { RelayUpgrade } from "./relay.ts";
 import { previewRelay } from "./preview.ts";
 import {
   allowedOrigin,
@@ -635,7 +635,7 @@ export class OpenCodeGateway {
   }
 
   /** `relay` accepts a WebSocket upgrade, such as a terminal's. */
-  async fetch(request: Request, relay: WatchUpgrade, matched?: OpenCodeRequest, listener?: Listener): Promise<Response | undefined> {
+  async fetch(request: Request, relay: RelayUpgrade, matched?: OpenCodeRequest, listener?: Listener): Promise<Response | undefined> {
     const started = performance.now();
     const seen: Seen = {};
     const response = await this.route(request, relay, seen, started, matched, listener).catch((error: unknown) => this.failure(error, seen));
@@ -724,7 +724,7 @@ export class OpenCodeGateway {
 
   private async route(
     request: Request,
-    relay: WatchUpgrade,
+    relay: RelayUpgrade,
     seen: Seen,
     started: number,
     matched?: OpenCodeRequest,
@@ -1280,7 +1280,7 @@ export class OpenCodeGateway {
    * a dev server's cookies pass both ways, as its app may sign in with them, except the preview's own credentials.
    * It is not recorded as traffic: a dev server's page loads hundreds of files.
    */
-  private async devServer(request: Request, relay: WatchUpgrade, projectId: string, vmId: string, port: number, path: string, expires: number, seen: Seen) {
+  private async devServer(request: Request, relay: RelayUpgrade, projectId: string, vmId: string, port: number, path: string, expires: number, seen: Seen) {
     const access = this.connectionsFor(projectId).end.signal;
     const preview = await this.fleet.portPreview(vmId, port);
     if (access.aborted || expires <= Date.now()) return unauthorized(request);
@@ -1507,7 +1507,7 @@ export class OpenCodeGateway {
 
   private socket(
     request: Request,
-    relay: WatchUpgrade,
+    relay: RelayUpgrade,
     projectId: string,
     vmId: string,
     open: () => Promise<WebSocket>,

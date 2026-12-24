@@ -1,17 +1,17 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { Analytics01Icon } from "@hugeicons/core-free-icons";
-import { agentKinds, providerIds, type AnalyticsDay, type AnalyticsReport, type Overview, type ProviderActivity, type ProviderId } from "@vmbridge/contracts";
+import { agentKinds, providerIds, type AnalyticsDay, type AnalyticsReport, type Overview, type PastProviderId, type ProviderActivity, type ProviderId } from "@vmbridge/contracts";
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import { FieldError } from "@/components/ui/field";
 import { cn } from "@/lib/utils";
 import { api, useTick } from "./api.ts";
 import { AgentLogo, ProviderLogo } from "./brand.tsx";
-import { Bars, days, hours, money, rangeStart, Rows, Tile, type Range } from "./Costs.tsx";
+import { Bars, days, hours, money, nameFromId, rangeStart, Rows, Tile, type Range } from "./Costs.tsx";
 import { Section } from "./Page.tsx";
 
 /** One fixed color per provider, so a provider keeps its color in every chart and range. */
-const providerColors: Record<ProviderId, string> = {
+const providerColors = {
   agent37: "#c047d1",
   aws: "#1aa3c9",
   boat: "#3987e5",
@@ -21,14 +21,15 @@ const providerColors: Record<ProviderId, string> = {
   e2b: "#c98500",
   freestyle: "#d55181",
   instabox: "#0ca30c",
-  kubi: "#4ca464",
   microsandbox: "#bf84fe",
   railway: "#9085e9",
   superserve: "#e66767",
   vast: "#315fff",
   bead: "#2f5bea",
-};
+} satisfies Record<ProviderId, string>;
 const otherColor = "#5c5c5c";
+/** Gray for a provider VM Bridge no longer supports, whose history stays. */
+const colorOf = (id: PastProviderId | null) => (id !== null && id in providerColors ? providerColors[id as ProviderId] : otherColor);
 
 export function Analytics({ overview, range }: { overview: Overview; range: Range }) {
   const [report, setReport] = useState<AnalyticsReport | null>(null);
@@ -49,7 +50,7 @@ export function Analytics({ overview, range }: { overview: Overview; range: Rang
     };
   }, [range, tick, fleet]);
 
-  const label = (id: ProviderId) => overview.providers.find((provider) => provider.id === id)?.label ?? id[0]!.toUpperCase() + id.slice(1);
+  const label = (id: PastProviderId) => overview.providers.find((provider) => provider.id === id)?.label ?? nameFromId(id);
 
   return (
     <>
@@ -59,13 +60,14 @@ export function Analytics({ overview, range }: { overview: Overview; range: Rang
   );
 }
 
-function Report({ report, label }: { report: AnalyticsReport; label: (id: ProviderId) => string }) {
+function Report({ report, label }: { report: AnalyticsReport; label: (id: PastProviderId) => string }) {
   const sum = (value: (day: AnalyticsDay) => number) => report.days.reduce((total, day) => total + value(day), 0);
   const awake = sum((day) => day.providers.reduce((total, provider) => total + provider.awakeMs, 0));
   const turns = sum((day) => day.turns);
   const errors = sum((day) => day.errors.reduce((total, entry) => total + entry.count, 0));
-  const used = providerIds.filter((id) => report.days.some((day) => day.providers.some((provider) => provider.provider === id && provider.awakeMs > 0)));
-  const spent = providerIds.filter((id) => report.days.some((day) => day.providers.some((provider) => provider.provider === id)));
+  const time = report.days.flatMap((day) => day.providers);
+  const spent = [...new Set<PastProviderId>([...providerIds, ...time.map((entry) => entry.provider)])].filter((id) => time.some((entry) => entry.provider === id));
+  const used = spent.filter((id) => time.some((entry) => entry.provider === id && entry.awakeMs > 0));
   const errorProviders = [...new Set(report.days.flatMap((day) => day.errors.map((entry) => entry.provider)))];
 
   return (
@@ -83,7 +85,7 @@ function Report({ report, label }: { report: AnalyticsReport; label: (id: Provid
         {used.length ? (
           <DayChart
             days={report.days}
-            series={used.map((id) => ({ key: id, label: label(id), color: providerColors[id], value: (day) => day.providers.find((provider) => provider.provider === id)?.awakeMs ?? 0 }))}
+            series={used.map((id) => ({ key: id, label: label(id), color: colorOf(id), value: (day) => day.providers.find((provider) => provider.provider === id)?.awakeMs ?? 0 }))}
             format={hours}
           />
         ) : (
@@ -98,7 +100,7 @@ function Report({ report, label }: { report: AnalyticsReport; label: (id: Provid
             series={spent.map((id) => ({
               key: id,
               label: label(id),
-              color: providerColors[id],
+              color: colorOf(id),
               value: (day) => day.providers.find((provider) => provider.provider === id)?.estimate.amount ?? 0,
             }))}
             format={(amount) => money({ amount, partial: false })}
@@ -223,7 +225,7 @@ function Report({ report, label }: { report: AnalyticsReport; label: (id: Provid
             series={errorProviders.map((id) => ({
               key: id ?? "other",
               label: id ? label(id) : "Other",
-              color: id ? providerColors[id] : otherColor,
+              color: colorOf(id),
               value: (day) => day.errors.find((entry) => entry.provider === id)?.count ?? 0,
             }))}
             format={String}

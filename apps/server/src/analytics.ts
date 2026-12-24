@@ -4,16 +4,16 @@ import {
   type AnalyticsDay,
   type AnalyticsReport,
   type Estimate,
+  type PastProviderId,
   type ProviderActivity,
   type ProviderDay,
-  type ProviderId,
   type RepoActivity,
   type SizeActivity,
   type VmSize,
 } from "@vmbridge/contracts";
 import { agentName } from "./gateway/agents.ts";
 import { githubName } from "./gateway/repos.ts";
-import { sizeOf } from "./providers/index.ts";
+import { pastSizeLabel } from "./providers/index.ts";
 import type { Store, VmEvent } from "./store.ts";
 import { intervalCost, type Usage } from "./usage.ts";
 
@@ -74,7 +74,7 @@ export function analyticsReport(store: Store, usage: Usage, from: number, until:
   const to = Math.min(until, now);
   const starts = dayStarts(from, to, timeZone);
   const days = starts.map(
-    (start): AnalyticsDay & { threadIds: Set<string>; byProvider: Map<ProviderId, ProviderDay>; errorCounts: Map<ProviderId | null, number> } => ({
+    (start): AnalyticsDay & { threadIds: Set<string>; byProvider: Map<PastProviderId, ProviderDay>; errorCounts: Map<PastProviderId | null, number> } => ({
       start,
       providers: [],
       created: 0,
@@ -96,7 +96,7 @@ export function analyticsReport(store: Store, usage: Usage, from: number, until:
   };
 
   // VM time, split at midnights.
-  const sizes = new Map<string, { provider: ProviderId; size: VmSize; vms: Set<string>; awakeMs: number }>();
+  const sizes = new Map<string, { provider: PastProviderId; size: VmSize; vms: Set<string>; awakeMs: number }>();
   for (const interval of usage.intervals(from, to, now)) {
     const sizeKey = `${interval.provider}:${interval.size}`;
     const size = sizes.get(sizeKey) ?? { provider: interval.provider, size: interval.size, vms: new Set(), awakeMs: 0 };
@@ -164,10 +164,11 @@ export function analyticsReport(store: Store, usage: Usage, from: number, until:
     repos.set(repo, { repo, awakeMs: repos.get(repo)?.awakeMs ?? 0, threads: entry.threads.size, turns: entry.turns });
   }
 
-  const providers = providerIds.flatMap((provider): ProviderActivity[] => {
+  // Also any VM Bridge no longer supports, after the rest.
+  const used = [...new Set<PastProviderId>([...providerIds, ...costs.providers.map((entry) => entry.provider), ...events.map((event) => event.provider)])];
+  const providers = used.flatMap((provider): ProviderActivity[] => {
     const own = events.filter((event) => event.provider === provider);
-    const used = costs.providers.some((entry) => entry.provider === provider);
-    if (!own.length && !used) return [];
+    if (!own.length && !costs.providers.some((entry) => entry.provider === provider)) return [];
     const of = (kind: VmEvent["kind"]) => own.filter((event) => event.kind === kind);
     const timed = (kind: VmEvent["kind"]) => median(of(kind).flatMap((event) => (event.durationMs === null ? [] : [event.durationMs])));
     return [{
@@ -187,13 +188,13 @@ export function analyticsReport(store: Store, usage: Usage, from: number, until:
     to,
     days: days.map(({ threadIds, byProvider, errorCounts, ...day }) => ({
       ...day,
-      providers: providerIds.flatMap((provider) => byProvider.get(provider) ?? []),
+      providers: used.flatMap((provider) => byProvider.get(provider) ?? []),
       threads: threadIds.size,
       errors: [...errorCounts].map(([provider, count]) => ({ provider, count })),
     })),
     providers,
     sizes: [...sizes.values()]
-      .map(({ vms, ...size }): SizeActivity => ({ ...size, label: sizeOf(size.provider, size.size).label, vms: vms.size }))
+      .map(({ vms, ...size }): SizeActivity => ({ ...size, label: pastSizeLabel(size.provider, size.size), vms: vms.size }))
       .sort((a, b) => b.awakeMs - a.awakeMs),
     repos: [...repos.values()].sort((a, b) => b.awakeMs - a.awakeMs || b.turns - a.turns),
     agents: [...agentTurns.values()].map(({ threadIds, ...entry }) => ({ ...entry, threads: threadIds.size })).sort((a, b) => b.turns - a.turns),

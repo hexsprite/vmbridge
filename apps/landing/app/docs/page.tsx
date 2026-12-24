@@ -137,7 +137,7 @@ export default function Docs() {
                 items={[
                   "Repositories share VMs. A repository goes on a VM that has room, and VM Bridge makes a new VM only when none does. A busy repository spreads over up to 4 VMs.",
                   "A VM sleeps after it has been idle for a set time, and wakes when you send a message or an OpenCode prompt.",
-                  "Several providers at once: Instabox (recommended), Agent37 (cheapest), boxd, Daytona, Boat, Railway, E2B, Freestyle, Superserve, Kubi, Vast.ai, microsandbox, Cubicle and bead. Pick one per repository, or let new VMs use the default.",
+                  "Several providers at once: Instabox (recommended), Agent37 (cheapest), boxd, Daytona, Boat, Railway, E2B, Freestyle, Superserve, Vast.ai, microsandbox, Cubicle and bead. Pick one per repository, or let new VMs use the default.",
                   "Everything is set up from a web dashboard behind one password: provider keys, GitHub, agent sign-ins and device pairing.",
                   "T3 Code needs no changes. To the app, VM Bridge looks like a single T3 server.",
                   "vb opencode opens OpenCode in your terminal while the agent works in its own worktree on a VM.",
@@ -368,7 +368,7 @@ bun run compile        # dist/vmbridge
                 ])}
               />
               <p>
-                Each provider also has its own idle or time limit as a safety net in case VM Bridge is offline. Railway, Kubi and Vast.ai have none, so VM
+                Each provider also has its own idle or time limit as a safety net in case VM Bridge is offline. Railway and Vast.ai have none, so VM
                 Bridge never sets one there.
               </p>
             </Section>
@@ -424,11 +424,6 @@ bun run compile        # dist/vmbridge
                     you use that size, which takes about 15 s.
                   </>,
                   <>
-                    <strong>Kubi</strong> stops a VM to sleep it, and starting it again reboots it, so T3 starts fresh on wake. VMs are persistent
-                    by default. A disposable VM, picked in the Kubi settings, is deleted after 7 days asleep. The API key needs read, exec, power
-                    and network.
-                  </>,
-                  <>
                     <strong>Vast.ai</strong> rents one NVIDIA GPU per VM from independent hosts, the cheapest verified on-demand machine that fits the size.
                     Sleep stops the VM and you pay only for its disk. A sleeping VM wakes only if its host&apos;s GPU is still free. VM Bridge reaches
                     it over SSH, so it needs the <Code>ssh</Code> command and does not run on Cloudflare Workers.
@@ -452,7 +447,7 @@ bun run compile        # dist/vmbridge
                     command history.
                   </>,
                   <>
-                    <strong>Superserve</strong> and <strong>Kubi</strong> have one machine size. Some sizes need a paid plan: 8 and 16 vCPU on <strong>Boat</strong> and <strong>Cubicle</strong>, anything above 4 vCPU, 8 GB on <strong>Freestyle</strong>, and any size but 4 vCPU, 8 GB on <strong>Instabox</strong>. The provider refuses a size the plan does not allow.
+                    <strong>Superserve</strong> has one machine size. Some sizes need a paid plan: 8 and 16 vCPU on <strong>Boat</strong> and <strong>Cubicle</strong>, anything above 4 vCPU, 8 GB on <strong>Freestyle</strong>, and any size but 4 vCPU, 8 GB on <strong>Instabox</strong>. The provider refuses a size the plan does not allow.
                   </>,
                 ]}
               />
@@ -694,7 +689,7 @@ bun run compile        # dist/vmbridge
                   ["An agent shows as signed out on a VM", "Add its sign-in under Accounts, or in your provider's dashboard if it supplies them."],
                   ["The pairing link does not work", "Links work once and expire after 15 minutes. Create a new one."],
                   ["The T3 server on a VM did not answer", "The VM may be busy or the provider slow. Check the VM on the dashboard canvas, then retry."],
-                  ["Waking takes longer than usual", "Stopped VMs (Daytona, Boat, Kubi, Vast.ai) start T3 cold, which adds a few seconds over a paused VM."],
+                  ["Waking takes longer than usual", "Stopped VMs (Daytona, Boat, Vast.ai) start T3 cold, which adds a few seconds over a paused VM."],
                   ["You forgot the dashboard password", <>Run <Code key="k">vmbridge password</Code> on the machine to set a new one.</>],
                 ]}
               />

@@ -6,7 +6,6 @@ import type { Traffic } from "./traffic.ts";
 import { heartbeatMs, type Usage } from "./usage.ts";
 import type { OpenCodeSessions } from "./vm/opencode-sessions.ts";
 import type { Stats } from "./vm/stats.ts";
-import type { Watch } from "./watch/watch.ts";
 
 /** Work repeated on a schedule. Bun runs each on a timer (bun/jobs.ts); a Durable Object would run them from alarms. */
 export interface Job {
@@ -16,8 +15,8 @@ export interface Job {
 }
 
 /** VM Bridge's periodic work. Each run handles its own failures. */
-export function bridgeJobs(deps: { hub: Hub; fleet: Fleet; boat: BoatSignIn; stats: Stats; openCodeSessions: OpenCodeSessions; usage: Usage; budget: Budget; traffic: Traffic; watch: Watch }): Job[] {
-  const { hub, fleet, boat, stats, openCodeSessions, usage, budget, traffic, watch } = deps;
+export function bridgeJobs(deps: { hub: Hub; fleet: Fleet; boat: BoatSignIn; stats: Stats; openCodeSessions: OpenCodeSessions; usage: Usage; budget: Budget; traffic: Traffic }): Job[] {
+  const { hub, fleet, boat, stats, openCodeSessions, usage, budget, traffic } = deps;
   let budgetLevel = budget.status().level;
   return [
     {
@@ -85,7 +84,5 @@ export function bridgeJobs(deps: { hub: Hub; fleet: Fleet; boat: BoatSignIn; sta
         fleet.emit("changed");
       },
     },
-    // Follows VM Bridge's address, such as a quick tunnel's new one, into the watch links VMs have.
-    { name: "watch links", everyMs: 30_000, run: () => watch.refresh() },
   ];
 }

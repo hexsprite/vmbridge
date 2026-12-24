@@ -1,5 +1,5 @@
 import type { Backend } from "../vm/backend.ts";
-import type { Viewer, ViewerSocket } from "../watch/watch.ts";
+import type { Viewer, ViewerSocket } from "./relay.ts";
 
 /** T3's file picker accepts up to 100 MiB of multipart data, including boundaries. */
 export const previewUploadPath = "/api/preview-stream/upload";

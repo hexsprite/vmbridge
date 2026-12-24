@@ -1,9 +1,9 @@
 import type { Sql } from "./sql.ts";
-import { providerIds, type Estimate, type ProviderId, type SnapshotUsage, type UsageReport, type VmSize } from "@vmbridge/contracts";
+import { providerIds, type Estimate, type PastProviderId, type ProviderId, type SnapshotUsage, type UsageReport, type VmSize } from "@vmbridge/contracts";
 import { githubName } from "./gateway/repos.ts";
 import { mayBeAwake } from "./fleet.ts";
 import { cost, estimate, eurUsd, pricing } from "./pricing.ts";
-import { sizeOf } from "./providers/index.ts";
+import { pastSizeLabel } from "./providers/index.ts";
 import type { Store } from "./store.ts";
 
 /**
@@ -17,7 +17,7 @@ export type VmUsageState = "awake" | "asleep";
 export interface VmInterval {
   vmId: string;
   name: string;
-  provider: ProviderId;
+  provider: PastProviderId;
   size: VmSize;
   state: VmUsageState;
   /** URLs of the projects the VM held during it. */
@@ -43,7 +43,7 @@ export function intervalCost(interval: Pick<VmInterval, "provider" | "size" | "h
 
 /** How long a base snapshot or sleep checkpoint was kept at its provider. */
 export interface SnapshotSpan {
-  provider: ProviderId;
+  provider: PastProviderId;
   kind: "base" | "checkpoint";
   snapshot: string;
   size: VmSize | null;
@@ -212,7 +212,7 @@ export class Usage {
     const to = Math.min(until, now);
     const intervals = this.intervals(from, to, now);
 
-    const vms = new Map<string, { name: string; provider: ProviderId; size: VmSize; machine: string | null; awakeMs: number; asleepMs: number; estimates: Estimate[] }>();
+    const vms = new Map<string, { name: string; provider: PastProviderId; size: VmSize; machine: string | null; awakeMs: number; asleepMs: number; estimates: Estimate[] }>();
     const repos = new Map<string, { awakeMs: number; vms: Set<string> }>();
     for (const interval of intervals) {
       const length = interval.endedAt - interval.startedAt;
@@ -239,11 +239,11 @@ export class Usage {
     const vmUsage = [...vms].map(([vmId, { estimates, ...vm }]) => ({
       vmId,
       ...vm,
-      sizeLabel: vm.machine ?? sizeOf(vm.provider, vm.size).label,
+      sizeLabel: vm.machine ?? pastSizeLabel(vm.provider, vm.size),
       deleted: !this.store.vm(vmId),
       estimate: combine(estimates),
     }));
-    const providers = providerIds.flatMap((provider) => {
+    const providers = [...new Set<PastProviderId>([...providerIds, ...vmUsage.map((vm) => vm.provider)])].flatMap((provider) => {
       const own = vmUsage.filter((vm) => vm.provider === provider);
       if (!own.length) return [];
       return [{

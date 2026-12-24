@@ -3,6 +3,7 @@ import {
   agentKinds,
   machineNameMaxLength,
   providerIds,
+  type AddressKind,
   type LiveMessage,
   type BridgeNetworkInfo,
   type Overview,
@@ -32,7 +33,7 @@ import { githubName } from "./gateway/repos.ts";
 import { agentKind, agentName } from "./gateway/agents.ts";
 import { str, threadActivity } from "./gateway/types.ts";
 import { BoatSignInError, type BoatSignIn } from "./providers/boat-sign-in.ts";
-import { hasScreen, hasSize, providerEnabled, providers, sizeOf } from "./providers/index.ts";
+import { hasSize, isProvider, providerEnabled, providers, sizeOf } from "./providers/index.ts";
 import { envVars, machineName, saveEnvVars, type Secrets, type Settings } from "./settings.ts";
 import { InstructionsError, isInstructionName } from "./instructions.ts";
 import { SkillError, type Skills } from "./skills.ts";
@@ -45,7 +46,6 @@ import { envNameProblem, envValueProblem } from "./vm/runtime.ts";
 import type { SkillsState } from "./vm/skills.ts";
 import { describeOpenCodeSessions, type OpenCodeSessions } from "./vm/opencode-sessions.ts";
 import type { Stats } from "./vm/stats.ts";
-import { addressPreference, type Watch } from "./watch/watch.ts";
 
 /**
  * Where VM Bridge is reached, and the settings for it. Bun's covers loopback, Tailscale, the local network and
@@ -92,14 +92,14 @@ export interface AdminDeps {
   skills: Skills;
   usage: Usage;
   budget: Budget;
-  watch: Watch;
 }
 
 export class BadRequest extends Error {}
 
 const json = (value: unknown, status = 200) => Response.json(value, { status, headers: { "cache-control": "no-store" } });
 const loggedIn = (cookie: string) => new Response(JSON.stringify({ ok: true }), { headers: { "content-type": "application/json", "set-cookie": cookie } });
-const isProvider = (id: unknown): id is ProviderId => (providerIds as readonly unknown[]).includes(id);
+/** The addresses other devices can use, the one most can reach first. */
+const addressPreference: AddressKind[] = ["public", "cloudflare", "worker", "tailscale-https", "tailscale-dns", "tailscale", "lan"];
 
 /** Whether a browser sent this from a page on the address it was sent to. Browsers send Origin with every POST. */
 function sameOrigin(request: Request) {
@@ -292,7 +292,7 @@ export class Admin {
       // OpenCode's phone app takes only an address without a path, so the QR code carries VM Bridge's own: the code says
       // which project, and the session token it trades for routes each request after. A phone cannot reach this machine's
       // loopback address. The one most devices can reach goes first, as clients keep it.
-      const reachable = addressPreference.flatMap((kind) => (kind === "local" ? [] : addresses.filter((address) => address.kind === kind)));
+      const reachable = addressPreference.flatMap((kind) => addresses.filter((address) => address.kind === kind));
       if (this.deps.opencode.domain) {
         const dedicated = { kind: "worker" as const, label: "OpenCode", url: "https://" + projectHost(id, this.deps.opencode.domain) };
         urls.unshift(dedicated);
@@ -322,8 +322,6 @@ export class Admin {
           const value = (values as Record<string, unknown>)[field.key];
           if (value === undefined) continue;
           if (value !== null && typeof value !== "string") throw new BadRequest(`${field.label} must be text.`);
-          const problem = field.kind === "secret" && value?.trim() ? await definition.check?.(field.key, value.trim()) : null;
-          if (problem) throw new BadRequest(problem);
         }
         for (const field of definition.fields) {
           const value = (values as Record<string, string | null | undefined>)[field.key];
@@ -343,8 +341,6 @@ export class Admin {
           void fleet.reconcile(id);
         }
         fleet.emit("changed");
-        // Some values reach the provider's VMs, such as Kubi's key for agents.
-        void hub.credentialsChanged().catch(() => {});
         return json(this.providerInfo(id));
       }
       if (action === "verify" && method === "POST") {
@@ -684,12 +680,6 @@ export class Admin {
         hub.emit("shell");
         return json({ ok: true });
       }
-      if (action === "watch" && (method === "POST" || method === "DELETE")) {
-        if (!hasScreen(vm.provider)) throw new BadRequest("This VM has no screen.");
-        if (method === "POST") this.deps.watch.renew(id);
-        else this.deps.watch.off(id);
-        return json({ url: this.deps.watch.url(id) });
-      }
     }
     if (section === "vms" && !id && method === "POST") {
       const { provider, size } = await body(request);
@@ -813,7 +803,6 @@ export class Admin {
     const projects = store.projects();
     const idleMs = settings.get("idleMinutes") * 60_000;
     const skills = this.deps.skills.state();
-    const screenSkills = this.deps.skills.state(true);
     const problems = this.deps.traffic.problems();
     // What T3 lists for each agent, from the VMs' last reports: its name and its models' names.
     const agentReports = new Map(hub.agents().map((report) => [report.instanceId, report]));
@@ -881,9 +870,8 @@ export class Admin {
           updatePending: fleet.behind(vm),
           t3Update: fleet.t3Update(vm),
           stats: vm.state === "ready" || vm.state === "busy" ? this.deps.stats.get(vm.id) : null,
-          skillsPending: this.skillsPending(vm, hasScreen(vm.provider) ? screenSkills : skills),
+          skillsPending: this.skillsPending(vm, skills),
           problem: problems.vms.get(vm.id) ?? null,
-          watchLink: this.deps.watch.info(vm),
           spotRisk: spotRisk(
             {
               reclaims: store.vmEventTimes(vm.id, "reclaim", now - spotRiskWindowMs),

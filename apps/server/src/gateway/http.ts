@@ -2,7 +2,7 @@ import type { Clients, Refusal } from "../auth/clients.ts";
 import { clientSessionMs } from "../auth/clients.ts";
 import { message } from "../fleet.ts";
 import type { Frame } from "../vm/backend.ts";
-import type { WatchUpgrade } from "../watch/watch.ts";
+import type { RelayUpgrade } from "./relay.ts";
 import { assetPrefix, bridgeAssetUrl, heldOwner, relayedAsset, uploadPrefix } from "./attachments.ts";
 import { bridgeAuth, bridgeScopes, type Hub } from "./hub.ts";
 import { mcpUpPrefix, mcpUpstream } from "./mcp-upstream.ts";
@@ -199,7 +199,7 @@ export class T3Gateway {
   }
 
   /** `upgrade` accepts the RPC WebSocket, and `relay` a preview tab's stream. */
-  async fetch(request: Request, upgrade: Upgrade, relay: WatchUpgrade, from: RequestOrigin = {}): Promise<Response | undefined> {
+  async fetch(request: Request, upgrade: Upgrade, relay: RelayUpgrade, from: RequestOrigin = {}): Promise<Response | undefined> {
     const origin = request.headers.get("origin");
     const started = performance.now();
     const path = new URL(request.url).pathname;
@@ -239,7 +239,7 @@ export class T3Gateway {
     return response;
   }
 
-  private async route(request: Request, upgrade: Upgrade, relay: WatchUpgrade, seen: Seen, from: RequestOrigin): Promise<Response | undefined> {
+  private async route(request: Request, upgrade: Upgrade, relay: RelayUpgrade, seen: Seen, from: RequestOrigin): Promise<Response | undefined> {
     const url = new URL(request.url);
     if (from.secure) url.protocol = "https:";
     const path = url.pathname;
@@ -385,7 +385,7 @@ export class T3Gateway {
     return uploadPreview(backend, request, query, signal).finally(finish);
   }
 
-  private previewStream(request: Request, url: URL, relay: WatchUpgrade, seen: Seen) {
+  private previewStream(request: Request, url: URL, relay: RelayUpgrade, seen: Seen) {
     const redeemed = this.clients.redeemTicket(url.searchParams.get("wsTicket") ?? "", "media", true);
     if ("refused" in redeemed) {
       seen.refusal = redeemed.refused;
@@ -457,7 +457,7 @@ export class T3Gateway {
    * how the desktop app learns VM Bridge is not on its own machine. The VM's side opens before the upgrade, so a
    * server that is gone fails the handshake rather than an open socket.
    */
-  private async previewTunnel(request: Request, url: URL, relay: WatchUpgrade, seen: Seen) {
+  private async previewTunnel(request: Request, url: URL, relay: RelayUpgrade, seen: Seen) {
     const port = Number(url.searchParams.get("port") ?? Number.NaN);
     if (request.headers.get("upgrade")?.toLowerCase() !== "websocket" || !Number.isInteger(port) || port < 1 || port > 65_535) {
       seen.refusal = { reason: "not a tunnel request" };

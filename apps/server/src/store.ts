@@ -1,6 +1,6 @@
 import { EventEmitter } from "node:events";
 import type { Sql } from "./sql.ts";
-import type { ProviderId, SpotCapacity, VmSize, VmState } from "@vmbridge/contracts";
+import type { PastProviderId, ProviderId, SpotCapacity, VmSize, VmState } from "@vmbridge/contracts";
 import { Encryption, EncryptionKeyError } from "./encryption.ts";
 import type { Plaintext } from "./settings.ts";
 
@@ -122,7 +122,7 @@ export type VmEventKind = "create" | "start" | "wake" | "sleep" | "delete" | "re
 export interface VmEvent {
   at: number;
   vmId: string;
-  provider: ProviderId;
+  provider: PastProviderId;
   size: VmSize;
   kind: VmEventKind;
   durationMs: number | null;
@@ -654,8 +654,8 @@ export class Store extends EventEmitter<{ openCodeRevoked: [projectId: string] }
   }
 
   /** Background failures in a range, with the provider of their VM when they name only the VM. */
-  errorsIn(from: number, to: number): { at: number; provider: ProviderId | null }[] {
-    return this.db.all<{ at: number; provider: ProviderId | null }>(
+  errorsIn(from: number, to: number): { at: number; provider: PastProviderId | null }[] {
+    return this.db.all<{ at: number; provider: PastProviderId | null }>(
       `SELECT e.at, COALESCE(e.provider, v.provider, (SELECT provider FROM vm_events WHERE vm_id = e.vm_id LIMIT 1)) AS provider
          FROM errors e LEFT JOIN vms v ON v.id = e.vm_id WHERE e.at >= ? AND e.at < ? ORDER BY e.at`,
       from, to,

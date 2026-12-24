@@ -5,8 +5,10 @@ import { join } from "node:path";
 import { compactDatabase, compactEveryMs, openDatabase } from "../src/bun/sqlite.ts";
 import { Clients } from "../src/auth/clients.ts";
 import { migrate, migrations } from "../src/db.ts";
-import { Settings } from "../src/settings.ts";
+import { analyticsReport } from "../src/analytics.ts";
+import { Secrets, Settings } from "../src/settings.ts";
 import { Store } from "../src/store.ts";
+import { Usage } from "../src/usage.ts";
 import { testEncryption } from "./key.ts";
 
 // placement.test.ts covers a database from before some migrations, which then run.
@@ -127,5 +129,86 @@ test("the one size setting becomes each added provider's size, and rules get the
   expect(settings.get("vmSizes")).toEqual({ boxd: "4x16", freestyle: "4x8" });
   expect(settings.get("repoRules").map((rule) => rule.size)).toEqual(["1x4", "4x8", null]);
   expect(db.one("SELECT value FROM settings WHERE key = 'vmSize'")).toBeUndefined();
+  db.close();
+});
+
+const hour = 3_600_000;
+
+/** A database from before Kubi was removed, with a Kubi VM asleep for the last of its two hours. */
+function withKubi() {
+  const db = openDatabase(":memory:");
+  const store = new Store(db, testEncryption);
+  const settings = new Settings(db);
+  db.run("DELETE FROM migrations WHERE version > ?", migrations.findIndex((sql) => sql.includes("DELETE FROM vms WHERE provider = 'kubi'")));
+  db.run("INSERT INTO vms (id, provider, name, size, state, created_at) VALUES ('k', 'kubi', 'k', '4x8', 'sleeping', 0)");
+  db.run("INSERT INTO vm_events (at, vm_id, provider, size, kind) VALUES (0, 'k', 'kubi', '4x8', 'create')");
+  for (const [state, start, end, open] of [["awake", 0, hour, 0], ["asleep", hour, 2 * hour, 1]] as const) {
+    db.run("INSERT INTO vm_usage (vm_id, name, provider, size, state, repos, started_at, ended_at, open) VALUES ('k', 'k', 'kubi', '4x8', ?, '[]', ?, ?, ?)", state, start, end, open);
+  }
+  store.insertProject({ id: "p", url: "https://github.com/acme/api.git", branch: null, title: "api", createdAt: 0 });
+  store.addProjectVm("p", "k");
+  store.setThreadVm("t-k", "k");
+  store.saveSnapshot("k", "config", { from: "k" });
+  db.run("INSERT INTO settings (key, value) VALUES ('providers', '[\"kubi\"]'), ('defaultProvider', '\"kubi\"')");
+  return { db, store, settings };
+}
+
+test("an install with Kubi VMs starts without them and keeps the rest", () => {
+  const { db, store, settings } = withKubi();
+  const secrets = new Secrets(db, testEncryption);
+  store.insertVm({ id: "i", provider: "instabox", name: "i", size: "4x8", state: "sleeping", createdAt: 1 });
+  store.addProjectVm("p", "i");
+  store.setThreadVm("t-i", "i");
+  store.saveSnapshot("i", "config", { from: "i" });
+  secrets.set("provider.kubi.apiKey", "gone");
+  secrets.set("provider.instabox.apiKey", "kept");
+  db.exec(`
+    INSERT INTO base_snapshots (provider, size, snapshot, builder) VALUES ('kubi', '4x8', 'base', 'build-vm');
+    INSERT INTO retired_snapshots (provider, snapshot) VALUES ('kubi', 'old');
+    UPDATE settings SET value = '["kubi","instabox","boat"]' WHERE key = 'providers';
+    INSERT INTO settings (key, value) VALUES
+      ('providerOptions', '{"kubi":{"lifecycle":"ephemeral"},"boat":{"environment":"base"}}'),
+      ('vmSizes', '{"kubi":"4x8","instabox":"8x16"}'),
+      ('repoRules', '[{"repo":"acme/api","provider":"kubi","size":"4x8"},{"repo":"acme/web","provider":"boat","size":"2x4"}]');
+  `);
+
+  migrate(db);
+
+  expect(store.vms().map((vm) => vm.id)).toEqual(["i"]);
+  expect(store.threads()).toEqual([{ id: "t-i", vmId: "i" }]);
+  expect(new Store(db, testEncryption).project("p")?.vms.map((vm) => vm.vmId)).toEqual(["i"]);
+  // Nothing left for a start to delete at Kubi.
+  expect([store.builders(), db.all("SELECT * FROM retired_snapshots")]).toEqual([[], []]);
+  expect([secrets.has("provider.kubi.apiKey"), secrets.get("provider.instabox.apiKey")]).toEqual([false, "kept"]);
+  expect(settings.get("providers")).toEqual(["instabox", "boat"]);
+  expect(settings.get("defaultProvider")).toBe("instabox");
+  expect(settings.get("providerOptions")).toEqual({ boat: { environment: "base" } });
+  expect(settings.get("vmSizes")).toEqual({ instabox: "8x16" });
+  expect(settings.get("repoRules")).toEqual([
+    { repo: "acme/api", provider: null, size: null },
+    { repo: "acme/web", provider: "boat", size: "2x4" },
+  ]);
+  // Another VM has T3's config, so none is kept for the ones that went.
+  expect(settings.get("fallbackConfig")).toBeNull();
+  db.close();
+});
+
+test("an install with only Kubi has no provider left, and keeps T3's config and its cost history", () => {
+  const { db, store, settings } = withKubi();
+  migrate(db);
+  expect([settings.get("providers"), settings.get("defaultProvider")]).toEqual([[], null]);
+  expect(settings.get("fallbackConfig") as unknown).toEqual({ vmId: "k", config: { from: "k" } });
+
+  const usage = new Usage(store, () => []);
+  usage.sync(10 * hour);
+  const report = usage.report(0, 10 * hour, 10 * hour);
+  // Two hours at $20 a month: the sleeping VM stopped counting when VM Bridge last saw it.
+  expect(report.total).toEqual({ amount: expect.closeTo((2 * 20) / 730), partial: false });
+  expect(report.providers).toMatchObject([{ provider: "kubi", awakeMs: hour, asleepMs: hour }]);
+  expect(report.vms).toMatchObject([{ vmId: "k", sizeLabel: "4 vCPU, 8 GB", deleted: true }]);
+  const analytics = analyticsReport(store, usage, 0, 10 * hour, "UTC", 10 * hour);
+  expect(analytics.providers).toMatchObject([{ provider: "kubi", created: 1 }]);
+  expect(analytics.days[0]!.providers).toMatchObject([{ provider: "kubi", awakeMs: hour }]);
+  expect(analytics.sizes).toMatchObject([{ provider: "kubi", label: "4 vCPU, 8 GB" }]);
   db.close();
 });

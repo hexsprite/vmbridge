@@ -6,7 +6,7 @@ import { freestyle } from "@opencoredev/sandbox-sdk/freestyle";
 import { instabox } from "@opencoredev/sandbox-sdk/instabox";
 import { railway } from "@opencoredev/sandbox-sdk/railway";
 import { superserve } from "@opencoredev/sandbox-sdk/superserve";
-import type { ProviderId, VmShape, VmSize } from "@vmbridge/contracts";
+import { providerIds, type PastProviderId, type ProviderId, type VmShape, type VmSize } from "@vmbridge/contracts";
 import { Sandbox } from "railway";
 import { agent37Provider } from "./agent37.ts";
 import { awsProvider } from "./aws.ts";
@@ -16,14 +16,13 @@ import { boxdWeb, useBoxdWeb } from "./boxd-web.ts";
 import { cubicleProvider } from "./cubicle.ts";
 import { daytonaProvider } from "./daytona.ts";
 import { e2bProvider } from "./e2b.ts";
-import { kubiProvider } from "./kubi.ts";
 import { microsandboxProvider } from "./microsandbox.ts";
 import { vastProvider } from "./vast.ts";
 import { sleep } from "../runtime.ts";
 import { notFound, retryNotFound, sdkDriver } from "./sdk.ts";
 import { bySize, required, shape, type Box, type ProviderDefinition } from "./types.ts";
 
-export type { Box, Driver, ProviderDefinition, ProviderState, ScreenStream } from "./types.ts";
+export type { Box, Driver, ProviderDefinition, ProviderState } from "./types.ts";
 
 const minutes = (count: number) => count * 60_000;
 
@@ -330,13 +329,15 @@ export const providers: Record<ProviderId, ProviderDefinition> = {
   e2b: e2bProvider,
   freestyle: freestyleProvider,
   instabox: instaboxProvider,
-  kubi: kubiProvider,
   microsandbox: microsandboxProvider,
   railway: railwayProvider,
   superserve: superserveProvider,
   vast: vastProvider,
   bead: beadProvider,
 };
+
+/** Whether VM Bridge supports a provider. Usage history can name one it no longer does. */
+export const isProvider = (id: unknown): id is ProviderId => (providerIds as readonly unknown[]).includes(id);
 
 /**
  * Whether a provider can be added: always, unless it is experimental. Those need VM Bridge started with
@@ -358,5 +359,6 @@ export function sizeOf(provider: ProviderId, size: VmSize): VmShape {
   return found;
 }
 
-/** Whether VMs on this provider have a screen to watch (see watch/). */
-export const hasScreen = (provider: ProviderId) => providers[provider].screen === true;
+/** A size's label in usage history, whose provider may be gone. */
+export const pastSizeLabel = (provider: PastProviderId, size: VmSize) =>
+  isProvider(provider) ? sizeOf(provider, size).label : size.replace(/^(\d+)x(\d+)$/, "$1 vCPU, $2 GB");

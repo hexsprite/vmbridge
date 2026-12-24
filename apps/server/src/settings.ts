@@ -60,8 +60,6 @@ interface SettingValues {
   cloudflareTunnel: { enabled: boolean; hostname: string | null; port: number | null };
   /** Listen on the local network too. Off by default, for existing installs as well: it is plain HTTP. */
   localNetwork: boolean;
-  /** On Workers, the origin requests last came in on: the address watch links use (see watch/watch.ts). */
-  workerOrigin: string | null;
   /** The monthly spending budget (see budget.ts). Refusing at the limit is off until the user turns it on. */
   budget: { monthlyUsd: number | null; stopAtLimit: boolean };
   /** The start of the month T3 last got a budget notice in, so it gets one a month. */
@@ -116,7 +114,6 @@ const defaults: { [K in keyof SettingValues]: () => SettingValues[K] } = {
   fallbackConfig: () => null,
   cloudflareTunnel: () => ({ enabled: false, hostname: null, port: null }),
   localNetwork: () => false,
-  workerOrigin: () => null,
   budget: () => ({ monthlyUsd: null, stopAtLimit: false }),
   budgetNoticeMonth: () => null,
   latestRelease: () => null,

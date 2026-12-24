@@ -36,9 +36,9 @@ import type { Sql } from "./sql.ts";
 import { CloudflareTunnel, requestOrigin } from "./bun/tunnel.ts";
 import { gzipJson } from "./bun/compress.ts";
 import { releaseCheck } from "./release.ts";
-import { isWatchPath, type Viewer } from "./watch/watch.ts";
+import type { Viewer } from "./gateway/relay.ts";
 
-/** A T3 client's RPC socket, or a relayed stream's: a watch page's or a preview tab's. */
+/** A T3 client's RPC socket, or a relayed stream's: a preview tab's or a dev server's. */
 type Socket = SocketData | { viewer: Viewer };
 
 export { version };
@@ -164,15 +164,13 @@ export async function start(options: StartOptions = {}) {
       });
       return peers;
     },
-    addresses: async () => (await network.info()).addresses,
-    watchPage: dashboard.watchPage,
     prepare: ({ encryption, migrated, markMigrated, secrets, store, skills }) => {
       importAuthFiles(join(dir, "auths"), db, encryption);
       plaintext(db, dir, migrated, [secrets, store, skills]);
       if (!migrated) markMigrated();
     },
   });
-  const { settings, key: encryptionKey, secrets, traffic, skills, fleet, boat, stats, openCodeSessions, usage, budget, hub, gateway, opencode, auth, watch } = bridge;
+  const { settings, key: encryptionKey, secrets, traffic, skills, fleet, boat, stats, openCodeSessions, usage, budget, hub, gateway, opencode, auth } = bridge;
   if (process.platform === "darwin") fleet.on("notice", notifyMac);
   // Defined before the server starts listening; its listener only opens once the tunnel is on.
   let tunnel: CloudflareTunnel;
@@ -267,8 +265,6 @@ export async function start(options: StartOptions = {}) {
           const origin = { address, secure: path.startsWith("/oauth/mcp/") && secure };
           return gateway.fetch(request, (upgrade, data) => (server.upgrade(upgrade, { data }) ? undefined : null), relay, origin).then((response) => gzipJson(request, response));
         }
-        // Before the dashboard's files, which would otherwise answer for any path.
-        if (isWatchPath(path)) return watch.fetch(request, relay);
         // The dashboard lives under /dashboard, a path T3 clients never request, and its files at the root.
         if (dashboard.fetch && (request.method === "GET" || request.method === "HEAD")) {
           const response = dashboard.fetch(request);
@@ -297,7 +293,6 @@ export async function start(options: StartOptions = {}) {
   await listeners.start();
   tunnel = new CloudflareTunnel({ settings, secrets, traffic, dir, listen: (tunnelPort) => listen("127.0.0.1", tunnelPort, true) });
   void tunnel.apply();
-  void watch.refresh();
 
   // Installed local skills and instructions files follow edits on this machine. Reading a few small files is cheaper than watching them reliably.
   skills.instructions.refresh();
@@ -328,7 +323,7 @@ export async function start(options: StartOptions = {}) {
   void compact.run();
   if (compiled) void release.job.run();
   const stopJobs = runJobs([
-    ...bridgeJobs({ hub, fleet, boat, stats, openCodeSessions, usage, budget, traffic, watch }),
+    ...bridgeJobs({ hub, fleet, boat, stats, openCodeSessions, usage, budget, traffic }),
     localSkills,
     compact,
     ...(host ? [] : [addresses]),
