@@ -415,6 +415,15 @@ export interface VmCost {
   month: Estimate;
 }
 
+/** A VM as paired devices get it from `/api/vmbridge/vms`, with its projects by name. */
+export type DeviceVm = Omit<VmInfo, "projects"> & { projects: Pick<ProjectInfo, "id" | "title" | "url">[] };
+
+/**
+ * One line of what `/api/vmbridge/vms` answers while it makes, wakes, sleeps or deletes a VM. The last one is the VM, as
+ * it was for a deleted one, or the error.
+ */
+export type VmActionEvent = { step: string } | { detail: string } | { error: string } | { vm: DeviceVm };
+
 /** Where an installed skill comes from: skills.sh, a folder on the machine running VM Bridge, or the dashboard. */
 export type SkillSource = "skills.sh" | "local" | "upload";
 

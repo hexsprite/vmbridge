@@ -147,6 +147,8 @@ export class T3Gateway {
    */
   private unfollowedReads: number[] = [];
   private troubleCheck?: ReturnType<typeof setTimeout>;
+  /** `vb ls` and the other commands on VMs (see vms.ts). Set once the dashboard's side, which lists the VMs, is there. */
+  vms?: (request: Request) => Promise<Response>;
 
   constructor(
     private readonly hub: Hub,
@@ -335,6 +337,7 @@ export class T3Gateway {
     }
     if (path === "/api/vmbridge/links/prepare" && (request.method === "POST" || request.method === "GET")) return prepareRunRequest(this.hub, client.id, request);
     if (path === "/api/vmbridge/opencode" && this.openCodeWorktrees) return this.openCodeWorktrees(request);
+    if (/^\/api\/vmbridge\/vms(\/|$)/.test(path) && this.vms) return this.vms(request);
     if (path === "/api/orchestration/shell" && request.method === "GET") return json(this.hub.shell());
     if (path === "/api/projects" && request.method === "GET") {
       const projects = (this.hub.shell().projects ?? []).map((project) => ({ ...project, deletedAt: null }));

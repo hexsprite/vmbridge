@@ -114,7 +114,7 @@ function sameOrigin(request: Request) {
   }
 }
 
-async function body(request: Request): Promise<Record<string, unknown>> {
+export async function body(request: Request): Promise<Record<string, unknown>> {
   const value: unknown = await request.json().catch(() => null);
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new BadRequest("Send a JSON object.");
   return value as Record<string, unknown>;
@@ -124,6 +124,13 @@ const text = (value: unknown, label: string) => {
   if (typeof value !== "string") throw new BadRequest(`${label} must be text.`);
   return value.trim();
 };
+
+/** The provider and size asked for a new VM, each left out for the default. */
+export function vmChoice({ provider, size }: Record<string, unknown>) {
+  if (provider !== undefined && !isProvider(provider)) throw new BadRequest("Unknown provider.");
+  if (size !== undefined && typeof size !== "string") throw new BadRequest("Pick a size.");
+  return { provider, size };
+}
 
 /** The dashboard sends its own range, such as the start of the month in its time zone. */
 function timeRange(request: Request) {
@@ -665,27 +672,23 @@ export class Admin {
       const vm = store.vm(id);
       if (!vm) return json({ error: "No such VM." }, 404);
       if (action === "wake" && method === "POST") {
+        fleet.checkWake(id);
         void fleet.ensure(id).catch(() => {});
         return json({ ok: true });
       }
       // A fresh reading for an open details panel. It never wakes the VM.
       if (action === "stats" && method === "GET") return json(await this.deps.stats.sample(id));
       if (action === "sleep" && method === "POST") {
-        await Promise.all([hub.saveBeforeSleep(id), hub.keepFiles(id)]);
-        await fleet.sleep(id);
+        await hub.sleepNow(id);
         return json({ ok: true });
       }
       if (!action && method === "DELETE") {
-        await fleet.destroy(id);
-        hub.emit("shell");
+        await hub.deleteVm(id);
         return json({ ok: true });
       }
     }
     if (section === "vms" && !id && method === "POST") {
-      const { provider, size } = await body(request);
-      if (provider !== undefined && !isProvider(provider)) throw new BadRequest("Unknown provider.");
-      if (size !== undefined && typeof size !== "string") throw new BadRequest("Pick a size.");
-      const vm = await fleet.create({ provider, size });
+      const vm = await fleet.create(vmChoice(await body(request)));
       void fleet.ensure(vm.id).catch(() => {});
       return json({ id: vm.id });
     }

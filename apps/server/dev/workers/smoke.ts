@@ -56,6 +56,12 @@ export async function pair(base: string, cookie: string): Promise<Paired> {
   return { accessToken: accessToken! };
 }
 
+/** What `vb ls` asks for. */
+export async function listVms(base: string, device: Paired) {
+  const response = await fetch(`${base}/api/vmbridge/vms`, { headers: { authorization: `Bearer ${device.accessToken}` } });
+  check(response.ok && Array.isArray(((await response.json()) as { vms?: unknown }).vms), "the device lists the VMs");
+}
+
 /** Opens the T3 socket and returns the first reply to each frame sent. */
 export async function rpc(base: string, device: Paired, frames: unknown[]) {
   const ticketResponse = await fetch(`${base}/api/auth/websocket-ticket`, { method: "POST", headers: { authorization: `Bearer ${device.accessToken}` } });
@@ -136,6 +142,7 @@ export async function upload(base: string, device: Paired) {
 export async function smoke(base: string, password: string) {
   const cookie = await login(base, password);
   const device = await pair(base, cookie);
+  await listVms(base, device);
   const replies = await rpc(base, device, [{ _tag: "Ping" }, { _tag: "Request", id: "1", tag: "server.probe", payload: {} }]);
   check(replies.some((reply) => reply._tag === "Pong"), "the T3 socket answers a ping");
   check(replies.some((reply) => reply._tag === "Exit" && reply.requestId === "1"), "the T3 socket answers an RPC request");

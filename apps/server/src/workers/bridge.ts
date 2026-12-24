@@ -8,6 +8,7 @@ import { keyFromText, keyVariable } from "../encryption.ts";
 import { message } from "../fleet.ts";
 import type { Upgrade } from "../gateway/http.ts";
 import { matchOpenCodeRequest } from "../gateway/opencode.ts";
+import { vmRoutes } from "../gateway/vms.ts";
 import { bridgeJobs } from "../jobs.ts";
 import { releaseCheck } from "../release.ts";
 import type { RelayUpgrade } from "../gateway/relay.ts";
@@ -96,6 +97,7 @@ export class BridgeObject extends DurableObject<Env> {
     const release = releaseCheck(bridge.settings, packageJson.version);
     const update = { available: release.available, how: "cloudflare" as const, install: null };
     const admin = new Admin({ ...bridge, version: packageJson.version, startedAt: Date.now(), network: workerNetwork, passwordSource: `the Worker's ${passwordVariable} secret`, update });
+    gateway.vms = vmRoutes({ ...bridge, overview: () => admin.overview() });
     const jobs = new AlarmJobs(this.ctx.storage, [...bridgeJobs({ hub, fleet, boat, stats, openCodeSessions, usage, budget, traffic }), release.job]);
     void fleet.resume();
     traffic.record({ kind: "system", operation: "VM Bridge started" });

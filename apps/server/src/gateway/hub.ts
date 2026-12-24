@@ -1913,6 +1913,17 @@ export class Hub extends EventEmitter<HubEvents> {
     if (backend && shell) await this.saveThreads(vmId, backend, shell, this.sleepSaveMs);
   }
 
+  /** Puts a VM to sleep because someone asked to, whatever runs on it. */
+  async sleepNow(vmId: string) {
+    await Promise.all([this.saveBeforeSleep(vmId), this.keepFiles(vmId)]);
+    await this.fleet.sleep(vmId);
+  }
+
+  async deleteVm(vmId: string) {
+    await this.fleet.destroy(vmId);
+    this.emit("shell");
+  }
+
   // Idle sleep
 
   /**

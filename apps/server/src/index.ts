@@ -29,6 +29,7 @@ import { uploadPrefix } from "./gateway/attachments.ts";
 import { isT3Path, type SocketData } from "./gateway/http.ts";
 import { endServiceWorker, withoutOpenCodeFiles } from "./gateway/opencode-pages.ts";
 import { matchOpenCodeRequest } from "./gateway/opencode.ts";
+import { vmRoutes } from "./gateway/vms.ts";
 import { Listeners } from "./bun/listeners.ts";
 import { publicOrigin, wantedHosts } from "./bun/network.ts";
 import { Secrets, type Plaintext } from "./settings.ts";
@@ -185,6 +186,7 @@ export async function start(options: StartOptions = {}) {
     install: options.installUpdate ?? null,
   };
   const admin = new Admin({ ...bridge, version, startedAt: Date.now(), network, passwordSource: null, update });
+  gateway.vms = vmRoutes({ ...bridge, overview: () => admin.overview() });
   // A relayed stream's socket carries its viewer; any other is a T3 client's RPC socket, so the casts only drop the viewer case.
   const websocket: WebSocketHandler<Socket> = {
     maxPayloadLength: 16 * 1024 * 1024,

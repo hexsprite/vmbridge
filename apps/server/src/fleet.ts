@@ -602,7 +602,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
   }
 
   /** `ensure`, passing on what the wake is doing to `detail` while it runs, even when another caller started it. */
-  private async ensureTelling(vmId: string, detail?: (text: string) => void, signal?: AbortSignal) {
+  async ensureTelling(vmId: string, detail?: (text: string) => void, signal?: AbortSignal) {
     if (!detail) return this.ensure(vmId, signal);
     const forward = (id: string, text: string) => {
       if (id === vmId) detail(text);
@@ -632,6 +632,24 @@ export class Fleet extends EventEmitter<FleetEvents> {
       .catch((error: unknown) => this.failed("read VM prices", error, { vmId, provider: driver.id }));
   }
 
+  /** Throws why a wake cannot even start, such as a spent budget, for callers that do not wait for `ensure` to say so. */
+  checkWake(vmId: string) {
+    // A wake waits for a VM that is still being created.
+    const creating = this.store.vmState(vmId) === "provisioning" && this.locks.has(vmId);
+    if (this.backend(vmId) || creating) return;
+    if (this.wakeable(vmId).wasAsleep) this.refuse();
+  }
+
+  private wakeable(vmId: string) {
+    const vm = this.store.vm(vmId);
+    if (!vm) throw new Error(`VM ${vmId} does not exist.`);
+    if (vm.state === "gone") throw new Error("This VM was removed from the provider. Start a new thread to get a new VM.");
+    if (!vm.sandboxId) throw new Error(`VM ${vmId} was never created at the provider.`);
+    // Asleep (or never started) until now, so nothing runs there that restarting T3, or putting it back to sleep, could interrupt.
+    const wasAsleep = (vm.lastSleptAt ?? 0) >= (vm.lastConnectedAt ?? 0);
+    return { vm, sandboxId: vm.sandboxId, wasAsleep };
+  }
+
   private async open(vmId: string, wake: Wake): Promise<Backend> {
     if (this.closed) throw new Error("VM Bridge is stopping.");
     const ready = this.backend(vmId);
@@ -640,12 +658,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       if (box) wake.prepared.resolve(box);
       return ready;
     }
-    const vm = this.store.vm(vmId);
-    if (!vm) throw new Error(`VM ${vmId} does not exist.`);
-    if (vm.state === "gone") throw new Error("This VM was removed from the provider. Start a new thread to get a new VM.");
-    if (!vm.sandboxId) throw new Error(`VM ${vmId} was never created at the provider.`);
-    // Asleep (or never started) until now, so nothing runs there that restarting T3, or putting it back to sleep, could interrupt.
-    const wasAsleep = (vm.lastSleptAt ?? 0) >= (vm.lastConnectedAt ?? 0);
+    const { vm, sandboxId, wasAsleep } = this.wakeable(vmId);
     // A reconnect or a previously queued capacity retry has its own reason to finish.
     if (!wasAsleep || this.waiting.has(vmId) || this.reclaimed.has(vmId)) wake.controller = undefined;
     const signal = wake.controller?.signal;
@@ -676,7 +689,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
         size: sizeOf(vm.provider, vm.size),
         labels: this.labels(),
         ports: vmPorts,
-        sandboxId: vm.sandboxId,
+        sandboxId,
         checkpoint: vm.checkpoint,
       });
       watch.lap("provider wake");
