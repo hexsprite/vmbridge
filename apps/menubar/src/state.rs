@@ -57,6 +57,7 @@ pub struct Server {
     news: News,
     /// Signed out here. What its connection still brings from before is dropped.
     leaving: bool,
+    sign_outs: u64,
     /// None in headless scenes, which talk to no server.
     pub link: Option<Link>,
 }
@@ -73,6 +74,7 @@ impl Server {
             notices: Vec::new(),
             news: News::default(),
             leaving: false,
+            sign_outs: 0,
             link: None,
         }
     }
@@ -83,6 +85,7 @@ impl Server {
         self.log.clear();
         self.notices.clear();
         self.news = News::default();
+        self.sign_outs += 1;
     }
 
     pub fn local(&self) -> bool {
@@ -282,6 +285,7 @@ impl State {
                 if shown {
                     self.signing_in = false;
                     self.vm = None;
+                    self.pairing = None;
                 }
             }
             Event::NotSetUp => server.status = Status::NotSetUp,
@@ -533,6 +537,7 @@ impl State {
 
     pub fn sign_out(&mut self) {
         self.show_tab(Tab::Vms);
+        self.pairing = None;
         let current = self.current;
         let server = &mut self.servers[current];
         server.signed_out(None);
@@ -570,18 +575,18 @@ impl State {
     }
 
     /// Sends a request, then runs `then` with its answer. A failure shows at the bottom of the panel. Neither happens once
-    /// another server is shown.
+    /// another server is shown or this one was signed out of.
     fn request(&mut self, call: Call, then: impl FnOnce(&mut State, Value) + Send + 'static) {
         let (Some(app), Some(link)) = (self.app.clone(), self.server().link.clone()) else { return };
         self.pending += 1;
-        let id = self.server().id;
+        let visit = self.visit();
         std::thread::spawn(move || {
             let answer = link.client.call(call.method, &call.path, call.body);
             // The event stream brings the change too, but not through every proxy.
             link.refresh();
             app.update(move |state, _| {
                 state.pending -= 1;
-                if state.server().id != id {
+                if state.visit() != visit {
                     return;
                 }
                 match answer {
@@ -595,6 +600,11 @@ impl State {
                 }
             });
         });
+    }
+
+    /// The server shown, for as long as it stays signed in.
+    fn visit(&self) -> (u64, u64) {
+        (self.server().id, self.server().sign_outs)
     }
 
     pub fn save_env(&mut self) {
@@ -737,6 +747,20 @@ mod tests {
             state.saved.set_notifications(on);
             state.permission = permission;
             assert_eq!(state.notifies(), leaves_it_to_the_app, "on: {on}, {permission:?}");
+        }
+    }
+
+    #[test]
+    fn signing_out_drops_the_device_link_and_answers_on_their_way() {
+        let mut panel = Runtime::new(State::new(None), ui::view, ui::SIZE, Env::new(true, 2.0));
+        let sign_outs: [fn(&mut State, &mut Tx); 2] =
+            [|state, _| state.sign_out(), |state, tx| state.receive(state.servers[0].id, Event::SignedOut(None), tx)];
+        for sign_out in sign_outs {
+            panel.state.pairing = Some(PairingUrl::default());
+            let before = panel.state.visit();
+            panel.update(sign_out);
+            assert!(panel.state.pairing.is_none());
+            assert_ne!(panel.state.visit(), before);
         }
     }
 
