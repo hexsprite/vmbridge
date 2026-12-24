@@ -3514,8 +3514,8 @@ describe("a T3 version chosen in Settings", () => {
     globalThis.fetch = realFetch;
   });
 
-  test("applies at once however new it is, and clearing it moves no VM back", async () => {
-    const { fleet, store, settings } = setup();
+  test("applies however new it is, and clearing it moves no VM back", async () => {
+    const { fleet, store, settings, t3Install } = setup();
     let release = "1.0.1";
     let asked = 0;
     globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
@@ -3549,7 +3549,18 @@ describe("a T3 version chosen in Settings", () => {
     await fleet.checkT3();
     await fleet.sleep(vm.id);
     await fleet.ensure(vm.id);
-    expect(store.vm(vm.id)?.t3Version).toBe("1.0.3");
+    // Woken on the T3 it has, it moves up just before it next sleeps.
+    expect(fleet.t3Update(store.vm(vm.id)!)?.version).toBe("1.0.3");
+
+    // Not even a T3 this VM Bridge cannot talk to is replaced by an older one.
+    release = "1.0.1";
+    await fleet.checkT3();
+    await fleet.sleep(vm.id);
+    await Bun.sleep(2);
+    t3Install.speaks = () => 3;
+    const { installs } = t3Install;
+    await expect(fleet.ensure(vm.id)).rejects.toThrow("VM Bridge supports 2.");
+    expect([t3Install.installs, store.vm(vm.id)?.t3Version]).toEqual([installs, "1.0.2"]);
   });
 });
 
