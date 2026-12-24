@@ -56,6 +56,15 @@ impl Saved {
         self.set("current", origin);
     }
 
+    /// True once: the first time the app starts, unless a server was chosen in it before.
+    pub fn first_launch(&mut self) -> bool {
+        if self.0.get("launched").unwrap_or(false) {
+            return false;
+        }
+        self.set("launched", &true);
+        self.current().is_none() && self.servers().is_empty()
+    }
+
     pub fn notifications(&self) -> bool {
         self.0.get("notifications").unwrap_or(true)
     }
@@ -68,5 +77,21 @@ impl Saved {
         if let Err(error) = self.0.set(key, value) {
             eprintln!("vmbridge: could not save {key}: {error:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_first_launch_of_a_new_user_counts() {
+        let mut new = Saved::open();
+        assert!(new.first_launch());
+        assert!(!new.first_launch());
+
+        let mut updated = Saved::open();
+        updated.set_current("https://vm.example.com");
+        assert!(!updated.first_launch());
     }
 }

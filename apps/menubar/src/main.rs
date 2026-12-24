@@ -13,10 +13,11 @@ mod ui;
 
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use rune::{
-    App, AppHandle, AppSpec, ColorScheme, DisplayTarget, Key, KeyEvent, OverlayPlacement, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec,
-    Tx, WindowOptions,
+    App, AppHandle, AppSpec, ColorScheme, Display, DisplayTarget, Key, KeyEvent, OverlayPlacement, Tray, TrayEvent, TrayIcon, TrayItem,
+    TraySpec, Tx, WindowOptions,
 };
 
 use format::now_ms;
@@ -111,7 +112,18 @@ fn start(app: &AppHandle<State>, tray: &SharedTray) {
         Ok(made) => *lock(tray) = Some(made),
         Err(error) => eprintln!("vmbridge: no menu bar icon: {error}"),
     }
-    app.update(|state, _| state.connect());
+    let (first_app, first_tray) = (app.clone(), tray.clone());
+    app.update(move |state, _| {
+        state.connect();
+        if state.saved.first_launch() {
+            // Shows where the app lives. macOS puts a new icon in its place a moment after it is made.
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(500));
+                let app = first_app.clone();
+                first_app.update(move |_, _| open(&app, &first_tray));
+            });
+        }
+    });
     read_permission(app);
     let login = app.clone();
     std::thread::spawn(move || {
@@ -127,7 +139,8 @@ fn read_permission(app: &AppHandle<State>) {
 }
 
 fn open(app: &AppHandle<State>, tray: &SharedTray) {
-    if let Some(placement) = lock(tray).as_ref().and_then(Tray::rect).and_then(under) {
+    let icon = lock(tray).as_ref().and_then(Tray::rect);
+    if let Some(placement) = under(icon) {
         app.place(DisplayTarget::Primary, placement);
     }
     app.update(|state, _| state.opened());
@@ -135,21 +148,30 @@ fn open(app: &AppHandle<State>, tray: &SharedTray) {
     read_permission(app);
 }
 
-/// The panel's place under the icon, whose rectangle is in desktop pixels, kept on the icon's screen.
-fn under(icon: [i32; 4]) -> Option<OverlayPlacement> {
-    let [x, y, width, height] = icon;
-    let (middle, row) = (x + width / 2, y + height / 2);
+/// The panel's place under the icon, whose rectangle is in desktop pixels, kept on the icon's screen. Where macOS does
+/// not say where the icon is, that is the right end of the main screen's menu bar.
+fn under(icon: Option<[i32; 4]>) -> Option<OverlayPlacement> {
     let displays = rune::displays();
-    let screen = displays.iter().find(|display| {
-        let ((left, top), (wide, high)) = (display.position, display.size);
-        (left..left + wide as i32).contains(&middle) && (top..top + high as i32).contains(&row)
-    })?;
+    let below_icon = |[x, y, width, height]: [i32; 4]| {
+        let (middle, row) = (x + width / 2, y + height / 2);
+        let shows = |display: &&Display| {
+            let ((left, top), (wide, high)) = (display.position, display.size);
+            (left..left + wide as i32).contains(&middle) && (top..top + high as i32).contains(&row)
+        };
+        displays.iter().find(shows).map(|screen| (screen, middle, y + height))
+    };
+    let below_menu_bar = || {
+        let screen = displays.iter().find(|display| display.primary)?;
+        let ((left, top), (width, _)) = screen.work_area();
+        Some((screen, left + width as i32, top))
+    };
+    let (screen, middle, top) = icon.and_then(below_icon).or_else(below_menu_bar)?;
     let points = |pixels: i32| pixels as f32 / screen.scale as f32;
     let (panel_width, panel_height) = ui::SIZE;
     let (left, right) = (points(screen.position.0) + GAP, points(screen.position.0 + screen.size.0 as i32) - GAP - panel_width);
     Some(OverlayPlacement::Rect {
         x: (points(middle) - panel_width / 2.0).clamp(left, right.max(left)),
-        y: points(y + height) + GAP,
+        y: points(top) + GAP,
         width: panel_width,
         height: panel_height,
     })
