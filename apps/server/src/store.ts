@@ -260,6 +260,11 @@ export class Store extends EventEmitter<{ openCodeRevoked: [projectId: string] }
     if (sql) this.db.run(`UPDATE vms SET ${sql} WHERE id = ?`, ...values, id);
   }
 
+  /** Notes work on a VM, which a working agent does many times a second. */
+  touchVm(id: string, at: number) {
+    this.db.unsynced(() => this.updateVm(id, { lastActivityAt: at }));
+  }
+
   base(provider: ProviderId, size: VmSize): BaseSnapshot | null {
     return this.db.one<BaseSnapshot>(
       "SELECT snapshot, stamp, created_at AS createdAt, builder FROM base_snapshots WHERE provider = ? AND size = ?",
@@ -514,10 +519,14 @@ export class Store extends EventEmitter<{ openCodeRevoked: [projectId: string] }
   }
 
   saveSnapshot(vmId: string, kind: SnapshotKind, value: unknown) {
-    this.db.run(
-      `INSERT INTO vm_snapshots (vm_id, ${kind}) VALUES (?, ?) ON CONFLICT (vm_id) DO UPDATE SET ${kind} = excluded.${kind}`,
-      vmId, JSON.stringify(value),
-    );
+    const save = () =>
+      this.db.run(
+        `INSERT INTO vm_snapshots (vm_id, ${kind}) VALUES (?, ?) ON CONFLICT (vm_id) DO UPDATE SET ${kind} = excluded.${kind}`,
+        vmId, JSON.stringify(value),
+      );
+    // The rest are what T3 reports again when the VM connects. OpenCode's next run is on record only here.
+    if (kind === "opencode_due") save();
+    else this.db.unsynced(save);
   }
 
   threadVm(threadId: string): string | null {
@@ -583,7 +592,7 @@ export class Store extends EventEmitter<{ openCodeRevoked: [projectId: string] }
   /** Keeps the newest projection: a late, older response never replaces a newer one from the same VM. */
   saveProjection(threadId: string, vmId: string, updatedAt: string | null, stamp: string | null, data: unknown) {
     const [first = "", ...rest] = textParts(JSON.stringify(data), projectionPartChars);
-    this.db.transaction(() => {
+    const save = () => {
       const saved = this.db.run(
         `INSERT INTO projections (thread_id, vm_id, updated_at, stamp, data) VALUES (?, ?, ?, ?, ?)
            ON CONFLICT (thread_id) DO UPDATE SET vm_id = excluded.vm_id, updated_at = excluded.updated_at, stamp = excluded.stamp, data = excluded.data
@@ -594,7 +603,9 @@ export class Store extends EventEmitter<{ openCodeRevoked: [projectId: string] }
       if (!saved) return;
       this.db.run("DELETE FROM projection_parts WHERE thread_id = ?", threadId);
       rest.forEach((part, index) => this.db.run("INSERT INTO projection_parts (thread_id, seq, data) VALUES (?, ?, ?)", threadId, index + 1, part));
-    });
+    };
+    // A copy: the VM has the thread, and its sleep is noted after this.
+    this.db.unsynced(() => this.db.transaction(save));
   }
 
   clones<T>(): T[] {

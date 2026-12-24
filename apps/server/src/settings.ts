@@ -177,7 +177,11 @@ export class Settings {
   }
 
   set<K extends keyof SettingValues>(key: K, value: SettingValues[K]): void {
-    this.db.run("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", key, JSON.stringify(value));
+    const save = () =>
+      this.db.run("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", key, JSON.stringify(value));
+    // Moves on with every thread update. Clients take the thread list again after a restart, whatever its sequence.
+    if (key === "shellSequence") this.db.unsynced(save);
+    else save();
   }
 }
 

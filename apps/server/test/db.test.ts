@@ -63,6 +63,52 @@ test("the database file gives back the space deleted rows left, at most every 3 
   }
 });
 
+test("only copies of what VMs report skip the wait for the disk, so a power cut cannot lose a VM, a message or a secret", () => {
+  const dir = mkdtempSync(join(tmpdir(), "vmbridge-db-"));
+  try {
+    const db = openDatabase(join(dir, "main.db"));
+    const store = new Store(db, testEncryption);
+    const settings = new Settings(db);
+    const synced = () => db.one<{ synchronous: number }>("PRAGMA synchronous")!.synchronous === 2;
+    const waits: boolean[] = [];
+    const run = db.run.bind(db);
+    db.run = (sql, ...binds) => {
+      waits.push(synced());
+      return run(sql, ...binds);
+    };
+    /** Whether every statement `write` runs is on the disk once it returns. */
+    const isSynced = (write: () => void) => {
+      waits.length = 0;
+      write();
+      expect(waits.length).toBeGreaterThan(0);
+      return waits.every(Boolean);
+    };
+
+    expect(isSynced(() => store.insertVm({ id: "vm1", provider: "boxd", name: "vm1", size: "2x8", state: "ready", createdAt: 0 }))).toBe(true);
+    expect(isSynced(() => store.updateVm("vm1", { sandboxId: "machine-2", checkpoint: null }))).toBe(true);
+    expect(isSynced(() => store.updateVm("vm1", { checkpoint: "checkpoint-1", lastSleptAt: 5 }))).toBe(true);
+    expect(isSynced(() => store.saveSnapshot("vm1", "opencode_due", 5))).toBe(true);
+    expect(isSynced(() => store.holdCommand("c1", "vm1", { type: "message.dispatch" }, 0))).toBe(true);
+    expect(isSynced(() => new Secrets(db, testEncryption).set("key", "value"))).toBe(true);
+    expect(isSynced(() => settings.set("idleMinutes", 20))).toBe(true);
+
+    expect(isSynced(() => store.saveSnapshot("vm1", "shell", { threads: [] }))).toBe(false);
+    expect(isSynced(() => store.touchVm("vm1", 7))).toBe(false);
+    expect(isSynced(() => settings.set("shellSequence", 3))).toBe(false);
+    expect(isSynced(() => store.saveProjection("t1", "vm1", null, null, { thread: { id: "t1" } }))).toBe(false);
+
+    // The next write waits again, also after one that failed.
+    expect(() => db.unsynced(() => db.run("INSERT INTO missing VALUES (1)"))).toThrow();
+    expect(synced()).toBe(true);
+    // SQLite cannot change this halfway through a transaction, so all of it waits.
+    db.transaction(() => expect(isSynced(() => store.touchVm("vm1", 9))).toBe(true));
+    expect(store.vm("vm1")).toMatchObject({ sandboxId: "machine-2", checkpoint: "checkpoint-1", lastActivityAt: 9 });
+    db.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("the upgrade enables existing devices and pending links once, then preserves opt-outs", () => {
   const db = openDatabase(":memory:");
   const clients = new Clients(db);

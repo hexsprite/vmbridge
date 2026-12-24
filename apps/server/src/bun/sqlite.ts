@@ -29,6 +29,18 @@ export class BunSql implements Sql {
     return this.database.transaction(fn)();
   }
 
+  unsynced<T>(fn: () => T): T {
+    // SQLite refuses to change this inside a transaction, which goes to the disk as a whole.
+    if (this.database.inTransaction) return fn();
+    // Safe from corruption with the write-ahead log: https://www.sqlite.org/pragma.html#pragma_synchronous
+    this.database.run("PRAGMA synchronous = NORMAL");
+    try {
+      return fn();
+    } finally {
+      this.database.run("PRAGMA synchronous = FULL");
+    }
+  }
+
   close() {
     this.database.close();
   }
@@ -66,7 +78,7 @@ export function openDatabase(path: string): BunSql {
   const database = new Database(path, { create: true, strict: true });
   // The database holds provider keys and tokens: owner-only. WAL side files share the 0700 directory.
   if (path !== ":memory:") chmodSync(path, 0o600);
-  database.run("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
+  database.run("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
   const { user_version: legacyVersion } = database.query<{ user_version: number }, []>("PRAGMA user_version").get()!;
   const db = new BunSql(database);
   migrate(db, legacyVersion);

@@ -323,7 +323,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
   }
 
   touch(vmId: string, now = Date.now()) {
-    this.store.updateVm(vmId, { lastActivityAt: now });
+    this.store.touchVm(vmId, now);
   }
 
   private async exclusive<T>(key: string, action: () => Promise<T>): Promise<T> {
