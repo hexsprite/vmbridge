@@ -55,8 +55,8 @@ See [docs/railway.md](docs/railway.md).
 1. Run `vmbridge` and open the setup link it prints.
 2. Set a dashboard password, add a provider and sign in your agents.
 3. Under **Settings**, **Devices**, create a pairing link and paste it into T3 Code as a remote
-   environment. For OpenCode, Codex, Claude Code, Pi or Grok Build in your terminal, run `vb opencode`,
-   `vb codex`, `vb claude`, `vb pi` or `vb grok` in a repository instead.
+   environment. For OpenCode, Codex, Claude Code, Pi, Grok Build or Droid in your terminal, run
+   `vb opencode`, `vb codex`, `vb claude`, `vb pi`, `vb grok` or `vb droid` in a repository instead.
 
 ## Commands
 
@@ -77,16 +77,18 @@ vmbridge pi [--branch <name>]                     Open Pi on a VM, in a new work
 vmbridge pi resume [<id>]                         Open a worktree again, picked from a list
 vmbridge grok [--branch <name>]                   Open Grok Build on a VM, in a new worktree
 vmbridge grok resume [<id>]                       Open a worktree again, picked from a list
+vmbridge droid [--branch <name>]                  Open Droid on a VM, in a new worktree
+vmbridge droid resume [<id>]                      Open a worktree again, picked from a list
 vmbridge resume [<id>]                            Open any agent's session again, picked from a list
 vmbridge login <pairing link>                     Sign this terminal in to another VM Bridge
 ```
 
-`vb codex`, `vb claude`, `vb pi` and `vb grok` take your settings along, such as the model and effort. `vb codex` and
-`vb claude` also take your permission mode, and `vb pi` and `vb grok` your theme.
+`vb codex`, `vb claude`, `vb pi`, `vb grok` and `vb droid` take your settings along, such as the model and effort.
+`vb codex`, `vb claude` and `vb droid` also take your permission mode, and `vb pi`, `vb grok` and `vb droid` your theme.
 Your own environment variables, hooks, MCP servers, plugins and permission rules stay on your computer.
 Those the repository sets, as in its `.claude/settings.json`, are part of its files and apply on the VM, so
 open only repositories you trust.
-All four go on working on the VM when your laptop closes.
+All of them go on working on the VM when your laptop closes.
 
 `vb resume` lists every agent's sessions in the repository, with the last prompt, the branch and its pull request. Type
 to search, and Enter opens one in its own agent. Listing wakes no VM. A session you never sent a prompt in is removed
@@ -98,6 +100,10 @@ Pi uses the OpenCode key from **Accounts**. For another provider, add its key un
 
 Grok Build uses `XAI_API_KEY` from **Environment variables**. Without one it shows a code to sign in with, once on each
 VM. It is installed on a VM the first time you run `vb grok` there.
+
+Droid needs a Factory account. It uses `FACTORY_API_KEY` from **Environment variables**, or shows a code to sign in with,
+once on each VM. It is installed on a VM the first time you run `vb droid` there. Droid copies sessions to Factory's
+website unless `cloudSessionSync` is off in its settings, which `vb droid` takes along.
 
 Data lives in `~/.vmbridge` (set `VMBRIDGE_HOME` to move it).
 
