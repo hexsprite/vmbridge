@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use crate::format::{money, percent};
+use crate::format::{clock, money, percent};
 use crate::model::{Budget, BudgetLevel, Notice, Overview, SessionState, Traffic, Vm, VmState};
 
 /// A device whose last request failed this recently shows as failing, as in the dashboard.
@@ -105,6 +105,8 @@ pub enum Goes {
     Devices,
     Secrets,
     Settings,
+    /// The dashboard's page that tests connections.
+    Addresses,
 }
 
 /// A line at the top of the panel, for something that is still so.
@@ -130,6 +132,11 @@ pub fn highlights(overview: &Overview, log: &[Traffic], now: i64) -> Vec<Highlig
         if let Some(problem) = problem(vm) {
             lines.push(Highlight { vm: Some(vm.id.clone()), ..line(format!("{}: {problem}", vm.name), true, Goes::Vm) });
         }
+    }
+    if let Some(trouble) = overview.connect_trouble {
+        let since = clock(trouble.since, now);
+        let text = format!("T3 Code reached VM Bridge {} times since {since} but could not connect", trouble.reads);
+        lines.push(line(text, false, Goes::Addresses));
     }
     if let Some(text) = budget_line(&overview.budget) {
         lines.push(line(text, overview.budget.level == BudgetLevel::Over, Goes::Settings));
@@ -224,6 +231,14 @@ mod tests {
             ["This month's $50.00 budget is used up. New VMs and wakes are paused"]
         );
         assert_eq!(titles(&budget(51.0, "over"), &budget(0.0, "ok")), [""; 0]);
+    }
+
+    #[test]
+    fn t3_failing_to_connect_leads_to_the_page_that_tests_it() {
+        let overview = overview(json!({ "connectTrouble": { "since": 0, "reads": 6 } }));
+        let [line] = highlights(&overview, &[], 60_000).try_into().unwrap();
+        assert!(line.text.starts_with("T3 Code reached VM Bridge 6 times since "), "{}", line.text);
+        assert_eq!(line.goes, Goes::Addresses);
     }
 
     #[test]

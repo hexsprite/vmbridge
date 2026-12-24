@@ -14,6 +14,7 @@ pub struct Overview {
     pub env: Vec<String>,
     pub settings: Settings,
     pub clients: Vec<Device>,
+    pub connect_trouble: Option<ConnectTrouble>,
     pub vms: Vec<Vm>,
     pub projects: Vec<Project>,
     pub budget: Budget,
@@ -100,6 +101,14 @@ pub struct AgentProfile {
 pub struct Settings {
     pub machine_name: String,
     pub idle_minutes: u32,
+}
+
+/// T3 keeps reaching VM Bridge but never connects.
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct ConnectTrouble {
+    pub since: i64,
+    pub reads: u32,
 }
 
 /// A device paired with VM Bridge.

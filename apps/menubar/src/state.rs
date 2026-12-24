@@ -441,6 +441,8 @@ impl State {
             Goes::Devices => self.show_tab(Tab::Devices),
             Goes::Secrets => self.show_tab(Tab::Secrets),
             Goes::Settings => self.show_tab(Tab::Settings),
+            // In the browser, which the panel opens.
+            Goes::Addresses => {}
         }
     }
 

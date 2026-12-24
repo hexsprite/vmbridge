@@ -44,7 +44,7 @@ pub fn ended(at: i64, now: i64) -> String {
     }
 }
 
-/// The time on this Mac's clock, with the day when it is not today: "15:50" or "24 Nov, 15:50".
+/// The time on this Mac's clock, with the day when it is not today: "15:50" or "Nov 24, 15:50".
 pub fn clock(at: i64, now: i64) -> String {
     const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
     let (then, today) = (local(at), local(now));
@@ -52,7 +52,7 @@ pub fn clock(at: i64, now: i64) -> String {
     if (then.tm_year, then.tm_yday) == (today.tm_year, today.tm_yday) {
         return time;
     }
-    format!("{} {}, {time}", then.tm_mday, MONTHS[then.tm_mon as usize])
+    format!("{} {}, {time}", MONTHS[then.tm_mon as usize], then.tm_mday)
 }
 
 fn local(ms: i64) -> libc::tm {
@@ -131,6 +131,6 @@ mod tests {
         let noon = at + i64::from(12 - local(at).tm_hour) * 3_600_000 - i64::from(local(at).tm_min) * 60_000;
         assert_eq!(clock(noon, noon + 3_600_000), "12:00");
         let day = local(noon).tm_mday;
-        assert_eq!(clock(noon, noon + 86_400_000), format!("{day} Nov, 12:00"));
+        assert_eq!(clock(noon, noon + 86_400_000), format!("Nov {day}, 12:00"));
     }
 }

@@ -13,7 +13,7 @@ mod vms;
 use rune::tok::motion;
 use rune::{Align, Color, Cursor, Cx, El, ScrollSpec, Side, Tx, col, el, row, spacer};
 
-use crate::alerts::Highlight;
+use crate::alerts::{Goes, Highlight};
 use crate::format::{count, now_ms};
 use crate::state::{Menu, State, Status, Tab};
 use kit::{BODY, Look, SMALL, SMALL_STRONG, STRONG, button, glyph, icon_button, say};
@@ -137,7 +137,11 @@ fn header(state: &State) -> El {
 }
 
 pub fn open_dashboard(state: &mut State, tx: &mut Tx) {
-    let url = format!("{}/dashboard", state.server().origin);
+    open_page(state, tx, "");
+}
+
+fn open_page(state: &mut State, tx: &mut Tx, page: &str) {
+    let url = format!("{}/dashboard{page}", state.server().origin);
     match tx.open_url(&url) {
         Ok(()) => tx.close_window(),
         Err(_) => state.say("Could not open the browser", true),
@@ -223,7 +227,8 @@ fn highlights(state: &State, now: i64) -> Option<El> {
             move |state: &mut State| state.dismiss(&tag),
         ))
     });
-    let lines = server.highlights(now);
+    // What is wrong with a VM is on its card, right below.
+    let lines: Vec<Highlight> = server.highlights(now).into_iter().filter(|line| !(line.bad && line.goes == Goes::Vm)).collect();
     let all = lines.len();
     let lines = lines.into_iter().take(SHOWN).enumerate().map(|(index, line)| highlight(index, line));
     let mut shown: Vec<El> = notices.take(SHOWN).chain(lines).collect();
@@ -247,7 +252,10 @@ fn highlight(index: usize, line: Highlight) -> El {
         .child(glyph(&icons::ALERT, 15.0, color))
         .child(say(&*line.text, BODY, kit::foreground()).grow(1.0).min_w(0.0).max_lines(2))
         .child(glyph(&icons::RIGHT, 14.0, kit::muted_text()))
-        .on_press(move |state: &mut State| state.follow(&line))
+        .on_press(move |state: &mut State, tx: &mut Tx| match line.goes {
+            Goes::Addresses => open_page(state, tx, "?view=settings&tab=addresses"),
+            _ => state.follow(&line),
+        })
 }
 
 fn backdrop() -> El {
@@ -425,6 +433,25 @@ mod tests {
         });
         panel.frame(0.0);
         assert!(!status(&panel));
+    }
+
+    #[test]
+    fn an_email_address_is_hidden_until_it_is_pressed() {
+        let sample: serde_json::Value = serde_json::from_str(include_str!("../../tests/sample.json")).unwrap();
+        let mut state = State::new(None);
+        state.servers[0].overview = serde_json::from_value(sample["overview"].clone()).unwrap();
+        state.tab = Tab::Secrets;
+        let mut panel = Runtime::new(state, view, SIZE, Env::new(true, 2.0));
+        let shown = |panel: &mut Runtime<State>| {
+            panel.frame(0.0);
+            panel.elements().iter().any(|part| [&part.text, &part.label].into_iter().flatten().any(|text| text.contains("dev@example.com")))
+        };
+        assert!(!shown(&mut panel));
+        let hidden = panel.elements().into_iter().find(|part| part.label.as_deref() == Some("Show")).unwrap();
+        let [x, y, w, h] = hidden.rect;
+        panel.pointer_down(x + w / 2.0, y + h / 2.0);
+        panel.pointer_up(x + w / 2.0, y + h / 2.0);
+        assert!(shown(&mut panel));
     }
 
     #[test]

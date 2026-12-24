@@ -31,14 +31,15 @@ pub fn list(state: &State, overview: &Overview, now: i64) -> El {
         return col().gap(12.0).child(head).child(kit::empty("VMs appear when work starts"));
     }
     let mut vms: Vec<&Vm> = overview.vms.iter().collect();
-    vms.sort_by_key(|vm| (rank(vm.state), std::cmp::Reverse(vm.last_activity_at)));
+    vms.sort_by_key(|vm| (rank(vm), std::cmp::Reverse(vm.last_activity_at)));
     col().gap(12.0).child(head).child(col().gap(8.0).children(vms.into_iter().map(|vm| card(state, overview, vm, now))))
 }
 
 /// What runs or needs a look comes first.
-fn rank(state: VmState) -> u8 {
-    match state {
+fn rank(vm: &Vm) -> u8 {
+    match vm.state {
         VmState::Error => 0,
+        _ if vm.problem.is_some() => 0,
         VmState::Busy => 1,
         VmState::Provisioning | VmState::Starting => 2,
         VmState::Ready => 3,
@@ -168,7 +169,7 @@ pub fn details(state: &State, overview: &Overview, vm: &Vm, now: i64) -> El {
         .child(kit::logo(state, &vm.provider, 32.0))
         .child(col().grow(1.0).min_w(0.0).gap(1.0).child(say(&*vm.name, TITLE, kit::foreground()).truncate()).child(status(vm)));
 
-    // In the dashboard's order, then what VM Bridge last did with it.
+    // In the dashboard's order. What VM Bridge last did goes before the sessions, which can be hundreds.
     let mut body = col().gap(20.0).child(facts(vm, now));
     if let Some(risk) = vm.spot_risk.as_ref().filter(|risk| !risk.reasons.is_empty()) {
         let (words, fill, border) = match risk.level.as_str() {
@@ -197,11 +198,11 @@ pub fn details(state: &State, overview: &Overview, vm: &Vm, now: i64) -> El {
         .collect();
     let repositories = if repositories.is_empty() { kit::empty("None yet. Clone one from T3") } else { kit::rows(repositories) };
     body = body.child(kit::section("Repositories", None, repositories));
+    body = body.children(activity(&state.server().log, &vm.id, now));
 
     let sessions: Vec<El> = vm.all_sessions().map(|session| session_row(state, overview, &session, now, false)).collect();
     let sessions = if sessions.is_empty() { kit::empty("No sessions") } else { col().gap(6.0).children(sessions) };
     body = body.child(kit::section("Sessions", None, sessions));
-    body = body.children(activity(&state.server().log, &vm.id, now));
 
     col().grow(1.0).min_h(0.0).child(head).child(super::scroller("vm", body)).child(actions(state, overview, vm))
 }
