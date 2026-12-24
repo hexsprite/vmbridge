@@ -746,6 +746,7 @@ export class Admin {
         const { path } = await body(request);
         // Exactly as listed, so not trimmed. The fleet refuses any other.
         if (typeof path !== "string") throw new BadRequest("Name the folder.");
+        fleet.checkWake(id);
         void fleet.deleteFolder(id, path).catch(() => {});
         return json({ ok: true });
       }
