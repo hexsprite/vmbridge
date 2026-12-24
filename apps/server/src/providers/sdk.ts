@@ -78,6 +78,7 @@ export function sdkDriver(options: SdkDriverOptions): Driver {
 
   return {
     id: options.id,
+    sdk: provider,
 
     async verify() {
       await listSandboxes(provider, { labels: { vmbridge: "verify" } });

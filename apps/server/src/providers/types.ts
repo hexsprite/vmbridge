@@ -1,5 +1,5 @@
 import { SandboxError, type Preview, type SandboxBase } from "@opencoredev/sandbox-sdk";
-import type { SandboxInfo } from "@opencoredev/sandbox-sdk/provider";
+import type { Provider, SandboxInfo } from "@opencoredev/sandbox-sdk/provider";
 import type { ProviderFeatures, ProviderField, ProviderId, SelectOption, SpotCapacity, VmShape, VmSize } from "@vmbridge/contracts";
 
 /** The provider-neutral sandbox handle: commands, files, background processes, previews. */
@@ -67,6 +67,8 @@ export interface Driver {
   /** Expose a bridge-side peer relay on the VM's loopback interface over SSH. */
   reverse?(id: string, remote: number, local: number): Promise<() => void>;
   readonly id: ProviderId;
+  /** The sandbox SDK's provider under this driver, which `scripts/live.ts --checks` runs the SDK's own checks on. */
+  readonly sdk?: Provider;
   /** Throws a readable error when the credentials are missing or rejected. */
   verify(): Promise<void>;
   /** Choices for a `select` field, such as Boat environments. */

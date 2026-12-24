@@ -38,6 +38,18 @@ When a provider is down or full as a new VM is needed, the VM goes to another pr
 - **Railway**: no pause, and Railway's own idle timeout destroys the VM, so VM Bridge sets none. CPU and memory are fixed per client, so VM Bridge opens one client per size. Hobby allows up to 8 vCPU, 8 GB, and Pro up to 24 vCPU, 24 GB. Railway keeps checkpoints until they are deleted and the SDK has no delete, so VM Bridge deletes them with Railway's own SDK (`Sandbox.checkpoints` to find one by key, then `Sandbox.deleteCheckpoint`): after a wake from the checkpoint, and when a VM asleep as a checkpoint is deleted.
 - **bead**: Add a bead organization API key in Accounts. VMs start at 4 vCPU and 8 GB by default, and sizes range from 1 vCPU and 2 GB to 16 vCPU and 32 GB. Sleep pauses a VM and keeps its disk and memory. A bead VM pauses after an hour unless VM Bridge extends its deadline. VM Bridge checks OpenCode activity when it would otherwise sleep or restart the VM. For OpenCode, set the VM Bridge idle timeout well below one hour so the activity check has time to extend the deadline. See [bead pricing](https://bead.run/pricing) for running and retained storage charges. Before switching to a VM Bridge version without bead support, keep the API key configured, delete your bead VMs through VM Bridge, and confirm they are gone from both VM Bridge and your bead account.
 
+## Checking a driver before a release
+
+The sandbox SDK has its own checks for a provider: commands that run too long or are cancelled, stdin, files, background processes, previews, lookups and deletes. `bun test` runs them on the SSH, boxd (gRPC-web) and bead drivers, with a shell on this computer in place of the VM. To run them on a real account, put the provider's settings in a JSON file, such as `{"apiKey": "..."}`, and run:
+
+```sh
+VMBRIDGE_PROVIDER_FILE=key.json bun scripts/live.ts bead --checks
+```
+
+It makes about 20 VMs of the default size, one after another, and deletes each. It stops after 60 minutes (`--minutes` changes that) or on Ctrl-C, and then deletes what is left. If it is killed outright, the next run deletes those VMs first, so run it once at a time per account. It names any VM it could not delete. The last check starts a web server with Node, so it fails on an image without Node. AWS is left out, because its VMs are your own machines and the checks delete files in `/workspace`.
+
+`scripts/live.ts <provider>` without `--checks` tests VM Bridge as a whole on that provider: create, clone, sleep, wake and delete.
+
 ## Status
 
 All fourteen drivers are built. AWS (experimental) has only run against fakes in unit tests. All but AWS have passed a full `scripts/live.ts` run. Cubicle ran `scripts/live.ts cubicle` on 2026-12-22 without an agent turn (and is verified in `test:workerd`). microsandbox ran `scripts/live.ts microsandbox` on 2026-12-19 without an agent turn (and is verified in `test:workerd`). Agent37 ran `scripts/live.ts agent37` on 2026-12-17 without an agent turn. E2B, Freestyle and Superserve ran `scripts/live.ts <provider> --agent` on 2026-11-21 with the same steps as below. On 2026-11-21, Boat, boxd, Instabox and Railway each ran `scripts/live.ts <provider> --agent` at medium size: create, clone, one short Codex turn, sleep, reads while asleep, a new message that wakes the VM, a second turn, the checkout still there, delete. Daytona was not set up for that round, so its results below are from its own earlier runs without an agent turn.

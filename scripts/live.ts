@@ -4,6 +4,11 @@
 //   bun scripts/live.ts <provider> [--agent] [--keep] [--base http://127.0.0.1:3790]
 //
 // Reads the dashboard key from VMBRIDGE_KEY_FILE. --agent also runs one agent turn, which uses inference.
+//
+//   bun scripts/live.ts <provider> --checks [--minutes 60]
+//
+// Runs the sandbox SDK's checks on the driver alone instead (see apps/server/dev/live-checks.ts). Reads the provider's settings, such as
+// {"apiKey": "..."}, from the JSON file VMBRIDGE_PROVIDER_FILE. No VM Bridge is needed.
 import { parseArgs } from "node:util";
 
 const { values, positionals } = parseArgs({
@@ -13,18 +18,21 @@ const { values, positionals } = parseArgs({
     agent: { type: "boolean", default: false },
     keep: { type: "boolean", default: false },
     environment: { type: "string" },
+    checks: { type: "boolean", default: false },
+    minutes: { type: "string", default: "60" },
     repo: { type: "string", default: "https://github.com/octocat/Hello-World.git" },
   },
 });
 const provider = positionals[0];
 if (!provider) throw new Error("Name a provider.");
+const started = Date.now();
+const log = (text: string) => console.log(`[${((Date.now() - started) / 1000).toFixed(1).padStart(6)}s] ${text}`);
+if (values.checks) await (await import("../apps/server/dev/live-checks.ts")).runLiveChecks(provider, Number(values.minutes), log);
 const base = values.base!;
 const keyFile = process.env.VMBRIDGE_KEY_FILE;
 if (!keyFile) throw new Error("Set VMBRIDGE_KEY_FILE to the dashboard key file.");
 
 type Json = Record<string, any>;
-const started = Date.now();
-const log = (text: string) => console.log(`[${((Date.now() - started) / 1000).toFixed(1).padStart(6)}s] ${text}`);
 const timings: Record<string, number> = {};
 const latencies: Record<string, number[]> = {};
 
