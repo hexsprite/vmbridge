@@ -33,11 +33,16 @@ function processesOf(app: string) {
     .map((line) => Number.parseInt(line, 10));
 }
 
+/** Opens the installed app. False when macOS could not, which leaves it installed. */
+const openApp = () => Bun.spawnSync(["open", installedApp()], { env: childEnv() }).exitCode === 0;
+const notOpened = "The menu bar app is installed, but did not open. Open it from ~/Applications.";
+
 /**
- * Puts the zipped app at `app`, and starts it again if it was running. Returns false, changing nothing, when the one
- * there was built from the same source: macOS asks about the saved password again after the app changes.
+ * Installs the zipped app, ending the installed one if it runs. Changes nothing when that one was built from the same
+ * source: macOS asks about the saved password again after the app changes.
  */
-export async function installApp(zipped: Uint8Array, app = installedApp()) {
+async function installApp(zipped: Uint8Array) {
+  const app = installedApp();
   mkdirSync(dirname(app), { recursive: true });
   // Beside the installed app, so replacing it is a rename on the same disk.
   const work = mkdtempSync(join(dirname(app), ".vmbridge-menubar-"));
@@ -48,7 +53,7 @@ export async function installApp(zipped: Uint8Array, app = installedApp()) {
     run(["ditto", "-x", "-k", zip, work]);
     const next = join(work, appName);
     const source = sourceOf(next);
-    if (source && source === sourceOf(app)) return false;
+    if (source && source === sourceOf(app)) return { changed: false, wasRunning: false };
 
     const running = processesOf(app);
     const old = join(work, "old.app");
@@ -61,8 +66,7 @@ export async function installApp(zipped: Uint8Array, app = installedApp()) {
       throw error;
     }
     for (const pid of running) await stopProcess(pid, "SIGTERM", 5_000);
-    if (running.length) run(["open", app]);
-    return true;
+    return { changed: true, wasRunning: running.length > 0 };
   } finally {
     rmSync(work, { recursive: true, force: true });
   }
@@ -75,8 +79,8 @@ export async function menubar() {
     return console.log(`VM Bridge ${version} runs from source here (with Bun). Build the app from it with \`apps/menubar/bundle.sh --install\`.`);
   }
   console.log("Downloading the menu bar app...");
-  const changed = await installApp(await downloadRelease(version, releaseFile));
-  run(["open", installedApp()]);
+  const { changed } = await installApp(await downloadRelease(version, releaseFile));
+  if (!openApp()) throw new Error(notOpened);
   if (!changed) return console.log("The menu bar app was up to date already.");
   console.log("VM Bridge is in your menu bar. `vmbridge update` keeps it up to date.");
 }
@@ -85,7 +89,9 @@ export async function menubar() {
 export async function updateMenubar(release: string) {
   if (process.platform !== "darwin" || !existsSync(installedApp())) return;
   try {
-    if (await installApp(await downloadRelease(release, releaseFile))) console.log("Updated the menu bar app.");
+    const { changed, wasRunning } = await installApp(await downloadRelease(release, releaseFile));
+    if (changed) console.log("Updated the menu bar app.");
+    if (wasRunning && !openApp()) console.log(notOpened);
   } catch (error) {
     console.log(`The menu bar app was not updated. ${error instanceof Error ? error.message : String(error)}`);
     console.log("Try again with `vmbridge menubar`.");
