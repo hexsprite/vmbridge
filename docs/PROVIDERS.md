@@ -48,7 +48,7 @@ Each provider lists its own sizes. Its default size is what new VMs on it get un
 
 ## Status
 
-All sixteen drivers are built. ComputeSDK ran `scripts/live.ts computesdk` on 2026-12-24 without an agent turn (and is verified in `test:workerd`). AWS (experimental) has only run against fakes in unit tests. All but Kubi and AWS have passed a full `scripts/live.ts` run; Kubi's live check is below. Cubicle ran `scripts/live.ts cubicle` on 2026-12-22 without an agent turn (and is verified in `test:workerd`). microsandbox ran `scripts/live.ts microsandbox` on 2026-12-19 without an agent turn (and is verified in `test:workerd`). Agent37 ran `scripts/live.ts agent37` on 2026-12-17 without an agent turn. E2B, Freestyle and Superserve ran `scripts/live.ts <provider> --agent` on 2026-11-21 with the same steps as below. On 2026-11-21, Boat, boxd, Instabox and Railway each ran `scripts/live.ts <provider> --agent` at medium size: create, clone, one short Codex turn, sleep, reads while asleep, a new message that wakes the VM, a second turn, the checkout still there, delete. Daytona was not set up for that round, so its results below are from its own earlier runs without an agent turn.
+All sixteen drivers are built. ComputeSDK ran `scripts/live.ts computesdk` on 2026-12-24 without an agent turn, and OpenCode turns in a separate run (and is verified in `test:workerd`). AWS (experimental) has only run against fakes in unit tests. All but Kubi and AWS have passed a full `scripts/live.ts` run; Kubi's live check is below. Cubicle ran `scripts/live.ts cubicle` on 2026-12-22 without an agent turn (and is verified in `test:workerd`). microsandbox ran `scripts/live.ts microsandbox` on 2026-12-19 without an agent turn (and is verified in `test:workerd`). Agent37 ran `scripts/live.ts agent37` on 2026-12-17 without an agent turn. E2B, Freestyle and Superserve ran `scripts/live.ts <provider> --agent` on 2026-11-21 with the same steps as below. On 2026-11-21, Boat, boxd, Instabox and Railway each ran `scripts/live.ts <provider> --agent` at medium size: create, clone, one short Codex turn, sleep, reads while asleep, a new message that wakes the VM, a second turn, the checkout still there, delete. Daytona was not set up for that round, so its results below are from its own earlier runs without an agent turn.
 
 Verified live:
 
@@ -58,7 +58,7 @@ Verified live:
 
 Still unverified:
 
-- ComputeSDK: extending a VM's longest run, and an agent turn going on after its VM moved to a new machine. Both have only run against fakes.
+- ComputeSDK: Claude Code and Codex turns. Only OpenCode has run there.
 - boxd and Instabox safety-net idle timers do not suspend a VM while an agent turn is running. This needs a turn of 30 to 60 minutes.
 - The Agent37, E2B, Freestyle, microsandbox and Superserve safety nets (60 minutes, or 12 hours on Superserve) have not been seen to fire. E2B accepted the timeout update VM Bridge sends on every wake.
 
@@ -67,6 +67,8 @@ Still unverified:
 `scripts/live.ts computesdk` without `--agent` (the test VM Bridge had no agent sign-ins), with ComputeSDK choosing: it picked Superserve, and every step passed: first VM ready in 22 s, clone, sleep in 13 s, a read while asleep, wake in 26 s, the checkout still there. With Orble and Styne picked in the dashboard, the next VM started on Orble (ready in 19 s, sleep in 9 s, wake in 22 s), and the one asleep on Superserve still woke there.
 
 A VM on Superserve with a longest run of 18 minutes, kept awake as by a program in a terminal, was moved 15 minutes before its end: saved in 13 s and ready on a new machine 25 s later, with its files in `/workspace` and the home folder, and T3 answering. A second one, whose saves were made to fail, was paused instead. After 18 minutes paused it woke in 26 s, and one on E2B in 34 s, both with their files and T3 answering. With **Pause it** and a pause of 5 s, E2B, Superserve, Orble, Promigence, Upstash, Sail, Archil, Daytona and Uno woke in 6 to 37 s, also with their files and the same T3 environment.
+
+OpenCode, with a free model, ran on E2B and Superserve through VM Bridge. It wrote a program, ran it and committed the result. After a sleep, a message woke the VM on a new machine and the agent still knew the conversation. Then the longest run ended in the middle of a turn of 12 commands: VM Bridge moved the VM (79 s on E2B, 51 s on Superserve), and T3 went on with the turn by itself. Each command had run exactly once; the prompt told the agent to check a file for the next one if interrupted. On E2B, a VM with 1 hour got more time while the agent worked, up to about 4 hours in all. Superserve allows no extension.
 
 Then the driver ran VM Bridge's own setup, T3, sleep and wake on every provider that can run them. Each one below came back with the same T3 environment and an uncommitted file in a repository. On the 16 where T3's databases were also checked after the wake, SQLite found them intact. Times are in seconds, from one run each.
 
