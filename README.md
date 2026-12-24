@@ -80,8 +80,8 @@ vmbridge grok resume [<id>]                       Open a worktree again, picked 
 vmbridge login <pairing link>                     Sign this terminal in to another VM Bridge
 ```
 
-`vb codex`, `vb claude`, `vb pi` and `vb grok` take your settings along, such as the model, effort and permission
-mode, and `vb pi` and `vb grok` your theme.
+`vb codex`, `vb claude`, `vb pi` and `vb grok` take your settings along, such as the model and effort. `vb codex` and
+`vb claude` also take your permission mode, and `vb pi` and `vb grok` your theme.
 Your own environment variables, hooks, MCP servers, plugins and permission rules stay on your computer.
 Those the repository sets, as in its `.claude/settings.json`, are part of its files and apply on the VM, so
 open only repositories you trust.
