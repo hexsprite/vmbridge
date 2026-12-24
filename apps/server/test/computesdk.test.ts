@@ -113,6 +113,40 @@ describe("ComputeSDK creates", () => {
   });
 });
 
+describe("ComputeSDK addresses", () => {
+  const own = "https://3773-box.example/";
+  const tunnel = "https://box.compute.ngrok.dev/";
+  /** The provider has its own address (none: it has no such thing), and the tunnel is up from the second time asked. */
+  const addresses = (provider: string, ownUrl?: string) => {
+    let asked = 0;
+    let status = "running";
+    const faked = fake({ sleep: "files" }, ({ method, path }) => {
+      if (path === "/sandboxes/box-1/pause") status = "paused";
+      if (path === "/sandboxes/box-1/resume") status = "running";
+      if (path === "/sandboxes/box-1") return { json: { sandbox: sandbox({ provider, status }) } };
+      if (!path.startsWith("/sandboxes/box-1/urls")) return;
+      const url = method === "GET" && ++asked > 1 ? tunnel : ownUrl;
+      return url ? { json: { url } } : refused(502, "upstream_error");
+    });
+    return { ...faked, address: async () => (await (await faked.driver.connect("box-1")).preview(3773)).url };
+  };
+
+  test("a provider's own is used where it works, as a pause can end the tunnel, and it is asked for again after one", async () => {
+    const { driver, sent, address } = addresses("e2b", own);
+    expect([await address(), await address()]).toEqual([own, own]);
+    expect(sent("POST", "/sandboxes/box-1/urls").map(({ body }) => body)).toEqual([{ port: 3773 }]);
+
+    await driver.sleep(await driver.connect("box-1"));
+    await driver.wake({ ...input, sandboxId: "box-1", checkpoint: null });
+    expect(await address()).toBe(own);
+    expect(sent("POST", "/sandboxes/box-1/urls")).toHaveLength(2);
+  });
+
+  test("with any other provider the tunnel is waited for, whether it has its own address or not", async () => {
+    expect(await Promise.all([addresses("sprites", own).address(), addresses("uno").address()])).toEqual([tunnel, tunnel]);
+  });
+});
+
 describe("ComputeSDK sleep", () => {
   test("saves the files without the tools, and deletes the VM only once they are safe", async () => {
     let reads = 0;
@@ -343,6 +377,16 @@ describe("ComputeSDK commands", () => {
     expect(result).toMatchObject({ stdout: "ac", stderr: "b", exitCode: 3 });
     expect(commands().join()).not.toContain("a sign-in");
     expect(sent("POST", "/sandboxes/box-1/files")[0]!.body.content).toBe("a sign-in");
+  });
+
+  test("a file refused just after a wake is written again, but not one ComputeSDK refuses for good", async () => {
+    const answers = [refused(502, "upstream_error"), undefined, refused(400, "invalid_request")];
+    const { driver, sent } = fake({}, ({ path }) => (path.endsWith("/files") ? answers.shift() : undefined));
+    const box = await driver.connect("box-1");
+    await box.files.write("/tmp/a", "hi");
+    expect(sent("POST", "/sandboxes/box-1/files")).toHaveLength(2);
+    expect(await failure(box.files.write("/tmp/a", "hi"))).toBeInstanceOf(SandboxError);
+    expect(sent("POST", "/sandboxes/box-1/files")).toHaveLength(3);
   });
 
   test("a command ComputeSDK lost is an error, not a success", async () => {

@@ -100,6 +100,14 @@ const troubled = new Map([
   ["sfcompute", "not working"],
 ]);
 
+/**
+ * Providers whose own URLs were seen to work for VM Bridge, on every port. The rest get ComputeSDK's tunnel, a program in
+ * the VM that a pause can end (E2B, Uno), and that ComputeSDK does not start for minutes at times. Their own URLs are
+ * missing (Uno, Archil), under a path (Cloudflare), behind a sign-in (Daytona), lead to one port whichever is asked for
+ * (Sprites), make T3 refuse the session (Beam), or are only given once something listens (Sail).
+ */
+const ownAddress = new Set(["e2b", "superserve", "tensorlake", "novita", "boat", "orble", "vercel", "upstash", "promigence", "lithosbox", "modal", "agent37"]);
+
 /** How a snapshot is named in ComputeSDK's dashboard. */
 const snapshotLabel = "VM Bridge sleeping VM";
 /** What setup and T3 download again on a wake. */
@@ -120,7 +128,9 @@ const longestCommandMs = 780_000;
 const silentMs = 60_000;
 /** The first commands after a create or resume can fail for a while: 30 s was seen. */
 const readyMs = 60_000;
-const urlMs = 30_000;
+const writeMs = 15_000;
+/** At times ComputeSDK starts no tunnel for a while: almost 3 minutes was seen. */
+const urlMs = 3 * 60_000;
 const snapshotMs = 10 * 60_000;
 const deleteMs = 5 * 60_000;
 
@@ -299,6 +309,9 @@ export function computeSdk(apiKey: () => string, settings: () => ComputeSdkSetti
 
   const sandboxPath = (id: string) => `/sandboxes/${encodeURIComponent(id)}`;
   const previews = new Map<string, string>();
+  const forget = (id: string) => {
+    for (const name of previews.keys()) if (name.startsWith(`${id}:`)) previews.delete(name);
+  };
 
   async function sandbox(id: string) {
     const found = (await json<{ sandbox: Sandbox }>("GET", sandboxPath(id), { id })).sandbox;
@@ -360,7 +373,9 @@ export function computeSdk(apiKey: () => string, settings: () => ComputeSdkSetti
   }
 
   async function writeFile(id: string, path: string, data: Uint8Array, mode?: number) {
-    const send = (to: string, content: string) => json("POST", `${sandboxPath(id)}/files`, { id, body: { path: to, content } });
+    // Just after a resume, writes can be refused for some seconds more than commands. Repeating one does no harm.
+    const send = (to: string, content: string) =>
+      persist(writeMs, () => json("POST", `${sandboxPath(id)}/files`, { id, body: { path: to, content } }), (error) => problemOf(error)?.status === 502);
     const chmod = mode === undefined ? "" : ` && chmod ${mode.toString(8)} -- ${quote(path)}`;
     // ComputeSDK takes text. Anything else, or anything longer, goes up as parts in base64.
     if (data.length <= fileLimit) {
@@ -459,28 +474,44 @@ export function computeSdk(apiKey: () => string, settings: () => ComputeSdkSetti
     return out;
   }
 
-  /** Runs `script` once the sandbox takes commands. */
-  async function ready(id: string, script: string) {
-    const deadline = Date.now() + readyMs;
+  /** Repeats `attempt` every second until it works, for up to `ms`, as long as its errors may pass. */
+  async function persist<T>(ms: number, attempt: () => Promise<T>, mayPass: (error: unknown) => boolean) {
+    const deadline = Date.now() + ms;
     for (;;) {
       try {
-        await raw(id, script);
-        return;
+        return await attempt();
       } catch (error) {
-        if (Date.now() >= deadline) throw error;
+        if (!mayPass(error) || Date.now() >= deadline) throw error;
       }
       await wait(1_000);
     }
   }
 
-  /** The public URL of a port. Just after a create, a provider can answer that the port has none yet (Archil). */
+  /** Runs `script` once the sandbox takes commands. */
+  const ready = (id: string, script: string) => persist(readyMs, () => raw(id, script), () => true);
+
+  /** The public URL of a port. Just after a create, a VM can have none yet. */
   async function urlOf(id: string, port: number) {
+    const known = previews.get(`${id}:${port}`);
+    if (known) return known;
+    const path = `${sandboxPath(id)}/urls`;
+    const { provider } = await sandbox(id);
+    // A POST asks for the provider's own, a GET for the tunnel.
+    const own = provider !== null && ownAddress.has(provider);
     const deadline = Date.now() + urlMs;
     for (;;) {
       try {
-        return (await json<{ url: string }>("GET", `${sandboxPath(id)}/urls`, { id, query: { port } })).url;
+        const { url } = await (own ? json<{ url: string }>("POST", path, { id, body: { port } }) : json<{ url: string }>("GET", path, { id, query: { port } }));
+        if (own || new URL(url).hostname.endsWith(".ngrok.dev")) {
+          previews.set(`${id}:${port}`, url);
+          return url;
+        }
+        // Until the tunnel is up, a GET answers with the provider's own URL, if there is one. Not kept, as it may not work.
+        if (Date.now() >= deadline) return url;
       } catch (error) {
-        if (problemOf(error)?.status !== 502 || Date.now() >= deadline) throw error;
+        // Without a tunnel, a GET is refused where the provider has no URL of its own, and gets no answer on Sail.
+        const none = problemOf(error)?.status === 502 || (error instanceof SandboxError && error.code === "timeout");
+        if (!none || Date.now() >= deadline) throw error;
       }
       await wait(1_000);
     }
@@ -641,7 +672,7 @@ export function computeSdk(apiKey: () => string, settings: () => ComputeSdkSetti
     destroy: (id) =>
       call(async () => {
         await destroy(id);
-        for (const name of previews.keys()) if (name.startsWith(`${id}:`)) previews.delete(name);
+        forget(id);
       }),
 
     pause: (id) => call(async () => void (await json("POST", `${sandboxPath(id)}/pause`, { id, timeoutMs: 3 * 60_000 }))),
@@ -649,6 +680,8 @@ export function computeSdk(apiKey: () => string, settings: () => ComputeSdkSetti
     resume: (id) =>
       call(async () => {
         await json("POST", `${sandboxPath(id)}/resume`, { id, timeoutMs: 3 * 60_000 });
+        // A pause can end a tunnel, and changes Promigence's own URLs.
+        forget(id);
         await ready(id, "true");
       }),
 
@@ -686,14 +719,8 @@ export function computeSdk(apiKey: () => string, settings: () => ComputeSdkSetti
       remove: (id, path, { recursive }) => call(async () => void (await onFile(id, path, `rm -f${recursive ? "r" : ""} -- ${quote(path)}`))),
     },
 
-    // Public, and the same across pauses. The random host name is all that guards it, and T3 asks for a token itself.
-    previewUrl: (id, port) =>
-      call(async () => {
-        const name = `${id}:${port}`;
-        const url = previews.get(name) ?? (await urlOf(id, port));
-        previews.set(name, url);
-        return { url };
-      }),
+    // Public: the random host name is all that guards it, and T3 asks for a token itself.
+    previewUrl: (id, port) => call(async () => ({ url: await urlOf(id, port) })),
 
     native: () => ({ client }),
   };
