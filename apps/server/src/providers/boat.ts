@@ -72,6 +72,16 @@ const reconnectMs = 60_000;
 /** The SDK's own variables. They hold nothing secret, so they go on the command line. */
 const plainEnv = new Set(["CI", "PAGER", "GIT_TERMINAL_PROMPT", "DEBIAN_FRONTEND", "TERM", "NO_COLOR", "SANDBOX_SDK_RUN", "GIT_INDEX_FILE"]);
 
+/**
+ * Prints "own" once the VM runs on its own disk, or "waiting" after about 45 seconds on Boat's temporary one. A VM from a snapshot, or one
+ * that was stopped, starts on it (FUSE) and gets its own disk 30 seconds to 3 minutes later. Boat swaps them under
+ * whatever runs: T3 then finds its database replaced and exits, and commands under way are cut off. /workspace changes
+ * first and the home folder about 30 seconds later.
+ */
+const awaitOwnDisk = `i=0; while { findmnt -n -o FSTYPE -T /workspace; findmnt -n -o FSTYPE -T "$HOME"; } 2>/dev/null | grep -q fuse; do [ "$i" -lt 45 ] || { echo waiting; exit 0; }; i=$((i + 1)); sleep 1; done; echo own`;
+/** How long to wait for it. After that the VM is used as it is, which often works. */
+const ownDiskLimitMs = 6 * 60_000;
+
 /** Runs once per VM: the SDK runs commands in /workspace, which the VM's user cannot create alone. */
 const prepareWorkspace = `flock -x /tmp/.sandbox-sdk-workspace-ready.lock sh -c 'if [ ! -f /tmp/.sandbox-sdk/prepared-workspace ]; then sudo mkdir -p /workspace && sudo chown "$(id -u):$(id -g)" /workspace && mkdir -p /tmp/.sandbox-sdk && touch /tmp/.sandbox-sdk/prepared-workspace || exit 1; fi'`;
 
@@ -649,6 +659,23 @@ export const boatProvider: ProviderDefinition = {
       throw new Error(`Boat VM ${sandboxId} did not start within 5 minutes.`);
     }
 
+    async function ownDisk(sandboxId: string) {
+      const deadline = Date.now() + ownDiskLimitMs;
+      for (let failures = 0; Date.now() < deadline; ) {
+        try {
+          const request = { method: "POST" as const, path: "/sandboxes/{sandboxId}/commands", params: { sandboxId }, sandboxId, body: { command: awaitOwnDisk, timeoutSeconds: 60 } };
+          const { stdout } = (await client.json(request)) as unknown as { stdout?: string };
+          if (stdout?.trim() === "own") return;
+          if (stdout?.trim() === "waiting") continue;
+        } catch (error) {
+          if (failures >= 4) throw error;
+        }
+        // The swap can cut off this command too.
+        failures++;
+        await sleep(1000);
+      }
+    }
+
     const connect = (sandboxId: string): Promise<Box> => connectSandbox(provider, sandboxId, { recoverSecrets: false });
 
     async function deleteSaved(name: string) {
@@ -701,6 +728,7 @@ export const boatProvider: ProviderDefinition = {
             body: { name: sdkName(input.key, input.labels) },
           });
           await waitRunning(sandbox.id);
+          if (from) await ownDisk(sandbox.id);
           return await connect(sandbox.id);
         } catch (error) {
           await provider.destroy(sandbox.id).catch(() => undefined);
@@ -757,6 +785,7 @@ export const boatProvider: ProviderDefinition = {
           });
         }
         await waitRunning(vm.sandboxId);
+        await ownDisk(vm.sandboxId);
         return connect(vm.sandboxId);
       },
 
