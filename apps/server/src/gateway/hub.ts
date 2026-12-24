@@ -30,7 +30,7 @@ import { isPathKey, projectForPath, projectRoot, translate, vmForPath, within, t
 import { repositoryIdentity } from "./repos.ts";
 import { threadStamp } from "./saved.ts";
 import {
-  hasLiveWork, isFinished,
+  hasLiveWork, mainThreads,
   isWorking,
   str,
   threadsOf,
@@ -2025,10 +2025,11 @@ export class Hub extends EventEmitter<HubEvents> {
     }
   }
 
-  /** Wakes a VM made for one thread that was archived while it slept, once, so the sweep can look whether it may go. */
+  /** Wakes a VM made for one thread that has none open anymore, once, so the sweep can look whether it may go. */
   private wakeFinished({ id, state }: VmRow) {
     const kept = () => this.traffic.problems().vms.get(id)?.startsWith("Not deleted") === true;
-    if (!isFinished(this.shells.get(id))) {
+    const shell = this.shells.get(id);
+    if (!shell || mainThreads(shell.threads).length || !this.store.threads().some((thread) => thread.vmId === id)) {
       // In use again: why it stayed no longer matters.
       if (this.looked.get(id) !== false && kept()) this.traffic.record({ kind: "provider", operation: finishedCheck, vmId: id, status: "ok" });
       this.looked.set(id, false);
@@ -2047,31 +2048,37 @@ export class Hub extends EventEmitter<HubEvents> {
    * itself is asked right before. Whenever that is in doubt the VM stays, and its card says why. Returns whether it is gone.
    */
   private async deleteFinished(vmId: string, shell: Shell) {
-    if (!isFinished(shell) || this.store.heldCommands(vmId).length) return false;
+    const open = (latest: Shell) => mainThreads(latest.threads).length > 0 || hasLiveWork(latest) || this.store.heldCommands(vmId).length > 0;
+    if (open(shell)) return false;
     this.looked.set(vmId, true);
-    const found: { reason: string | null; clear: boolean } = { reason: this.tied(vmId), clear: false };
-    const deleted =
-      !found.reason &&
-      (await this.fleet
-        .destroy(vmId, async (live, box) => {
-          found.reason = await unsavedWork(box);
-          if (found.reason) return false;
-          // That took a while: the thread may be back, or a message for it on its way.
-          const latest = await live.json<Shell>("/api/orchestration/shell");
-          found.clear = isFinished(latest) && !hasLiveWork(latest) && !this.store.heldCommands(vmId).length && !this.tied(vmId);
-          return found.clear;
-        })
-        .catch(async (error: unknown) => {
-          found.reason = `${found.clear ? "The provider could not delete it" : "It could not be checked"}. ${message(error)}`;
-          // Its connection was already gone when the provider refused, so nothing else would put it to sleep.
-          if (found.clear) await this.fleet.sleep(vmId).catch(() => {});
-          return false;
-        }));
+    const found: { reason: string | null; clear: boolean } = { reason: null, clear: false };
+    const deleted = await this.fleet
+      .destroy(vmId, async (live, box) => {
+        found.reason = this.tied(vmId) ?? (await this.unarchived(live)) ?? (await unsavedWork(box));
+        if (found.reason) return false;
+        // That took a while: the thread may be back, or a message for it on its way.
+        found.clear = !open(await live.json<Shell>("/api/orchestration/shell")) && !this.tied(vmId);
+        return found.clear;
+      })
+      .catch(async (error: unknown) => {
+        found.reason = `${found.clear ? "The provider could not delete it" : "It could not be checked"}. ${message(error)}`;
+        // Its connection was already gone when the provider refused, so nothing else would put it to sleep.
+        if (found.clear) await this.fleet.sleep(vmId).catch(() => {});
+        return false;
+      });
     if (deleted) {
       this.traffic.record({ kind: "system", operation: "Deleted a VM: its thread is archived and its work is pushed", vmId });
       this.emit("shell");
     } else if (found.reason) this.traffic.record({ kind: "provider", operation: finishedCheck, vmId, status: "error", reason: found.reason });
     return deleted;
+  }
+
+  /** Why a VM without open threads does not count as finished. T3 lists archived threads apart from its shell, and deleted ones nowhere. */
+  private async unarchived(live: Backend) {
+    const { threads } = await live.call<{ threads: Row[] }>("orchestration.getArchivedShellSnapshot", {}, 30_000);
+    if (!mainThreads(threads).length) return "It has no archived thread.";
+    const waits = threads.some((thread) => Array.isArray(thread.pendingBackgroundTasks) && thread.pendingBackgroundTasks.length > 0);
+    return waits ? "Its thread still waits for a task." : null;
   }
 
   /** Why a VM is still needed although its thread is done, apart from its files. */

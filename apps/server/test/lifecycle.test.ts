@@ -1763,15 +1763,21 @@ describe("a VM made for one thread", () => {
     }) as typeof box.run;
     const launch = (threadId: string, options: { forOpenCode?: boolean; only?: ReadonlySet<string> } = {}) =>
       fleet.placeThread("p1", { ...options, progress: () => {}, placed: (vmId) => store.setThreadVm(threadId, vmId) });
-    /** The one T3 all the fake VMs share reports the thread, archived or not. */
+    /** The one T3 all the fake VMs share reports the thread. As T3 does, it lists an archived one only when asked for those. */
+    const listed = { archived: [] as Wire[] };
+    const answer = t3.state.answer;
+    t3.state.answer = (tag, payload, id) => (tag === "orchestration.getArchivedShellSnapshot" ? { threads: listed.archived } : answer(tag, payload, id));
     const report = (vmId: string, archived: boolean, thread: Wire = {}) => {
       const row = { id: "t1", status: "idle", projectId: "p1", ...thread };
-      t3.state.shell = { threads: archived ? [] : [row], archivedThreads: archived ? [row] : [], projects: [] } as Shell;
+      // A subagent's thread stays open when the thread that started it is archived.
+      const child = { id: "t1-child", status: "idle", projectId: "p1", lineage: { parentThreadId: "t1", relationshipToParent: "subagent" } };
+      listed.archived = archived ? [row] : [];
+      t3.state.shell = { threads: archived ? [child] : [row, child], archivedThreads: [], projects: [] } as Shell;
       store.setThreadVm("t1", vmId);
       hub["applyShell"](vmId, { kind: "snapshot", snapshot: t3.state.shell });
     };
     const problem = (vmId: string) => traffic.problems().vms.get(vmId);
-    return { ...context, traffic, hub, home, unsaved, launch, report, problem };
+    return { ...context, traffic, hub, home, unsaved, launch, report, listed, problem };
   }
   const later = () => Date.now() + 24 * 60 * 60_000;
 
@@ -1846,24 +1852,27 @@ describe("a VM made for one thread", () => {
     expect(events.filter((event) => event.startsWith("destroy"))).toEqual([]);
   });
 
-  test("stays for an automation, OpenCode, a linked agent or a task still waited for", async () => {
-    const { store, settings, fleet, hub, unsaved, launch, report, problem } = await perThread();
+  test("stays for an automation, OpenCode, a linked agent, a task still waited for, or when its thread was deleted instead", async () => {
+    const { store, settings, fleet, hub, unsaved, launch, report, listed, problem } = await perThread();
     const own = (await launch("t1")).vmId;
-    const checked = async () => {
+    const checked = async (thread?: Wire) => {
       await fleet.ensure(own);
-      report(own, true);
+      report(own, true, thread);
+      if (!thread) listed.archived = [];
       await hub.sweep(later());
       return problem(own);
     };
+    hub["schedules"].set(own, { tasks: [{ id: "nightly", enabled: false }] });
+    expect(await checked()).toBe("Not deleted: It has an automation.");
+    hub["schedules"].delete(own);
     settings.set("peerRoutes", [{ source: "other", target: own, environmentId: "e", port: 1, bearerHash: "x" }]);
     expect(await checked()).toBe("Not deleted: Agents on another VM are linked to it.");
     settings.set("peerRoutes", []);
     store.updateVm(own, { opencodePassword: "secret" });
     expect(await checked()).toStartWith("Not deleted: OpenCode was used on it");
     store.updateVm(own, { opencodePassword: null });
-    await fleet.ensure(own);
-    report(own, true, { pendingBackgroundTasks: [{ id: "task" }] });
-    await hub.sweep(later());
+    expect(await checked({ pendingBackgroundTasks: [{ id: "task" }] })).toBe("Not deleted: Its thread still waits for a task.");
+    expect(await checked()).toBe("Not deleted: It has no archived thread.");
     expect(unsaved.asked).toBe(0);
     expect(store.vm(own)).not.toBeNull();
   });
