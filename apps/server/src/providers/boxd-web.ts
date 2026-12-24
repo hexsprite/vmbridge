@@ -30,8 +30,8 @@ export interface BoxdWebClient {
     delete(id: string): Promise<void>;
     waitUntilReady(id: string, params: { timeout: number }): Promise<MachineSummary>;
     exec(id: string, params: { command: string; timeout: number }): Promise<Pick<BoxdExecResult, "stdout" | "stderr" | "exitCode">>;
-    pause(id: string): Promise<unknown>;
-    resume(id: string): Promise<unknown>;
+    hibernate(id: string): Promise<void>;
+    wake(id: string): Promise<void>;
     setBotProtection(id: string, mode: "off"): Promise<void>;
     files: {
       upload(id: string, path: string, data: Uint8Array): Promise<number>;
@@ -58,7 +58,7 @@ export interface BoxdWebOptions {
   readyTimeoutMs?: number;
 }
 
-export type BoxdWebProvider = Provider<{ client: BoxdWebClient }, "pause" | "size" | "snapshot" | "snapshot-delete"> & {
+export type BoxdWebProvider = Provider<{ client: BoxdWebClient }, "size" | "snapshot" | "snapshot-delete"> & {
   /** Sleeping SDK machines, which `list` leaves out because reading their labels would wake them. */
   listSleeping(): Promise<{ id: string; state: ProviderState }[]>;
 };
@@ -293,7 +293,7 @@ export function boxdWeb(client: BoxdWebClient, options: BoxdWebOptions): BoxdWeb
   const provider: BoxdWebProvider = {
     name: "boxd",
     keyMode: "best-effort",
-    capabilities: new Set(["pause", "size", "snapshot", "snapshot-delete"] as const),
+    capabilities: new Set(["size", "snapshot", "snapshot-delete"] as const),
 
     create: (input) =>
       call(undefined, async () => {
@@ -381,9 +381,6 @@ export function boxdWeb(client: BoxdWebClient, options: BoxdWebOptions): BoxdWeb
       }),
 
     native: () => ({ client }),
-
-    pause: (id) => call(id, async () => void (await client.machines.pause(id))),
-    resume: (id) => call(id, async () => void (await client.machines.resume(id))),
 
     snapshot: (id, snapshotOptions) =>
       call(id, async () => {

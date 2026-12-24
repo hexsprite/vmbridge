@@ -110,7 +110,7 @@ function boxdProvider() {
     if (!found) throw new NotFoundError(`machine ${id} not found`, 5);
     return found;
   };
-  const unused = () => Promise.reject(new Error("The checks do not pause or snapshot."));
+  const unused = () => Promise.reject(new Error("The checks do not hibernate or snapshot."));
   const client: BoxdWebClient = {
     machines: {
       async create({ name = "" }) {
@@ -130,8 +130,8 @@ function boxdProvider() {
         const { exitCode, stdout, stderr } = await get(id).vm.run(command);
         return { exitCode, stdout: stdout.toString(), stderr };
       },
-      pause: unused,
-      resume: unused,
+      hibernate: unused,
+      wake: unused,
       setBotProtection: async () => {},
       files: {
         async upload(id, path, data) {

@@ -501,7 +501,7 @@ bun run compile        # dist/vmbridge
               <List
                 items={[
                   <>
-                    <strong>boxd</strong> wakes a paused VM on any traffic, so VM Bridge closes its connection before it pauses one.
+                    <strong>boxd</strong> wakes a sleeping VM on any request to it, so VM Bridge closes its connection before it puts one to sleep.
                   </>,
                   <>
                     <strong>Daytona</strong> uses container sandboxes, which stop rather than pause. Files stay, and T3 starts fresh on wake.

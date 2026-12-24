@@ -12,7 +12,7 @@ import { agent37Provider } from "./agent37.ts";
 import { awsProvider } from "./aws.ts";
 import { beadProvider } from "./bead.ts";
 import { boatProvider } from "./boat.ts";
-import { boxdWeb, useBoxdWeb } from "./boxd-web.ts";
+import { boxdWeb, boxdWebError, useBoxdWeb, type BoxdWebClient } from "./boxd-web.ts";
 import { cubicleProvider } from "./cubicle.ts";
 import { daytonaProvider } from "./daytona.ts";
 import { e2bProvider } from "./e2b.ts";
@@ -20,7 +20,7 @@ import { microsandboxProvider } from "./microsandbox.ts";
 import { vastProvider } from "./vast.ts";
 import { sleep } from "../runtime.ts";
 import { notFound, retryNotFound, sdkDriver } from "./sdk.ts";
-import { bySize, required, shape, type Box, type ProviderDefinition } from "./types.ts";
+import { bySize, required, shape, type Box, type Driver, type ProviderDefinition } from "./types.ts";
 
 export type { Box, Driver, ProviderDefinition, ProviderState } from "./types.ts";
 
@@ -44,7 +44,7 @@ interface BoxdProxies {
 
 /**
  * A route to `port` beside the machine's default one, which T3 holds: boxd's own preview would point the default route
- * at `port`. It is made once and stays with the machine, as pausing keeps it.
+ * at `port`. It is made once and stays with the machine, as sleeping keeps it.
  */
 async function boxdRoute(proxies: BoxdProxies, machine: string, port: number) {
   const name = `port-${port}`;
@@ -81,6 +81,52 @@ async function reachable(url: string) {
   }
 }
 
+/** Writing a machine's memory to disk takes longer the more it holds, so these calls get more than the usual 30 seconds. */
+const boxdSleepTimeoutMs = minutes(2);
+
+/**
+ * How both boxd drivers sleep and wake a machine. boxd's `pause` keeps memory in RAM and bills it, so VM Bridge
+ * hibernates instead, which writes memory to disk and bills only the disk. `wake` takes a hibernated machine and one an
+ * older VM Bridge paused, where `resume` refuses a hibernated one.
+ *
+ * A machine is awake before anything connects to it, and is deleted without connecting: connecting reads a file in it,
+ * and boxd only promises that web requests, SSH and commands wake a hibernated machine.
+ */
+export function boxdSleep(
+  driver: Driver,
+  provider: { destroy(id: string): Promise<void> },
+  apiKey: string,
+  call: <T>(request: (machines: Pick<BoxdWebClient["machines"], "get" | "hibernate" | "wake">) => Promise<T>) => Promise<T>,
+): Driver {
+  const ask = <T>(id: string, request: Parameters<typeof call<T>>[0]) =>
+    call(request).catch((error: unknown) => {
+      throw boxdWebError(error, apiKey, id);
+    });
+  return {
+    ...driver,
+    async sleep({ id }) {
+      await ask(id, (machines) => machines.hibernate(id));
+      return {};
+    },
+    async wake({ sandboxId: id }) {
+      const deadline = Date.now() + minutes(2);
+      while ((await ask(id, (machines) => machines.get(id))).status !== "running") {
+        try {
+          await ask(id, (machines) => machines.wake(id));
+          break;
+        } catch (error) {
+          // Refused while the machine is still going to sleep, or because a request woke it meanwhile.
+          const refused = error instanceof SandboxError && error.code === "invalid_argument";
+          if (!refused || Date.now() > deadline) throw error;
+        }
+        await sleep(1_000);
+      }
+      return driver.connect(id);
+    },
+    destroy: (id) => provider.destroy(id),
+  };
+}
+
 /** boxd over grpc-js, through the SDK's boxd adapter. The default on Bun. */
 function boxdGrpcDriver(apiKey: string) {
   const provider = boxd({ apiKey });
@@ -104,7 +150,14 @@ function boxdGrpcDriver(apiKey: string) {
     },
   });
   return {
-    ...driver,
+    ...boxdSleep(driver, provider, apiKey, async (request) => {
+      const client = new Boxd({ apiKey, timeout: boxdSleepTimeoutMs });
+      try {
+        return await request(client.machines);
+      } finally {
+        await client.close();
+      }
+    }),
     async preview(box: Box, port: number) {
       const client = new Boxd({ apiKey });
       try {
@@ -119,6 +172,7 @@ function boxdGrpcDriver(apiKey: string) {
 /** boxd over gRPC-web, for Workers. Its provider deletes snapshots itself. */
 function boxdWebDriver(apiKey: string) {
   const client = new BoxdWeb({ apiKey, timeout: 30_000, maxRetries: 0 });
+  const sleeper = new BoxdWeb({ apiKey, timeout: boxdSleepTimeoutMs, maxRetries: 0 });
   const provider = boxdWeb(client, { apiKey });
   const driver = sdkDriver({
     id: "boxd",
@@ -127,7 +181,10 @@ function boxdWebDriver(apiKey: string) {
     create: { idleTimeoutMs: boxdIdleTimeoutMs },
     listSleeping: provider.listSleeping,
   });
-  return { ...driver, preview: (box: Box, port: number) => boxdRoute(client.machines.proxies, box.id, port) };
+  return {
+    ...boxdSleep(driver, provider, apiKey, (request) => request(sleeper.machines)),
+    preview: (box: Box, port: number) => boxdRoute(client.machines.proxies, box.id, port),
+  };
 }
 
 const boxdProvider: ProviderDefinition = {

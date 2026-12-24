@@ -17,7 +17,7 @@ interface Published {
    */
   running: { vcpuHour: number; gibHour: number; diskGibHour?: number } | { perSize: Record<VmSize, number> } | null;
   /** Per hour while VM Bridge has it asleep, before storage billed per GiB. Null: not published. */
-  asleep: { gibHour: number } | { diskGibHour: number } | 0 | null;
+  asleep: { diskGibHour: number } | 0 | null;
   storageGibMonth: number | null;
   sleeping: string;
   snapshots: string;
@@ -79,10 +79,10 @@ const published: Record<ProviderId, Published> = {
     source: "https://boxd.sh/pricing",
     asOf: "2026-12-24",
     running: { vcpuHour: 0.047, gibHour: 0.014 },
-    // VM Bridge pauses boxd VMs, which is standby: memory in use and disk written are billed.
-    asleep: { gibHour: 0.014 },
+    // VM Bridge hibernates boxd VMs, so only the disk they have written is billed.
+    asleep: 0,
     storageGibMonth: 0.000096 * hoursPerMonth,
-    sleeping: "Paused VMs pay for memory in use and disk written, not CPU.",
+    sleeping: "Hibernated VMs pay only for the disk they have written.",
     snapshots: "Not published.",
     plans: "Pay as you go. $5 credit to start and $25 more when a card is added. Up to 100 VMs.",
     caveat: "boxd bills only busy vCPUs and memory in use, so the estimate is the most it could cost. An account billed in euros pays €0.039 per vCPU and €0.012 per GiB an hour.",
@@ -219,7 +219,6 @@ function runningHourly(provider: ProviderId, size: VmShape) {
 function asleepHourly(provider: ProviderId, size: VmShape) {
   const { asleep } = published[provider];
   if (asleep === null || asleep === 0) return asleep;
-  if ("gibHour" in asleep) return size.memoryGb * asleep.gibHour;
   return asleep.diskGibHour * (size.diskGb ?? 0);
 }
 

@@ -285,7 +285,8 @@ describe("costs", () => {
 
   test("estimates charge awake and asleep time in US dollars, and flag asleep time without a price", () => {
     expect(estimate("boat", "4x8", 10 * hour, 100 * hour)).toEqual({ amount: 0.36, partial: false });
-    expect(estimate("boxd", "2x8", hour, 2 * hour).amount).toBeCloseTo(2 * 0.047 + 8 * 0.014 + 2 * 8 * 0.014, 6);
+    // boxd hibernates, so asleep it bills only the disk written, which is storage and left out like every provider's.
+    expect(estimate("boxd", "2x8", hour, 700 * hour)).toEqual({ amount: hourly("boxd", "2x8")!, partial: false });
     expect(estimate("railway", "2x4", hour, hour).partial).toBe(true);
     expect(estimate("railway", "2x4", hour, 0).partial).toBe(false);
   });
