@@ -685,11 +685,12 @@ export class Fleet extends EventEmitter<FleetEvents> {
         this.store.updateVm(vmId, { sandboxId: box.id, checkpoint: null });
         const { checkpoint } = vm;
         if (checkpoint) {
-          await driver.deleteCheckpoint(checkpoint).catch((error) => {
-            // On record, so the next sweep deletes it instead of it being billed forever.
-            this.store.retireSnapshot(vm.provider, checkpoint);
-            this.failed("delete snapshot", error, { vmId, provider: vm.provider });
-          });
+          // On record until it is deleted, so that the next sweep does it when this fails or VM Bridge stops before.
+          this.store.retireSnapshot(vm.provider, checkpoint);
+          await driver.deleteCheckpoint(checkpoint).then(
+            () => this.store.forgetRetired(vm.provider, checkpoint),
+            (error) => this.failed("delete snapshot", error, { vmId, provider: vm.provider }),
+          );
         }
       }
       signal?.throwIfAborted();
@@ -1013,8 +1014,30 @@ export class Fleet extends EventEmitter<FleetEvents> {
   private async sleepBox(vmId: string, driver: Driver, box: Box) {
     this.boxes.delete(vmId);
     this.prepared.delete(vmId);
-    const { checkpoint } = await driver.sleep(box, (checkpoint) => this.store.updateVm(vmId, { checkpoint, lastSleptAt: Date.now() }));
-    this.store.updateVm(vmId, { checkpoint: checkpoint ?? null, lastSleptAt: Date.now() });
+    try {
+      const { checkpoint } = await driver.sleep(
+        box,
+        (checkpoint) => this.store.updateVm(vmId, { checkpoint, lastSleptAt: Date.now() }),
+        (checkpoint) => {
+          // One saved before it in the same sleep failed.
+          this.retireUnfinished(vmId, driver.id);
+          this.store.saveSnapshot(vmId, "unfinished_checkpoint", checkpoint);
+        },
+      );
+      this.store.updateVm(vmId, { checkpoint: checkpoint ?? null, lastSleptAt: Date.now() });
+    } finally {
+      this.retireUnfinished(vmId, driver.id);
+      void this.bases.sweep(driver.id).catch(() => {});
+    }
+  }
+
+  /** Has the next sweep delete a checkpoint that a failed or cut short sleep began to save, instead of it being billed forever. */
+  private retireUnfinished(vmId: string, provider: ProviderId) {
+    const checkpoint = this.store.snapshot<string>(vmId, "unfinished_checkpoint");
+    if (!checkpoint) return;
+    // Unless it was finished, and the VM sleeps as it.
+    if (checkpoint !== this.store.vm(vmId)?.checkpoint) this.store.retireSnapshot(provider, checkpoint);
+    this.store.saveSnapshot(vmId, "unfinished_checkpoint", null);
   }
 
   /** The T3 connection to an awake VM dropped on its own: reconnect, as nothing else would. */
@@ -1066,8 +1089,9 @@ export class Fleet extends EventEmitter<FleetEvents> {
    * Puts a VM to sleep. With `idle`, this is an idle sleep: `idle` runs with the backend still
    * connected and says whether the VM is still idle, and the sleep is also dropped when a request
    * holds the VM meanwhile. Once a sleep goes ahead, new requests wait for it and wake the VM again.
+   * Resolves to whether this call put it to sleep: false when it was dropped, or the VM slept already.
    */
-  sleep(vmId: string, idle?: (backend: Backend) => Promise<boolean>) {
+  sleep(vmId: string, idle?: (backend: Backend) => Promise<boolean>): Promise<boolean> {
     return this.exclusive(vmId, async () => {
       // Put to sleep, it no longer waits for a machine. The idle sweep leaves waiting VMs alone (see `waitingForMachine`).
       this.waiting.delete(vmId);
@@ -1075,13 +1099,13 @@ export class Fleet extends EventEmitter<FleetEvents> {
       const vm = this.store.vm(vmId);
       const backend = this.backends.get(vmId);
       // A checkpoint means the sandbox is already gone, such as after a failed wake put the VM back to sleep.
-      if (!vm?.sandboxId || vm.checkpoint || vm.state === "sleeping" || vm.state === "gone") return;
+      if (!vm?.sandboxId || vm.checkpoint || vm.state === "sleeping" || vm.state === "gone") return false;
       const started = performance.now();
       const driver = this.driver(vm.provider);
       const box = this.boxes.get(vmId) ?? (await driver.connect(vm.sandboxId));
-      if (idle && backend?.open && !(await idle(backend))) return;
+      if (idle && backend?.open && !(await idle(backend))) return false;
       // Nothing may wait between this check and taking the backend away, or new work could start on a closing socket.
-      if (idle && this.leased(vmId)) return;
+      if (idle && this.leased(vmId)) return false;
       this.backends.delete(vmId);
       // Not ready from here, so a wake asked for while the sleep finishes waits for it and wakes the VM again.
       this.prepared.delete(vmId);
@@ -1100,6 +1124,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
         const durationMs = Math.round(performance.now() - started);
         this.traffic.record({ kind: "provider", operation: "sleep VM", vmId, provider: vm.provider, status: "ok", durationMs });
         this.store.recordVmEvent(vm, "sleep", durationMs);
+        return true;
       } catch (error) {
         this.setState(vmId, "error", message(error));
         this.failed("sleep VM", error, { vmId, provider: vm.provider });
@@ -1979,13 +2004,15 @@ printf '%s' "$base"`,
     // Builds first, so `reap` leaves their VMs alone.
     this.prepareBases();
     void this.bases.reap().catch(() => {});
+    for (const vm of this.store.vms()) this.retireUnfinished(vm.id, vm.provider);
     for (const provider of used) {
       void this.reconcile(provider);
       void this.bases.sweep(provider).catch(() => {});
     }
     for (const vm of this.store.vms()) {
-      // A VM that failed while awake may still run. Connected, the idle sweep can put it to sleep.
-      const awake = ["ready", "busy", "starting"].includes(vm.state) || (vm.state === "error" && mayBeAwake(vm));
+      // A VM that failed while awake, or whose sleep a stop cut short, may still run. Connected, the idle sweep can put
+      // it to sleep. Left alone, ComputeSDK would delete it with its files.
+      const awake = ["ready", "busy", "starting"].includes(vm.state) || (["error", "sleeping"].includes(vm.state) && mayBeAwake(vm));
       if (awake) void this.ensure(vm.id).catch(() => {});
     }
   }

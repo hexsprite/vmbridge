@@ -476,6 +476,7 @@ export const migrations = [
   `,
   `ALTER TABLE vm_snapshots ADD COLUMN opencode_due TEXT;`,
   moveLegacySizes(),
+  `ALTER TABLE vm_snapshots ADD COLUMN unfinished_checkpoint TEXT;`,
 ];
 
 /**

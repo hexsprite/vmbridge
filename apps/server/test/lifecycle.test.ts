@@ -252,6 +252,7 @@ function setup(skillRoots?: string[]) {
   const events: string[] = [];
   // Pauses by default, like boxd and Instabox: T3 keeps running through sleep.
   const driver = {
+    id: "boxd",
     create: async () => (events.push("create"), box),
     wake: async () => (events.push("wake"), box),
     sleep: async (): Promise<{ checkpoint?: string }> => (events.push("sleep"), {}),
@@ -1131,9 +1132,17 @@ describe("checkpoints", () => {
     driver.sleep = async () => (events.push("sleep"), { checkpoint: "cp1" });
     await fleet.sleep(vm.id);
     driver.wake = async () => (events.push("wake"), { ...box, id: "sb2" });
+    let onRecord: string[] = [];
+    driver.deleteCheckpoint = async (checkpoint) => {
+      events.push(`delete checkpoint ${checkpoint}`);
+      onRecord = store.retiredSnapshots("boxd");
+    };
     await fleet.ensure(vm.id);
     expect(events).toEqual(["create", "wake", "sleep", "wake", "delete checkpoint cp1"]);
     expect(store.vm(vm.id)).toMatchObject({ sandboxId: "sb2", checkpoint: null });
+    // Until it is deleted, as VM Bridge may stop before.
+    expect(onRecord).toEqual(["cp1"]);
+    expect(store.retiredSnapshots("boxd")).toEqual([]);
   });
 
   test("a checkpoint that could not be deleted after a wake is deleted by the next sweep", async () => {
@@ -1151,6 +1160,24 @@ describe("checkpoints", () => {
     driver.deleteCheckpoint = async (checkpoint) => void events.push(`delete checkpoint ${checkpoint}`);
     await fleet.bases.sweep("boxd");
     expect(events.at(-1)).toBe("delete checkpoint cp1");
+    expect(store.retiredSnapshots("boxd")).toEqual([]);
+  });
+
+  test("a sleep deletes the checkpoints it could not finish, and keeps the one it did", async () => {
+    const { fleet, store, driver, events } = setup();
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    const saves: Driver["sleep"] = async (_box, saved, saving) => {
+      saving?.("cp1");
+      saving?.("cp2");
+      saved?.("cp2");
+      return { checkpoint: "cp2" };
+    };
+    Object.assign(driver, { sleep: saves });
+    await fleet.sleep(vm.id);
+    await Bun.sleep(5);
+    expect(events).toEqual(["create", "wake", "delete checkpoint cp1"]);
+    expect(store.vm(vm.id)).toMatchObject({ checkpoint: "cp2" });
     expect(store.retiredSnapshots("boxd")).toEqual([]);
   });
 
@@ -1536,6 +1563,16 @@ describe("a VM its provider soon deletes", () => {
     expect(events).toEqual(["sleep"]);
     expect(store.vm(vm.id)?.state).toBe("sleeping");
     expect(await hub.localBranches("p1", vm.id)).toEqual(new Set(["main", "hand-made"]));
+  });
+
+  test("stays asleep when it was put to sleep from the dashboard meanwhile", async () => {
+    const { fleet, hub, store, events, vm, sweep } = await endingVm();
+    hub.saveBeforeSleep = async () => void (await fleet.sleep(vm.id));
+    await sweep();
+    await until(() => store.vm(vm.id)?.checkpoint === "saved");
+    await Bun.sleep(20);
+    expect(events).toEqual(["sleep"]);
+    expect(store.vm(vm.id)?.state).toBe("sleeping");
   });
 
   test("goes on running when it cannot be saved, and a notice says to push its work", async () => {
@@ -2684,6 +2721,37 @@ describe("a dropped T3 connection", () => {
     await hub.sweep(Date.now() + 24 * 60 * 60_000);
     expect(events).toEqual(["create", "wake", "wake", "sleep"]);
     expect(store.vm(vm.id)?.state).toBe("sleeping");
+  });
+
+  test("a VM whose sleep a stop of VM Bridge cut short is reconnected on the next start without what it saved, and one asleep is not", async () => {
+    const { fleet, newFleet, store, driver, events } = setup();
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    const { sleep } = driver;
+    const cutShort: Driver["sleep"] = (_box, _saved, saving) => {
+      saving?.("cp1");
+      return new Promise(() => {});
+    };
+    Object.assign(driver, { sleep: cutShort });
+    void fleet.sleep(vm.id);
+    await until(() => store.snapshot(vm.id, "unfinished_checkpoint") === "cp1");
+    fleet.close();
+
+    const restarted = newFleet();
+    restarted.onConnect = async () => {};
+    await restarted.resume();
+    await until(() => store.vm(vm.id)?.state === "ready");
+    expect(events.sort()).toEqual(["create", "delete checkpoint cp1", "wake", "wake"]);
+    events.splice(0);
+
+    driver.sleep = sleep;
+    // Sleeping and connecting are told apart by their times.
+    await Bun.sleep(2);
+    await restarted.sleep(vm.id);
+    restarted.close();
+    await newFleet().resume();
+    await Bun.sleep(20);
+    expect(events).toEqual(["sleep"]);
   });
 });
 

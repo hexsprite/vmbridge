@@ -215,6 +215,26 @@ describe("ComputeSDK sleep", () => {
     expect(sent("DELETE", "/sandboxes/box-1")).toHaveLength(0);
   });
 
+  test("a save's ID is told before it is done, so that one that fails or is cut short can be deleted", async () => {
+    const told: string[] = [];
+    const { driver } = fake({}, ({ method, path }) => {
+      if (method === "POST" && path.endsWith("/snapshots")) return { json: { snapshot: snapshot({ status: "creating" }) } };
+      if (path === "/snapshots/snap-1") {
+        expect(told).toEqual(["snap-1"]);
+        return { json: { snapshot: snapshot({ status: "failed" }) } };
+      }
+    });
+    expect(await driver.sleep(await driver.connect("box-1"), undefined, (id) => void told.push(id))).toEqual({});
+    expect(told).toEqual(["snap-1"]);
+  });
+
+  test("deleting a snapshot that is gone already is no error, and any other failure is", async () => {
+    const answers = [refused(404, "not_found"), refused(400, "upstream_error")];
+    const { driver } = fake({}, ({ method, path }) => (method === "DELETE" && path === "/snapshots/snap-1" ? answers.shift() : undefined));
+    await driver.deleteCheckpoint("snap-1");
+    expect(await failure(driver.deleteCheckpoint("snap-1"))).toBeDefined();
+  });
+
   test("a VM that can be neither saved nor paused stays awake", async () => {
     const { driver, sent } = fake({}, ({ method, path }) => {
       if (path.includes("/snapshots")) return { json: { snapshot: snapshot({ status: "failed" }) } };
@@ -350,22 +370,30 @@ describe("a ComputeSDK VM about to be deleted", () => {
     expect(sent("DELETE", "/sandboxes/box-1")).toHaveLength(0);
   });
 
-  test("is tried again before its new end, once it could be extended after all", async () => {
-    const createdAt = new Date(Date.now() - 12 * hour + 14 * 60_000).toISOString();
-    let timeoutMs = 12 * hour;
-    const { driver } = fake({}, ({ method, path }) => {
-      if (path.endsWith("/extend")) timeoutMs = 24 * hour;
-      if (path === "/sandboxes/box-1" || path.endsWith("/extend")) return { json: { sandbox: sandbox({ createdAt, timeoutMs, capabilities: { pause: false, extend: true } }) } };
-      if (method === "POST" && path.endsWith("/snapshots")) return { json: { snapshot: snapshot({ status: "failed" }) } };
+  for (const during of [false, true]) {
+    test(`is tried again before its new end, once extended ${during ? "while" : "after"} it could not be saved`, async () => {
+      const createdAt = new Date(Date.now() - 12 * hour + 14 * 60_000).toISOString();
+      let timeoutMs = 12 * hour;
+      let onSave = () => {};
+      const { driver } = fake({}, ({ method, path }) => {
+        if (path.endsWith("/extend")) timeoutMs = 24 * hour;
+        if (path === "/sandboxes/box-1" || path.endsWith("/extend")) return { json: { sandbox: sandbox({ createdAt, timeoutMs, capabilities: { pause: false, extend: true } }) } };
+        if (method === "POST" && path.endsWith("/snapshots")) {
+          onSave();
+          return { json: { snapshot: snapshot({ status: "failed" }) } };
+        }
+      });
+      const box = await driver.connect("box-1");
+      let extended: Promise<void> | undefined;
+      if (during) onSave = () => void (extended ??= driver.keepAlive(box));
+      await failure(driver.sleep(box));
+      if (!during) expect(await driver.ending!(box)).toBe(false);
+      await (extended ?? driver.keepAlive(box));
+      expect(await driver.ending!(box)).toBe(false);
+      setSystemTime(Date.now() + 12 * hour);
+      expect(await driver.ending!(box)).toBe(true);
     });
-    const box = await driver.connect("box-1");
-    await failure(driver.sleep(box));
-    expect(await driver.ending!(box)).toBe(false);
-    await driver.keepAlive(box);
-    expect(await driver.ending!(box)).toBe(false);
-    setSystemTime(Date.now() + 12 * hour);
-    expect(await driver.ending!(box)).toBe(true);
-  });
+  }
 });
 
 describe("ComputeSDK commands", () => {

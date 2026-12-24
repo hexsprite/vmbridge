@@ -92,9 +92,10 @@ export interface Driver {
   states(labels: Record<string, string>): Promise<Map<string, ProviderState>>;
   /**
    * Puts an awake VM to sleep. A driver that then takes a while to delete the sandbox tells `saved` its checkpoint first,
-   * so that the files are not lost if VM Bridge stops meanwhile.
+   * so that the files are not lost if VM Bridge stops meanwhile. One whose checkpoint takes a while to save tells
+   * `saving` its ID as the save starts, and leaves deleting one that fails to the caller.
    */
-  sleep(box: Box, saved?: (checkpoint: string) => void): Promise<SleepResult>;
+  sleep(box: Box, saved?: (checkpoint: string) => void, saving?: (checkpoint: string) => void): Promise<SleepResult>;
   /** Wakes a sleeping VM. The returned box can have a new ID when the provider restores from a checkpoint. */
   wake(vm: WakeVm): Promise<Box>;
   /** Extends provider-side auto-stop timers while agents work. */

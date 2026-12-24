@@ -131,7 +131,8 @@ const readyMs = 60_000;
 const writeMs = 15_000;
 /** At times ComputeSDK starts no tunnel for a while: almost 3 minutes was seen. */
 const urlMs = 3 * 60_000;
-const snapshotMs = 10 * 60_000;
+/** ComputeSDK gives up after about 4 minutes. With the 5 its script may take, a VM moved before its end can still be paused after. */
+const snapshotMs = 5 * 60_000;
 const deleteMs = 5 * 60_000;
 
 const quote = (value: string) => `'${value.replaceAll("'", `'\\''`)}'`;
@@ -272,8 +273,11 @@ export type ComputeSdkProvider = Provider<{ client: HttpClient<"api"> }, "size" 
   sandbox(id: string): Promise<Sandbox>;
   /** Lets a sandbox run for `runningMs` in total, not counting time paused. */
   extend(id: string, runningMs: number): Promise<Sandbox>;
-  /** Saves `/workspace` and the home folder of a VM going to sleep, which ends what runs there and removes the installed tools. */
-  snapshot(id: string): Promise<{ id: string }>;
+  /**
+   * Saves `/workspace` and the home folder of a VM going to sleep, which ends what runs there and removes the installed
+   * tools. `saving` gets the snapshot's ID as the save starts. One that fails is the caller's to delete.
+   */
+  save(id: string, saving?: (snapshot: string) => void): Promise<string>;
 };
 
 export function computeSdk(apiKey: () => string, settings: () => ComputeSdkSettings, fetch?: Fetch): ComputeSdkProvider {
@@ -609,7 +613,7 @@ export function computeSdk(apiKey: () => string, settings: () => ComputeSdkSetti
     }
   }
 
-  async function save(id: string) {
+  async function save(id: string, saving?: (snapshot: string) => void) {
     const [owner = "", home = ""] = (await raw(id, `echo "$(id -u):$(id -g) $HOME"`)).trim().split(" ");
     const homeSaved = savable.some((folder) => home.startsWith(folder));
     const direct = owner.startsWith("0:") || !homeSaved;
@@ -618,6 +622,7 @@ export function computeSdk(apiKey: () => string, settings: () => ComputeSdkSetti
     const paths = [...(direct ? ["/workspace"] : []), ...(homeSaved ? [home] : [])];
 
     const made = (await json<{ snapshot: Snapshot }>("POST", `${sandboxPath(id)}/snapshots`, { id, body: { label: snapshotLabel, paths } })).snapshot;
+    saving?.(made.id);
     // Deleting the sandbox before the files are safe would lose them.
     const deadline = Date.now() + snapshotMs;
     let { status } = made;
@@ -627,7 +632,6 @@ export function computeSdk(apiKey: () => string, settings: () => ComputeSdkSetti
       status = await json<{ snapshot: Snapshot }>("GET", snapshotPath(made.id)).then(({ snapshot }) => snapshot.status, () => status);
     }
     if (status === "ready") return made.id;
-    await json("DELETE", snapshotPath(made.id)).catch(() => {});
     throw fail("ComputeSDK could not save the VM's files. It gives up after about 4 minutes, so with several GB of files, delete what you do not need", "provider", id);
   }
 
@@ -686,10 +690,14 @@ export function computeSdk(apiKey: () => string, settings: () => ComputeSdkSetti
       }),
 
     snapshot: (id) => call(async () => ({ id: await save(id) })),
+    save: (id, saving) => call(() => save(id, saving)),
 
     deleteSnapshot: (id) =>
       call(async () => {
-        await json("DELETE", snapshotPath(id));
+        await json("DELETE", snapshotPath(id)).catch((error: unknown) => {
+          // Gone already, such as when VM Bridge stopped before it noted the delete.
+          if (problemOf(error)?.status !== 404) throw error;
+        });
         return true;
       }),
 

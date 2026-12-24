@@ -40,8 +40,9 @@ export function computeSdkDriver(config: ProviderConfig, fetch?: Fetch): Driver 
 
   // When each awake VM ends, so that the idle sweep, every 15 seconds, does not ask ComputeSDK each time.
   const limits = new Map<string, { sandbox: Sandbox; extendAt?: number }>();
-  // VMs about to be deleted that could be neither saved nor paused. Not tried again, as each try stops what runs there.
-  const unsavable = new Set<string>();
+  // VMs about to be deleted that could be neither saved nor paused, with the time limit they had. Not tried again until
+  // that is extended, as each try stops what runs there.
+  const unsavable = new Map<string, number | null>();
   const limit = async (id: string) => {
     const known = limits.get(id) ?? { sandbox: await provider.sandbox(id) };
     limits.set(id, known);
@@ -62,7 +63,7 @@ export function computeSdkDriver(config: ProviderConfig, fetch?: Fetch): Driver 
     verify: provider.verify,
     options: async (field) => (field === "providers" ? provider.managed() : []),
 
-    async sleep(box, saved) {
+    async sleep(box, saved, saving) {
       const sandbox = await provider.sandbox(box.id);
       limits.delete(box.id);
       unsavable.delete(box.id);
@@ -73,11 +74,11 @@ export function computeSdkDriver(config: ProviderConfig, fetch?: Fetch): Driver 
         if (paused) return {};
       }
       try {
-        const { id: checkpoint } = await provider.snapshot(box.id).catch((error: unknown) => {
+        const checkpoint = await provider.save(box.id, saving).catch((error: unknown) => {
           // One about to be deleted has no later sleep to try again in.
           const { left } = time(sandbox);
           if (left > endingMs || left < secondTryMs) throw error;
-          return provider.snapshot(box.id);
+          return provider.save(box.id, saving);
         });
         saved?.(checkpoint);
         // The files are safe now, so a slow or failed delete must not lose them, nor hold up a wake.
@@ -87,7 +88,7 @@ export function computeSdkDriver(config: ProviderConfig, fetch?: Fetch): Driver 
       } catch (error) {
         // A VM's time stops while it is paused, so this keeps its files even shortly before its end.
         if (pausable && (await provider.pause!(box.id).then(() => true, () => false))) return {};
-        if (time(sandbox).left < endingMs) unsavable.add(box.id);
+        if (time(sandbox).left < endingMs) unsavable.set(box.id, sandbox.timeoutMs);
         throw error;
       }
     },
@@ -104,8 +105,6 @@ export function computeSdkDriver(config: ProviderConfig, fetch?: Fetch): Driver 
       if (left > longestRunMs / 2 || !known.sandbox.capabilities?.extend || Date.now() < (known.extendAt ?? 0)) return;
       try {
         limits.set(box.id, { sandbox: await provider.extend(box.id, ran + longestRunMs) });
-        // It has a new end, before which it can be tried again.
-        unsavable.delete(box.id);
       } catch {
         // At a provider's own maximum every try is refused, and `ending` moves the VM. Any other failure may pass.
         limits.set(box.id, { ...known, extendAt: Date.now() + extendAgainMs });
@@ -113,7 +112,8 @@ export function computeSdkDriver(config: ProviderConfig, fetch?: Fetch): Driver 
     },
 
     async ending(box) {
-      return !unsavable.has(box.id) && time((await limit(box.id)).sandbox).left < endingMs;
+      const { sandbox } = await limit(box.id);
+      return time(sandbox).left < endingMs && unsavable.get(box.id) !== sandbox.timeoutMs;
     },
 
     async machine(sandboxId) {

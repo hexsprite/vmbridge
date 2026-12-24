@@ -2088,7 +2088,8 @@ export class Hub extends EventEmitter<HubEvents> {
     this.traffic.record({ kind: "system", operation: "Longest run reached, moving the VM to a new machine", vmId });
     try {
       await Promise.all([this.saveBeforeSleep(vmId), this.keepFiles(vmId)]);
-      await this.fleet.sleep(vmId);
+      // Put to sleep from the dashboard meanwhile, it stays asleep.
+      if (!(await this.fleet.sleep(vmId))) return;
       if (this.store.vm(vmId)?.checkpoint) {
         // A failed wake is on record, and the files are safe: the next request tries again.
         await this.fleet.ensure(vmId).catch(() => {});
