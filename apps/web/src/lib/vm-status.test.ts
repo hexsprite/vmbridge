@@ -100,6 +100,8 @@ test("sleeping, starting and failed VMs", () => {
   expect(vmFilters["needs-you"].match(asleep)).toBe(false);
   expect(status(vm({ state: "provisioning", projects: [] }))).toEqual(["Creating", "No repository yet"]);
   expect(status(vm({ state: "provisioning", existingMachine: true }))[0]).toBe("Starting");
+  const steps = [{ name: "Waiting for Boat", startedAt: now - min }, { name: "Preparing the VM", startedAt: now }];
+  expect(status(vm({ state: "starting", progress: { steps, usualMs: null }, sessions: [session("Old", "done", 3)] }))).toEqual(["Starting", "Preparing the VM"]);
   expect(status(vm({ state: "error", error: "No room.", lastConnectedAt: null }))).toEqual(["Failed to start", "No room."]);
   // It was awake, as after a sleep the provider refused.
   expect(status(vm({ state: "error", error: "No answer." }))).toEqual(["Failed", "No answer."]);

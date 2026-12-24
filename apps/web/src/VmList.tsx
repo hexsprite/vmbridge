@@ -243,7 +243,8 @@ function VmRow({
       <div className="col-start-3 row-start-2 flex min-w-0 flex-col @3xl:col-start-auto @3xl:row-start-auto">
         <VmStatusLabel vm={vm} className="@3xl:text-sm" />
         {detail && (
-          <span className={cn("hidden truncate pl-4 text-xs @3xl:block", detail === vm.problem && !failed ? "text-destructive" : "text-muted-foreground")} title={detail}>
+          // On phones only what a starting VM does, as that changes every few seconds.
+          <span className={cn("truncate pl-4 text-xs", !vm.progress && "hidden @3xl:block", detail === vm.problem && !failed ? "text-destructive" : "text-muted-foreground")} title={detail}>
             {detail}
           </span>
         )}

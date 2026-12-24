@@ -882,7 +882,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       const woken = box;
       const folder = this.deleting.get(vmId);
       if (folder) {
-        this.emit("wakeDetail", vmId, `Deleting ${folder}`);
+        this.step(vmId, "vm", `Deleting ${folder}`);
         await deleteFolder(box, folder);
         this.traffic.record({ kind: "system", operation: `Deleted ${folder}`, vmId });
         watch.lap("delete folder");
@@ -987,14 +987,14 @@ export class Fleet extends EventEmitter<FleetEvents> {
       const usedByOpenCode = this.prepared.has(vmId) && this.opencodes.has(vmId);
       if (signal?.aborted || usedByOpenCode || !(await isDiskFull(box, error))) throw error;
     }
-    this.emit("wakeDetail", vmId, "Disk full, clearing VM Bridge's caches");
+    this.step(vmId, "vm", "Disk full, clearing VM Bridge's caches");
     this.traffic.record({ kind: "system", operation: "Disk full, clearing VM Bridge's caches", vmId });
     await box.run(clearCaches, { timeoutMs: 120_000 }).catch(() => {});
     try {
       return await connect();
     } catch (error) {
       if (signal?.aborted || !(await isDiskFull(box, error))) throw error;
-      this.emit("wakeDetail", vmId, "Disk full, finding the largest folders");
+      this.step(vmId, "vm", "Disk full, finding the largest folders");
       throw new DiskFull(await largestFolders(box));
     }
   }

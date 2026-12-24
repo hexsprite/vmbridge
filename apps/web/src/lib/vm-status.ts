@@ -57,13 +57,15 @@ const quoted = (title: string) => `“${title}”`;
 /** Why a VM is in its state. The list, the canvas and the details all show this. */
 export function vmStatus(vm: VmInfo, now: number): VmStatus {
   const sessions = sessionsOf(vm);
+  // What a VM on its way up does right now.
+  const step = vm.progress?.steps.at(-1)?.name;
   const latest = sessions.toSorted((a, b) => b.updatedAt - a.updatedAt)[0]?.title ?? (vm.projects.length === 0 ? "No repository yet" : null);
   switch (vm.state) {
     case "provisioning":
       // A VM on a machine the user already has (AWS) is started, never created.
-      return { kind: "starting", label: vm.existingMachine ? "Starting" : "Creating", detail: latest };
+      return { kind: "starting", label: vm.existingMachine ? "Starting" : "Creating", detail: step ?? latest };
     case "starting":
-      return { kind: "starting", label: "Starting", detail: latest };
+      return { kind: "starting", label: "Starting", detail: step ?? latest };
     case "error":
       return { kind: "failed", label: mayStillRun(vm) ? "Failed" : "Failed to start", detail: vm.error };
     case "gone":
