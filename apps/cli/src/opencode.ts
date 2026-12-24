@@ -84,13 +84,29 @@ function checkOpenCode() {
   return found!;
 }
 
+/** VM Bridge refused a request, in its own words when it gave any. `running` is what a VM still runs, when that is why. */
+export class Refused extends Error {
+  constructor(
+    message: string,
+    readonly running: string[] = [],
+  ) {
+    super(message);
+  }
+}
+
+async function refusal(response: Response, url: string) {
+  const answer = (await response.json().catch(() => null)) as { error?: string; message?: string; running?: string[] } | null;
+  if (answer?.error === "unsupported_bridge_route") return new Refused(`VM Bridge at ${url} is too old for this command. Update it first.`);
+  return new Refused(answer?.message ?? answer?.error ?? `VM Bridge answered ${response.status}.`, answer?.running);
+}
+
 /**
- * Sends a request to `/api/vmbridge/opencode` with the saved sign-in. When VM Bridge has signed this terminal out, one
- * on the VM Bridge machine pairs again on its own; elsewhere the user has to sign in again.
+ * Sends a request to VM Bridge with the saved sign-in. When VM Bridge has signed this terminal out, one on the VM Bridge
+ * machine pairs again on its own; elsewhere the user has to sign in again.
  */
-async function ask(init: RequestInit & { query?: string }) {
+export async function ask(path: string, init: RequestInit) {
   const send = (signIn: SignIn) =>
-    fetch(new URL(`/api/vmbridge/opencode${init.query ?? ""}`, signIn.url), {
+    fetch(new URL(path, signIn.url), {
       ...init,
       headers: { authorization: `Bearer ${signIn.token}`, "content-type": "application/json" },
     }).catch(() => {
@@ -104,7 +120,7 @@ async function ask(init: RequestInit & { query?: string }) {
     session = signIn();
     response = await send(session);
   }
-  if (!response.ok) throw new Error(`VM Bridge answered ${response.status}.`);
+  if (!response.ok) throw await refusal(response, session.url);
   return { session, response };
 }
 
@@ -160,7 +176,7 @@ export async function openCode(options: { branch?: string }) {
 export async function resumeOpenCode(name: string | undefined) {
   const { root, remote } = repository();
   if (!name) {
-    const { response } = await ask({ method: "GET", query: `?${new URLSearchParams({ remote })}` });
+    const { response } = await ask(`/api/vmbridge/opencode?${new URLSearchParams({ remote })}`, { method: "GET" });
     const { project, worktrees } = (await response.json()) as OpenCodeWorktrees;
     if (!project || worktrees.length === 0) {
       return console.log(`No worktrees of ${project ?? "this repository"} to open again. Start one with \`vb opencode\`.`);
@@ -176,7 +192,7 @@ export async function resumeOpenCode(name: string | undefined) {
 /** Launches OpenCode on a VM as `body` asks, runs its terminal app here, then tidies the worktree up. */
 async function open(root: string, body: { remote: string; branch: string | null; resume: string | null }) {
   const opencode = checkOpenCode();
-  const { session, response } = await ask({ method: "POST", body: JSON.stringify(body) });
+  const { session, response } = await ask("/api/vmbridge/opencode", { method: "POST", body: JSON.stringify(body) });
   // The steps every launch ends with, shown as waiting until they start. They match the server's step names.
   const ready = await follow(response, launchView(process.stdout, body.resume ? ["Starting OpenCode"] : ["Making a worktree", "Starting OpenCode"]));
 

@@ -39,6 +39,7 @@ const groups: DocsGroup[] = [
       { id: "setup", title: "Set up the dashboard" },
       { id: "pair", title: "Pair T3 Code" },
       { id: "opencode", title: copy.opencode.title },
+      { id: "terminal", title: "VMs from a terminal" },
     ],
   },
   {
@@ -292,6 +293,36 @@ bun run compile        # dist/vmbridge
               <p>{copy.opencode.terminal}</p>
               <Command text={copy.opencode.command} />
               <List items={[...copy.opencode.notes]} />
+            </Section>
+
+            <Section id="terminal" title="VMs from a terminal">
+              <p>
+                List, make, wake, sleep and delete VMs from any terminal or script signed in to VM Bridge. On the computer VM Bridge runs on, it
+                signs itself in. On another, run <Code>vb login</Code> once with a pairing link from Devices.
+              </p>
+              <Table
+                head={["Command", "What it does"]}
+                rows={[
+                  [<Code key="ls">vb ls</Code>, "Lists the VMs with their state, provider, size and repositories."],
+                  [<Code key="new">vb new --provider boat --size 4x8</Code>, "Makes a VM. Leave both out for your default provider and size."],
+                  [<Code key="wake">vb wake vm-3f2a1c</Code>, "Wakes a VM and waits until it is ready."],
+                  [<Code key="sleep">vb sleep vm-3f2a1c</Code>, "Saves the VM's threads and puts it to sleep."],
+                  [<Code key="rm">vb rm vm-3f2a1c</Code>, "Deletes a VM and its disk, after asking. A script adds --yes."],
+                ]}
+              />
+              <List
+                items={[
+                  <>
+                    <Code>--json</Code> prints JSON on stdout and nothing else. Errors go to stderr, and a command that failed exits with 1.
+                  </>,
+                  <>
+                    <Code>vb sleep</Code> and <Code>vb rm</Code> refuse while an agent works on the VM, and name the thread. <Code>--force</Code>{" "}
+                    goes ahead anyway.
+                  </>,
+                  "A VM goes by its name or its ID. When two have the same name, use the ID.",
+                  "Every paired device can do this, so remove the ones you no longer use under Devices.",
+                ]}
+              />
             </Section>
 
             <Section id="flow" title="How a request flows">

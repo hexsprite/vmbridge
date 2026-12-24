@@ -68,8 +68,17 @@ vmbridge service uninstall                        Remove the background service
 vmbridge password                                 Set a new dashboard password
 vmbridge opencode [--branch <name>]               Open OpenCode on a VM, in a new worktree
 vmbridge opencode resume [<id>]                   Open a worktree again, picked from a list
+vmbridge ls                                       List the VMs
+vmbridge new [--provider <id>] [--size <id>]      Make a VM
+vmbridge wake <vm>                                Wake a VM, by its name or ID
+vmbridge sleep <vm> [--force]                     Put a VM to sleep
+vmbridge rm <vm> [--yes] [--force]                Delete a VM
 vmbridge login <pairing link>                     Sign this terminal in to another VM Bridge
 ```
+
+`ls`, `new`, `wake`, `sleep` and `rm` take `--json` for scripts. They wait until the VM is ready, asleep or gone,
+and exit with 1 when that failed, with the reason on stderr. `sleep` and `rm` refuse while an agent works on the VM,
+unless you add `--force`. Every paired device can use them.
 
 Data lives in `~/.vmbridge` (set `VMBRIDGE_HOME` to move it).
 

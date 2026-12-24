@@ -9,6 +9,7 @@ import { login, openCode, resumeOpenCode } from "./opencode.ts";
 import { placementMcp } from "./placement-mcp.ts";
 import { prepareLink } from "./peer-runs.ts";
 import { update, updateFromDashboard } from "./update.ts";
+import { listVms, newVm, removeVm, sleepVm, wakeVm } from "./vms.ts";
 
 const help = `VM Bridge ${version}
 
@@ -25,7 +26,15 @@ Usage:
   vmbridge password                                    Set a new dashboard password
   vmbridge opencode [--branch <name>]                  Open OpenCode on a VM, in a new worktree of this repository
   vmbridge opencode resume [<id>]                      Open a worktree again, picked from a list
+  vmbridge ls                                          List the VMs
+  vmbridge new [--provider <id>] [--size <id>]         Make a VM, such as --provider boat --size 4x8
+  vmbridge wake <vm>                                   Wake a VM, by its name or ID
+  vmbridge sleep <vm> [--force]                        Put a VM to sleep. --force does so while something runs on it.
+  vmbridge rm <vm> [--yes] [--force]                   Delete a VM. --yes does not ask first, and --force neither asks nor
+                                                       spares what runs on it.
   vmbridge login <pairing link>                        Sign this terminal in to VM Bridge on another machine
+
+ls, new, wake, sleep and rm take --json to print JSON. They exit with 1 when they fail, and say why on stderr.
 
 \`vb\` is a short name for \`vmbridge\`.
 
@@ -214,6 +223,11 @@ async function main() {
       project: { type: "string" },
       run: { type: "string" },
       branch: { type: "string" },
+      json: { type: "boolean" },
+      force: { type: "boolean" },
+      yes: { type: "boolean", short: "y" },
+      provider: { type: "string" },
+      size: { type: "string" },
       "enable-aws-provider": { type: "boolean" },
       help: { type: "boolean", short: "h" },
       version: { type: "boolean", short: "v" },
@@ -243,6 +257,18 @@ async function main() {
       if (subcommand === "resume") return resumeOpenCode(positionals[2]);
       if (subcommand) throw new Error(`Unknown command: vmbridge opencode ${subcommand}. Run vmbridge --help.`);
       return openCode({ branch: values.branch });
+    case "ls":
+      if (subcommand) throw new Error("Usage: vb ls [--json]");
+      return listVms(values);
+    case "new":
+      if (subcommand) throw new Error("Usage: vb new [--provider <id>] [--size <id>] [--json]");
+      return newVm({ provider: values.provider, size: values.size }, values);
+    case "wake":
+      return wakeVm(positionals.slice(1), values);
+    case "sleep":
+      return sleepVm(positionals.slice(1), values);
+    case "rm":
+      return removeVm(positionals.slice(1), values);
     case "login":
       return login(subcommand);
     case "service":
@@ -265,13 +291,13 @@ async function main() {
       }
       throw new Error("Use `vmbridge service install` or `vmbridge service uninstall`.");
     default:
-      console.log(help);
-      process.exitCode = 1;
+      throw new Error(`Unknown command: vmbridge ${command}. Run vmbridge --help.`);
   }
 }
 
 main().catch((error: unknown) => {
-  console.error(error instanceof Error ? error.message : String(error));
+  // It may quote a VM, whose control characters would act on this terminal.
+  console.error((error instanceof Error ? error.message : String(error)).replace(/[^\P{Cc}\n]/gu, ""));
   process.exit(1);
 });
 
