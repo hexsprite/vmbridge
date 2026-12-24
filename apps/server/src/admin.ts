@@ -43,7 +43,7 @@ import { InstructionsError, isInstructionName } from "./instructions.ts";
 import { SkillError, type Skills } from "./skills.ts";
 import type { Store, VmRow } from "./store.ts";
 import type { Traffic } from "./traffic.ts";
-import type { Usage } from "./usage.ts";
+import { hoursElsewhere, type Usage } from "./usage.ts";
 import { spotRisk, spotRiskWindowMs } from "./spot-risk.ts";
 import type { Budget } from "./budget.ts";
 import { envNameProblem, envValueProblem } from "./vm/runtime.ts";
@@ -255,7 +255,13 @@ export class Admin {
       const { from, to } = timeRange(request);
       const report = this.deps.usage.report(from, to);
       const titles = new Map(store.vms().flatMap((vm) => hub.vmThreads(vm.id).map((thread) => [thread.id, str(thread.title)])));
-      return json({ ...report, threads: report.threads.map((thread) => ({ ...thread, title: titles.get(thread.threadId) ?? null })) } satisfies UsageReport);
+      // microsandbox's listed prices are its Shared tier's, not those of new VMs on the Performance one.
+      const added = settings.get("providers").filter((provider) => provider !== "microsandbox" || settings.get("providerOptions").microsandbox?.computeType !== "performance");
+      return json({
+        ...report,
+        threads: report.threads.map((thread) => ({ ...thread, title: titles.get(thread.threadId) ?? null })),
+        elsewhere: hoursElsewhere(report.vms, added),
+      } satisfies UsageReport);
     }
     if (path === "/budget" && method === "PUT") {
       const input = await body(request);

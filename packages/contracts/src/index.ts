@@ -802,6 +802,17 @@ export interface ThreadUsage {
   estimate: Estimate;
 }
 
+/** The report's hours at the prices of another provider the user added, where that is cheaper. */
+export interface HoursElsewhere {
+  provider: ProviderId;
+  /** VMs compared: those with a size `provider` has too, at the same vCPUs and memory. */
+  vms: number;
+  /** What their hours cost where they ran. */
+  current: Estimate;
+  /** What the same hours would cost there, in US dollars. */
+  there: number;
+}
+
 /** Base snapshots or sleep checkpoints kept on one provider. */
 export interface SnapshotUsage {
   provider: PastProviderId;
@@ -822,6 +833,8 @@ export interface UsageReport {
   repos: RepoUsage[];
   /** The ten most expensive. */
   threads: ThreadUsage[];
+  /** Where the same hours would cost the least. Null: nowhere the user added is cheaper, or nothing compares. */
+  elsewhere: HoursElsewhere | null;
   snapshots: SnapshotUsage[];
   total: Estimate;
 }

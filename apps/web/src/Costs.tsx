@@ -143,6 +143,14 @@ function Report({ report, added }: { report: UsageReport; added: string[] }) {
           {report.total.partial && ", and + marks time without a known price"}.
           {report.repos.length > 0 && " A VM's cost is split over its repositories and threads by the turns they ran."}
         </p>
+        {report.elsewhere && (
+          <p className="text-sm">
+            {report.elsewhere.vms < report.vms.length && `For ${report.elsewhere.vms} of ${report.vms.length} VMs, `}
+            {report.elsewhere.vms < report.vms.length ? "the" : "The"} same hours on {label(report.elsewhere.provider)} would cost about{" "}
+            <strong className="font-semibold tabular-nums">{money({ amount: report.elsewhere.there, partial: false })}</strong> instead of{" "}
+            <span className="tabular-nums">{money(report.elsewhere.current)}</span>. An estimate for the same vCPUs and memory, without plan fees.
+          </p>
+        )}
       </div>
 
       <div className="grid grid-cols-1 items-start gap-10 xl:grid-cols-2">

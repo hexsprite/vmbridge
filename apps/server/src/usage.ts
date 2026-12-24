@@ -1,9 +1,9 @@
 import type { Sql } from "./sql.ts";
-import { providerIds, type Estimate, type PastProviderId, type ProviderId, type SnapshotUsage, type ThreadUsage, type UsageReport, type VmCost, type VmSize } from "@vmbridge/contracts";
+import { providerIds, type Estimate, type HoursElsewhere, type PastProviderId, type ProviderId, type SnapshotUsage, type ThreadUsage, type UsageReport, type VmCost, type VmSize, type VmUsage } from "@vmbridge/contracts";
 import { githubName } from "./gateway/repos.ts";
 import { mayBeAwake } from "./fleet.ts";
-import { asleepDiskOnly, cost, estimate, pricing } from "./pricing.ts";
-import { pastSizeLabel } from "./providers/index.ts";
+import { asleepDiskOnly, comparable, cost, estimate, pricing } from "./pricing.ts";
+import { hasSize, pastSizeLabel } from "./providers/index.ts";
 import type { Store, VmRow } from "./store.ts";
 
 /**
@@ -233,7 +233,7 @@ export class Usage {
   }
 
   /** Usage and estimated costs from `from` to `to`, which ends at `now` at the latest. Only the hub knows thread titles. */
-  report(from: number, until: number, now = Date.now()): Omit<UsageReport, "threads"> & { threads: Omit<ThreadUsage, "title">[] } {
+  report(from: number, until: number, now = Date.now()): Omit<UsageReport, "threads" | "elsewhere"> & { threads: Omit<ThreadUsage, "title">[] } {
     const to = Math.min(until, now);
     const intervals = this.intervals(from, to, now);
 
@@ -321,6 +321,24 @@ export class Usage {
       total: combine(providers.map((provider) => provider.estimate)),
     };
   }
+}
+
+/**
+ * What the VMs' hours would cost on whichever of `added` saves the most. A VM whose own cost is only partly known
+ * counts at the part that is, so the saving is never overstated.
+ */
+export function hoursElsewhere(vms: VmUsage[], added: ProviderId[]): HoursElsewhere | null {
+  const options = added.filter(comparable).map((provider): HoursElsewhere => {
+    const moved = vms.flatMap((vm) => {
+      if (vm.provider === provider || !comparable(vm.provider) || !hasSize(provider, vm.size)) return [];
+      const there = estimate(provider, vm.size, vm.awakeMs, vm.asleepMs);
+      return there.partial ? [] : [{ vm, there: there.amount }];
+    });
+    return { provider, vms: moved.length, current: combine(moved.map(({ vm }) => vm.estimate)), there: sum(moved.map((entry) => entry.there)) };
+  });
+  const saving = (option: HoursElsewhere) => option.current.amount - option.there;
+  const best = options.sort((a, b) => saving(b) - saving(a))[0];
+  return best && saving(best) >= 0.01 ? best : null;
 }
 
 function clip(startedAt: number, endedAt: number, from: number, to: number) {

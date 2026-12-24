@@ -18,6 +18,8 @@ interface Published {
   running: { vcpuHour: number; gibHour: number; diskGibHour?: number } | { perSize: Record<VmSize, number> } | null;
   /** Per hour while VM Bridge has it asleep, before storage billed per GiB. Null: not published. */
   asleep: { diskGibHour: number } | 0 | null;
+  /** It bills only the CPU, and on some the memory, in use, so its prices here are the most a VM could cost. */
+  billsUse?: true;
   storageGibMonth: number | null;
   sleeping: string;
   snapshots: string;
@@ -69,6 +71,7 @@ const published: Record<ProviderId, Published> = {
     running: { vcpuHour: 0.047, gibHour: 0.014 },
     // VM Bridge hibernates boxd VMs, so only the disk they have written is billed.
     asleep: 0,
+    billsUse: true,
     storageGibMonth: 0.000096 * hoursPerMonth,
     sleeping: "Hibernated VMs pay only for the disk they have written.",
     snapshots: "Not published.",
@@ -146,6 +149,7 @@ const published: Record<ProviderId, Published> = {
     running: { vcpuHour: 0.000926 * 60, gibHour: 0.000463 * 60 },
     // Asleep is a checkpoint and the sandbox is destroyed: no compute. Checkpoint storage is not published.
     asleep: null,
+    billsUse: true,
     storageGibMonth: null,
     sleeping: "The sandbox is destroyed, so no compute. Checkpoint storage is not published.",
     snapshots: "Checkpoints: price not published. 1,000 to 10,000 per environment by plan.",
@@ -179,6 +183,7 @@ const published: Record<ProviderId, Published> = {
     asOf: "2026-12-24",
     running: { vcpuHour: 0.004, gibHour: 0.00225 },
     asleep: null,
+    billsUse: true,
     storageGibMonth: 0.06,
     sleeping: "Paused VMs pay for retained disk and memory only.",
     snapshots: "Billed for retained storage.",
@@ -207,7 +212,7 @@ export function asleepDiskOnly(provider: ProviderId) {
 }
 
 export function pricing(provider: ProviderId): ProviderPricing {
-  const { running, asleep, ...rest } = published[provider];
+  const { running, asleep, billsUse, ...rest } = published[provider];
   return {
     ...rest,
     provider,
@@ -220,6 +225,12 @@ export function pricing(provider: ProviderId): ProviderPricing {
     })),
   };
 }
+
+/**
+ * Whether hours there compare with hours on another provider at the same vCPUs and memory. Not where only the use is
+ * billed, as VM Bridge knows just the most it could cost, nor on Vast.ai, whose VMs come with a GPU.
+ */
+export const comparable = (provider: PastProviderId) => isProvider(provider) && provider !== "vast" && !published[provider].billsUse;
 
 const hourMs = 3_600_000;
 

@@ -1,9 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { providerIds, type ProviderId, type VmSize } from "@vmbridge/contracts";
+import { providerIds, type ProviderId, type VmSize, type VmUsage } from "@vmbridge/contracts";
 import { openDatabase } from "../src/bun/sqlite.ts";
 import { estimate, pricing } from "../src/pricing.ts";
 import { Store } from "../src/store.ts";
-import { Usage } from "../src/usage.ts";
+import { hoursElsewhere, Usage } from "../src/usage.ts";
 import { testEncryption } from "./key.ts";
 
 const minute = 60_000;
@@ -425,5 +425,45 @@ describe("costs", () => {
     const report = usage.report(0, hour, hour);
     expect(report.total.amount).toBeCloseTo(0.036 + hourly("boxd", "2x8")!, 6);
     expect(report.total.partial).toBe(false);
+  });
+});
+
+describe("the same hours on another provider", () => {
+  const vm = (provider: ProviderId, size: VmSize, awakeHours: number, asleepHours: number): VmUsage => ({
+    vmId: `${provider}-${size}`, name: "vm", provider, size, machine: null, sizeLabel: size, deleted: false,
+    awakeMs: awakeHours * hour, asleepMs: asleepHours * hour, estimate: estimate(provider, size, awakeHours * hour, asleepHours * hour),
+  });
+  const elsewhere = (vms: VmUsage[], added: ProviderId[]) => hoursElsewhere(vms, added);
+
+  test("names the added provider that saves the most, with only the VMs it has a size for", () => {
+    const vms = [vm("daytona", "4x8", 40, 100), vm("e2b", "4x8", 10, 0), vm("e2b", "4x4", 100, 0)];
+    expect(elsewhere(vms, ["daytona", "e2b", "instabox", "boat"])).toEqual({
+      provider: "instabox",
+      // Instabox has no 4 vCPU, 4 GB size, so that VM is left out of both figures.
+      vms: 2,
+      current: { amount: expect.closeTo(vms[0]!.estimate.amount + vms[1]!.estimate.amount, 9), partial: false },
+      there: expect.closeTo(50 * 0.034, 9),
+    });
+    // What it costs asleep counts too: Agent37 bills the disk.
+    expect(elsewhere([vm("daytona", "4x8", 40, 100)], ["agent37"])!.there).toBeCloseTo(estimate("agent37", "4x8", 40 * hour, 100 * hour).amount, 9);
+  });
+
+  test("a cost known only in part is compared at the known part, and says so", () => {
+    const [asleepUnknown] = [vm("e2b", "4x8", 10, 100)];
+    expect(asleepUnknown.estimate.partial).toBe(true);
+    expect(elsewhere([asleepUnknown], ["boat"])).toMatchObject({ provider: "boat", current: { partial: true } });
+    // The other way round it cannot be told, since E2B does not publish what a sleeping VM costs.
+    expect(elsewhere([vm("daytona", "4x8", 10, 100)], ["e2b"])).toBeNull();
+  });
+
+  test("says nothing when no added provider is cheaper, or when the prices do not mean the same", () => {
+    expect(elsewhere([vm("instabox", "4x8", 40, 0)], ["instabox", "daytona"])).toBeNull();
+    expect(elsewhere([], ["instabox"])).toBeNull();
+    // boxd, Railway and bead bill only what is used, and a Vast.ai VM has a GPU.
+    for (const provider of ["boxd", "railway", "bead", "vast"] as const) {
+      const size = provider === "boxd" ? "4x16" : "4x8";
+      expect(elsewhere([vm(provider, size, 100, 0)], ["instabox", "agent37"])).toBeNull();
+      expect(elsewhere([vm("daytona", "4x8", 100, 0)], [provider])).toBeNull();
+    }
   });
 });
