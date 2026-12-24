@@ -50,6 +50,8 @@ function setup() {
     ensure: async (id: string) => (woken.push(id), backends.get(id)),
     machineAway: (id: string) => !backends.has(id) && away.has(id),
     refusal: () => null,
+    shareCredentials: async () => {},
+    writingCredentials: () => false,
   }) as unknown as Fleet;
   const traffic = { record: () => {} } as unknown as Traffic;
   const hub = new Hub(store, new Settings(store.db), fleet, traffic, unmeasured);

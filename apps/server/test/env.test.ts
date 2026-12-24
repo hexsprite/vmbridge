@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { recordingBox } from "./vm-program.ts";
 import { envNameProblem, envValueProblem, prepareVm, type VmCredentials } from "../src/vm/runtime.ts";
 
@@ -93,7 +93,11 @@ describe("environment variables", () => {
       const env = { data: "/srv/app", root: "/srv", runtime: "mine", pid: "1", API_URL: "https://example.com" };
       const files = await vmFiles({ env });
       mkdirSync(join(dir, ".vmbridge/npm/bin"), { recursive: true });
-      for (const [path, text] of Object.entries(files)) writeFileSync(vm(path), vm(text));
+      for (const [path, text] of Object.entries(files)) {
+        const dest = vm(path);
+        mkdirSync(dirname(dest), { recursive: true });
+        writeFileSync(dest, vm(text));
+      }
       writeFileSync(join(dir, ".vmbridge/npm/bin/t3"), `#!/bin/sh\nprintf '%s\\n' "$*" "$data" "$root" "$runtime" "$pid" "$API_URL"\n`);
       chmodSync(join(dir, ".vmbridge/npm/bin/t3"), 0o755);
       const run = Bun.spawnSync(["bash", join(dir, ".vmbridge/start-t3.sh")]);
@@ -111,7 +115,11 @@ describe("environment variables", () => {
     try {
       const vm = (text: string) => text.replaceAll("/workspace", dir);
       mkdirSync(join(dir, ".vmbridge/npm/bin"), { recursive: true });
-      for (const [path, text] of Object.entries(await vmFiles({}))) writeFileSync(vm(path), vm(text));
+      for (const [path, text] of Object.entries(await vmFiles({}))) {
+        const dest = vm(path);
+        mkdirSync(dirname(dest), { recursive: true });
+        writeFileSync(dest, vm(text));
+      }
       writeFileSync(join(dir, ".vmbridge/npm/bin/t3"), "#!/bin/sh\n");
       chmodSync(join(dir, ".vmbridge/npm/bin/t3"), 0o755);
       const start = () => Bun.spawnSync(["bash", join(dir, ".vmbridge/start-t3.sh")]);

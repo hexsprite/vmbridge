@@ -2170,6 +2170,128 @@ describe("sign-in changes", () => {
     expect(server.env).toContain("export OPENCODE_API_KEY='oc-new'");
   });
 
+  test("a missed owner removal retries while busy even when T3 already has the desired startup credentials", async () => {
+    const { fleet, hub, t3, files, secrets, server, box, store } = idleFleet();
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    t3.state.shell = working;
+    const path = "/workspace/.vmbridge/git-credentials";
+    secrets.set("github.owners", JSON.stringify([{ owner: "acme", account: { login: "octo" }, token: "work-secret" }]));
+    await hub.credentialsChanged();
+    expect(files[path]).toContain("work-secret");
+
+    const run = box.run;
+    box.run = () => { throw new Error("Provider unavailable"); };
+    secrets.set("github.owners", null);
+    await hub.credentialsChanged();
+    expect(files[path]).toContain("work-secret");
+    expect(fleet.stale(vm.id)).toBe(false);
+    expect(fleet.behind(store.vm(vm.id)!)).toBe(true);
+
+    box.run = run;
+    await hub.sweep();
+    await until(() => files[path] === undefined && !fleet.behind(store.vm(vm.id)!));
+    expect(files[path]).toBeUndefined();
+    expect(fleet.behind(store.vm(vm.id)!)).toBe(false);
+    expect(server.restarts).toBe(0);
+  });
+
+  test("a stuck credential retry neither delays the idle sweep for other VMs nor piles up on the same VM", async () => {
+    const { fleet, hub, driver, box, t3, secrets, store } = idleFleet();
+    const quietProcess = (() => ({ stop: async () => {}, restart: async () => {} })) as unknown as Box["process"];
+    const stuckBox = { ...box, id: "sb-stuck", process: quietProcess };
+    const otherBox = { ...box, id: "sb-other", process: quietProcess };
+    const byId = new Map<string, typeof box>([
+      ["sb-stuck", stuckBox],
+      ["sb-other", otherBox],
+    ]);
+    let next = 0;
+    driver.create = async () => (next++ === 0 ? stuckBox : otherBox);
+    (driver as unknown as Driver).wake = async (vm) => byId.get(vm.sandboxId)!;
+
+    const stuck = await fleet.create();
+    const other = await fleet.create();
+    await fleet.ensure(stuck.id);
+    await fleet.ensure(other.id);
+    t3.state.shell = working;
+    const run = box.run;
+    secrets.set("github.owners", JSON.stringify([{ owner: "acme", account: { login: "octo" }, token: "work-secret" }]));
+    await hub.credentialsChanged();
+
+    stuckBox.run = () => {
+      throw new Error("Provider unavailable");
+    };
+    secrets.set("github.owners", null);
+    await hub.credentialsChanged();
+    expect(fleet.stale(stuck.id)).toBe(false);
+    expect(fleet.behind(store.vm(stuck.id)!)).toBe(true);
+    expect(fleet.behind(store.vm(other.id)!)).toBe(false);
+
+    t3.state.shell = idle;
+    // Leave both VMs unleased and idle so the sweep must avoid queueing behind the stuck VM's lock.
+    const hang = gate();
+    let retries = 0;
+    stuckBox.run = (async (command: string, options?: Parameters<typeof box.run>[1]) => {
+      retries++;
+      await hang.promise;
+      return run(command, options);
+    }) as typeof box.run;
+
+    const later = Date.now() + 24 * 60 * 60_000;
+    // Start the hung retry before the sweep so the sweep must avoid queueing behind the stuck VM's lock.
+    void fleet.shareCredentials(true);
+    await until(() => retries === 1);
+    // The hung retry must not delay sleeping the other VM, and repeated sweeps must not pile up retries.
+    await hub.sweep(later);
+    expect(store.vm(other.id)?.state).toBe("sleeping");
+    expect(store.vm(stuck.id)?.state).toBe("ready");
+
+    await hub.sweep(later);
+    await hub.sweep(later);
+    await Bun.sleep(10);
+    expect(retries).toBe(1);
+
+    hang.release();
+    await until(() => !fleet.behind(store.vm(stuck.id)!));
+    expect(retries).toBe(1);
+    // Once the retry settles, the next sweep can put the idle VM to sleep normally.
+    await hub.sweep(later);
+    expect(store.vm(stuck.id)?.state).toBe("sleeping");
+  });
+
+  test("an idle VM still sleeps when its credential retry keeps failing", async () => {
+    const { fleet, hub, t3, secrets, box, store } = idleFleet();
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    t3.state.shell = working;
+    secrets.set("github.owners", JSON.stringify([{ owner: "acme", account: { login: "octo" }, token: "work-secret" }]));
+    await hub.credentialsChanged();
+
+    const run = box.run;
+    let failures = 0;
+    box.run = ((command: string, options?: Parameters<typeof box.run>[1]) => {
+      if (command === "bash -s") {
+        failures++;
+        throw new Error("Provider unavailable");
+      }
+      return run(command, options);
+    }) as typeof box.run;
+    secrets.set("github.owners", null);
+    await hub.credentialsChanged();
+    expect(fleet.stale(vm.id)).toBe(false);
+    expect(fleet.behind(store.vm(vm.id)!)).toBe(true);
+
+    t3.state.shell = idle;
+    const now = Date.now();
+    // Repeated failing retries while not yet past the idle limit must not keep the VM awake once idle.
+    await hub.sweep(now);
+    await until(() => failures >= 2);
+    await hub.sweep(now);
+    await until(() => failures >= 3);
+    await hub.sweep(now + 24 * 60 * 60_000);
+    expect(store.vm(vm.id)?.state).toBe("sleeping");
+  });
+
   test("a removed GitHub token leaves the VM at once, even mid-turn", async () => {
     const { fleet, hub, t3, files, secrets, settings, server } = idleFleet();
     secrets.set("github.token", "github_pat_old");

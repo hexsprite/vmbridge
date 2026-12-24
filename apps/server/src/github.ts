@@ -1,6 +1,36 @@
 import type { GitHubAccount, PullRequest, PullRequestStatus } from "@vmbridge/contracts";
+import type { Secrets } from "./settings.ts";
 
 export class GitHubRejected extends Error {}
+
+type OwnerToken = { owner: string; account: GitHubAccount; token: string };
+
+// Keep the original token as the default. Owner names are independent of the PAT holder's login.
+export const githubOwners = (secrets: Secrets): OwnerToken[] => JSON.parse(secrets.get("github.owners") ?? "[]");
+
+export function githubOwner(name: string) {
+  if (!/^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?$/i.test(name)) throw new GitHubRejected("Enter a GitHub organization or username, without a repository.");
+  return name.toLowerCase();
+}
+
+export function saveGitHubOwner(secrets: Secrets, owner: string, entry: Omit<OwnerToken, "owner"> | null) {
+  const owners = githubOwners(secrets);
+  const index = owners.findIndex((item) => item.owner === owner);
+  if (entry) {
+    if (index >= 0) owners[index] = { owner, ...entry };
+    else owners.push({ owner, ...entry });
+  } else if (index >= 0) {
+    owners.splice(index, 1);
+  }
+  secrets.set("github.owners", owners.length ? JSON.stringify(owners) : null);
+}
+
+const repositoryOwner = (repository: string) => repository.split("/")[0]!.toLowerCase();
+
+export function githubTokenFor(secrets: Secrets, repository: string) {
+  const owner = repositoryOwner(repository);
+  return githubOwners(secrets).find((item) => item.owner === owner)?.token ?? secrets.get("github.token");
+}
 
 /**
  * Headers for GitHub's REST API. GitHub answers 403 to a request with no User-Agent, and only some runtimes add one:
@@ -16,7 +46,7 @@ export function githubHeaders(token?: string): Record<string, string> {
 }
 
 /** Reads the account a personal access token belongs to, with the token's scopes and expiry. */
-export async function fetchGitHubAccount(token: string): Promise<GitHubAccount> {
+export async function fetchGitHubAccount(token: string, owner?: string | null): Promise<GitHubAccount> {
   let response: Response;
   try {
     response = await fetch("https://api.github.com/user", {
@@ -34,6 +64,7 @@ export async function fetchGitHubAccount(token: string): Promise<GitHubAccount> 
   // For example "2026-12-21 10:00:00 UTC". Missing when the token never expires.
   const expiration = response.headers.get("github-authentication-token-expiration");
   const expiresAt = expiration ? Date.parse(expiration.replace(" UTC", "Z").replace(" ", "T")) : NaN;
+  const warning = owner ? await checkGitHubOwnerAccess(token, owner) : null;
   return {
     login: user.login,
     name: user.name || null,
@@ -45,19 +76,78 @@ export async function fetchGitHubAccount(token: string): Promise<GitHubAccount> 
     scopes: scopes === null ? null : scopes.split(",").map((scope) => scope.trim()).filter(Boolean),
     expiresAt: Number.isNaN(expiresAt) ? null : expiresAt,
     checkedAt: Date.now(),
+    ...(warning ? { warning } : {}),
   };
+}
+
+/** Cap repository listing so accounts with thousands of repos never exhaust the timeout and return nothing. */
+const maxRepoPages = 10;
+
+async function listGitHubRepos(token: string, maxPages = maxRepoPages): Promise<{ repos: string[]; complete: boolean }> {
+  const url = new URL("https://api.github.com/user/repos?per_page=100&sort=pushed");
+  const headers = githubHeaders(token);
+  const signal = AbortSignal.timeout(10_000);
+  const repos: string[] = [];
+  for (let page = 1; page <= maxPages; page++) {
+    if (page > 1) url.searchParams.set("page", String(page));
+    let response: Response;
+    try {
+      response = await fetch(url.href, { headers, signal, redirect: "error" });
+    } catch {
+      if (repos.length) return { repos, complete: false };
+      throw new GitHubRejected("Could not reach GitHub.");
+    }
+    if (!response.ok) {
+      if (repos.length) return { repos, complete: false };
+      throw new GitHubRejected(`GitHub answered ${response.status}.`);
+    }
+    let batch: { full_name: string }[];
+    try {
+      batch = (await response.json()) as { full_name: string }[];
+    } catch {
+      if (repos.length) return { repos, complete: false };
+      throw new GitHubRejected("Could not read repositories from GitHub.");
+    }
+    for (const repo of batch) repos.push(repo.full_name);
+    if (!response.headers.get("link")?.includes('rel="next"')) return { repos, complete: true };
+  }
+  return { repos, complete: false };
+}
+
+/** Warns when an owner token cannot see any repositories under `owner`, without blocking saving it. */
+export async function checkGitHubOwnerAccess(token: string, owner: string): Promise<string | null> {
+  const target = owner.toLowerCase();
+  try {
+    const { repos, complete } = await listGitHubRepos(token);
+    if (repos.some((name) => repositoryOwner(name) === target)) return null;
+    if (complete) {
+      return `This token cannot see any repositories for ${owner}. Check the owner name, repository access, or organization approval.`;
+    }
+    return `No repositories for ${owner} were found in the first ${repos.length} accessible repositories. Check the owner name, repository access, or organization approval.`;
+  } catch {
+    return `Could not verify whether this token can access repositories for ${owner}. Check the owner name, repository access, or organization approval.`;
+  }
 }
 
 /** `owner/name` of repositories the token can reach, most recently pushed first. */
 export async function fetchGitHubRepos(token: string): Promise<string[]> {
-  const response = await fetch("https://api.github.com/user/repos?per_page=100&sort=pushed", {
-    headers: githubHeaders(token),
-    signal: AbortSignal.timeout(10_000),
-  }).catch(() => {
-    throw new GitHubRejected("Could not reach GitHub.");
-  });
-  if (!response.ok) throw new GitHubRejected(`GitHub answered ${response.status}.`);
-  return ((await response.json()) as { full_name: string }[]).map((repo) => repo.full_name);
+  return (await listGitHubRepos(token)).repos;
+}
+
+/** Only suggest repositories visible to the token that would actually clone them. */
+export async function connectedGitHubRepos(secrets: Secrets) {
+  const fallback = secrets.get("github.token");
+  const owners = githubOwners(secrets);
+  if (!owners.length) return fallback ? fetchGitHubRepos(fallback) : [];
+  const configured = new Set(owners.map(({ owner }) => owner));
+  const sources = [...owners, ...(fallback ? [{ owner: null, token: fallback }] : [])];
+  const results = await Promise.allSettled(sources.map(async ({ owner, token }) => {
+    const repos = await fetchGitHubRepos(token);
+    return repos.filter((name) => owner ? repositoryOwner(name) === owner : !configured.has(repositoryOwner(name)));
+  }));
+  // An expired token should not hide another owner's repositories.
+  if (results.every((result) => result.status === "rejected")) throw new GitHubRejected("Could not list repositories with any connected GitHub token.");
+  return results.flatMap((result) => result.status === "fulfilled" ? result.value : []);
 }
 
 /**
@@ -133,7 +223,7 @@ export class PullRequests {
   private readonly looking = new Set<string>();
 
   constructor(
-    private readonly token: () => string | undefined,
+    private readonly token: (repository: string) => string | undefined,
     private readonly changed: () => void,
     private readonly fetch = fetchPullRequest,
   ) {}
@@ -141,7 +231,7 @@ export class PullRequests {
   get(repository: string, branch: string): PullRequest | null {
     const key = `${repository}#${branch}`;
     const held = this.held.get(key);
-    const token = this.token();
+    const token = this.token(repository);
     if (token && !this.looking.has(key) && (!held || Date.now() - held.at >= pullRequestMaxAgeMs)) {
       this.looking.add(key);
       void this.fetch(repository, branch, token)

@@ -130,7 +130,7 @@ export class RemoteBranches {
   private readonly hosts = new Map<string, { running: number; waiting: (() => void)[] }>();
 
   constructor(
-    private readonly githubToken: () => string | undefined,
+    private readonly githubToken: (repository: string) => string | undefined,
     private readonly resolve?: Resolve,
   ) {}
 
@@ -156,7 +156,7 @@ export class RemoteBranches {
     if (!github) return lsRemote(url, { resolve: this.resolve });
     // Git's own protocol lists every branch in one request and has no API rate limit. The REST API is the fallback,
     // and explains a private or missing repository better.
-    const token = this.githubToken();
+    const token = this.githubToken(github);
     return lsRemote(`https://github.com/${github}.git`, { token, resolve: this.resolve }).catch(() => this.github(github, token));
   }
 

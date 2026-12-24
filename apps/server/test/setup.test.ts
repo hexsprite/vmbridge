@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Box } from "../src/providers/index.ts";
-import { prepareVm, setupStamp, startT3, t3Port, type VmCredentials } from "../src/vm/runtime.ts";
+import { prepareVm, setupStamp, startT3, t3Port, writeCredentials, type VmCredentials } from "../src/vm/runtime.ts";
 
 // A curl that logs every URL and answers only GitHub CLI release downloads, with a fake gh of the asked version,
 // and only when GH_DOWNLOADS is set. Everything else fails, as GitHub's API does for anonymous calls from boxd.
@@ -244,13 +244,201 @@ describe("VM setup", () => {
     expect(runs).toHaveLength(1);
     // The sign-ins travel on stdin, never in the command line.
     expect(runs[0]!.command).toBe("bash -s");
-    expect(readFileSync(vmFile("git-credentials"), "utf8")).toBe("https://octo:github_pat_secret@github.com\n");
+    expect(readFileSync(vmFile("git-credentials"), "utf8")).toBe("https://octo:github_pat_secret@github.com\n*\tocto\tgithub_pat_secret\n");
     expect(readFileSync(vmFile("env"), "utf8")).toContain("export CLAUDE_CODE_OAUTH_TOKEN='claude-secret'");
     expect(prepared).toEqual({
       codexAuth: null,
       skillsManifest: '{"fingerprint":"f1","skills":{}}',
       t3: { descriptor: '{"orchestrationProtocolVersion":2}', credentials: "fingerprint", version: "1.0.0" },
     });
+  });
+
+  test("Git and gh select a token by owner on a shared VM and forget removed overrides", async () => {
+    const github = { login: "octo", name: "Octo", email: "octo@example.test", token: "personal" };
+    const githubOwners = [{ owner: "acme", login: "octo", token: "work" }];
+    env.GH_DOWNLOADS = "1";
+    await prepareVm(box, "1.0.0", { github, githubOwners }, "first");
+    const run = (command: string) => {
+      const result = Bun.spawnSync(["bash", "-c", `. "${vmFile("env")}"; ${command}`], { env, cwd: dir });
+      return result.stdout.toString().trim();
+    };
+    const fill = (url: string) => run(`printf 'url=%s\\n\\n' '${url}' | git credential fill`);
+    expect(fill("https://github.com/AcMe/app.git")).toContain("password=work");
+    expect(fill("https://github.com/acme-tools/app")).toContain("password=personal");
+    expect(fill("https://github.com.example/acme/app")).toBe("");
+    writeFileSync(vmFile("gh/bin/gh"), '#!/bin/sh\necho "${GH_TOKEN:-$GITHUB_TOKEN}"\n');
+    run("git init -q && git remote add origin git@github.com:ACME/app.git");
+    expect(run("gh pr list")).toBe("work");
+    expect(run("gh pr list -R octo/app")).toBe("personal");
+    expect(run("gh pr list --repo=acme/other")).toBe("work");
+    expect(run("GH_REPO=octo/app gh pr list")).toBe("personal");
+    expect(run("gh api /repos/octo/app/pulls")).toBe("personal");
+    expect(run("gh api repos/ACME/app/pulls")).toBe("work");
+    expect(run("gh api -X GET repos/octo/private/issues")).toBe("personal");
+    expect(run("gh api https://api.github.com/repos/octo/private/issues")).toBe("personal");
+    expect(run("GH_REPO=octo/app gh api -X GET https://api.github.com/repos/ACME/app/issues")).toBe("work");
+    expect(run("gh api https://api.github.com.example/repos/octo/private/issues")).toBe("work");
+    expect(run("gh pr view https://github.com/octo/private/pull/1")).toBe("personal");
+    expect(run("gh issue view -c https://github.com/octo/private/issues/2#comment")).toBe("personal");
+    expect(run("GH_REPO=octo/app gh pr view --json title https://github.com/AcMe/app/pull/3")).toBe("work");
+    expect(run("gh issue comment --body https://github.com/octo/private/issues/2 123")).toBe("work");
+    expect(run("gh pr edit --title https://github.com/octo/private/pull/1 topic/branch")).toBe("work");
+    expect(run("gh pr view topic/branch -R octo/app")).toBe("personal");
+    expect(run("gh pr view https://github.com.example/octo/private/pull/1")).toBe("work");
+    expect(run("gh api --paginate --jq 'repos/acme/ignore' /repos/octo/private/issues")).toBe("personal");
+    expect(run("gh api 'repos/{owner}/{repo}/issues'")).toBe("work");
+    expect(run("GH_REPO=octo/app gh api 'repos/{owner}/{repo}/issues'")).toBe("personal");
+    expect(run("GH_REPO=octo/app gh api 'repos/ACME/{repo}/issues'")).toBe("work");
+    expect(run("gh repo view octo/private")).toBe("personal");
+    expect(run("GH_REPO=octo/app gh repo view --branch feature/x acme/other")).toBe("work");
+    expect(run("gh repo clone octo/private some/dir")).toBe("personal");
+    expect(run("gh repo clone -u upstream octo/private")).toBe("personal");
+    expect(run("gh repo fork --remote octo/private")).toBe("personal");
+    expect(run("gh repo sync -s acme/source octo/private")).toBe("personal");
+    expect(run("gh repo edit --template octo/private")).toBe("personal");
+    expect(run("gh pr create --title octo/private")).toBe("work");
+    // Explicit GH_TOKEN overrides the wrapper.
+    expect(run("GH_TOKEN=mine gh pr list")).toBe("mine");
+    expect(run("GH_TOKEN=mine gh pr list -R acme/app")).toBe("mine");
+    // Organization commands and origin URLs with a username.
+    run("git remote set-url origin https://github.com/octo/app.git");
+    expect(run("gh pr list")).toBe("personal");
+    expect(run("gh repo list acme")).toBe("work");
+    expect(run("gh repo list --limit 10 acme")).toBe("work");
+    expect(run("gh api orgs/acme/repos")).toBe("work");
+    expect(run("gh api /orgs/acme/members")).toBe("work");
+    expect(run("gh search prs --owner acme")).toBe("work");
+    expect(run("gh secret list --org acme")).toBe("work");
+    expect(run("gh secret list -o acme")).toBe("work");
+    // Fork with an upstream remote and no gh-resolved prefers upstream over origin (matching gh).
+    run("git remote add upstream https://github.com/acme/app.git");
+    expect(run("gh pr list")).toBe("work");
+    // Explicit gh-resolved overrides the upstream fallback.
+    run("git config remote.origin.gh-resolved base");
+    expect(run("gh pr list")).toBe("personal");
+    run("git config --unset remote.origin.gh-resolved");
+    // A non-GitHub upstream remote is skipped in favor of a GitHub remote, and `github` ranks ahead of `origin`.
+    run("git remote set-url upstream https://gitlab.com/other/app.git && git remote add github https://github.com/acme/app.git");
+    expect(run("gh pr list")).toBe("work");
+    run("git remote remove github && git remote set-url origin https://github.com/acme/app.git");
+    expect(run("gh pr list")).toBe("work");
+    run("git remote set-url origin https://github.com/octo/app.git && git remote set-url upstream https://github.com/acme/app.git && git config remote.upstream.gh-resolved base");
+    expect(run("gh pr create")).toBe("work");
+    run("git config --unset remote.upstream.gh-resolved && git remote remove upstream");
+    // Other GitHub remotes still work when upstream, github and origin are absent.
+    run("git remote rename origin corp && git remote set-url corp https://github.com/acme/app.git");
+    expect(run("gh pr list")).toBe("work");
+    run("git remote rename corp origin");
+    // Origin URL containing a username selects that owner without matching lookalike hosts.
+    run("git remote set-url origin https://octo@github.com/acme/app.git");
+    expect(run("gh pr list")).toBe("work");
+    run("git remote set-url origin https://octo@evil.github.com/acme/app.git");
+    expect(run("gh pr list")).toBe("personal");
+    expect(readFileSync(vmFile("env"), "utf8")).not.toContain("='work'");
+    // Owner-only configuration still provides git user.name/user.email so commits work.
+    await writeCredentials(box, { githubOwners: [{ owner: "acme", login: "octo", name: "Octo Work", email: "1+octo@users.noreply.github.com", token: "work" }] }, "second");
+    expect(readFileSync(vmFile("gitconfig"), "utf8")).toContain('name = "Octo Work"');
+    expect(readFileSync(vmFile("gitconfig"), "utf8")).toContain('email = "1+octo@users.noreply.github.com"');
+    expect(fill("https://github.com/acme/app")).toContain("password=work");
+    expect(fill("https://github.com/octo/app")).toBe("");
+    expect(run("GH_TOKEN=mine gh pr list -R acme/app")).toBe("mine");
+    expect(run("GITHUB_TOKEN=mine gh pr list -R acme/app")).toBe("mine");
+    await writeCredentials(box, { github }, "third");
+    expect(fill("https://github.com/acme/app")).toContain("password=personal");
+    expect(run("gh pr list")).toBe("personal");
+    expect(readFileSync(vmFile("git-credentials"), "utf8")).toBe("https://octo:personal@github.com\n*\tocto\tpersonal\n");
+    await writeCredentials(box, {}, "fourth");
+    expect(existsSync(vmFile("github-owners"))).toBe(false);
+    expect(existsSync(vmFile("git-credentials"))).toBe(false);
+  }, 15_000);
+
+  test("Git keeps working after every file write when adding or removing owner rules", async () => {
+    const github = { login: "octo", name: "Octo", email: "octo@example.test", token: "personal" };
+    const githubOwners = [{ owner: "acme", login: "octo", token: "work" }];
+    await prepareVm(box, "1.0.0", { github }, "first");
+    const fill = (url: string) =>
+      Bun.spawnSync(["bash", "-c", `. "${vmFile("env")}"; printf 'url=%s\\n\\n' '${url}' | git credential fill`], { env, cwd: dir }).stdout.toString().trim();
+
+    const captureWrites = async (credentials: VmCredentials, fingerprint: string) => {
+      let program = "";
+      const recorder = {
+        run: async (_command: string, options: { stdin?: string } = {}) => {
+          program = options.stdin ?? "";
+          return { ok: true, exitCode: 0, stdout: "", stderr: "", output: "" };
+        },
+      } as unknown as Box;
+      await writeCredentials(recorder, credentials, fingerprint);
+      const writes: { path: string; content: string }[] = [];
+      for (const match of program.matchAll(/put '([^']+)' <<'VMBRIDGE_FILE'\n([A-Za-z0-9+/=\n]*)VMBRIDGE_FILE/g)) {
+        writes.push({ path: match[1]!, content: local(Buffer.from(match[2]!, "base64").toString()) });
+      }
+      return writes;
+    };
+
+    // Replay upgrading from an older `store` gitconfig + URL git-credentials file: zero gap on every write.
+    writeFileSync(vmFile("gitconfig"), `[credential "https://github.com"]\n\thelper =\n\thelper = store --file ${vmFile("git-credentials")}\n`);
+    writeFileSync(vmFile("git-credentials"), "https://octo:personal@github.com\n");
+    rmSync(vmFile("github-owners"), { force: true });
+    expect(fill("https://github.com/octo/app")).toContain("password=personal");
+    const upgradeWrites = await captureWrites({ github }, "upgraded");
+    for (const write of upgradeWrites) {
+      writeFileSync(local(write.path), write.content);
+      expect(fill("https://github.com/octo/app")).toContain("password=personal");
+    }
+
+    const addWrites = await captureWrites({ github, githubOwners }, "second");
+    const paths = addWrites.map((entry) => entry.path);
+    expect(paths.indexOf("/workspace/.vmbridge/github-owners")).toBeLessThan(paths.indexOf("/workspace/.vmbridge/gitconfig"));
+    expect(paths.indexOf("/workspace/.vmbridge/git-credentials")).toBeLessThan(paths.indexOf("/workspace/.vmbridge/gitconfig"));
+    for (const write of addWrites) {
+      writeFileSync(local(write.path), write.content);
+      expect(fill("https://github.com/octo/app")).toContain("password=personal");
+      expect(fill("https://github.com/acme/app")).toMatch(/password=(personal|work)/);
+    }
+    expect(fill("https://github.com/acme/app")).toContain("password=work");
+
+    const removeWrites = await captureWrites({ github }, "third");
+    for (const write of removeWrites) {
+      writeFileSync(local(write.path), write.content);
+      expect(fill("https://github.com/octo/app")).toContain("password=personal");
+      expect(fill("https://github.com/acme/app")).toMatch(/password=(personal|work)/);
+    }
+    expect(fill("https://github.com/acme/app")).toContain("password=personal");
+  });
+
+  test("a running agent sees its first owner rule without reloading its environment, and rollback drops the token", async () => {
+    const github = { login: "octo", name: "Octo", email: "octo@example.test", token: "personal" };
+    env.GH_DOWNLOADS = "1";
+    await prepareVm(box, "1.0.0", { github }, "first");
+    writeFileSync(vmFile("gh/bin/gh"), '#!/bin/sh\necho "${GH_TOKEN:-$GITHUB_TOKEN}"\n');
+    const originalEnv = readFileSync(vmFile("env"), "utf8");
+    const run = (command: string) => Bun.spawnSync(["bash", "-c", originalEnv + command], { env, cwd: dir }).stdout.toString().trim();
+    expect(run("gh pr list -R acme/app")).toBe("personal");
+    await writeCredentials(box, { github, githubOwners: [{ owner: "acme", login: "octo", token: "work-secret" }] }, "second");
+    expect(run("gh pr list -R acme/app")).toBe("work-secret");
+    expect(run("printf 'url=https://github.com/acme/app\\n\\n' | git credential fill")).toContain("password=work-secret");
+    for (const path of ["github-owners", "github-bin/gh", "env", "gitconfig"]) {
+      expect(readFileSync(vmFile(path), "utf8")).not.toContain("work-secret");
+    }
+    // A pre-owner release knows only git-credentials. Its reconnect replaces or removes that file.
+    writeFileSync(vmFile("git-credentials"), "https://octo:personal@github.com\n");
+    expect(run("gh pr list -R acme/app")).toBe("personal");
+  });
+
+  test("the gh wrapper is executable at rename time, while credentials stay private", async () => {
+    // Observe the temporary file immediately before publication, including on a live credential refresh.
+    writeFileSync(join(dir, "bin", "mv"), `#!/bin/bash
+case "$3" in
+  */github-bin/gh) [ -x "$2" ] || exit 1 ;;
+  */git-credentials) [ ! -x "$2" ] || exit 1 ;;
+esac
+exec /bin/mv "$@"
+`, { mode: 0o755 });
+    const credentials = { githubOwners: [{ owner: "acme", login: "octo", token: "work" }] };
+    await prepareVm(box, "1.0.0", credentials, "first");
+    await writeCredentials(box, credentials, "second");
+    expect(statSync(vmFile("github-bin/gh")).mode & 0o777).toBe(0o700);
+    expect(statSync(vmFile("git-credentials")).mode & 0o777).toBe(0o600);
   });
 
   test("switches OpenCode on in T3 with an OpenCode sign-in, keeping what the user set", async () => {

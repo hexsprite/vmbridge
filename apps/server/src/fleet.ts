@@ -12,6 +12,7 @@ import { sleep, type OpenSocket } from "./runtime.ts";
 import type { Traffic } from "./traffic.ts";
 import { Backend, TokenRejected } from "./vm/backend.ts";
 import type { AgentAuth } from "./agent-auth/profiles.ts";
+import { githubOwners } from "./github.ts";
 import { githubName } from "./gateway/repos.ts";
 import { hasLiveWork, type Shell } from "./gateway/types.ts";
 import type { Skills } from "./skills.ts";
@@ -203,6 +204,12 @@ export class Fleet extends EventEmitter<FleetEvents> {
   private bootstrapping?: Promise<string>;
   /** Fingerprint of the sign-ins and variables VM Bridge last gave out on each provider's VMs, once it has. */
   private readonly latest = new Map<ProviderId, string>();
+  /** A live file update can succeed or fail independently of the credentials T3 started with. */
+  private readonly installed = new WeakMap<Box, string>();
+  /** Live credential writes currently in flight per VM, so sweep retries do not pile up on a stuck VM. */
+  private readonly sharingCredentials = new WeakMap<Box, number>();
+  /** VMs whose lock a credential write holds right now. */
+  private readonly writing = new WeakSet<Box>();
   /** VMs whose T3 server could not be restarted for these sign-ins, so the idle sweep stops trying. */
   private readonly unrestartable = new Map<string, string>();
   /** The T3 version VMs should run, as last looked up: the pinned one or npm's latest. */
@@ -795,6 +802,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
     const previewing = box.preview(t3Port);
     previewing.catch(() => {});
     const setup = await preparing;
+    this.installed.set(box, fingerprint);
     signal?.throwIfAborted();
     const preview = await previewing;
     signal?.throwIfAborted();
@@ -885,7 +893,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
   /** True when a VM, awake or asleep, has yet to start T3 with the current sign-ins and variables. */
   behind(vm: VmRow) {
     const latest = this.latest.get(vm.provider);
-    return Boolean(latest && vm.t3Credentials !== null && vm.t3Credentials !== latest);
+    const box = this.boxes.get(vm.id);
+    return Boolean(latest && ((vm.t3Credentials !== null && vm.t3Credentials !== latest) || (box && this.installed.get(box) !== latest)));
   }
 
   /**
@@ -943,32 +952,74 @@ export class Fleet extends EventEmitter<FleetEvents> {
     });
   }
 
+  /** True while a live credential write is in flight on this VM, so the idle sweep does not queue behind it. */
+  writingCredentials(vmId: string) {
+    const box = this.boxes.get(vmId);
+    return Boolean(box && this.writing.has(box));
+  }
+
   /** Writes the current sign-ins to every awake VM now. Git uses them at once; agents once T3 restarts. */
-  async shareCredentials() {
+  async shareCredentials(retryOnly = false): Promise<void> {
     const awake = this.connected().flatMap((vmId) => {
       const box = this.boxes.get(vmId);
-      return box ? [{ vmId, box }] : [];
+      if (!box) return [];
+      if (retryOnly) {
+        const vm = this.store.vm(vmId);
+        if (!vm || this.installed.get(box) === this.latest.get(vm.provider) || (this.sharingCredentials.get(box) ?? 0) > 0) return [];
+      }
+      return [{ vmId, box }];
     });
-    // A VM's Codex may have refreshed its tokens since VM Bridge last saw them. Keep the newest before overwriting.
-    for (const { vmId, box } of awake) {
-      const current = await readCodexAuth(box);
-      if (current) await this.agents.adoptCodex(current, vmId);
+    if (!awake.length) return;
+    for (const { box } of awake) this.sharingCredentials.set(box, (this.sharingCredentials.get(box) ?? 0) + 1);
+    const released = new WeakSet<Box>();
+    const release = (box: Box) => {
+      if (released.has(box)) return;
+      released.add(box);
+      const remaining = (this.sharingCredentials.get(box) ?? 1) - 1;
+      if (remaining > 0) this.sharingCredentials.set(box, remaining);
+      else this.sharingCredentials.delete(box);
+    };
+    try {
+      // A VM's Codex may have refreshed its tokens since VM Bridge last saw them. Keep the newest before overwriting.
+      let adopted = false;
+      for (const { vmId, box } of awake) {
+        const current = await readCodexAuth(box);
+        if (current && (await this.agents.adoptCodex(current, vmId))) adopted = true;
+      }
+      // Adopting one VM's tokens retires every other VM's, so a retry then has to reach them all.
+      if (retryOnly && adopted) return await this.shareCredentials();
+      // One after another, as reading them can refresh the Codex sign-in.
+      const byProvider = new Map<ProviderId, { credentials: VmCredentials; fingerprint: string }>();
+      for (const provider of new Set(awake.flatMap(({ vmId }) => this.store.vm(vmId)?.provider ?? []))) {
+        const credentials = await this.credentials(provider);
+        byProvider.set(provider, { credentials, fingerprint: credentialsFingerprint(credentials, this.store.encryption) });
+      }
+      await Promise.all(
+        awake.map(({ vmId, box }) =>
+          this.exclusive(vmId, async () => {
+            const vm = this.store.vm(vmId);
+            const given = vm && byProvider.get(vm.provider);
+            if (!vm || !given || this.boxes.get(vmId) !== box || !this.backend(vmId) || given.fingerprint !== this.latest.get(vm.provider)) return;
+            // A failed program may already have replaced some files, even if the next edit restores the old settings.
+            this.installed.delete(box);
+            this.writing.add(box);
+            try {
+              await writeCredentials(box, given.credentials, given.fingerprint);
+              this.installed.set(box, given.fingerprint);
+            } finally {
+              this.writing.delete(box);
+            }
+          })
+            .catch(() => this.traffic.record({ kind: "provider", operation: "write sign-ins", vmId, status: "error" }))
+            .finally(() => {
+              release(box);
+              this.emit("changed");
+            }),
+        ),
+      );
+    } finally {
+      for (const { box } of awake) release(box);
     }
-    // One after another, as reading them can refresh the Codex sign-in.
-    const byProvider = new Map<ProviderId, { credentials: VmCredentials; fingerprint: string }>();
-    for (const provider of new Set(awake.flatMap(({ vmId }) => this.store.vm(vmId)?.provider ?? []))) {
-      const credentials = await this.credentials(provider);
-      byProvider.set(provider, { credentials, fingerprint: credentialsFingerprint(credentials, this.store.encryption) });
-    }
-    await Promise.all(
-      awake.map(({ vmId, box }) =>
-        this.exclusive(vmId, async () => {
-          const vm = this.store.vm(vmId);
-          const given = vm && byProvider.get(vm.provider);
-          if (given && this.backend(vmId)) await writeCredentials(box, given.credentials, given.fingerprint);
-        }).catch(() => this.traffic.record({ kind: "provider", operation: "write sign-ins", vmId, status: "error" })),
-      ),
-    );
   }
 
   /**
@@ -1985,14 +2036,23 @@ printf '%s' "$base"`,
 
   /** What VM Bridge gives a VM on `provider`. Kubi VMs also get the agents' screen tools, and Kubi's key for agents when set. */
   private async credentials(provider: ProviderId): Promise<VmCredentials> {
+    const agents = await this.agents.vmSecrets();
     const token = this.secrets.get("github.token");
     const account = this.settings.get("github");
     const github = token && account ? { token, login: account.login, name: account.name ?? account.login, email: account.email } : undefined;
+    const owners = githubOwners(this.secrets).map(({ owner, account, token }) => ({
+      owner,
+      login: account.login,
+      name: account.name ?? account.login,
+      email: account.email,
+      token,
+    }));
     const env = envVars(this.secrets);
     const kubiKey = provider === "kubi" ? providerValues(this.settings, this.secrets, provider).agentKey : undefined;
     const credentials: VmCredentials = {
-      ...(await this.agents.vmSecrets()),
+      ...agents,
       github,
+      ...(owners.length ? { githubOwners: owners } : {}),
       ...(Object.keys(env).length ? { env } : {}),
       ...(provider === "kubi" ? { screen: kubiKey ? { kubiKey } : {} } : {}),
     };

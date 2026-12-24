@@ -16,7 +16,7 @@ import { issueSession } from "./opencode-auth.ts";
 /** A branch as the clone flow takes one. */
 const branchName = (branch: string) => /^[\w./-]+$/.test(branch) && !branch.startsWith("-") && !branch.includes("..");
 
-type Deps = { store: Store; hub: Hub; clones: Clones; traffic: Traffic; githubToken: () => string | undefined };
+type Deps = { store: Store; hub: Hub; clones: Clones; traffic: Traffic; githubToken: (repository: string) => string | undefined };
 
 /**
  * `/api/vmbridge/opencode`. POST starts OpenCode in a new worktree, or one made before (see `launch`). DELETE, sent when
@@ -213,7 +213,7 @@ async function list({ store, hub, clones, githubToken }: Deps, request: Request)
     // Not a remote VM Bridge can clone, so it has no project.
   }
   const github = project ? githubName(project.url) : undefined;
-  const token = githubToken();
+  const token = github ? githubToken(github) : undefined;
   // Each branch is looked up once. The noted branches start while the VMs are asked, and a branch the check turns up
   // is looked up after.
   const lookups = new Map<string, Promise<PullRequest | null>>();

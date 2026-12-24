@@ -196,7 +196,7 @@ export class FileTrees {
 
   constructor(
     private readonly db: Sql,
-    private readonly githubToken: () => string | undefined,
+    private readonly githubToken: (repository: string) => string | undefined,
     private readonly branches: Pick<RemoteBranches, "branches">,
     /** How long listing a VM's files may hold up its sleep. Lists that take longer are not waited for. */
     private readonly captureMs = 10_000,
@@ -333,7 +333,7 @@ export class FileTrees {
   private async download(project: ProjectRow, ref: string) {
     const name = githubName(project.url);
     if (!name) throw new Error("Only GitHub repositories can be searched while their VM sleeps.");
-    const token = this.githubToken();
+    const token = this.githubToken(name);
     const response = await fetch(`https://api.github.com/repos/${name}/git/trees/${encodeURIComponent(ref)}?recursive=1`, {
       headers: githubHeaders(token),
       signal: AbortSignal.timeout(20_000),

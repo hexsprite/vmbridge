@@ -580,6 +580,8 @@ export interface GitHubAccount {
   scopes: string[] | null;
   expiresAt: number | null;
   checkedAt: number;
+  /** Present when an owner token could not see any repositories for its configured owner. */
+  warning?: string | null;
 }
 
 export interface BridgeSettings {
@@ -615,6 +617,7 @@ export interface Overview {
   defaultProvider: ProviderId | null;
   repoRules: RepoRule[];
   github: GitHubAccount | null;
+  githubOwners: { owner: string; account: GitHubAccount }[];
   agents: AgentProfile[];
   /** Names of the environment variables every VM gets. Their values never leave VM Bridge's server. */
   env: string[];
