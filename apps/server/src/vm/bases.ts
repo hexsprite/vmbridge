@@ -3,7 +3,7 @@ import type { ProviderId, ProviderSetup, VmSize } from "@vmbridge/contracts";
 import { providers, sizeOf, type Driver } from "../providers/index.ts";
 import type { BaseSnapshot, Store } from "../store.ts";
 import type { Traffic } from "../traffic.ts";
-import { initHash, InitScriptFailed, runInitScript, type InitScript } from "./init-script.ts";
+import { initHash, InitScriptFailed, runInitScript, snapshotOwner, type InitScript } from "./init-script.ts";
 import { prepareBase, setupStamp, t3Port } from "./runtime.ts";
 import { saveCheckout } from "./saved-checkout.ts";
 
@@ -96,12 +96,12 @@ export class Bases {
    * snapshot says when its script failed even so: its new VMs start from the older one and lack what the script installs.
    */
   status(provider: ProviderId, size: VmSize, init?: InitScript, now = Date.now()): ProviderSetup {
-    const key = baseKey(provider, size, init?.repo);
+    const key = baseKey(provider, size, init && snapshotOwner(init));
     const build = this.building.get(key);
     const inTime = build && now - build.startedAt < build.limitMs;
     const failure = this.failures.get(key);
     const failed = failure && failure.script === init?.script ? failure : undefined;
-    if (this.store.base(provider, size, init?.repo)?.snapshot && !(init && failed && !build)) {
+    if (this.store.base(provider, size, init && snapshotOwner(init))?.snapshot && !(init && failed && !build)) {
       return { state: "ready", updatingSince: inTime ? build.startedAt : null };
     }
     if (inTime) return { state: "building", startedAt: build.startedAt };
@@ -125,13 +125,13 @@ export class Bases {
    */
   choose(provider: ProviderId, size: VmSize, t3Version: string, init?: InitScript): { from: string | null; rebuild: boolean } {
     if (!this.driver(provider).snapshot) return { from: null, rebuild: false };
-    return chooseBase(this.store.base(provider, size, init?.repo), baseStamp(t3Version, init), Date.now());
+    return chooseBase(this.store.base(provider, size, init && snapshotOwner(init)), baseStamp(t3Version, init), Date.now());
   }
 
   /** Whether a repository's snapshot is missing or made by another script. One only behind on T3 waits for its next new VM. */
   lacks(provider: ProviderId, size: VmSize, init: InitScript) {
     if (!this.supported(provider)) return false;
-    const base = this.store.base(provider, size, init.repo);
+    const base = this.store.base(provider, size, init && snapshotOwner(init));
     return !base?.snapshot || !base.stamp?.endsWith(`.${initHash(init)}`);
   }
 
@@ -247,7 +247,7 @@ export class Bases {
   rebuild(provider: ProviderId, size: VmSize, t3Version: string | Promise<string>, retry = false, init?: InitScript) {
     // A lookup that fails after this returns early must not count as unhandled. A build awaits it itself.
     if (typeof t3Version !== "string") t3Version.catch(() => {});
-    const key = baseKey(provider, size, init?.repo);
+    const key = baseKey(provider, size, init && snapshotOwner(init));
     const running = this.building.get(key);
     if (running) {
       if (running.script !== init?.script) {
@@ -258,7 +258,7 @@ export class Bases {
     }
     const failure = this.failures.get(key);
     if (failure && !retry && failure.script === init?.script) {
-      if (failure.broken || !this.store.base(provider, size, init?.repo)?.snapshot || Date.now() - failure.at < baseRetryMs) return;
+      if (failure.broken || !this.store.base(provider, size, init && snapshotOwner(init))?.snapshot || Date.now() - failure.at < baseRetryMs) return;
     }
     // Logged so a failing provider shows on the console too, not only in the dashboard. Reasons are an error's first
     // line, and a build VM holds none of anyone's sign-ins.
@@ -299,7 +299,7 @@ export class Bases {
    * may still return later; the build then stops at its next step and deletes whatever it made.
    */
   private giveUp(provider: ProviderId, size: VmSize, abort: AbortController, limitMs: number, init?: InitScript) {
-    const key = baseKey(provider, size, init?.repo);
+    const key = baseKey(provider, size, init && snapshotOwner(init));
     const reason = tookTooLong(limitMs);
     if (this.building.get(key)?.abort !== abort) return;
     abort.abort();
@@ -325,7 +325,7 @@ export class Bases {
   /** False when the provider was removed before the build began. Stops at its next step once `signal` aborts. */
   private async build(provider: ProviderId, size: VmSize, pending: string | Promise<string>, signal: AbortSignal, init?: InitScript) {
     const driver = this.driver(provider);
-    const repo = init?.repo ?? "";
+    const repo = (init && snapshotOwner(init)) ?? "";
     const started = performance.now();
     try {
       const t3Version = await pending;
@@ -357,7 +357,7 @@ export class Bases {
           if (!init) return;
           await runInitScript(box, init, undefined, signal);
           // Without it the snapshot still has the tools, and new VMs clone the repository themselves.
-          const problem = await saveCheckout(box, init, this.githubToken(), signal);
+          const problem = await saveCheckout(box, init, init.tokenless ? undefined : this.githubToken(), signal);
           if (problem) this.record(provider, `clone ${init.name} into its snapshot`, "error", undefined, problem);
         });
         signal.throwIfAborted();

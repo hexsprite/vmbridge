@@ -563,6 +563,38 @@ describe("a repository's own snapshot", () => {
     expect(own(context.store)?.snapshot).toBe("snap1");
   });
 
+  test("of a repository kept separate without the GitHub token is made without it, and never from one made with it", async () => {
+    const context = opened();
+    const { fleet, store, settings, secrets, events } = context;
+    const seen = programs(context);
+    secrets.set("github.token", "ghp_secret");
+    context.setScript("install meteor");
+    await context.prepare();
+    expect(own(store)?.snapshot).toBe("snap1");
+
+    const separate = (github: boolean) => settings.set("repoRules", [{ ...rule("install meteor")[0]!, separate: { github, agent: null } }]);
+    separate(false);
+    seen.length = 0;
+    events.length = 0;
+    // Until its own is ready, it starts from the one that holds nothing of anyone.
+    await fleet.create({ init: fleet.initScript(url)!, url });
+    expect(events[0]).toBe("create sb2 from plain");
+    await context.prepare();
+    expect(seen.some((program) => program.includes("clone --quiet"))).toBe(true);
+    expect(seen.join()).not.toContain("ghp_secret");
+    // The one made with it is deleted.
+    await until(() => own(store) === null);
+    events.length = 0;
+    await fleet.create({ init: fleet.initScript(url)!, url });
+    expect(events).toEqual(["create sb4 from snap2"]);
+
+    // Allowed the token, it is as any other again.
+    separate(true);
+    seen.length = 0;
+    await context.prepare();
+    expect(seen.join()).toContain("ghp_secret");
+  });
+
   test("still holds the tools when the repository cannot be cloned, and the logs say why", async () => {
     const context = opened();
     const seen = programs(context, true);

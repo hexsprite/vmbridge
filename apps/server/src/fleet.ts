@@ -16,7 +16,7 @@ import { githubName } from "./gateway/repos.ts";
 import { hasLiveWork, type Shell } from "./gateway/types.ts";
 import type { Skills } from "./skills.ts";
 import { Bases } from "./vm/bases.ts";
-import { initFileName, runInitScript, type InitScript } from "./vm/init-script.ts";
+import { initFileName, runInitScript, snapshotOwner, type InitScript } from "./vm/init-script.ts";
 import { newToken } from "./auth/tokens.ts";
 import {
   findWorktreeProgram,
@@ -502,7 +502,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
           // errors leave a working one alone and fall back to a plain create.
           if (error instanceof SandboxError && error.code === "quota") throw error;
           if (error instanceof SandboxError && error.code === "not_found") {
-            this.bases.failed(provider, input.size.id, choice.from, own?.repo);
+            this.bases.failed(provider, input.size.id, choice.from, own && snapshotOwner(own));
             rebuild = true;
           }
         }
@@ -549,10 +549,11 @@ export class Fleet extends EventEmitter<FleetEvents> {
     const name = githubName(url);
     if (!name) return null;
     const repo = name.toLowerCase();
-    const saved = this.ruleFor(url)?.setupScript;
-    if (saved) return { repo, name, script: saved, source: "dashboard" };
+    const rule = this.ruleFor(url);
+    const tokenless = rule?.separate?.github === false;
+    if (rule?.setupScript) return { repo, name, script: rule.setupScript, source: "dashboard", tokenless };
     const file = this.store.initFile(repo)?.script;
-    return file ? { repo, name, script: file, source: "file" } : null;
+    return file ? { repo, name, script: file, source: "file", tokenless } : null;
   }
 
   /** Reads a repository's vb-init.sh again, unless a script saved in the dashboard replaces it. A failed read keeps the last one. */
@@ -583,7 +584,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
     for (const { url, init } of this.scripted()) {
       const usual = this.usualPlacement(url);
       if (!usual) continue;
-      wanted.add(id(usual.provider, usual.size, init.repo));
+      wanted.add(id(usual.provider, usual.size, snapshotOwner(init)));
       if (this.bases.lacks(usual.provider, usual.size, init)) this.bases.rebuild(usual.provider, usual.size, this.t3Version(), false, init);
     }
     for (const { provider, size, repo } of this.store.repoBases()) {
