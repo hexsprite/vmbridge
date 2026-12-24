@@ -287,7 +287,7 @@ export class Moves {
     if (working) return `An agent is working in "${str(working.title) ?? "Untitled"}" on ${vm.name}.`;
     const [command] = this.commands.on(vm.id);
     if (command) return `${vm.name} is running ${command}.`;
-    return (await this.fleet.openCodeBusy(vm.id)) ? `An OpenCode agent is working on ${vm.name}.` : null;
+    return (await this.fleet.openCodeBusy(vm.id)) ? `An agent is working on ${vm.name}.` : null;
   }
 
   private async run(vmId: string, signal: AbortSignal) {

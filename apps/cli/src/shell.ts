@@ -1,6 +1,6 @@
 // `vmbridge shell`: a shell on a VM, in this terminal. T3 on the VM runs it, and VM Bridge passes keys and output on.
 import { shellThreadPrefix, type DeviceVm } from "@vmbridge/contracts";
-import { signIn } from "./opencode.ts";
+import { signIn } from "./sign-in.ts";
 import { wakeNamed } from "./vms.ts";
 
 type Wire = Record<string, unknown>;
@@ -32,7 +32,7 @@ export async function openShell(names: string[]) {
 /** Shows a new shell on the VM until it ends, and answers its exit code. */
 async function show(vm: DeviceVm): Promise<number> {
   const { stdin, stdout } = process;
-  const { url, token } = signIn();
+  const { url, token } = await signIn();
   const address = new URL("/ws?orchestrationProtocol=2", url);
   address.protocol = address.protocol === "https:" ? "wss:" : "ws:";
   const socket = new WebSocket(address, { headers: { authorization: `Bearer ${token}` } });

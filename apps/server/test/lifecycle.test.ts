@@ -28,12 +28,13 @@ import { failureText, noCapacity } from "../src/providers/types.ts";
 import { envVars, saveEnvVars, Secrets, Settings } from "../src/settings.ts";
 import { skillDescription, Skills } from "../src/skills.ts";
 import type { VmLoad } from "../src/placement.ts";
-import { devRelayHeaders } from "../src/vm/opencode.ts";
 import { Store } from "../src/store.ts";
 import type { Traffic } from "../src/traffic.ts";
 import { T3Rejected } from "../src/vm/backend.ts";
 import { VmFacts } from "../src/vm/facts.ts";
 import { vmSkill } from "../src/vm/vm-skill.ts";
+import { codexPort } from "../src/vm/codex.ts";
+import { devRelayHeaders, devRelayPort } from "../src/vm/opencode.ts";
 import { programFiles } from "./vm-program.ts";
 import { fakeGitHub } from "./fake-github.ts";
 import { testEncryption } from "./key.ts";
@@ -147,6 +148,12 @@ function setup(skillRoots?: string[]) {
     startGate: undefined as ReturnType<typeof gate> | undefined,
     activityGate: undefined as ReturnType<typeof gate> | undefined,
   };
+  /** What Codex's server on the VM says of its turns, and how often VM Bridge started and stopped it. */
+  const codex = { answer: "down", starts: 0, stops: 0, startGate: undefined as ReturnType<typeof gate> | undefined };
+  /** The worktrees in the VM's checkout, as `listWorktreesProgram` prints them. */
+  const worktrees = { list: "" };
+  /** What Claude Code does in vb's terminals on the VM. */
+  const claude = { open: false, busy: false, prompt: null as { text: string; at: number } | null };
   /** What each skills sync sent, and the order skill syncs and T3 starts happened in. */
   const synced: { skills: { name: string; hash: string; files?: unknown[] }[]; instructions: { agent: string; text: string }[] }[] = [];
   const order: string[] = [];
@@ -162,8 +169,22 @@ function setup(skillRoots?: string[]) {
     files[startedVersionPath] = t3Install.version;
   };
   const descriptor = () => JSON.stringify({ orchestrationProtocolVersion: t3Install.speaks(files[startedVersionPath] ?? "") });
+  /** What the VM reports of its T3 server, as `t3Report` prints it. */
+  const t3Report = () =>
+    [
+      server.running && `t3 ${btoa(descriptor())}`,
+      files[startedPath] !== undefined && `started ${files[startedPath]}`,
+      files[startedVersionPath] !== undefined && `version ${files[startedVersionPath]}`,
+    ].filter(Boolean);
   /** Does what a program `prepareVm` or `writeCredentials` sends does to the files, and reports as `prepareVm` reads it. */
   const runProgram = async (program: string) => {
+    if (program.includes("codex-server/server.pid")) {
+      if (program.includes("app-server --listen")) {
+        codex.starts++;
+        await codex.startGate?.promise;
+      } else codex.stops++;
+      return ok();
+    }
     if (program.includes("Starting OpenCode") || program.includes("opencode/server.log")) {
       opencode.starts++;
       if (opencode.startGate) await opencode.startGate.promise;
@@ -175,6 +196,20 @@ function setup(skillRoots?: string[]) {
       opencode.stops++;
       return ok();
     }
+    if (program.includes("-terminals")) {
+      // What each worktree asked about does, as the only session on the VM does it.
+      if (program.includes("lastPrompt(worktree)")) {
+        const asked = program.match(/"worktree":/g) ?? [];
+        return ok(JSON.stringify(asked.map(() => ({ state: claude.busy ? "working" : "waiting", prompt: claude.prompt }))));
+      }
+      if (!program.includes("printf open")) return ok(claude.busy ? "busy" : "idle");
+      // It answers once one that was left has ended.
+      if (!claude.open) claude.busy = false;
+      return ok(claude.open ? "open" : "");
+    }
+    if (program.includes("git worktree remove")) return ok("removed");
+    if (program.includes('for path in')) return ok(worktrees.list);
+    if (program.includes("branch --show-current") || program.includes("rev-parse --abbrev-ref HEAD")) return ok("fix/login");
     Object.assign(files, programFiles(program));
     for (const [, paths] of program.matchAll(/^rm -f (.+)$/gm)) for (const path of paths!.split(" ")) delete files[path];
     const incoming = Object.entries(files).find(([path]) => path.startsWith("/workspace/.vmbridge/codex/auth.json.incoming-"));
@@ -190,13 +225,8 @@ function setup(skillRoots?: string[]) {
       t3Install.version = version;
       t3Install.installs++;
     }
-    const report = [
-      files["/workspace/.vmbridge/skills.json"] !== undefined && `skills ${btoa(files["/workspace/.vmbridge/skills.json"])}`,
-      server.running && `t3 ${btoa(descriptor())}`,
-      files[startedPath] !== undefined && `started ${files[startedPath]}`,
-      files[startedVersionPath] !== undefined && `version ${files[startedVersionPath]}`,
-    ];
-    return ok(report.filter(Boolean).join("\n"));
+    const skillsManifest = files["/workspace/.vmbridge/skills.json"];
+    return ok([...(skillsManifest === undefined ? [] : [`skills ${btoa(skillsManifest)}`]), ...t3Report()].join("\n"));
   };
   const box = {
     id: "sb1",
@@ -209,9 +239,10 @@ function setup(skillRoots?: string[]) {
         files[session] = "token\n";
         return ok();
       }
-      if (command.includes("well-known")) return server.running ? ok(descriptor()) : failed;
+      if (command.includes("well-known")) return ok(t3Report().join("\n"));
       if (command.startsWith("rm -f ")) for (const path of command.slice(6).split(" ")) delete files[path];
       if (command.includes(" schedule ||")) return ok(opencode.schedule);
+      if (command.includes("codex-server/token")) return ok(codex.answer);
       if (command.includes("/api/session/active")) {
         const answer = opencode.answer ?? (opencode.busy ? "busy" : "idle");
         if (opencode.activityGate) await opencode.activityGate.promise;
@@ -280,7 +311,7 @@ function setup(skillRoots?: string[]) {
     return fleet;
   };
   const fleet = newFleet();
-  return { t3, db, store, settings, secrets, fleet, newFleet, driver, box, events, traffic, recorded, signIns, agents, files, server, t3Install, opencode, skills, synced, order, calls };
+  return { t3, db, store, settings, secrets, fleet, newFleet, driver, box, events, traffic, recorded, signIns, agents, files, server, t3Install, opencode, codex, claude, worktrees, skills, synced, order, calls };
 }
 
 describe("cancelling project setup", () => {
@@ -1414,9 +1445,10 @@ describe("machines that stop and start without VM Bridge", () => {
     expect(events).toEqual(["wake", "wake", "wake", "wake"]);
   });
 
-  test("a VM AWS warns it takes back is told about once, saves its threads, and holds messages until it is back", async () => {
+  test("a working VM AWS warns it takes back is told about once, saves its threads, and holds messages until it is back", async () => {
     const { fleet, store, driver, box, t3, recorded, hub } = idleFleet();
     fleet.reconnectPausesMs = [1, 1, 1];
+    t3.state.shell = { threads: [{ id: "t1", status: "running" }], archivedThreads: [], projects: [] } as Shell;
     const vm = await fleet.create();
     await fleet.ensure(vm.id);
     const asked: string[][] = [];
@@ -1479,6 +1511,184 @@ describe("machines that stop and start without VM Bridge", () => {
     expect(store.vmEventTimes(vm.id, "no_capacity", 0)).toHaveLength(1);
     // Nor do its tries fill the VM's latest starts.
     expect(store.starts(vm.id).map((entry) => [entry.kind, entry.error === null])).toEqual([["wake", false], ["start", true], ["create", true]]);
+  });
+
+  test("a VM is waited for only while someone needs it, and not again once the last of them left", async () => {
+    const { fleet, store, driver, events } = idleFleet();
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    await fleet.sleep(vm.id);
+    driver.wake = async () => {
+      events.push("wake");
+      throw noRoom();
+    };
+    const tries = async () => {
+      events.length = 0;
+      fleet.retryWaiting(Date.now() + 10 * 60_000);
+      await Bun.sleep(5);
+      return events.length;
+    };
+    const people = [new AbortController(), new AbortController()];
+    await Promise.all(people.map(({ signal }) => expect(fleet.ensure(vm.id, signal)).rejects.toThrow("no capacity")));
+    people[0]!.abort();
+    expect(await tries()).toBe(1);
+    expect(fleet.waitingForMachine(vm.id)).toBe(true);
+    people[1]!.abort();
+    expect(fleet.waitingForMachine(vm.id)).toBe(false);
+    expect(store.vm(vm.id)?.state).toBe("sleeping");
+    expect(await tries()).toBe(0);
+
+    // A message or a click in the dashboard cannot be taken back, so whoever else leaves changes nothing.
+    const passing = new AbortController();
+    await expect(fleet.ensure(vm.id, passing.signal)).rejects.toThrow("no capacity");
+    expect(fleet.join(vm.id)).toBeTruthy();
+    passing.abort();
+    expect(await tries()).toBe(1);
+    expect(fleet.waitingForMachine(vm.id)).toBe(true);
+  });
+
+  test("a message held while a VM is waited for keeps it waited for once whoever woke it left", async () => {
+    const { fleet, store, driver, hub } = idleFleet();
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    store.setThreadVm("t1", vm.id);
+    await fleet.sleep(vm.id);
+    driver.wake = async () => {
+      throw noRoom();
+    };
+    const person = new AbortController();
+    await expect(fleet.ensure(vm.id, person.signal)).rejects.toThrow("no capacity");
+    hub.holdCommand({ type: "message.dispatch", commandId: "m1", threadId: "t1", message: { text: "go on" } });
+    person.abort();
+    expect(fleet.waitingForMachine(vm.id)).toBe(true);
+    hub.close();
+  });
+
+  test("someone back before the machine is up shares the wake they left, and one back while it is stopped gets a new one", async () => {
+    const { fleet, store, driver, box, events, hub } = idleFleet();
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    await fleet.sleep(vm.id);
+    const [starting, stopping] = [gate(), gate()];
+    driver.wake = async () => (events.push("wake"), await starting.promise, box);
+    driver.sleep = async () => (events.push("sleep"), await stopping.promise, {});
+    events.length = 0;
+    const visits = [new AbortController(), new AbortController(), new AbortController()] as const;
+    const type = (visit: AbortController) => hub.prewake(vm.id, "terminal input", visit.signal);
+    type(visits[0]);
+    await until(() => events.includes("wake"));
+    visits[0].abort();
+    type(visits[1]);
+    expect(fleet.stoppingWake(vm.id)).toBe(false);
+    visits[1].abort();
+    starting.release();
+    await until(() => events.includes("sleep"));
+    type(visits[2]);
+    // Typing on asks again, and shares the new wake.
+    type(visits[2]);
+    stopping.release();
+    await until(() => store.vm(vm.id)?.state === "ready");
+    expect(events).toEqual(["wake", "sleep", "wake"]);
+    hub.close();
+  });
+
+  test("a machine the provider gives just as the last one leaves goes back to sleep", async () => {
+    const { fleet, store, driver, box, events } = idleFleet();
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    await fleet.sleep(vm.id);
+    driver.wake = async () => {
+      throw noRoom();
+    };
+    const person = new AbortController();
+    await expect(fleet.ensure(vm.id, person.signal)).rejects.toThrow("no capacity");
+    const starting = gate();
+    driver.wake = async () => {
+      events.push("wake");
+      await starting.promise;
+      return box;
+    };
+    events.length = 0;
+    fleet.retryWaiting(Date.now() + 5_000);
+    await until(() => events.includes("wake"));
+    person.abort();
+    starting.release();
+    await until(() => store.vm(vm.id)?.state === "sleeping");
+    expect(events).toEqual(["wake", "sleep"]);
+    expect(fleet.waitingForMachine(vm.id)).toBe(false);
+  });
+
+  test("an idle VM AWS warns it takes back goes to sleep, so nothing brings it back for nobody", async () => {
+    const { fleet, store, driver, events } = idleFleet();
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    Object.assign(driver, { reclaiming: async () => new Set(["sb1"]) });
+    events.length = 0;
+    await fleet.watchReclaims();
+    await until(() => store.vm(vm.id)?.state === "sleeping" && events.includes("sleep"));
+    expect(fleet.machineAway(vm.id)).toBe(false);
+    fleet.retryWaiting(Date.now() + 10 * 60_000);
+    await Bun.sleep(5);
+    expect(events).toEqual(["sleep"]);
+  });
+
+  test("a VM AWS warns it takes back while OpenCode works stays up, and is told about once", async () => {
+    const { fleet, store, driver, events, opencode, recorded } = idleFleet();
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    Object.assign(driver, { reclaiming: async () => new Set(["sb1"]) });
+    opencode.busy = true;
+    await fleet.watchReclaims();
+    await until(() => recorded.some((event) => event.operation === "Save threads before the VM is taken back"));
+    await fleet.watchReclaims();
+    expect(store.vmEventTimes(vm.id, "reclaim", 0)).toHaveLength(1);
+    expect(events).toEqual(["create", "wake"]);
+  });
+
+  test("a VM whose connection drops around the idle check is left to the reconnect, as work may have started on it", async () => {
+    const { fleet, store, t3, events } = idleFleet();
+    fleet.reconnectPausesMs = [20];
+    const vm = await fleet.create();
+    const drop = async () => {
+      for (const socket of t3.sockets) socket.close();
+      await until(() => !fleet.backend(vm.id));
+    };
+    for (const when of ["before", "during"]) {
+      await fleet.ensure(vm.id);
+      events.length = 0;
+      if (when === "before") await drop();
+      await fleet.sleep(vm.id, async () => {
+        if (when === "during") await drop();
+        return true;
+      });
+      expect([when, events]).toEqual([when, []]);
+      await until(() => store.vm(vm.id)?.state === "ready");
+    }
+  });
+
+  test("a message for a VM AWS took back wakes it when nothing else tries any more", async () => {
+    const { fleet, store, driver, box, t3, hub } = idleFleet();
+    fleet.reconnectPausesMs = [1];
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    store.setThreadVm("t1", vm.id);
+    let failure: Error = noCapacity("This spot instance cannot start until AWS has capacity for it again.", "aws", "sb1", true);
+    driver.wake = async () => {
+      throw failure;
+    };
+    for (const socket of t3.sockets) socket.close();
+    await until(() => fleet.waitingForMachine(vm.id) && store.vm(vm.id)?.state === "error");
+    // Any other failure ends the tries.
+    failure = new Error("The provider did not answer.");
+    fleet.retryWaiting(Date.now() + 5_000);
+    await until(() => !fleet.waitingForMachine(vm.id));
+
+    driver.wake = async () => box;
+    const message = { type: "message.dispatch", commandId: "m1", threadId: "t1", message: { text: "go on" } };
+    expect(hub.holdsMessage(message)).toBe(true);
+    hub.holdCommand(message);
+    await until(() => Boolean(fleet.backend(vm.id)));
+    hub.close();
   });
 
   test("a sleeping VM whose machine was started outside VM Bridge shows as awake, unless VM Bridge was putting it to sleep", async () => {
@@ -2352,6 +2562,97 @@ describe("placing new threads", () => {
     await until(() => Boolean(fleet.backend(primary)));
   });
 
+  test("a VM created for a launch that left meanwhile is still set up, so the idle sweep can put it to sleep", async () => {
+    const { fleet, store, driver, box, events } = setup();
+    fleet.onConnect = async () => {};
+    store.insertProject({ id: "p1", url: "https://github.com/acme/app.git", branch: null, title: "app", createdAt: 0 });
+    const creating = gate();
+    driver.create = async () => (events.push("create"), await creating.promise, box);
+    const leaving = new AbortController();
+    const placement = fleet.placeThread("p1", { placed: () => {}, progress: () => {}, forOpenCode: true, leaving: leaving.signal });
+    placement.catch(() => {});
+    await until(() => events.includes("create"));
+    leaving.abort();
+    creating.release();
+    await expect(placement).rejects.toThrow();
+    await until(() => store.vms()[0]?.state === "ready");
+    expect(store.vms()).toHaveLength(1);
+  });
+
+  test("a caller leaving a shared wake gets no VM, and OpenCode still starts early for the one who stays", async () => {
+    const { fleet, driver, box, opencode, events } = setup();
+    fleet.onConnect = async () => {};
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    await fleet.opencode(vm.id);
+    await fleet.sleep(vm.id);
+    await Bun.sleep(2);
+    const starting = gate();
+    driver.wake = async () => (events.push("wake"), await starting.promise, box);
+    events.length = 0;
+    const staying = fleet.machine(vm.id, undefined, new AbortController().signal);
+    await until(() => events.includes("wake"));
+    const person = new AbortController();
+    const leaving = fleet.machine(vm.id, undefined, person.signal);
+    person.abort();
+    await expect(leaving).rejects.toThrow();
+    // Gone before it even asked, as when it left during the step before.
+    const gone = fleet.machine(vm.id, undefined, person.signal).then(
+      () => "got the VM",
+      () => "rejected",
+    );
+    starting.release();
+    await staying;
+    expect(await gone).toBe("rejected");
+    await until(() => opencode.starts === 2);
+  });
+
+  test("a launch right after one that left shares its wake", async () => {
+    const { primary, fleet, store, driver, box, events } = await placed();
+    await fleet.sleep(primary);
+    await Bun.sleep(2);
+    const starting = gate();
+    driver.wake = async () => (events.push("wake"), await starting.promise, box);
+    events.length = 0;
+    const launch = (leaving: AbortSignal) => fleet.placeThread("p1", { placed: () => {}, progress: () => {}, forOpenCode: true, leaving });
+    const [first, second] = [new AbortController(), new AbortController()];
+    const left = launch(first.signal);
+    left.catch(() => {});
+    await until(() => events.includes("wake"));
+    first.abort();
+    const placement = launch(second.signal);
+    await expect(left).rejects.toThrow();
+    await Bun.sleep(5);
+    starting.release();
+    expect((await placement).vmId).toBe(primary);
+    await until(() => store.vm(primary)?.state === "ready");
+    expect(events).toEqual(["wake"]);
+  });
+
+  test("a launch that leaves while its VM wakes does not go on to another VM", async () => {
+    const { primary, turns, fleet, store, driver, box, events, placeThread } = await placed();
+    turns.set(primary, 9);
+    const second = (await placeThread()).vmId;
+    expect(second).not.toBe(primary);
+    await fleet.sleep(second);
+    await Bun.sleep(2);
+    const starting = gate();
+    driver.wake = async () => (events.push("wake"), await starting.promise, box);
+    events.length = 0;
+    const leaving = new AbortController();
+    const placement = fleet.placeThread("p1", { placed: () => {}, progress: () => {}, forOpenCode: true, leaving: leaving.signal });
+    placement.catch(() => {});
+    await until(() => events.includes("wake"));
+    // Full by now, so the next choice would be a new VM.
+    turns.set(second, 9);
+    leaving.abort();
+    starting.release();
+    await expect(placement).rejects.toThrow();
+    await until(() => store.vm(second)?.state === "sleeping");
+    expect(events).toEqual(["wake", "sleep"]);
+    expect(store.vms()).toHaveLength(2);
+  });
+
   test("T3 failing after OpenCode took the VM leaves it awake for OpenCode", async () => {
     const { primary, fleet, store, events } = await placed();
     await fleet.sleep(primary);
@@ -2688,6 +2989,160 @@ function idleFleet() {
   return { ...context, hub };
 }
 
+describe("Codex on a VM", () => {
+  test("is reached through the VM's relay with the VM's own password, where OpenCode never ran", async () => {
+    const { fleet, store, box, codex } = setup();
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    expect(store.vm(vm.id)?.opencodePassword).toBeNull();
+    await expect(fleet.codexSocket(vm.id)).rejects.toThrow("Codex does not run");
+    expect(codex.starts).toBe(0);
+
+    const asked: Headers[] = [];
+    const relay = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: (request, server) => (asked.push(request.headers), server.upgrade(request) ? undefined : new Response(null, { status: 400 })),
+      websocket: { message() {} },
+    });
+    servers.push(relay);
+    const ports: number[] = [];
+    box.preview = (async (port: number) => (ports.push(port), { url: `http://127.0.0.1:${relay.port}`, headers: { "x-provider": "key" } })) as typeof box.preview;
+    await fleet.codex(vm.id);
+    const socket = await fleet.codexSocket(vm.id);
+    socket.close();
+    const password = store.vm(vm.id)!.opencodePassword!;
+    expect(ports).toEqual([devRelayPort]);
+    expect(Object.fromEntries(asked[0]!)).toMatchObject({ authorization: `Bearer ${password}`, "x-provider": "key", [devRelayHeaders.port]: String(codexPort), [devRelayHeaders.password]: password });
+  });
+
+  test("holds its VM and its lock until it has started, even when the relay to it fails first", async () => {
+    const { fleet, box, codex } = setup();
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    const startGate = gate();
+    codex.startGate = startGate;
+    box.preview = async () => Promise.reject(new Error("No preview."));
+    const first = fleet.codex(vm.id);
+    first.catch(() => {});
+    await until(() => codex.starts === 1);
+    const second = fleet.codex(vm.id);
+    second.catch(() => {});
+    await Bun.sleep(20);
+    expect(fleet.leased(vm.id)).toBe(true);
+    expect(codex.starts).toBe(1);
+    startGate.release();
+    await expect(first).rejects.toThrow("No preview.");
+    await expect(second).rejects.toThrow("No preview.");
+    expect(codex.starts).toBe(2);
+    expect(fleet.leased(vm.id)).toBe(false);
+  });
+
+  test("keeps its VM awake when T3 fails after it started", async () => {
+    const { fleet, store, events } = setup();
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    await fleet.sleep(vm.id);
+    await Bun.sleep(2);
+    const t3Answers = gate();
+    fleet.onConnect = async () => {
+      await t3Answers.promise;
+      throw new Error("T3 sent something unexpected.");
+    };
+    const wake = fleet.ensure(vm.id);
+    wake.catch(() => {});
+    await fleet.machine(vm.id);
+    await fleet.codex(vm.id);
+    events.length = 0;
+    t3Answers.release();
+    await expect(wake).rejects.toThrow("T3 sent something unexpected.");
+    expect(events).toEqual([]);
+    expect(store.vm(vm.id)).toMatchObject({ state: "error" });
+    expect(fleet.machineReady(vm.id)).toBe(true);
+  });
+
+  test.each(["busy", "used", "unreachable"])("a VM kept awake for it without T3 ever answering still sleeps once idle: %s", async (state) => {
+    const { fleet, store, settings, hub, box, events, codex: server } = idleFleet();
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    await fleet.sleep(vm.id);
+    await Bun.sleep(2);
+    box.preview = async () => ({ url: "http://127.0.0.1:1", headers: {} });
+    let codex: Promise<void> | undefined;
+    fleet.once("prepared", () => (codex = fleet.codex(vm.id)));
+    events.length = 0;
+    await expect(fleet.ensure(vm.id)).rejects.toThrow();
+    await codex;
+    expect(store.vm(vm.id)).toMatchObject({ state: "error" });
+    expect(events).toEqual(["wake"]);
+    await hub.sweep(Date.now() + fleet.idleMinutes(vm.provider) * 60_000 - 1_000);
+    expect(events).toEqual(["wake"]);
+    const idleMs = fleet.idleMinutes(vm.provider) * 60_000;
+    let now = Date.now() + idleMs + 1_000;
+    if (state === "busy") {
+      // A turn goes on after the app that started it is gone.
+      server.answer = "busy";
+      await hub.sweep(now);
+      expect(events).toEqual(["wake"]);
+      server.answer = "idle";
+      await hub.sweep(now + idleMs - 1_000);
+      expect(events).toEqual(["wake"]);
+      now += idleMs;
+    } else if (state === "used") {
+      const { openCodeBusy } = fleet;
+      fleet.openCodeBusy = async (id) => {
+        const busy = await openCodeBusy.call(fleet, id);
+        fleet.touch(id, now);
+        return busy;
+      };
+      await hub.sweep(now);
+      expect(events).toEqual(["wake"]);
+      fleet.openCodeBusy = openCodeBusy;
+      now += idleMs;
+    } else {
+      // Nobody can use it either, so it must not run on.
+      box.run = (() => Promise.reject(new Error("The machine does not answer."))) as unknown as typeof box.run;
+    }
+    await hub.sweep(now);
+    expect(events).toEqual(["wake", "sleep"]);
+    hub.close();
+  });
+
+  test("keeps every worktree on the VM while a turn runs", async () => {
+    const { fleet, store, codex } = setup();
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    store.insertProject({ id: "p1", url: "https://github.com/acme/app.git", branch: null, title: "app", createdAt: 0 });
+    store.addProjectVm("p1", vm.id);
+    store.setCheckout("p1", vm.id, "/workspace/app");
+    for (const answer of ["busy", "unknown"]) {
+      codex.answer = answer;
+      expect(await fleet.removeWorktree(vm.id, "p1", "ab12cd34", "codex")).toEqual({ removed: false });
+    }
+    codex.answer = "idle";
+    expect(await fleet.removeWorktree(vm.id, "p1", "ab12cd34", "codex")).toEqual({ removed: true });
+  });
+
+  test("keeps a worktree with a conversation to go back to until it is old, whether VM Bridge noted the prompt or the VM has it", async () => {
+    const { fleet, store, codex, claude } = setup();
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    store.insertProject({ id: "p1", url: "https://github.com/acme/app.git", branch: null, title: "app", createdAt: 0 });
+    store.addProjectVm("p1", vm.id);
+    store.setCheckout("p1", vm.id, "/workspace/app");
+    codex.answer = "idle";
+    const remove = (agent: "codex" | "claude", options?: { prompted?: boolean; old?: boolean }) => fleet.removeWorktree(vm.id, "p1", "ab12cd34", agent, options);
+    expect(await remove("codex", { prompted: true })).toEqual({ removed: false, branch: "fix/login" });
+    expect(await remove("codex", { prompted: true, old: true })).toEqual({ removed: true });
+
+    claude.prompt = { text: "why does it wake twice?", at: 1 };
+    expect(await remove("claude")).toEqual({ removed: false, branch: "fix/login", prompt: "why does it wake twice?" });
+    expect(await remove("claude", { old: true })).toMatchObject({ removed: true });
+    claude.prompt = null;
+    expect(await remove("claude")).toEqual({ removed: true });
+  });
+});
+
 describe("idle sleep", () => {
   const later = () => Date.now() + 24 * 60 * 60_000;
 
@@ -2748,6 +3203,29 @@ describe("idle sleep", () => {
     release();
   });
 
+  test("is dropped when a prompt comes while the VM is asked whether an agent is at work", async () => {
+    const { fleet, hub, opencode, events } = idleFleet();
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    await fleet.opencode(vm.id);
+    opencode.activityGate = gate();
+    events.length = 0;
+    const asked = Promise.withResolvers<void>();
+    const { openCodeBusy } = fleet;
+    fleet.openCodeBusy = (id) => {
+      asked.resolve();
+      return openCodeBusy.call(fleet, id);
+    };
+    await Bun.sleep(2);
+    const swept = hub.sweep(later());
+    await asked.promise;
+    fleet.touch(vm.id);
+    opencode.activityGate.release();
+    await swept;
+    expect(events).toEqual([]);
+    expect(fleet.backend(vm.id)).toBeDefined();
+  });
+
   test("waits while an agent runs in OpenCode, which counts as activity, and goes ahead an idle period after it stops", async () => {
     const { fleet, hub, store, events, opencode } = idleFleet();
     const vm = await fleet.create();
@@ -2764,6 +3242,62 @@ describe("idle sleep", () => {
     expect(events).toEqual(["create", "wake"]);
     await hub.sweep(first + 24 * 60 * 60_000);
     expect(events).toEqual(["create", "wake", "sleep"]);
+  });
+
+  test("waits while a turn runs in `vb codex`, or while Codex cannot say, and goes ahead once it is idle", async () => {
+    const { fleet, hub, events, codex } = idleFleet();
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    const day = 24 * 60 * 60_000;
+    for (const [days, answer] of ["busy", "unknown", ""].entries()) {
+      codex.answer = answer;
+      await hub.sweep(later() + days * day);
+      expect(events).toEqual(["create", "wake"]);
+    }
+    codex.answer = "idle";
+    await hub.sweep(later() + 4 * day);
+    expect(events).toEqual(["create", "wake", "sleep"]);
+  });
+
+  test("waits while Claude Code works in vb's terminal, whose worktree stays as long as it is open", async () => {
+    const { fleet, hub, store, events, claude } = idleFleet();
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    store.insertProject({ id: "p1", url: "https://github.com/acme/app.git", branch: null, title: "app", createdAt: 0 });
+    store.addProjectVm("p1", vm.id);
+    store.setCheckout("p1", vm.id, "/workspace/app");
+    claude.open = claude.busy = true;
+    const first = later();
+    await hub.sweep(first);
+    expect(events).toEqual(["create", "wake"]);
+    expect(await fleet.removeWorktree(vm.id, "p1", "ab12cd34", "claude")).toEqual({ removed: false });
+
+    // At its prompt it does not hold the VM, but its worktree is still in use.
+    claude.busy = false;
+    expect(await fleet.removeWorktree(vm.id, "p1", "ab12cd34", "claude")).toEqual({ removed: false });
+    await hub.sweep(first + 24 * 60 * 60_000);
+    expect(events).toEqual(["create", "wake", "sleep"]);
+
+    // Left while it was starting, with its first commands still running.
+    claude.open = false;
+    claude.busy = true;
+    await fleet.ensure(vm.id);
+    expect(await fleet.removeWorktree(vm.id, "p1", "ab12cd34", "claude")).toEqual({ removed: true });
+  });
+
+  test("notes the last prompt and branch of each session on the way, for the resume list, and sleeps all the same", async () => {
+    const { fleet, hub, store, events, claude, worktrees } = idleFleet();
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    store.insertProject({ id: "p1", url: "https://github.com/acme/app.git", branch: null, title: "app", createdAt: 0 });
+    store.addProjectVm("p1", vm.id);
+    store.setCheckout("p1", vm.id, "/workspace/app");
+    store.addOpenCodeWorktree({ projectId: "p1", vmId: vm.id, agent: "claude", name: "ab12cd34", branch: "claude/ab12cd34", base: "main" }, 1);
+    worktrees.list = "ab12cd34\tfix/login\t1\n";
+    claude.prompt = { text: "fix the\n login", at: 5 };
+    await hub.sweep(later());
+    expect(events).toEqual(["create", "wake", "sleep"]);
+    expect(store.openCodeWorktrees("p1")).toMatchObject([{ branch: "fix/login", lastPrompt: "fix the login", lastUsedAt: 5, unused: 0 }]);
   });
 
   test("a failed scheduled wake retries and starts OpenCode without waiting for T3", async () => {
@@ -2945,6 +3479,7 @@ describe("idle sleep", () => {
     store.saveSnapshot(vm.id, "opencode_due", due);
     store.updateVm(vm.id, { state: "error", lastActivityAt: due - 1000 });
     opencode.failStart = true;
+    opencode.answer = "down";
     for (let i = 0; i < 3; i++) {
       await hub.sweep(due + i * 15_000);
       await until(() => opencode.starts === i + 1 && !fleet.leased(vm.id));
@@ -3436,6 +3971,22 @@ describe("sign-in changes", () => {
     expect(opencode.stops).toBe(1);
   });
 
+  test("a VM with a turn running in `vb codex` restarts only once it stops, and then stops Codex's server too", async () => {
+    const { fleet, hub, server, signIns, codex } = idleFleet();
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    await fleet.codex(vm.id);
+    codex.answer = "busy";
+    signIns.opencodeApiKey = "oc-new";
+    await hub.credentialsChanged();
+    await hub.sweep();
+    expect([server.restarts, codex.stops]).toEqual([0, 0]);
+
+    codex.answer = "idle";
+    await hub.sweep();
+    expect([server.restarts, codex.stops]).toEqual([1, 1]);
+  });
+
   test("an OpenCode that does not answer may be running an agent, so the VM waits to restart", async () => {
     const { fleet, hub, store, server, signIns, opencode } = idleFleet();
     const vm = await fleet.create();
@@ -3730,7 +4281,7 @@ describe("sign-in changes", () => {
     const run = box.run;
     let failures = 0;
     box.run = ((command: string, options?: Parameters<typeof box.run>[1]) => {
-      if (command === "bash -s") {
+      if (command === "bash -s" && options?.stdin?.includes("git-credentials")) {
         failures++;
         throw new Error("Provider unavailable");
       }

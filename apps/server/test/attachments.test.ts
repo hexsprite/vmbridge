@@ -71,6 +71,7 @@ function setup(backends: Record<string, Backend | undefined>, capabilities?: Wir
   const fleet = Object.assign(new EventEmitter(), {
     backend: (id: string) => backends[id],
     connected: () => Object.keys(backends).filter((id) => backends[id]),
+    join: () => undefined,
     ensure: async (id: string) => {
       woken.push(id);
       return backends[id];

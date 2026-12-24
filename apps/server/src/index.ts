@@ -4,7 +4,6 @@ import { Database } from "bun:sqlite";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { ServerWebSocket, WebSocketHandler } from "bun";
-import { version } from "../../../package.json" with { type: "json" };
 import { Admin } from "./admin.ts";
 import { recordAccess } from "./auth/access-log.ts";
 import { Clients } from "./auth/clients.ts";
@@ -36,6 +35,7 @@ import { matchOpenCodeRequest } from "./gateway/opencode.ts";
 import { portTarget } from "./gateway/vm-ports.ts";
 import { vmRoutes } from "./gateway/vms.ts";
 import { hookPrefix } from "./gateway/webhooks.ts";
+import { compiled, dataDir, databasePath, defaultPort, version } from "./local.ts";
 import { Listeners } from "./bun/listeners.ts";
 import { publicOrigin, wantedHosts } from "./bun/network.ts";
 import { Secrets, type Settings, type Plaintext } from "./settings.ts";
@@ -49,13 +49,7 @@ import type { Viewer } from "./gateway/relay.ts";
 /** A T3 client's RPC socket, or a relayed stream's: a preview tab's or a dev server's. */
 type Socket = SocketData | { viewer: Viewer };
 
-export { version };
-export { childEnv } from "./bun/env.ts";
-export const defaultPort = 3774;
-export const dataDir = () => process.env.VMBRIDGE_HOME || join(homedir(), ".vmbridge");
-export const databasePath = (dir = dataDir()) => join(dir, "main.db");
-/** Running as the compiled release binary, not with Bun from source. Only the binary can update itself. */
-export const compiled = Bun.main.startsWith("/$bunfs/") || Bun.main.startsWith("B:/~BUN/");
+export * from "./local.ts";
 export { copyPath, noRoomForCopy, restoreCopy } from "./bun/backups.ts";
 export { inspectDatabase, openDatabase } from "./bun/sqlite.ts";
 export { EncryptionKeyError } from "./encryption.ts";

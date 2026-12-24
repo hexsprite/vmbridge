@@ -2,20 +2,25 @@
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
-import { compiled, linkManager, dashboardKey, dataDir, defaultPort, start, version } from "@vmbridge/server";
-import { backup } from "./backup.ts";
+import { compiled, dataDir, defaultPort, version } from "@vmbridge/server/local";
 import { pidFile, restartSignal, runningPid, saveAddress, stopProcess } from "./process.ts";
 import { protectLog, service, serviceAddresses } from "./service.ts";
-import { exec, failedExit } from "./exec.ts";
-import { openShell } from "./shell.ts";
+import { claudeCode } from "./claude.ts";
+import { codex } from "./codex.ts";
 import { copyFile } from "./cp.ts";
-import { login, makeToken, openCode, resumeOpenCode } from "./opencode.ts";
-import { placementMcp } from "./placement-mcp.ts";
-import { prepareLink } from "./peer-runs.ts";
+import { droid } from "./droid.ts";
+import { exec, failedExit } from "./exec.ts";
+import { grok } from "./grok.ts";
+import { launch, resume, type TerminalAgent } from "./launch.ts";
+import { openCode } from "./opencode.ts";
+import { pi } from "./pi.ts";
 import { forwardPort } from "./port.ts";
-import { previousVersion, saveStartError, startLimitMs, undoHere } from "./undo.ts";
-import { update, updateFromDashboard } from "./update.ts";
+import { openShell } from "./shell.ts";
+import { login, makeToken } from "./sign-in.ts";
 import { listVms, newVm, removeVm, sleepVm, wakeVm } from "./vms.ts";
+
+// Loaded by the commands that need it, so the ones that open an agent start at once.
+const loadServer = () => import("@vmbridge/server");
 
 const help = `VM Bridge ${version}
 
@@ -33,6 +38,17 @@ Usage:
   vmbridge password                                    Set a new dashboard password
   vmbridge opencode [--branch <name>]                  Open OpenCode on a VM, in a new worktree of this repository
   vmbridge opencode resume [<id>]                      Open a worktree again, picked from a list
+  vmbridge codex [--branch <name>]                     Open Codex on a VM, in a new worktree of this repository
+  vmbridge codex resume [<id>]                         Open a worktree again, picked from a list
+  vmbridge claude [--branch <name>]                    Open Claude Code on a VM, in a new worktree of this repository
+  vmbridge claude resume [<id>]                        Open a worktree again, picked from a list
+  vmbridge pi [--branch <name>]                        Open Pi on a VM, in a new worktree of this repository
+  vmbridge pi resume [<id>]                            Open a worktree again, picked from a list
+  vmbridge grok [--branch <name>]                      Open Grok Build on a VM, in a new worktree of this repository
+  vmbridge grok resume [<id>]                          Open a worktree again, picked from a list
+  vmbridge droid [--branch <name>]                     Open Droid on a VM, in a new worktree of this repository
+  vmbridge droid resume [<id>]                         Open a worktree again, picked from a list
+  vmbridge resume [<id>]                               Open any agent's session again, picked from a list
   vmbridge ls                                          List the VMs
   vmbridge new [--provider <id>] [--size <id>]         Make a VM, such as --provider boat --size 4x8
   vmbridge wake <vm>                                   Wake a VM, by its name or ID
@@ -121,7 +137,7 @@ async function chooseKey(minLength: number): Promise<string> {
  * variable, leaving the password to the dashboard's onboarding.
  */
 async function ensureKey({ force = false, ask = true } = {}) {
-  const keys = dashboardKey();
+  const keys = (await loadServer()).dashboardKey();
   // Opening the password store makes the encryption key on a new install, so the server will not report it.
   if (keys.encryptionKey.created) keyNotice(keys.encryptionKey.location);
   try {
@@ -171,6 +187,11 @@ async function run({ enabled, ...options }: ReturnType<typeof serverOptions>) {
   // The dashboard installs updates only for the background service, which the update starts again. A terminal's VM
   // Bridge would end with nothing to start it, so its dashboard shows `vmbridge update` instead.
   const asService = compiled && (await service.pid()) === process.pid;
+  const [{ start }, { updateFromDashboard }, { previousVersion, saveStartError, startLimitMs, undoHere }] = await Promise.all([
+    loadServer(),
+    import("./update.ts"),
+    import("./undo.ts"),
+  ]);
   // An update's first start. The service's is watched by the update itself, and a terminal's undoes the update here.
   const previous = asService ? null : previousVersion();
   let server: Awaited<ReturnType<typeof start>>;
@@ -248,6 +269,9 @@ async function stop() {
   if (stoppedService) console.log("The background service starts again at next login, or now with `vmbridge service install`.");
 }
 
+/** The agents that open on a VM, each its own command. */
+const terminalAgents: TerminalAgent[] = [openCode, codex, claudeCode, pi, grok, droid];
+
 async function main() {
   const { values, positionals, tokens } = parseArgs({
     allowPositionals: true,
@@ -279,28 +303,33 @@ async function main() {
   if (values.help) return console.log(help);
   if (values.version) return console.log(version);
 
+  const agent = terminalAgents.find((entry) => entry.kind === command);
+  if (agent) {
+    if (subcommand === "resume") return resume([agent], positionals[2]);
+    if (subcommand) throw new Error(`Unknown command: vmbridge ${command} ${subcommand}. Run vmbridge --help.`);
+    return launch(agent, { branch: values.branch });
+  }
+
   switch (command) {
     case "run":
       return run(serverOptions(values));
+    case "resume":
+      return resume(terminalAgents, subcommand);
     case "stop":
       return stop();
     case "update":
-      return update({ check: values.check === true });
+      return (await import("./update.ts")).update({ check: values.check === true });
     case "backup":
-      return backup(subcommand);
+      return (await import("./backup.ts")).backup(subcommand);
     case "mcp":
-      return placementMcp();
+      return (await import("./placement-mcp.ts")).placementMcp();
     case "links":
-      if (subcommand === "prepare") return prepareLink(positionals.slice(2), values.create === true, {
+      if (subcommand === "prepare") return (await import("./peer-runs.ts")).prepareLink(positionals.slice(2), values.create === true, {
         senderEnvironmentId: values.from, projectId: values.project, runId: values.run,
       });
-      return console.log(linkManager(subcommand, positionals[2]));
+      return console.log((await loadServer()).linkManager(subcommand, positionals[2]));
     case "password":
       return ensureKey({ force: true });
-    case "opencode":
-      if (subcommand === "resume") return resumeOpenCode(positionals[2]);
-      if (subcommand) throw new Error(`Unknown command: vmbridge opencode ${subcommand}. Run vmbridge --help.`);
-      return openCode({ branch: values.branch });
     case "ls":
       if (subcommand) throw new Error("Usage: vb ls [--json]");
       return listVms(values);

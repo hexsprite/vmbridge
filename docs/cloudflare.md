@@ -75,8 +75,8 @@ Object, so nothing has to be set up again.
   local network, Tailscale or tunnel settings. To open OpenCode in a browser, set
   `VMBRIDGE_OPENCODE_DOMAIN` (see [OpenCode connections](../README.md#opencode-connections)).
 - No setup link. The password comes from the secret.
-- `vb opencode` has no machine to sign itself in on, so run `vb login` once on each computer with a
-  pairing link from **Devices**.
+- `vb opencode`, `vb codex`, `vb claude`, `vb pi`, `vb grok` and `vb droid` have no machine to sign themselves in on, so
+  run `vb login` once on each computer with a pairing link from **Devices**.
 - No machine to read skills or `AGENTS.md` from: upload skills and paste `AGENTS.md` and `CLAUDE.md`
   under **Skills**.
 - Vast.ai, AWS and your own machines over SSH (experimental) do not work here. VM Bridge reaches their VMs with the `ssh` command, which Workers

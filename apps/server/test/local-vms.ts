@@ -90,7 +90,7 @@ export function localVms(dir: string, github: Record<string, string> = {}) {
       save(`${base}/t3/version`, version);
       return [`t3 ${btoa(JSON.stringify({ orchestrationProtocolVersion: 2 }))}`, `started ${fingerprint}`, `version ${version}`].join("\n");
     }
-    if (command.includes("well-known")) return JSON.stringify({ orchestrationProtocolVersion: 2 });
+    if (command.includes("well-known")) return `t3 ${btoa(JSON.stringify({ orchestrationProtocolVersion: 2 }))}`;
     const session = /auth session issue .* > (\S+?t3-session-[\w-]+)/.exec(command)?.[1];
     if (session) {
       save(local(id, session), "token");

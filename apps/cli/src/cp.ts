@@ -5,7 +5,7 @@ import { link, lstat, open, realpath, rename, rm, stat, type FileHandle } from "
 import { basename, dirname, join } from "node:path";
 import { copyPartBytes, type CopyEvent } from "@vmbridge/contracts";
 import { jsonLines } from "./json-lines.ts";
-import { ask, Refused } from "./opencode.ts";
+import { ask, Refused } from "./sign-in.ts";
 import { progress } from "./vms.ts";
 
 const usage = "Usage: vb cp <file> <vm>:<path>, or vb cp <vm>:<file> <path>. Add --force to replace a file.";

@@ -3,7 +3,7 @@
 import { createInterface } from "node:readline/promises";
 import { releaseWarning, type DeviceVm, type VmActionEvent, type VmState } from "@vmbridge/contracts";
 import { jsonLines } from "./json-lines.ts";
-import { ask, Refused } from "./opencode.ts";
+import { ask, Refused } from "./sign-in.ts";
 
 const path = "/api/vmbridge/vms";
 const pathOf = (vm: string) => `${path}/${encodeURIComponent(vm)}`;

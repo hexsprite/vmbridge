@@ -85,7 +85,7 @@ function setup() {
       return () => {};
     },
   };
-  const fleet = Object.assign(new EventEmitter(), { backend: () => (awake ? backend : undefined), ensure: async () => backend, lease: () => () => {} }) as unknown as Fleet;
+  const fleet = Object.assign(new EventEmitter(), { backend: () => (awake ? backend : undefined), join: () => undefined, ensure: async () => backend, lease: () => () => {} }) as unknown as Fleet;
   const hub = new Hub(store, new Settings(store.db), fleet, traffic, { get: () => null, lastDisk: () => null });
   const trees = new FileTrees(store.db, () => "token", branches);
   const rpc = new Rpc(hub, {} as never, {} as never, traffic, () => true, trees);

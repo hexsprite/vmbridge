@@ -2,7 +2,7 @@
 // of its own, a WebSocket that VM Bridge passes on to the VM.
 import { createServer, type Server, type Socket } from "node:net";
 import type { VmPort } from "@vmbridge/contracts";
-import { ask } from "./opencode.ts";
+import { ask } from "./sign-in.ts";
 
 const usage = "Usage: vb port [<local port>:]<port> [<VM name or ID>]";
 /** VM Bridge takes a tunnel ticket for 5 minutes. */

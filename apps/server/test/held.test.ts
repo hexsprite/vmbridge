@@ -41,12 +41,13 @@ function setup() {
   const backends = new Map<string, Backend>();
   /** VMs something asked to wake. */
   const woken: string[] = [];
-  /** VMs whose machine is away, such as one AWS took back: messages for them wait for them. */
+  /** VMs waited for until their machine is back, such as one AWS took back: messages for them wait too. */
   const away = new Set<string>();
   const fleet = Object.assign(new EventEmitter(), {
     backend: (id: string) => backends.get(id),
     touch: () => {},
     lease: () => () => {},
+    join: (id: string) => (away.has(id) ? {} : undefined),
     ensure: async (id: string) => (woken.push(id), backends.get(id)),
     machineAway: (id: string) => !backends.has(id) && away.has(id),
     refusal: () => null,

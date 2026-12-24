@@ -1,6 +1,6 @@
 import { createInterface } from "node:readline/promises";
 import type { ProviderId, VmState } from "@vmbridge/contracts";
-import { ask } from "./opencode.ts";
+import { ask } from "./sign-in.ts";
 
 interface Inventory {
   providers: ProviderId[];

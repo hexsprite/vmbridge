@@ -60,7 +60,8 @@ See [docs/railway.md](docs/railway.md).
 1. Run `vmbridge` and open the setup link it prints.
 2. Set a dashboard password, add a provider and sign in your agents.
 3. Scan the last step's QR code with T3 Code, or paste its link there as a remote environment. For
-   OpenCode, run `vb opencode` in a repository instead.
+   OpenCode, Codex, Claude Code, Pi, Grok Build or Droid in your terminal, run `vb opencode`, `vb codex`,
+   `vb claude`, `vb pi`, `vb grok` or `vb droid` in a repository instead.
 
 Pair more devices under **Settings**, **Devices**.
 
@@ -76,6 +77,17 @@ vmbridge service uninstall                        Remove the background service
 vmbridge password                                 Set a new dashboard password
 vmbridge opencode [--branch <name>]               Open OpenCode on a VM, in a new worktree
 vmbridge opencode resume [<id>]                   Open a worktree again, picked from a list
+vmbridge codex [--branch <name>]                  Open Codex on a VM, in a new worktree
+vmbridge codex resume [<id>]                      Open a worktree again, picked from a list
+vmbridge claude [--branch <name>]                 Open Claude Code on a VM, in a new worktree
+vmbridge claude resume [<id>]                     Open a worktree again, picked from a list
+vmbridge pi [--branch <name>]                     Open Pi on a VM, in a new worktree
+vmbridge pi resume [<id>]                         Open a worktree again, picked from a list
+vmbridge grok [--branch <name>]                   Open Grok Build on a VM, in a new worktree
+vmbridge grok resume [<id>]                       Open a worktree again, picked from a list
+vmbridge droid [--branch <name>]                  Open Droid on a VM, in a new worktree
+vmbridge droid resume [<id>]                      Open a worktree again, picked from a list
+vmbridge resume [<id>]                            Open any agent's session again, picked from a list
 vmbridge ls                                       List the VMs
 vmbridge new [--provider <id>] [--size <id>]      Make a VM
 vmbridge wake <vm>                                Wake a VM, by its name or ID
@@ -87,6 +99,28 @@ vmbridge cp <file> <vm>:<path> [--force]          Copy a file to a VM, or from o
 vmbridge shell <vm>                               Open a shell on a VM
 vmbridge login <pairing link>                     Sign this terminal in to another VM Bridge
 ```
+
+`vb codex`, `vb claude`, `vb pi`, `vb grok` and `vb droid` take your settings along, such as the model and effort.
+`vb codex`, `vb claude` and `vb droid` also take your permission mode, and `vb pi`, `vb grok` and `vb droid` your theme.
+Your own environment variables, hooks, MCP servers, plugins and permission rules stay on your computer.
+Those the repository sets, as in its `.claude/settings.json`, are part of its files and apply on the VM, so
+open only repositories you trust.
+All of them go on working on the VM when your laptop closes.
+
+`vb resume` lists every agent's sessions in the repository, with the last prompt, the branch and its pull request. Type
+to search, and Enter opens one in its own agent. Listing wakes no VM. A session you never sent a prompt in is removed
+when you close it, unless its worktree holds work. The others stay until nobody used them for 14 days, and longer while
+they hold work that is not pushed.
+
+Pi uses the OpenCode key from **Accounts**. For another provider, add its key under **Environment variables**, such as
+`OPENROUTER_API_KEY`, or run `/login` in Pi, once on each VM. Pi is installed on a VM the first time you run `vb pi` there.
+
+Grok Build uses `XAI_API_KEY` from **Environment variables**. Without one it shows a code to sign in with, once on each
+VM. It is installed on a VM the first time you run `vb grok` there.
+
+Droid needs a Factory account. It uses `FACTORY_API_KEY` from **Environment variables**, or shows a code to sign in with,
+once on each VM. It is installed on a VM the first time you run `vb droid` there. Droid copies sessions to Factory's
+website unless `cloudSessionSync` is off in its settings, which `vb droid` takes along.
 
 `ls`, `new`, `wake`, `sleep` and `rm` take `--json` for scripts. They wait until the VM is ready, asleep or gone,
 and exit with 1 when that failed, with the reason on stderr. `sleep` and `rm` refuse while an agent works on the VM,
@@ -135,7 +169,7 @@ Open a project's OpenCode address from the dashboard and sign in as `opencode` w
 password. An authenticated `POST /api/pair` also creates a single-use code valid for five minutes.
 Opening `/auth/connect/<code>` in a browser signs it in, until it goes unused for 30 days. An API client receives a session token instead.
 Changing the project password revokes those sessions. Projects on one VM share the same OpenCode
-server and filesystem. The project and worktree select the default directory.
+and Codex servers and filesystem. The project and worktree select the default directory.
 
 In a browser, each project's OpenCode opens at its own address, apart from the dashboard. The
 OpenCode app and `vb opencode` work with any of VM Bridge's addresses.

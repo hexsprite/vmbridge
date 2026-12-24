@@ -2,7 +2,8 @@
 import { constants } from "node:os";
 import type { ExecEvent } from "@vmbridge/contracts";
 import { jsonLines } from "./json-lines.ts";
-import { ask, git, repository } from "./opencode.ts";
+import { git, repository } from "./launch.ts";
+import { ask } from "./sign-in.ts";
 import { progress } from "./vms.ts";
 
 /** The exit code when VM Bridge could not run the command, as `timeout`, `env` and `docker run` have it for themselves. */
@@ -11,9 +12,9 @@ export const failedExit = 125;
 export async function exec(command: string[], { vm, rm }: { vm?: string; rm?: boolean }) {
   if (!command.length) throw new Error("Put the command after --, as in: vb exec -- bun test");
   if (vm !== undefined && rm) throw new Error("--rm makes a VM of its own, so leave out --vm.");
-  const inRepository = vm === undefined && git(["rev-parse", "--show-toplevel"]) !== null;
+  const inRepository = vm === undefined && (await git(["rev-parse", "--show-toplevel"])) !== null;
   if (vm === undefined && !rm && !inRepository) throw new Error("Run this inside a git repository, or name a VM with --vm.");
-  const { remote, branch } = inRepository ? repository() : {};
+  const { remote, branch } = inRepository ? await repository() : {};
 
   // Leaving is what stops the command: VM Bridge ends it once this connection closes.
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.once(signal, () => process.exit(128 + constants.signals[signal]));

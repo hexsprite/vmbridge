@@ -6,7 +6,7 @@ import { T3Gateway } from "../src/gateway/http.ts";
 import type { Hub } from "../src/gateway/hub.ts";
 import type { Rpc } from "../src/gateway/rpc.ts";
 import { Store } from "../src/store.ts";
-import { keptErrors, problemMs, refusedWindowMs, Traffic } from "../src/traffic.ts";
+import { keptErrors, problemMs, refusedWindowMs, sessionEveryMs, Traffic } from "../src/traffic.ts";
 import { testEncryption } from "./key.ts";
 
 let quiet: ReturnType<typeof spyOn>;
@@ -99,6 +99,29 @@ describe("request noise", () => {
     const operations = traffic.recent.map((event) => event.operation);
     expect(operations.slice(0, 3)).toEqual(["VM Bridge started", "Device paired", "call 1500"]);
     expect(operations).toHaveLength(502);
+  });
+
+  test("busy sessions do not push a device's failed request, which its warning comes from, out of the log", () => {
+    const traffic = new Traffic();
+    traffic.record({ kind: "http", operation: "GET /api/projects", clientId: "desk", status: "error" });
+    for (let i = 0; i < 2000; i++) traffic.session({ operation: "Codex session", clientId: "mac", vmId: "vm1" })();
+    expect(traffic.recent[0]).toMatchObject({ clientId: "desk", status: "error" });
+  });
+
+  test("a session in use is one entry each window, however much passes", () => {
+    const now = spyOn(Date, "now").mockReturnValue(1_000_000);
+    try {
+      const traffic = new Traffic();
+      const passed = traffic.session({ operation: "Codex session", vmId: "vm1" });
+      expect(traffic.recent).toEqual([]);
+      for (let i = 0; i < 100; i++) passed();
+      expect(traffic.recent).toHaveLength(1);
+      now.mockReturnValue(1_000_000 + sessionEveryMs);
+      for (let i = 0; i < 100; i++) passed();
+      expect(traffic.recent).toHaveLength(2);
+    } finally {
+      now.mockRestore();
+    }
   });
 
   test("long operation text is cut short", () => {

@@ -7,6 +7,7 @@ import type { Frame } from "../vm/backend.ts";
 import type { RelayUpgrade } from "./relay.ts";
 import { assetPrefix, bridgeAssetUrl, heldOwner, relayedAsset, uploadPrefix } from "./attachments.ts";
 import type { Commands } from "./exec.ts";
+import { codexSocketPath, type CodexGateway } from "./codex.ts";
 import { copiesPath, copyRequest, isCopyPart } from "./copies.ts";
 import { allowsRoute, deviceScopes, isLimited, NotAllowed } from "./device-access.ts";
 import { bridgeAuth, type Hub } from "./hub.ts";
@@ -14,6 +15,7 @@ import { mcpUpPrefix, mcpUpstream } from "./mcp-upstream.ts";
 import { InboundPeers, managerPath, peerPath } from "./inbound-peers.ts";
 import { iconOwner, keptIconHeaders } from "./icons.ts";
 import { keptOwner } from "./kept-images.ts";
+import { launchedAgent, worktreesPath } from "./opencode-launch.ts";
 import { prepareRunRequest } from "./peer-runs.ts";
 import { portRequest } from "./ports.ts";
 import {
@@ -106,6 +108,7 @@ const knownPaths = new Set([
   previewStreamPath,
   previewUploadPath,
   previewDownloadPath,
+  codexSocketPath,
 ]);
 
 /**
@@ -170,7 +173,8 @@ export class T3Gateway {
     private readonly rpc: Rpc,
     private readonly clients: Clients,
     /** `vmbridge opencode`, which opens OpenCode in a new worktree and removes it after (see opencode-launch.ts). */
-    private readonly openCodeWorktrees?: (request: Request) => Promise<Response>,
+    private readonly openCodeWorktrees?: (request: Request, clientId: string) => Promise<Response>,
+    private readonly codex?: CodexGateway,
   ) {
     this.peers = new InboundPeers(hub);
     this.expiry = setInterval(() => {
@@ -183,6 +187,7 @@ export class T3Gateway {
         else if (managedLinks !== hub.managesLinks(clientId)) socket.close(1012, "Link permissions changed");
       }
       for (const stream of this.streams) if (!clients.valid(stream.clientId)) stream.end(1008, "Session expired");
+      this.codex?.checkDevices();
     }, 30_000);
   }
 
@@ -213,6 +218,7 @@ export class T3Gateway {
   disconnect(clientId: string) {
     for (const socket of this.sockets.keys()) if (socket.data.clientId === clientId) socket.close(1008, "Device removed");
     for (const stream of this.streams) if (stream.clientId === clientId) stream.end(1008, "Device removed");
+    this.codex?.checkDevices();
   }
 
   /** `upgrade` accepts the RPC WebSocket, and `relay` a preview tab's stream. */
@@ -314,6 +320,12 @@ export class T3Gateway {
     }
     if (path === previewStreamPath) return this.previewStream(request, url, relay, seen);
     if (path === previewTunnelPath) return this.previewTunnel(request, url, relay, seen);
+    // `vb codex` sends the session its launch gave it, not the device's token.
+    if (path === codexSocketPath && this.codex) {
+      const response = this.codex.fetch(request, relay);
+      if (response?.status === 401) seen.refusal = { reason: "no worktree of `vb codex` for this session, or its device was removed" };
+      return response;
+    }
     // Signed URLs, as on T3: the token in the path is the credential, and clients send no bearer with them.
     if (path.startsWith(uploadPrefix) && request.method === "POST") return this.upload(request, path.slice(uploadPrefix.length), seen);
     const asset = bridgeAssetUrl.exec(path);
@@ -357,7 +369,7 @@ export class T3Gateway {
       return json({ ticket, expiresAt: new Date(expiresAt).toISOString() });
     }
     if (path === "/api/vmbridge/links/prepare" && (request.method === "POST" || request.method === "GET")) return prepareRunRequest(this.hub, client.id, request);
-    if (path === "/api/vmbridge/opencode" && this.openCodeWorktrees) return this.openCodeWorktrees(request);
+    if ((launchedAgent(path) || path === worktreesPath) && this.openCodeWorktrees) return this.openCodeWorktrees(request, client.id);
     if (/^\/api\/vmbridge\/vms(\/|$)/.test(path) && this.vms) return this.vms(request);
     if (path === "/api/vmbridge/tokens" && request.method === "POST") return this.createToken(request, client.name, from.address);
     if (path === "/api/vmbridge/exec" && request.method === "POST" && this.commands) return this.command(this.commands, request, client.id);

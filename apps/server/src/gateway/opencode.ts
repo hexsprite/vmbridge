@@ -102,7 +102,7 @@ type Ticket = Destination & {
 };
 
 // A session can last longer than the largest delay supported by setTimeout.
-function closeAtExpiry(expires: number, close: () => void) {
+export function closeAtExpiry(expires: number, close: () => void) {
   if (!Number.isFinite(expires)) return;
   const delay = () => Math.min(Math.max(0, expires - Date.now()), 2_147_483_647);
   const check = () => {
@@ -511,7 +511,7 @@ export class OpenCodeGateway {
     }
     this.pairings.delete(code);
     const browser = request.headers.get("accept")?.includes("text/html");
-    const token = issueSession(password, pairing.projectId, pairing.worktree, browser ? browserSessionSeconds : undefined);
+    const token = issueSession(password, pairing.projectId, pairing.worktree, { seconds: browser ? browserSessionSeconds : undefined });
     return browser ? this.browserSession(url, token) : Response.json({ token }, { headers });
   }
 
@@ -826,7 +826,7 @@ export class OpenCodeGateway {
       request.headers.get("accept")?.includes("text/html") &&
       (url.pathname !== "/" || !cookie)
     ) {
-      return this.browserSession(url, issueSession(this.store.openCodePassword(project.id)!, project.id, target.worktree, browserSessionSeconds));
+      return this.browserSession(url, issueSession(this.store.openCodePassword(project.id)!, project.id, target.worktree, { seconds: browserSessionSeconds }));
     }
     if (signedIn && request.method === "GET" && pathname === statusPath) {
       if (!target.worktree) return notFound();

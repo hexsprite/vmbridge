@@ -1,13 +1,20 @@
 // `opencode serve` on a VM, beside T3, for stock OpenCode clients that connect through VM Bridge (see gateway/opencode.ts).
 import type { Preview } from "@opencoredev/sandbox-sdk";
+import type { LaunchKind } from "@vmbridge/contracts";
 import type { Box } from "../providers/index.ts";
 import type { OpenSocket } from "../runtime.ts";
 import { previewTarget } from "./backend.ts";
-import { installOpenCodeCli, listenHost, openCodeCli, openCodeCliVersion, openCodeDir, put, quote, root, runProgram, toolPath, writes } from "./runtime.ts";
+import { installOpenCodeCli, listenHost, openCodeCli, openCodeCliVersion, openCodeDir, partialClone, put, quote, root, runProgram, toolPath, writes } from "./runtime.ts";
 
 export const opencodePort = 4096;
 const dir = openCodeDir;
-const passwordPath = `${dir}/password`;
+/** The VM's own password, which VM Bridge makes. OpenCode, Codex and the relay to the VM's dev servers all ask for it. */
+export const passwordPath = `${dir}/password`;
+/** Shell lines keeping the password in its file. `runProgram` sends them on stdin, which keeps it out of process arguments. */
+export const keepPassword = (password: string) => `if ! [[ -f ${passwordPath} && "$(<${passwordPath})" == ${quote(password)} ]]; then
+${put}
+${writes({ [passwordPath]: password })}
+fi`;
 
 /**
  * Where `vmbridge opencode` makes a worktree: beside the checkout, under a folder git and the project's own files never
@@ -17,6 +24,8 @@ export const worktreePath = (checkout: string, name: string) => {
   const slash = checkout.lastIndexOf("/");
   return `${checkout.slice(0, slash)}/.worktrees/${checkout.slice(slash + 1)}/${name}`;
 };
+/** The checkout a worktree at such a path belongs to. */
+export const checkoutOf = (worktree: string) => worktree.replace(/\/\.worktrees\/([^/]+)\/[^/]+$/, "/$1");
 /** A worktree's name, as the gateway takes it from an OpenCode address. */
 export const worktreeName = /^[a-z0-9]{4,32}$/;
 
@@ -51,6 +60,28 @@ export function listWorktreesProgram(checkout: string) {
   branch="$(git -C "$path" rev-parse --abbrev-ref HEAD 2>/dev/null)" || continue
   printf '%s\\t%s\\t%s\\n' "\${path##*/}" "$branch" "$(date -r "$path" +%s)"
 done`;
+}
+
+/**
+ * Makes a worktree on a new branch from origin's `base` when it has that branch, else from its default branch. Prints
+ * the branch it started from.
+ */
+export function makeWorktreeProgram(checkout: string, name: string, branch: string, base: string | null) {
+  const path = worktreePath(checkout, name);
+  const named = base ? `git rev-parse --verify --quiet ${quote(`refs/remotes/origin/${base}`)} >/dev/null && base=${quote(base)}` : "";
+  // Of two fetches at once, as by two launches, git fails the one that finds a branch already moved. Again, it works.
+  // Two worktrees at once cannot both write to the repository's config, so neither notes there what its branch follows.
+  return `cd ${quote(checkout)}
+export GIT_TERMINAL_PROMPT=0
+[ -e ${partialClone} ] || git fetch --quiet origin 2>/dev/null || git fetch --quiet origin
+base=""
+${named}
+[ -n "$base" ] || base="$(git symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's|^origin/||')"
+[ -n "$base" ] || base="$(git rev-parse --abbrev-ref HEAD)"
+mkdir -p ${quote(path.slice(0, path.lastIndexOf("/")))}
+git worktree add --quiet --no-track -b ${quote(branch)} ${quote(path)} "origin/$base" >&2
+${fixWorktreeLinks(quote(checkout), quote(path))}
+printf '%s' "$base"`;
 }
 
 export interface WorktreeState {
@@ -156,10 +187,7 @@ export const devRelayFile = "/tmp/vmbridge-dev-relay";
 const savePassword = (password: string) => `umask 077
 [[ -d ${dir} ]] || mkdir -p ${dir}
 chmod 700 ${dir}
-if ! [[ -f ${passwordPath} && "$(<${passwordPath})" == ${quote(password)} ]]; then
-${put}
-${writes({ [passwordPath]: password })}
-fi`;
+${keepPassword(password)}`;
 
 /**
  * Starts the relay to the VM's dev servers (see `devRelayScript`) unless it runs already. It also reaches a server
@@ -195,22 +223,40 @@ export function readWorktreeState(output: string): WorktreeState | null {
 }
 
 /**
- * Removes a worktree and its `opencode/<name>` branch once nothing would be lost: no uncommitted or untracked files,
+ * Defines `saved <path> <branch ref>`: whether nothing would be lost with a worktree and the branch it started on. No
+ * uncommitted or untracked files, and no commit that is not on the remote. Work counts as saved only when git says so.
+ */
+const savedFunction = `pushed() { local ahead; ahead="$(git -C "$1" rev-list -1 "$2" --not --remotes 2>/dev/null)" && [ -z "$ahead" ]; }
+saved() {
+  local status
+  status="$(git -C "$1" status --porcelain 2>/dev/null)" && [ -z "$status" ] || return 1
+  pushed "$1" HEAD || return 1
+  ! git -C "$1" show-ref -q --verify "$2" || pushed "$1" "$2"
+}`;
+
+/**
+ * Prints the name of each of these worktrees that holds work which is nowhere else, one per line, in any order. It looks
+ * at eight at once, as each reads much from a disk that is slow right after the VM wakes.
+ */
+export function unsavedWorktreesProgram(checkout: string, worktrees: readonly { name: string; agent: LaunchKind }[]) {
+  const checks = worktrees.map(({ name, agent }, at) => `{ saved ${quote(worktreePath(checkout, name))} ${quote(`refs/heads/${agent}/${name}`)} || echo ${quote(name)}; } &${at % 8 === 7 ? "\nwait" : ""}`);
+  return `${savedFunction}\n${checks.join("\n")}\nwait`;
+}
+
+/**
+ * Removes a worktree and its `<agent>/<name>` branch once nothing would be lost: no uncommitted or untracked files,
  * and no commit that is not on the remote. Prints `removed`, or `kept` and the branch it is on, which an agent may have
  * changed.
  */
-export function removeWorktreeProgram(checkout: string, name: string) {
+export function removeWorktreeProgram(checkout: string, name: string, agent: LaunchKind = "opencode") {
   const path = quote(worktreePath(checkout, name));
-  const branch = quote(`refs/heads/opencode/${name}`);
+  const branch = quote(`refs/heads/${agent}/${name}`);
   const keep = `{ printf 'kept %s' "$(git -C ${path} branch --show-current)"; exit 0; }`;
-  // Work counts as safe only when git says so: a check git cannot run keeps the worktree.
-  return `pushed() { local ahead; ahead="$(git -C "$1" rev-list -1 "$2" --not --remotes 2>/dev/null)" && [ -z "$ahead" ]; }
+  return `${savedFunction}
 cd ${quote(checkout)}
 if [ -d ${path} ]; then
   ${fixWorktreeLinks(quote(checkout), path)}
-  status="$(git -C ${path} status --porcelain)" && [ -z "$status" ] || ${keep}
-  pushed ${path} HEAD || ${keep}
-  ! git show-ref -q --verify ${branch} || pushed . ${branch} || ${keep}
+  saved ${path} ${branch} || ${keep}
   git worktree remove --force ${path}
 else
   # Not after a normal removal, which needs it no more: it can delete a worktree another command is just making.
@@ -218,7 +264,7 @@ else
 fi
 # Its branch goes only once a remote has all of it, so commits left there when an agent switched away, or when the
 # folder went first, stay in the checkout.
-if pushed . ${branch}; then git branch -D ${quote(`opencode/${name}`)} >/dev/null 2>&1 || true; fi
+if pushed . ${branch}; then git branch -D ${quote(`${agent}/${name}`)} >/dev/null 2>&1 || true; fi
 printf removed`;
 }
 const pidPath = `${dir}/server.pid`;

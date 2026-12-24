@@ -42,6 +42,8 @@ function setup(files?: FileTrees, budget?: ConstructorParameters<typeof Hub>[5])
     writingCredentials: () => false,
     shareCredentials: async () => {},
     lease: () => () => {},
+    join: () => undefined,
+    stoppingWake: () => false,
     ensure: (id: string) => {
       woken.push(id);
       return new Promise<Backend>(() => {});

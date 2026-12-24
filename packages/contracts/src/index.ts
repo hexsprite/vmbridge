@@ -1,4 +1,9 @@
 // Types shared by the VM Bridge server and its web dashboard. The admin API returns these shapes.
+export { portableClaudeSettings } from "./claude-settings.ts";
+export { portableDroidSettings } from "./droid-settings.ts";
+export { portableGrokSettings } from "./grok-settings.ts";
+export { portablePiSettings, themesNamed } from "./pi-settings.ts";
+export { isCtrl, notTyped } from "./terminal-keys.ts";
 
 export const providerIds = ["agent37", "aws", "boat", "boxd", "cubicle", "daytona", "docker", "e2b", "freestyle", "instabox", "microsandbox", "railway", "ssh", "superserve", "vast", "bead"] as const;
 export type ProviderId = (typeof providerIds)[number];
@@ -723,6 +728,10 @@ export interface Setup {
 export const agentKinds = ["codex", "claude", "opencode"] as const;
 export type AgentKind = (typeof agentKinds)[number];
 
+/** The agents `vb` opens in a worktree on a VM, such as `vb codex`. The dashboard manages no sign-ins for Pi, Grok Build and Droid. */
+export const launchKinds = [...agentKinds, "pi", "grok", "droid"] as const;
+export type LaunchKind = (typeof launchKinds)[number];
+
 /**
  * How a profile signs its agent in. `chatgpt`: Codex device sign-in. `setup-token`: `claude setup-token`.
  * `auth-token`: ANTHROPIC_AUTH_TOKEN, optionally sent to an Anthropic-compatible base URL. `api-key`: OpenCode key.
@@ -1125,7 +1134,7 @@ export interface OpenCodeConnection {
   pairing: { code: string; urls: string[]; expiresInSeconds: number } | null;
 }
 
-/** One line of `POST /api/vmbridge/opencode`'s answer, for `vmbridge opencode`: a step, a warning, then ready or an error. */
+/** One line of `POST /api/vmbridge/<agent>`'s answer, for `vmbridge opencode` and its like for other agents: a step, a warning, then ready or an error. */
 export type OpenCodeLaunchEvent =
   | { step: string }
   /** What the current step is doing now, such as which part of a wake. The next step replaces it. */
@@ -1134,7 +1143,7 @@ export type OpenCodeLaunchEvent =
   | { error: string }
   | {
       ready: {
-        /** The OpenCode address, under the VM Bridge address the request went to. */
+        /** The agent's address, under the VM Bridge address the request went to. */
         path: string;
         password: string;
         projectId: string;
@@ -1145,7 +1154,7 @@ export type OpenCodeLaunchEvent =
         vm: string;
         /** The VM's provider, as people know it, such as "Boat". */
         provider: string;
-        /** The worktree's name, which `DELETE /api/vmbridge/opencode` takes with the two ids to remove it. */
+        /** The worktree's name, which `DELETE /api/vmbridge/<agent>` takes with the two ids to remove it. */
         name: string;
         /** The worktree on the VM. */
         directory: string;
@@ -1154,8 +1163,24 @@ export type OpenCodeLaunchEvent =
         base: string | null;
         /** The OpenCode session last prompted in it, when it was opened again and has one. */
         sessionId: string | null;
+        /** Where an agent without a server of its own runs, such as Claude Code. */
+        terminal?: AgentTerminal;
       };
     };
+
+/** A terminal on the VM an agent runs in, reached with T3's terminal requests at the ready event's `path`. */
+export interface AgentTerminal {
+  threadId: string;
+  terminalId: string;
+  /** The worktree, as clients name it. */
+  cwd: string;
+  /** Starts the agent from the terminal's shell, in the shell's place. */
+  command: string;
+  /** What the terminal prints just before the agent's own output. Everything up to it is the shell's. */
+  marker: string;
+  /** The agent's process when it already runs in the terminal. The shell that starts it has the same one. */
+  pid: number | null;
+}
 
 /** A pull request on GitHub, by the state it shows there. */
 export interface PullRequest {
@@ -1182,15 +1207,19 @@ export interface OpenCodeWorktreeStatus {
   ports: number[];
 }
 
-/** A worktree `vmbridge opencode resume` can open again, as `GET /api/vmbridge/opencode?remote=` lists them. */
+/** A worktree `vmbridge resume` can open again, as `GET /api/vmbridge/worktrees?remote=` lists them. */
 export interface OpenCodeWorktree {
   name: string;
-  /** The branch it is on, as its VM last said. It starts as `opencode/<name>`, and an agent may switch it. */
+  /** The agent it was made for, which opens it again. */
+  agent: LaunchKind;
+  /** The branch it is on, as its VM last said. It starts as `<agent>/<name>`, and an agent may switch it. */
   branch: string;
   base: string | null;
   vm: string;
   /** Whether its VM sleeps, so opening it wakes the VM first. */
   asleep: boolean;
+  /** Whether the agent works on its own now or waits for the user. Null while the VM sleeps or has not said. */
+  state: "working" | "waiting" | null;
   /** The branch's pull request on GitHub, when it has one and VM Bridge could ask. */
   pullRequest: PullRequest | null;
   /** The start of the last prompt in it. */
@@ -1200,7 +1229,7 @@ export interface OpenCodeWorktree {
   lastUsedAt: string;
 }
 
-/** `GET /api/vmbridge/opencode?remote=`: the repository's project and its worktrees, last used first. */
+/** `GET /api/vmbridge/worktrees?remote=`: the repository's project and its worktrees, last used first. `/api/vmbridge/opencode` and its like answer one agent's. */
 export interface OpenCodeWorktrees {
   project: string | null;
   worktrees: OpenCodeWorktree[];

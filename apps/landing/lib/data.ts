@@ -306,14 +306,14 @@ export const cliScripts: string[][] = [
     "    Finding a VM for my-app 0.0s · Making a worktree 1.5s",
     "    Starting OpenCode 0.0s",
     "",
-    "Cleaning up opencode/18eb61dc in the background. If it has work, `vb opencode resume 18eb61dc` opens it again.",
+    "Open this session again with `vb resume 18eb61dc`. If you never used it, it is removed.",
   ],
   [
-    "$ vmbridge opencode resume",
-    "Worktrees of my-app, last used first:",
-    "  18eb61dc  opencode/18eb61dc  #42 open  vm-df9bca ● running  5m ago  Add rate limiting to the login route",
-    "  7c21a9e4  opencode/7c21a9e4  vm-a83e1f ○ asleep  2d ago  Why is the orders query slow?",
-    "Open one with: vb opencode resume <id>",
+    "$ vmbridge resume",
+    "Sessions in my-app, last used first:",
+    "  18eb61dc  OpenCode  opencode/18eb61dc  #42 open  vm-df9bca ● working  5m ago  Add rate limiting to the login route",
+    "  7c21a9e4  Claude Code  claude/7c21a9e4  vm-a83e1f ○ asleep  2d ago  Why is the orders query slow?",
+    "Open one with: vb resume <id>",
   ],
   ["$ vmbridge login", "Usage: vmbridge login <pairing link>. Make the link in the dashboard, under Devices."],
 ];
@@ -363,7 +363,7 @@ export const faq = [
   {
     question: "Does VM Bridge work with OpenCode?",
     answer:
-      "Yes. Run `vb opencode` in a repository and OpenCode opens in your terminal while the agent works in a new worktree on a VM. Close it and the worktree goes unless it holds work you have not pushed, and `vb opencode resume` opens one again. You can also connect any OpenCode app to a repository from the dashboard.",
+      "Yes. Run `vb opencode` in a repository and OpenCode opens in your terminal while the agent works in a new worktree on a VM. Close it and the session stays, and `vb resume` opens it again. You can also connect any OpenCode app to a repository from the dashboard.",
   },
   {
     question: "Which cloud providers does VM Bridge support?",

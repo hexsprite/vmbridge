@@ -38,6 +38,8 @@ export class Backend {
   private serial = 0;
   private readonly handlers = new Map<string, (frame: Frame) => void>();
   private readonly viewers = new Set<Promise<Backend>>();
+  /** Opened ahead by `prepareViewer`. */
+  private spare?: Promise<Backend>;
   private heartbeat?: ReturnType<typeof setInterval>;
   private closing = false;
   onClose?: () => void;
@@ -146,10 +148,25 @@ export class Backend {
     this.heartbeat = setInterval(() => this.open && this.socket?.send('{"_tag":"Ping"}'), 5_000);
   }
 
-  /** T3 identifies a terminal viewer by its RPC socket. Close even a pending connection before the VM sleeps. */
+  /** Opens the socket the next viewer takes, which is several round trips, for a terminal about to be opened. */
+  prepareViewer() {
+    if (this.spare) return;
+    this.spare = this.openViewer();
+    this.spare.catch(() => {});
+  }
+
+  /** T3 identifies a terminal viewer by its RPC socket, so each gets one of its own. */
   async connectViewer() {
+    const { spare } = this;
+    this.spare = undefined;
+    const viewer = await spare?.catch(() => undefined);
+    return viewer?.open ? viewer : this.openViewer();
+  }
+
+  /** Close even a pending connection before the VM sleeps. */
+  private async openViewer() {
     if (!this.open) throw new Error(`VM ${this.vmId} is disconnected.`);
-    const viewer = new Backend(this.vmId, this.preview, this.token, this.openSocket);
+    const viewer = new Backend(this.vmId, this.preview, this.token, this.openSocket, this.environmentId);
     const ready = viewer.connect().then(() => viewer);
     this.viewers.add(ready);
     try {
