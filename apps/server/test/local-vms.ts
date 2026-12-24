@@ -48,6 +48,7 @@ export function localVms(dir: string, github: Record<string, string> = {}) {
       const path = new URL(request.url).pathname;
       const vm = request.headers.get("x-vm") ?? "";
       if (path === "/api/auth/websocket-ticket/rpc") return faults.t3 ? new Response(null, { status: 500 }) : Response.json({ ticket: "ticket" });
+      if (path === "/.well-known/t3/environment") return Response.json({});
       if (path === "/api/orchestration/shell") return Response.json({ threads: threads.get(vm) ?? [], archivedThreads: [], projects: [] });
       if (path === "/api/projects") return Response.json({ projects: [] });
       if (path === "/api/projects/mutate") return Response.json({});

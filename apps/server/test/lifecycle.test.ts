@@ -60,6 +60,8 @@ function fakeT3() {
     sockets,
     shell: { threads: [{ id: "t1", status: "idle" }], archivedThreads: [], projects: [] } as Shell,
     answer: (tag: string, _payload: Wire, _requestId?: unknown): unknown => (tag.toLowerCase().includes("subscribe") ? open : null),
+    /** What T3 says about itself, which a VM's address answers once it works. */
+    descriptor: async () => Response.json({ orchestrationProtocolVersion: 2 }),
     /** A thread's whole history, as `GET /api/orchestration/threads/:threadId` answers it. */
     thread: async (threadId: string): Promise<Response> =>
       Response.json({ snapshotSequence: 1, projection: { thread: { id: threadId }, updatedAt: "2026-01-01T00:00:00.000Z", turnItems: [], visibleTurnItems: [] } }),
@@ -69,6 +71,7 @@ function fakeT3() {
     port: 0,
     fetch(request, server) {
       const path = new URL(request.url).pathname;
+      if (path === "/.well-known/t3/environment") return state.descriptor();
       if (path === "/api/auth/websocket-ticket/rpc") return Response.json({ ticket: "ticket" });
       if (path === "/api/orchestration/shell") return Response.json(state.shell);
       const thread = /^\/api\/orchestration\/threads\/([^/]+)$/.exec(path);
@@ -1087,6 +1090,27 @@ describe("VMs VM Bridge lost track of", () => {
 });
 
 describe("waking", () => {
+  test("a VM connects once its address works, which can be after T3 started, and one still running T3 is not asked", async () => {
+    const { t3, fleet, box, server } = setup();
+    const starts: unknown[] = [];
+    const start = box.start.bind(box);
+    box.start = ((command: string, options: { ready: unknown }) => (starts.push(options.ready), start(command, options as never))) as typeof box.start;
+    let asked = 0;
+    t3.state.descriptor = async () => new Response(null, { status: ++asked < 3 ? 404 : 200 });
+    fleet.onConnect = async () => {};
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    expect(asked).toBe(3);
+    // Whether T3 is up is asked inside the VM: from far away, no try through the preview fits the SDK's 1 second.
+    expect(starts).toEqual([{ http: { port: 3773, path: "/.well-known/t3/environment" }, from: "sandbox" }]);
+
+    // Paused with its memory, so T3 and its address are there right away.
+    await fleet.sleep(vm.id);
+    await fleet.ensure(vm.id);
+    expect(server.running).toBe(true);
+    expect(asked).toBe(3);
+  });
+
   test("a VM that wakes but fails setup is closed and put back to sleep", async () => {
     const { fleet, store, t3, events } = setup();
     fleet.onConnect = async () => {

@@ -31,7 +31,7 @@ import { primaryVm, type MoveRow, type OwnVm, type ProjectRow, type Store, type 
 import { isNewer } from "./release.ts";
 import { sleep, type OpenSocket } from "./runtime.ts";
 import { shortReason, type Traffic } from "./traffic.ts";
-import { Backend, previewTarget, TokenRejected } from "./vm/backend.ts";
+import { Backend, previewAnswers, previewTarget, TokenRejected } from "./vm/backend.ts";
 import { onlyAgent, type AgentAuth } from "./agent-auth/profiles.ts";
 import { githubOwners, githubTokenFor } from "./github.ts";
 import { githubName } from "./gateway/repos.ts";
@@ -1557,6 +1557,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
     let backend = new Backend(vm.id, preview, server.token, this.openSocket, server.descriptor.environmentId);
     this.step(vm.id, "t3", "Waiting for T3 to answer");
     try {
+      if (!setup.t3.descriptor || restart || restartT3) await previewAnswers(preview);
       try {
         await backend.connect();
       } catch (error) {
