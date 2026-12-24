@@ -1,8 +1,9 @@
-// Agents whose own app runs in a terminal on a VM: Claude Code, Pi and Grok Build, as for `vmbridge claude`. Each runs in
-// one of T3's terminals (see gateway/terminals.ts), started by a script `prepareProgram` writes for its worktree.
+// Agents whose own app runs in a terminal on a VM: Claude Code, Pi, Grok Build and Droid, as for `vmbridge claude`. Each
+// runs in one of T3's terminals (see gateway/terminals.ts), started by a script `prepareProgram` writes for its worktree.
 import type { LaunchKind } from "@vmbridge/contracts";
 import type { Box } from "../providers/index.ts";
 import { claude } from "./claude.ts";
+import { droid } from "./droid.ts";
 import { grok } from "./grok.ts";
 import { pi } from "./pi.ts";
 import { put, quote, root, runProgram, writes } from "./runtime.ts";
@@ -40,7 +41,7 @@ export interface TerminalProgram {
   lastPrompt: string;
 }
 
-export const terminalPrograms = [claude, pi, grok];
+export const terminalPrograms = [claude, pi, grok, droid];
 
 const base = (program: TerminalProgram) => `${root}/${program.kind}-terminals`;
 export const folderOf = (program: TerminalProgram, worktree: string) => `${base(program)}/${worktree.split("/").slice(-2).join("/")}`;

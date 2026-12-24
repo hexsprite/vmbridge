@@ -53,9 +53,7 @@ for (const [name, theme] of Object.entries(customThemes)) {
   // Every Pi on the VM reloads a theme that is written.
   if (!same) replace(file, theme);
 }
-const before = json(last);
-const differs = (key) => JSON.stringify(mine[key]) !== JSON.stringify(before[key]);
-const changed = [...new Set([...Object.keys(mine), ...Object.keys(before)])].filter(differs);
+const changed = changedSince(json(last), mine);
 // A model belongs to its provider.
 const model = ["defaultProvider", "defaultModel"];
 for (const key of changed.some((key) => model.includes(key)) ? [...changed, ...model] : changed) state[key] = mine[key];

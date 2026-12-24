@@ -21,6 +21,9 @@ const replace = (path, value) => {
   fs.writeFileSync(temp, JSON.stringify(value, null, 2), { mode: 0o600 });
   fs.renameSync(temp, path);
 };
+// The settings that differ from those last sent.
+const changedSince = (before, now) =>
+  [...new Set([...Object.keys(now), ...Object.keys(before)])].filter((key) => JSON.stringify(now[key]) !== JSON.stringify(before[key]));
 const change = (state) => {
 ${change}
 };
