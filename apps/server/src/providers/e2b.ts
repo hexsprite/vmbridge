@@ -20,6 +20,7 @@ export const e2bProvider: ProviderDefinition = {
   id: "e2b",
   label: "E2B",
   website: "https://e2b.dev",
+  page: (id) => `https://console.e2b.dev/inspect/sandbox/${id}`,
   fields: [{ key: "apiKey", label: "API key", kind: "secret", required: true, placeholder: "e2b_..." }],
   features: {
     sleep: "pause",

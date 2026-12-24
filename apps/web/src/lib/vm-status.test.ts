@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { ProjectInfo, SessionActivity, VmInfo, VmSession } from "@vmbridge/contracts";
-import { costNow, fleetCost, interrupts, nextAction, startAction, unusedVms, vmFilters, vmRank, vmStatus, vmTitle, startLabel, works } from "./vm-status.ts";
+import { costNow, fleetCost, interrupts, nextAction, restartInterrupts, startAction, unusedVms, vmFilters, vmRank, vmStatus, vmTitle, startLabel, works } from "./vm-status.ts";
 
 const now = 1_800_000_000_000;
 const min = 60_000;
@@ -20,6 +20,7 @@ const vm = (over: Partial<VmInfo>): VmInfo => ({
   provider: "boat",
   providerLabel: "Boat",
   sandboxId: "sb",
+  providerPage: null,
   size: "4x8",
   sizeLabel: "4 vCPU, 8 GB",
   existingMachine: false,
@@ -122,6 +123,12 @@ test("sleep would interrupt running and waiting threads, and nothing on an idle 
   expect(interrupts(vm({ state: "sleeping", sessions: [session("Old", "working")] }), "storefront")).toEqual([]);
   // Its connection dropped mid-turn, and the turn may go on.
   expect(interrupts(vm({ state: "error", sessions: [session("Fix the cart", "working")] }), "storefront")).toEqual(["“Fix the cart” is still running on storefront."]);
+});
+
+test("restarting T3 interrupts its threads, and nothing in OpenCode or a terminal", () => {
+  expect(restartInterrupts(busy(session("Fix the cart", "working"), session("Old", "done")), "storefront")).toEqual(["“Fix the cart” is still running on storefront."]);
+  const openCode = { id: "o", title: "Port the CLI", activity: { state: "working", since: null }, updatedAt: now } as VmInfo["openCodeSessions"][number];
+  expect(restartInterrupts(vm({ state: "busy", sleepsAt: null, openCodeSessions: [openCode] }), "storefront")).toEqual([]);
 });
 
 test("a failed VM offers what helps: sleep when it may still run, a new try when it has a disk or was never made", () => {

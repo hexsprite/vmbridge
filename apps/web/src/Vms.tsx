@@ -15,7 +15,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { ButtonGroup } from "@/components/ui/button-group";
-import { interrupts, isAwake, removeLabel, vmTitle, works, type VmAction } from "@/lib/vm-status";
+import { interrupts, isAwake, removeLabel, restartInterrupts, vmTitle, works, type VmAction } from "@/lib/vm-status";
 import { api, ApiError } from "./api.ts";
 import { Canvas, NewVm, VmDetails } from "./Canvas.tsx";
 import { VmList } from "./VmList.tsx";
@@ -51,6 +51,8 @@ const actions: Record<VmAction, { send: (id: string) => Promise<unknown>; verb: 
   "sleep-now": { send: (id) => api(`/vms/${id}/sleep`, { body: { force: true } }), verb: "sleep" },
   "sleep-when-done": { send: (id) => api(`/vms/${id}/sleep`, { body: { whenDone: true } }), verb: "sleep" },
   "cancel-sleep": { send: (id) => api(`/vms/${id}/sleep`, { method: "DELETE" }), verb: "cancel the sleep of" },
+  restart: { send: (id) => api(`/vms/${id}/restart`, { body: {} }), verb: "restart T3 on" },
+  "restart-now": { send: (id) => api(`/vms/${id}/restart`, { body: { force: true } }), verb: "restart T3 on" },
   wake: { send: (id) => api(`/vms/${id}/wake`, { body: {} }), verb: "wake" },
   create: { send: (id) => api(`/vms/${id}/create`, { body: {} }), verb: "create" },
   delete: { send: (id) => api(`/vms/${id}`, { method: "DELETE" }), verb: "delete" },
@@ -64,7 +66,7 @@ interface Failure {
 }
 
 interface Question {
-  action: "sleep" | "delete";
+  action: "sleep" | "restart" | "delete";
   ids: string[];
   open: boolean;
   /** What the server said still runs, by VM: more than the dashboard may know yet. */
@@ -113,10 +115,11 @@ export function Vms({ overview, traffic, onPair }: { overview: Overview; traffic
     // Those that failed stay checked, to try again.
     setChecked((current) => new Set([...current].filter((id) => !ids.has(id) || results.some((entry) => entry.vm.id === id))));
     // Work started just before the click, so the user gets the question after all.
-    const refused = action === "sleep" ? results.filter((entry) => entry.running) : [];
-    if (refused.length > 0) {
+    const asks = action === "sleep" || action === "restart" ? action : null;
+    const refused = asks ? results.filter((entry) => entry.running) : [];
+    if (asks && refused.length > 0) {
       asker.current = document.activeElement;
-      setAsking({ action: "sleep", ids: refused.map((entry) => entry.vm.id), open: true, running: Object.fromEntries(refused.map((entry) => [entry.vm.id, entry.reason])) });
+      setAsking({ action: asks, ids: refused.map((entry) => entry.vm.id), open: true, running: Object.fromEntries(refused.map((entry) => [entry.vm.id, entry.reason])) });
     }
     const failed = results.filter((entry) => !refused.includes(entry));
     if (failed.length === 0) return;
@@ -138,10 +141,12 @@ export function Vms({ overview, traffic, onPair }: { overview: Overview; traffic
     });
   };
 
-  /** Asks first before a delete, and before a sleep that would stop something. */
+  /** Asks first before a delete, and before a sleep or restart that would stop something. */
   const act = useCallback(
     (action: VmAction, vms: VmInfo[]) => {
-      if (action === "delete" || (action === "sleep" && vms.some((entry) => interrupts(entry, "").length > 0))) {
+      const stops = action === "restart" ? restartInterrupts : interrupts;
+      const asks = action === "delete" || ((action === "sleep" || action === "restart") && vms.some((entry) => stops(entry, "").length > 0));
+      if (asks) {
         asker.current = document.activeElement;
         setAsking({ action, ids: vms.map((entry) => entry.id), open: true });
       } else void run(action, vms);
@@ -213,7 +218,7 @@ export function Confirm({
   onClosed,
   onConfirm,
 }: {
-  action: "sleep" | "delete";
+  action: Question["action"];
   open: boolean;
   vms: VmInfo[];
   projects: ProjectInfo[];
@@ -225,7 +230,7 @@ export function Confirm({
   const [only] = vms.length === 1 ? vms : [];
   const running = vms.flatMap((vm) => {
     const title = vmTitle(vm, projects);
-    const lines = interrupts(vm, title);
+    const lines = (action === "restart" ? restartInterrupts : interrupts)(vm, title);
     const reason = refused[vm.id];
     return lines.length > 0 || !reason ? lines : [only ? reason : `${title}: ${reason}`];
   });
@@ -233,8 +238,8 @@ export function Confirm({
   const canWait = action === "sleep" && vms.some((vm) => works(vm) || (refused[vm.id] && isAwake(vm)));
   // Deleting several names each one, since only their number is in the title.
   const lines = action === "delete" && !only ? [...running, ...vms.map((vm) => vmTitle(vm, projects))] : running;
-  const verb = action === "sleep" ? "Sleep" : removeLabel(vms);
-  const name = only ? (action === "sleep" ? vmTitle(only, projects) : only.name) : `${vms.length} VMs`;
+  const verb = action === "sleep" ? "Sleep" : action === "restart" ? "Restart T3 on" : removeLabel(vms);
+  const name = only ? (action === "delete" ? only.name : vmTitle(only, projects)) : `${vms.length} VMs`;
   return (
     <AlertDialog open={open} onOpenChange={(next) => !next && onClose()}>
       <AlertDialogContent
@@ -251,6 +256,7 @@ export function Confirm({
           <AlertDialogDescription asChild>
             <div className="flex w-full min-w-0 flex-col gap-2 break-words">
               {action === "delete" && <p>{only ? deleteWarning(only, projects.filter((project) => only.projects.includes(project.id))) : deleteManyWarning(vms)}</p>}
+              {action === "restart" && running.length > 0 && <p>A restart interrupts its threads.</p>}
               {lines.length > 0 ? (
                 <ul className="flex max-h-48 flex-col gap-1.5 overflow-y-auto">
                   {lines.map((line, index) => (
@@ -258,7 +264,7 @@ export function Confirm({
                   ))}
                 </ul>
               ) : (
-                action === "sleep" && <p>Nothing is running now.</p>
+                action !== "delete" && <p>Nothing is running now.</p>
               )}
             </div>
           </AlertDialogDescription>
@@ -268,9 +274,9 @@ export function Confirm({
           <AlertDialogAction
             variant={action === "delete" ? "destructive" : canWait ? "outline" : "default"}
             disabled={vms.length === 0}
-            onClick={() => onConfirm(action === "sleep" && running.length > 0 ? "sleep-now" : action, vms)}
+            onClick={() => onConfirm(action !== "delete" && running.length > 0 ? `${action}-now` : action, vms)}
           >
-            {action === "delete" ? verb : running.length > 0 ? "Sleep now" : "Sleep"}
+            {action === "restart" ? "Restart T3" : action === "delete" ? verb : running.length > 0 ? "Sleep now" : "Sleep"}
           </AlertDialogAction>
           {canWait && <AlertDialogAction onClick={() => onConfirm("sleep-when-done", vms)}>Sleep when done</AlertDialogAction>}
         </AlertDialogFooter>

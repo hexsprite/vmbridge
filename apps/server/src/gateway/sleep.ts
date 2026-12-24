@@ -4,7 +4,7 @@ import type { Store, VmRow } from "../store.ts";
 import { describeOpenCodeSessions, type OpenCodeSessions } from "../vm/opencode-sessions.ts";
 import type { Commands } from "./exec.ts";
 import type { Hub } from "./hub.ts";
-import { hasLiveWork, inBackground, str, threadsOf, type Shell } from "./types.ts";
+import { hasLiveWork, inBackground, str, threadsOf, type Row, type Shell } from "./types.ts";
 
 export interface SleepDeps {
   store: Store;
@@ -12,6 +12,10 @@ export interface SleepDeps {
   openCodeSessions: Pick<OpenCodeSessions, "get">;
   commands: Pick<Commands, "on">;
 }
+
+/** Titles of the threads that run. One that waits for a background task counts too: a sleep would end that task. */
+const titlesOf = (threads: Row[]) =>
+  threads.filter((thread) => hasLiveWork({ threads: [thread] }) || inBackground(thread)).map((thread) => str(thread.title) ?? "Untitled");
 
 /** Titles of what runs on a VM, which a sleep or delete would cut off. */
 export async function runningOn({ store, hub, openCodeSessions, commands }: SleepDeps, vm: VmRow): Promise<string[]> {
@@ -23,10 +27,7 @@ export async function runningOn({ store, hub, openCodeSessions, commands }: Slee
     backend && fleet.openCodeBusy(vm.id),
   ]);
   // What the VM last reported stands in for one that does not answer now.
-  const running = (shell ? threadsOf(shell) : hub.vmThreads(vm.id))
-    // A thread that waits for a background task counts here too: the sleep would end that task.
-    .filter((thread) => hasLiveWork({ threads: [thread] }) || inBackground(thread))
-    .map((thread) => str(thread.title) ?? "Untitled");
+  const running = titlesOf(shell ? threadsOf(shell) : hub.vmThreads(vm.id));
   const openCode = describeOpenCodeSessions(openCodeSessions.get(vm.id), vm.id, store)
     .filter((session) => session.activity.state === "working")
     .map((session) => session.title);
@@ -54,6 +55,14 @@ export async function sleepUnlessRunning(deps: SleepDeps, vmId: string): Promise
   await fleet.sleep(vmId, fleet.backend(vmId) && (async () => (running = await look()).length === 0));
   // A request that arrived right after that look also keeps it awake.
   return running.length === 0 && fleet.backend(vmId) ? other : running;
+}
+
+/** Restarts T3 on a VM unless a thread runs in it. Returns those that do, and nothing once T3 is back. */
+export async function restartUnlessRunning({ hub }: SleepDeps, vmId: string): Promise<string[]> {
+  const shell = await hub.fleet.backend(vmId)?.json<Shell>("/api/orchestration/shell").catch(() => null);
+  const running = titlesOf(shell ? threadsOf(shell) : hub.vmThreads(vmId));
+  if (running.length === 0) await hub.fleet.restartNow(vmId);
+  return running;
 }
 
 /** Puts a VM to sleep now or, while something runs on it, leaves that to the first idle sweep that finds nothing does. */

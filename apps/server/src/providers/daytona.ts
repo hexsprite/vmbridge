@@ -30,6 +30,7 @@ export const daytonaProvider: ProviderDefinition = {
   id: "daytona",
   label: "Daytona",
   website: "https://daytona.io",
+  page: (id) => `https://app.daytona.io/dashboard/sandboxes/${id}`,
   fields: [
     { key: "apiKey", label: "API key", kind: "secret", required: true, placeholder: "dtn_..." },
     regionField([

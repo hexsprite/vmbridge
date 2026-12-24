@@ -41,7 +41,7 @@ import { toast } from "sonner";
 import { useAction } from "@/hooks/use-action";
 import { sinceText } from "@/lib/devices";
 import { cn } from "@/lib/utils";
-import { actionLabel, costNow, isAwake, removeLabel, sleepAction, startAction, vmStatus, vmTitle, type VmAction } from "@/lib/vm-status";
+import { actionLabel, canSleep, costNow, isAwake, removeLabel, sleepAction, startAction, vmStatus, vmTitle, type VmAction } from "@/lib/vm-status";
 import { ago, api, useTick } from "./api.ts";
 import { Logo, ProjectIcon, ProviderLogo } from "./brand.tsx";
 import { SizeOption } from "./price.tsx";
@@ -52,6 +52,7 @@ import { ConnectOpenCode } from "./OpenCode.tsx";
 import { AgentAvatar, OpenCodeSessionItem, T3SessionItem } from "./SessionRow.tsx";
 import { RecentStarts, StartLine, StartSteps } from "./VmStarts.tsx";
 import { monthCost, StatusDot, VmStatusLabel } from "./VmStatus.tsx";
+import { VmT3 } from "./VmT3.tsx";
 
 /** A connection animates while it carried a request this recently. */
 const flowWindowMs = 8_000;
@@ -799,12 +800,19 @@ export function VmDetails({
   const title = vmTitle(vm, overview.projects);
   const sleep = sleepAction(vm);
   const start = startAction(vm);
-  const rows: [string, string][] = [
+  const sandbox = vm.providerPage ? (
+    <a href={vm.providerPage} target="_blank" rel="noreferrer" className="underline underline-offset-3 hover:text-primary">
+      {vm.sandboxId}
+    </a>
+  ) : (
+    vm.sandboxId
+  );
+  const rows: [string, ReactNode][] = [
     ["Cost now (estimate)", costNow(vm.cost)],
     ["This month (estimate)", monthCost(vm.cost)],
     ["Provider", vm.providerLabel],
     [vm.existingMachine ? "Machine" : "Size", vm.sizeLabel],
-    vm.existingMachine ? ["Instance", vm.sandboxId ?? "Not picked yet"] : ["Sandbox", vm.sandboxId ?? "Not created"],
+    vm.existingMachine ? ["Instance", sandbox ?? "Not picked yet"] : ["Sandbox", sandbox ?? "Not created"],
     ["T3", vm.t3Version ?? "Not installed"],
     ["Created", ago(vm.createdAt, now)],
     ["Last activity", ago(vm.lastActivityAt, now)],
@@ -891,6 +899,7 @@ export function VmDetails({
           </ItemGroup>
         </section>
         <RecentStarts vm={vm} />
+        {canSleep(vm) && <VmT3 vm={vm} busy={busy} onRestart={() => onAct("restart", [vm])} />}
         <VmLogsLink vm={vm} />
       </div>
       <Separator />

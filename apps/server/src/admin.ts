@@ -31,7 +31,7 @@ import type { Hub } from "./gateway/hub.ts";
 import { keptIconHeaders, projectIcon } from "./gateway/icons.ts";
 import type { T3Gateway } from "./gateway/http.ts";
 import type { Commands } from "./gateway/exec.ts";
-import { sleepUnlessRunning, sleepWhenDone } from "./gateway/sleep.ts";
+import { restartUnlessRunning, sleepUnlessRunning, sleepWhenDone } from "./gateway/sleep.ts";
 import { projectHost } from "./gateway/opencode-auth.ts";
 import { openCodePrefix, type OpenCodeGateway } from "./gateway/opencode.ts";
 import { newToken } from "./auth/tokens.ts";
@@ -109,6 +109,8 @@ export interface AdminDeps {
 export class BadRequest extends Error {}
 
 const json = (value: unknown, status = 200) => Response.json(value, { status, headers: { "cache-control": "no-store" } });
+/** The dashboard asks the user, and sends the request again with what they chose. */
+const stillRunning = (titles: string[]) => json({ error: `Still running: ${titles.join(", ")}.` }, 409);
 const loggedIn = (cookie: string) => new Response(JSON.stringify({ ok: true }), { headers: { "content-type": "application/json", "set-cookie": cookie } });
 /** The addresses other devices can use, the one most can reach first. */
 const addressPreference: AddressKind[] = ["public", "cloudflare", "worker", "tailscale-https", "tailscale-dns", "tailscale", "lan"];
@@ -748,6 +750,16 @@ export class Admin {
       // A fresh reading for an open details panel. It never wakes the VM.
       if (action === "stats" && method === "GET") return json(await this.deps.stats.sample(id));
       if (action === "starts" && method === "GET") return json(store.starts(id));
+      if (action === "log" && method === "GET") return json({ log: await fleet.t3Log(id) });
+      // Refused while a thread runs, as a sleep is, unless told to go ahead.
+      if (action === "restart" && method === "POST") {
+        if ((await body(request)).force === true) await fleet.restartNow(id);
+        else {
+          const running = await restartUnlessRunning(this.deps, id);
+          if (running.length > 0) return stillRunning(running);
+        }
+        return json({ ok: true });
+      }
       // Refused while something runs, which may have started since the dashboard last heard, unless told to go ahead
       // (`force`) or to wait for it (`whenDone`).
       if (action === "sleep" && method === "POST") {
@@ -755,7 +767,7 @@ export class Admin {
         if (force === true) await hub.sleepNow(id);
         else {
           const running = await (whenDone === true ? sleepWhenDone : sleepUnlessRunning)(this.deps, id);
-          if (running.length > 0) return json({ error: `Still running: ${running.join(", ")}.` }, 409);
+          if (running.length > 0) return stillRunning(running);
         }
         return json({ ok: true });
       }
@@ -949,6 +961,8 @@ export class Admin {
           provider: vm.provider,
           providerLabel: providers[vm.provider].label,
           sandboxId: vm.sandboxId,
+          // A VM asleep as a checkpoint has no page of its own until it wakes.
+          providerPage: (vm.sandboxId && !vm.checkpoint && providers[vm.provider].page?.(vm.sandboxId, settings.get("providerOptions")[vm.provider] ?? {})) || null,
           size: vm.size,
           sizeLabel: vm.machine ?? sizeOf(vm.provider, vm.size).label,
           existingMachine: providers[vm.provider].existingMachines === true,

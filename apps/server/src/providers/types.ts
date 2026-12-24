@@ -173,6 +173,8 @@ export interface ProviderDefinition {
   existingMachines?: boolean;
   /** With `existingMachines`: how many VMs its settings allow at once, one for each machine picked. */
   machineCount?(values: Record<string, string>): number;
+  /** The address of a VM's own page at the provider, from its ID and the provider's options. Absent: not known. */
+  page?(sandboxId: string, options: Record<string, string>): string;
   /** Hidden in Accounts unless enabled when VM Bridge starts (see `providerEnabled`) or already added. */
   experimental?: boolean;
   /** It can be connected by signing in, instead of its key field (Boat, see boat-sign-in.ts). */

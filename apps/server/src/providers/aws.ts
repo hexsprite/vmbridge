@@ -804,6 +804,7 @@ export const awsProvider: ProviderDefinition = {
   id: "aws",
   label: "AWS",
   website: "https://aws.amazon.com/ec2",
+  page: (id, { region }) => `https://${region}.console.aws.amazon.com/ec2/home?region=${region}#InstanceDetails:instanceId=${id}`,
   experimental: true,
   existingMachines: true,
   machineCount: (values) => pickedInstances(values.instances).length,

@@ -41,6 +41,7 @@ import {
   type WorktreeState,
 } from "./vm/opencode.ts";
 import { syncSkills } from "./vm/skills.ts";
+import { readT3Log } from "./vm/t3-log.ts";
 import { checkoutRoot, clearCaches, cloneProgram, credentialsFingerprint, fetchRefProgram, fetchRestProgram, partialClone, prepareVm, quote, readCodexAuth, resolveT3Version, root, runProgram, startT3, t3Port, writeCodexAuth, writeCredentials, type VmCredentials } from "./vm/runtime.ts";
 
 type FleetEvents = {
@@ -146,6 +147,10 @@ export function providerValues(settings: Settings, secrets: Secrets, id: Provide
   }
   return values;
 }
+
+/** Every text in a JSON value. */
+const strings = (value: unknown): string[] =>
+  typeof value === "string" ? [value] : value && typeof value === "object" ? Object.values(value).flatMap(strings) : [];
 
 const repoName = (url: string) =>
   new URL(url).pathname.split("/").filter(Boolean).pop()?.replace(/\.git$/, "") || "repository";
@@ -1021,6 +1026,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
     idle: (preview: Preview, descriptor: string | null) => Promise<boolean>,
     watch = stopwatch("connect", vm.id),
     wake?: Wake,
+    /** Restarts T3 whatever `idle` says of the VM. OpenCode goes on. */
+    restartT3 = false,
   ): Promise<Backend> {
     const signal = wake?.controller?.signal;
     signal?.throwIfAborted();
@@ -1102,7 +1109,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       this.step(vm.id, "t3", "Starting T3");
     });
     // Both finish before a failure of either puts the VM back to sleep.
-    const [started, synced] = await Promise.allSettled([startT3(box, vm.t3Token, restart, setup.t3), prepared]);
+    const [started, synced] = await Promise.allSettled([startT3(box, vm.t3Token, restart || restartT3, setup.t3), prepared]);
     if (synced.status === "rejected") throw synced.reason;
     if (started.status === "rejected") throw started.reason;
     let server = started.value;
@@ -1191,27 +1198,62 @@ export class Fleet extends EventEmitter<FleetEvents> {
       // Nothing may wait between this check and taking the backend away, or new work could start on a closing socket.
       if (this.leased(vmId)) return;
       const operation = version === vm.t3Version ? "restart T3 for new sign-ins or variables" : `update T3 to ${version}`;
-      const started = performance.now();
-      this.backends.delete(vmId);
-      this.setState(vmId, "starting");
-      await backend.close();
       try {
-        await this.connect(vm, box, version, async () => true);
-        this.traffic.record({ kind: "system", operation, vmId, status: "ok", durationMs: Math.round(performance.now() - started) });
+        await this.reconnectT3(vm, backend, operation, () => this.connect(vm, box, version, async () => true));
       } catch (error) {
         // It wakes on the T3 it had, and does not try this one again before every sleep.
         if (version !== vm.t3Version) {
           this.notUpdated.set(vmId, version);
           this.store.updateVm(vmId, { t3Version: vm.t3Version });
         }
-        this.setState(vmId, "error", message(error));
-        this.traffic.record({ kind: "system", operation, vmId, status: "error" });
-        this.emit("offline", vmId);
         throw error;
-      } finally {
-        this.endSteps(vmId);
       }
     });
+  }
+
+  /** Restarts T3 on an awake VM because someone asked to, whatever runs in it. */
+  restartNow(vmId: string) {
+    return this.exclusive(vmId, async () => {
+      const vm = this.store.vm(vmId);
+      const backend = this.backend(vmId);
+      const box = this.boxes.get(vmId);
+      if (!vm || !backend || !box) throw new Error("This VM is not awake.");
+      const version = vm.t3Version ?? (await this.t3Version());
+      await this.reconnectT3(vm, backend, "restart T3", () => this.connect(vm, box, version, async () => false, undefined, undefined, true));
+    });
+  }
+
+  /** Takes an awake VM's connection away while `connect` makes a new one, for requests arriving meanwhile to wait for. */
+  private async reconnectT3(vm: VmRow, backend: Backend, operation: string, connect: () => Promise<Backend>) {
+    const vmId = vm.id;
+    const started = performance.now();
+    this.backends.delete(vmId);
+    this.setState(vmId, "starting");
+    await backend.close();
+    try {
+      await connect();
+      this.traffic.record({ kind: "system", operation, vmId, status: "ok", durationMs: Math.round(performance.now() - started) });
+    } catch (error) {
+      this.setState(vmId, "error", message(error));
+      this.traffic.record({ kind: "system", operation, vmId, status: "error" });
+      this.emit("offline", vmId);
+      throw error;
+    } finally {
+      this.endSteps(vmId);
+    }
+  }
+
+  /**
+   * The last lines T3 printed on a VM, without secrets. Null when VM Bridge has no running machine for it: it is never
+   * woken for this, but one whose T3 stopped answering can still be read.
+   */
+  async t3Log(vmId: string): Promise<string | null> {
+    const vm = this.store.vm(vmId);
+    const box = this.boxes.get(vmId);
+    if (!vm || !box) return null;
+    const { github, env, codexAuthJson, claudeOAuthToken, anthropicAuthToken, opencodeApiKey } = await this.credentials();
+    const known = [vm.t3Token, vm.opencodePassword, github?.token, claudeOAuthToken, anthropicAuthToken, opencodeApiKey];
+    return readT3Log(box, [...known.filter((value) => typeof value === "string"), ...Object.values(env ?? {}), ...strings(codexAuthJson && JSON.parse(codexAuthJson))]);
   }
 
   /** Writes the current sign-ins to every awake VM now. Git uses them at once; agents once T3 restarts. */

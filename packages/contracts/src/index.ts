@@ -402,6 +402,8 @@ export interface VmInfo {
   provider: ProviderId;
   providerLabel: string;
   sandboxId: string | null;
+  /** The VM's own page at its provider, where VM Bridge knows its address. */
+  providerPage: string | null;
   size: VmSize;
   /** The size, or the VM's own machine where it has one, such as "t3.large, spot". */
   sizeLabel: string;

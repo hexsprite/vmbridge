@@ -16,10 +16,8 @@ interface Session {
   updatedAt: number;
 }
 
-const sessionsOf = (vm: VmInfo): Session[] => [
-  ...vm.sessions.map(({ title, activity, updatedAt }) => ({ title, activity, updatedAt: updatedAt ? Date.parse(updatedAt) : 0 })),
-  ...vm.openCodeSessions,
-];
+const threadsOf = (vm: VmInfo): Session[] => vm.sessions.map(({ title, activity, updatedAt }) => ({ title, activity, updatedAt: updatedAt ? Date.parse(updatedAt) : 0 }));
+const sessionsOf = (vm: VmInfo): Session[] => [...threadsOf(vm), ...vm.openCodeSessions];
 
 const asksUser = ({ activity }: Session) => activity.state === "approval" || activity.state === "input";
 const runs = ({ activity }: Session) => activity.state === "working" || activity.state === "starting" || activity.state === "waiting";
@@ -123,13 +121,19 @@ export function vmRank(vm: VmInfo) {
   return vm.state === "sleeping" ? 3 : 2;
 }
 
-/** What putting the VM to sleep would interrupt, one sentence each. Empty when nothing runs on it. */
-export function interrupts(vm: VmInfo, title: string): string[] {
-  if (!isAwake(vm) && !mayStillRun(vm)) return [];
-  const lines = sessionsOf(vm).flatMap((session) => {
+const unfinished = (sessions: Session[], title: string) =>
+  sessions.flatMap((session) => {
     if (asksUser(session)) return [`${quoted(session.title)} is waiting for your answer on ${title}.`];
     return runs(session) ? [`${quoted(session.title)} is still running on ${title}.`] : [];
   });
+
+/** What restarting T3 on the VM would interrupt, one sentence each. OpenCode and other commands go on. */
+export const restartInterrupts = (vm: VmInfo, title: string) => (isAwake(vm) ? unfinished(threadsOf(vm), title) : []);
+
+/** What putting the VM to sleep would interrupt, one sentence each. Empty when nothing runs on it. */
+export function interrupts(vm: VmInfo, title: string): string[] {
+  if (!isAwake(vm) && !mayStillRun(vm)) return [];
+  const lines = unfinished(sessionsOf(vm), title);
   if (lines.length === 0 && (vm.state === "busy" || inUse(vm))) return [`Something is still running on ${title}.`];
   return lines;
 }
@@ -150,14 +154,14 @@ export const startLabel = (vm: VmInfo) => (vm.state === "error" && !mayStillRun(
 /** Deleting a VM on a machine the user already has (AWS) keeps the machine, so it is a release. */
 export const removeLabel = (vms: VmInfo[]) => (vms.length > 0 && vms.every((vm) => vm.existingMachine) ? "Release" : "Delete");
 
-/** `sleep` is refused while something runs on the VM. `sleep-now` is not, and `sleep-when-done` waits for it. */
-export type VmAction = "sleep" | "sleep-now" | "sleep-when-done" | "cancel-sleep" | "wake" | "create" | "delete";
+/** `sleep` and `restart` are refused while something runs on the VM. The `-now` ones are not, and `sleep-when-done` waits for it. */
+export type VmAction = "sleep" | "sleep-now" | "sleep-when-done" | "cancel-sleep" | "restart" | "restart-now" | "wake" | "create" | "delete";
 
-export const actionLabel = (action: VmAction, vm: VmInfo) =>
+export const actionLabel = (action: NonNullable<ReturnType<typeof nextAction>> | "delete", vm: VmInfo) =>
   action === "delete" ? removeLabel([vm]) : action === "cancel-sleep" ? "Cancel sleep" : action === "wake" || action === "create" ? startLabel(vm) : "Sleep";
 
 /** The one most useful thing to do with the VM now. Null while it starts. */
-export const nextAction = (vm: VmInfo): VmAction | null => (isAwake(vm) || mayStillRun(vm) ? sleepAction(vm) : startAction(vm));
+export const nextAction = (vm: VmInfo) => (isAwake(vm) || mayStillRun(vm) ? sleepAction(vm) : startAction(vm));
 
 const hourly = new Intl.NumberFormat(undefined, { style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: 3 });
 

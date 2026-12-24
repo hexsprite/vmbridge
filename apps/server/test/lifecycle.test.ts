@@ -16,7 +16,7 @@ import { Hub } from "../src/gateway/hub.ts";
 import { Rpc, type RpcClient } from "../src/gateway/rpc.ts";
 import { projectRoot } from "../src/gateway/paths.ts";
 import { threadStamp } from "../src/gateway/saved.ts";
-import { sleepUnlessRunning, sleepWhenDone } from "../src/gateway/sleep.ts";
+import { restartUnlessRunning, sleepUnlessRunning, sleepWhenDone } from "../src/gateway/sleep.ts";
 import type { Projection, Shell, Wire } from "../src/gateway/types.ts";
 import { SandboxError } from "@opencoredev/sandbox-sdk";
 import type { SandboxInfo } from "@opencoredev/sandbox-sdk/provider";
@@ -3209,6 +3209,64 @@ describe("T3 updates", () => {
     await expect(newFleet().ensure(vm.id)).rejects.toThrow("VM Bridge supports 2.");
     expect([t3Install.installs, server.restarts]).toEqual([1, 0]);
     expect(store.vm(vm.id)?.state).toBe("error");
+  });
+});
+
+describe("T3 on a VM, from the dashboard", () => {
+  test("restarts it when asked with the VM ready again after, and leaves OpenCode running", async () => {
+    const { fleet, store, server, opencode, events, recorded } = idleFleet();
+    const vm = await fleet.create();
+    await expect(fleet.restartNow(vm.id)).rejects.toThrow("not awake");
+    await fleet.ensure(vm.id);
+    await fleet.opencode(vm.id);
+    const before = fleet.backend(vm.id);
+    const states: (string | undefined)[] = [];
+    fleet.on("changed", () => states.push(store.vm(vm.id)?.state));
+    await fleet.restartNow(vm.id);
+    expect(server.restarts).toBe(1);
+    expect(opencode.stops).toBe(0);
+    expect(fleet.backend(vm.id)).not.toBe(before);
+    // Starting rather than asleep or failed, so open threads wait for it.
+    expect([...new Set(states)]).toEqual(["starting", "ready"]);
+    expect(events).toEqual(["create", "wake"]);
+    expect(recorded.filter((event) => event.operation === "restart T3")).toMatchObject([{ status: "ok" }]);
+  });
+
+  test("a restart waits for a yes while a thread runs, but not for OpenCode or a terminal", async () => {
+    const { fleet, hub, store, t3, server, opencode } = idleFleet();
+    const { id } = await fleet.create();
+    await fleet.ensure(id);
+    const deps = { store, hub, openCodeSessions: { get: () => [] }, commands: { on: () => ["npm test"] } };
+    t3.state.shell.threads = [{ id: "t1", title: "Fix the cart", status: "running" }];
+    expect(await restartUnlessRunning(deps, id)).toEqual(["Fix the cart"]);
+    expect(server.restarts).toBe(0);
+    t3.state.shell.threads = [{ id: "t1", title: "Fix the cart", status: "completed" }];
+    opencode.busy = true;
+    const release = fleet.lease(id);
+    expect(await restartUnlessRunning(deps, id)).toEqual([]);
+    release();
+    expect(server.restarts).toBe(1);
+  });
+
+  test("its log is read only while the VM runs, without any sign-in or variable VM Bridge gave it", async () => {
+    const { fleet, store, secrets, signIns, files, box, events } = idleFleet();
+    saveEnvVars(secrets, { SHOP_ID: "shop-4711-private" });
+    signIns.claudeOAuthToken = "claude-sign-in";
+    signIns.codexAuthJson = JSON.stringify({ tokens: { refresh_token: "codex-refresh" } });
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    const run = box.run.bind(box);
+    box.run = (async (command: string, options?: { stdin?: string }) => {
+      const path = /tail .* > (\S+)$/.exec(command)?.[1];
+      if (path) files[path] = `Ot3 ${store.vm(vm.id)?.t3Token} shop-4711-private claude-sign-in codex-refresh ready\n`;
+      return run(command, options);
+    }) as typeof box.run;
+    // The fake T3's token, "token", is too short to be one: a real one is far longer.
+    store.updateVm(vm.id, { t3Token: "t3-session-token" });
+    expect(await fleet.t3Log(vm.id)).toBe("t3 [hidden] [hidden] [hidden] [hidden] ready");
+    await fleet.sleep(vm.id);
+    expect(await fleet.t3Log(vm.id)).toBeNull();
+    expect(events).toEqual(["create", "wake", "sleep"]);
   });
 });
 
