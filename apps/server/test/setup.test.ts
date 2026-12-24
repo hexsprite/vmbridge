@@ -244,7 +244,7 @@ describe("VM setup", () => {
     expect(runs).toHaveLength(1);
     // The sign-ins travel on stdin, never in the command line.
     expect(runs[0]!.command).toBe("bash -s");
-    expect(readFileSync(vmFile("git-credentials"), "utf8")).toBe("*\tocto\tgithub_pat_secret\n");
+    expect(readFileSync(vmFile("git-credentials"), "utf8")).toBe("https://octo:github_pat_secret@github.com\n*\tocto\tgithub_pat_secret\n");
     expect(readFileSync(vmFile("env"), "utf8")).toContain("export CLAUDE_CODE_OAUTH_TOKEN='claude-secret'");
     expect(prepared).toEqual({
       codexAuth: null,
@@ -313,12 +313,24 @@ describe("VM setup", () => {
     // Fork with an upstream remote and no gh-resolved prefers upstream over origin (matching gh).
     run("git remote add upstream https://github.com/acme/app.git");
     expect(run("gh pr list")).toBe("work");
-    // Explicit gh-resolved overrides the upstream fallback.
+    // Explicit gh-resolved overrides the upstream fallback, including dotted remote names.
     run("git config remote.origin.gh-resolved base");
     expect(run("gh pr list")).toBe("personal");
-    run("git config --unset remote.origin.gh-resolved && git config remote.upstream.gh-resolved base");
+    run("git config --unset remote.origin.gh-resolved && git remote add work.fork https://github.com/acme/app.git && git config remote.work.fork.gh-resolved base");
+    expect(run("gh pr list")).toBe("work");
+    run("git config --unset remote.work.fork.gh-resolved && git remote remove work.fork");
+    // A non-GitHub upstream remote is skipped in favor of a GitHub remote, and `github` ranks ahead of `origin`.
+    run("git remote set-url upstream https://gitlab.com/other/app.git && git remote add github https://github.com/acme/app.git");
+    expect(run("gh pr list")).toBe("work");
+    run("git remote remove github && git remote set-url origin https://github.com/acme/app.git");
+    expect(run("gh pr list")).toBe("work");
+    run("git remote set-url origin https://github.com/octo/app.git && git remote set-url upstream https://github.com/acme/app.git && git config remote.upstream.gh-resolved base");
     expect(run("gh pr create")).toBe("work");
     run("git config --unset remote.upstream.gh-resolved && git remote remove upstream");
+    // Other GitHub remotes still work when upstream, github and origin are absent.
+    run("git remote rename origin corp && git remote set-url corp https://github.com/acme/app.git");
+    expect(run("gh pr list")).toBe("work");
+    run("git remote rename corp origin");
     // Origin URL containing a username selects that owner without matching lookalike hosts.
     run("git remote set-url origin https://octo@github.com/acme/app.git");
     expect(run("gh pr list")).toBe("work");
@@ -336,7 +348,7 @@ describe("VM setup", () => {
     await writeCredentials(box, { github }, "third");
     expect(fill("https://github.com/acme/app")).toContain("password=personal");
     expect(run("gh pr list")).toBe("personal");
-    expect(readFileSync(vmFile("git-credentials"), "utf8")).toBe("*\tocto\tpersonal\n");
+    expect(readFileSync(vmFile("git-credentials"), "utf8")).toBe("https://octo:personal@github.com\n*\tocto\tpersonal\n");
     await writeCredentials(box, {}, "fourth");
     expect(existsSync(vmFile("github-owners"))).toBe(false);
     expect(existsSync(vmFile("git-credentials"))).toBe(false);
@@ -364,6 +376,17 @@ describe("VM setup", () => {
       }
       return writes;
     };
+
+    // Replay upgrading from an older `store` gitconfig + URL git-credentials file: zero gap on every write.
+    writeFileSync(vmFile("gitconfig"), `[credential "https://github.com"]\n\thelper =\n\thelper = store --file ${vmFile("git-credentials")}\n`);
+    writeFileSync(vmFile("git-credentials"), "https://octo:personal@github.com\n");
+    rmSync(vmFile("github-owners"), { force: true });
+    expect(fill("https://github.com/octo/app")).toContain("password=personal");
+    const upgradeWrites = await captureWrites({ github }, "upgraded");
+    for (const write of upgradeWrites) {
+      writeFileSync(local(write.path), write.content);
+      expect(fill("https://github.com/octo/app")).toContain("password=personal");
+    }
 
     const addWrites = await captureWrites({ github, githubOwners }, "second");
     const paths = addWrites.map((entry) => entry.path);

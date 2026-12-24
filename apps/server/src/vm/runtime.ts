@@ -187,7 +187,9 @@ function gitConfig({ github, githubOwners }: VmCredentials) {
 
 // Keep the secrets in the file older releases replace or remove on reconnect. Never source that file.
 function ownerCredentials({ github, githubOwners = [] }: VmCredentials) {
-  const rows = githubOwners.map(({ owner, login, token }) => `${owner}\t${login}\t${token}`);
+  // The URL line keeps an older `store` gitconfig working across upgrade/downgrade; `github-owners` ignores lines without tabs.
+  const rows = github ? [`https://${encodeURIComponent(github.login)}:${encodeURIComponent(github.token)}@github.com`] : [];
+  for (const { owner, login, token } of githubOwners) rows.push(`${owner}\t${login}\t${token}`);
   if (github) rows.push(`*\t${github.login}\t${github.token}`);
   return rows.join("\n") + "\n";
 }
@@ -197,7 +199,7 @@ const githubHelper = `select_token() {
   [ -r ${gitCredentialsPath} ] || return 1
   target=$(printf '%s' "$1" | LC_ALL=C tr 'A-Z' 'a-z')
   while IFS=$'\\t' read -r owner login password; do
-    if [[ "$owner" = "$target" || "$owner" = "*" ]]; then return 0; fi
+    if [[ -n "$password" && ("$owner" = "$target" || "$owner" = "*") ]]; then return 0; fi
   done < ${gitCredentialsPath}
   return 1
 }
@@ -326,16 +328,21 @@ checkout_repo() {
     case "$resolved" in
       base)
         url=$(git remote get-url "$remote" 2>/dev/null)
-        if [ -n "$url" ]; then printf '%s' "$url"; return 0; fi ;;
+        if [ -n "$url" ] && owner_from_repo "$url" >/dev/null; then printf '%s' "$url"; return 0; fi ;;
       */*)
-        printf '%s' "\${resolved#base:}"
-        return 0 ;;
+        resolved="\${resolved#base:}"
+        if owner_from_repo "$resolved" >/dev/null; then printf '%s' "$resolved"; return 0; fi ;;
     esac
-  done < <(git config --get-regexp '^remote\\.[^.]+\\.gh-resolved$' 2>/dev/null)
-  for remote in upstream origin; do
+  done < <(git config --get-regexp '^remote\\..*\\.gh-resolved$' 2>/dev/null)
+  for remote in upstream github origin; do
     url=$(git remote get-url "$remote" 2>/dev/null)
-    if [ -n "$url" ]; then printf '%s' "$url"; return 0; fi
+    if [ -n "$url" ] && owner_from_repo "$url" >/dev/null; then printf '%s' "$url"; return 0; fi
   done
+  while IFS= read -r remote; do
+    case "$remote" in ""|upstream|github|origin) continue ;; esac
+    url=$(git remote get-url "$remote" 2>/dev/null)
+    if [ -n "$url" ] && owner_from_repo "$url" >/dev/null; then printf '%s' "$url"; return 0; fi
+  done < <(git remote 2>/dev/null)
 }
 
 owner_from_repo() {

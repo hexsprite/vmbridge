@@ -310,7 +310,7 @@ describe("VM sign-ins", () => {
     const { box, written } = recordingBox();
     const github = { token: "github_pat_abc", login: "octo-cat", name: 'Mona "Octo" Lisa', email: "1+octo-cat@users.noreply.github.com" };
     await prepareVm(box, "1.0.0", { github }, "fingerprint");
-    expect(written["/workspace/.vmbridge/git-credentials"]).toBe("*\tocto-cat\tgithub_pat_abc\n");
+    expect(written["/workspace/.vmbridge/git-credentials"]).toBe("https://octo-cat:github_pat_abc@github.com\n*\tocto-cat\tgithub_pat_abc\n");
     const config = written["/workspace/.vmbridge/gitconfig"]!;
     expect(config).toContain("\tuseHttpPath = true");
     expect(config).toContain("\thelper = !bash /workspace/.vmbridge/github-owners");

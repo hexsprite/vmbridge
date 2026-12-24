@@ -950,6 +950,12 @@ export class Fleet extends EventEmitter<FleetEvents> {
     });
   }
 
+  /** True while a live credential write is in flight on this VM, so the idle sweep does not queue behind it. */
+  writingCredentials(vmId: string) {
+    const box = this.boxes.get(vmId);
+    return Boolean(box && (this.sharingCredentials.get(box) ?? 0) > 0);
+  }
+
   /** Writes the current sign-ins to every awake VM now. Git uses them at once; agents once T3 restarts. */
   async shareCredentials(retryOnly = false) {
     const awake = this.connected().flatMap((vmId) => {

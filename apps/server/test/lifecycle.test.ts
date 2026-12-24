@@ -2228,8 +2228,7 @@ describe("sign-in changes", () => {
     expect(fleet.behind(store.vm(other.id)!)).toBe(false);
 
     t3.state.shell = idle;
-    // Keep the stuck VM from sleeping while still letting the other VM idle out.
-    const release = fleet.lease(stuck.id);
+    // Leave both VMs unleased and idle so the sweep must avoid queueing behind the stuck VM's lock.
     const hang = gate();
     let retries = 0;
     stuckBox.run = (async (command: string, options?: Parameters<typeof box.run>[1]) => {
@@ -2243,6 +2242,7 @@ describe("sign-in changes", () => {
     await hub.sweep(later);
     await until(() => retries === 1);
     expect(store.vm(other.id)?.state).toBe("sleeping");
+    expect(store.vm(stuck.id)?.state).toBe("ready");
 
     await hub.sweep(later);
     await hub.sweep(later);
@@ -2252,7 +2252,9 @@ describe("sign-in changes", () => {
     hang.release();
     await until(() => !fleet.behind(store.vm(stuck.id)!));
     expect(retries).toBe(1);
-    release();
+    // Once the retry settles, the next sweep can put the idle VM to sleep normally.
+    await hub.sweep(later);
+    expect(store.vm(stuck.id)?.state).toBe("sleeping");
   });
 
   test("a removed GitHub token leaves the VM at once, even mid-turn", async () => {

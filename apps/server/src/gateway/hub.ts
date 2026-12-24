@@ -1972,7 +1972,7 @@ export class Hub extends EventEmitter<HubEvents> {
     for (const vmId of this.fleet.connected()) {
       const backend = this.fleet.backend(vmId);
       const vm = this.store.vm(vmId);
-      if (!backend || !vm || this.fleet.leased(vmId)) continue;
+      if (!backend || !vm || this.fleet.leased(vmId) || this.fleet.writingCredentials(vmId)) continue;
       const shell = await backend.json<Shell>("/api/orchestration/shell").catch(() => null);
       if (!shell) continue;
       // Only asked when the VM would otherwise restart or sleep, as asking runs a command on it. A busy OpenCode counts as
