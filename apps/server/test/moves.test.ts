@@ -2,6 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { sleepWhenDone } from "../src/gateway/sleep.ts";
+import { saveEnvVars } from "../src/settings.ts";
 import { fakeGitHub } from "./fake-github.ts";
 import { cleanUp, expectWork, git, isProgram, journal, movingVm, save, sendMessage, until } from "./move-rig.ts";
 
@@ -316,3 +317,51 @@ test("with a GitHub App, the new VM has a token for the VM's repositories before
     globalThis.fetch = realFetch;
   }
 }, 60_000);
+
+test("a VM kept to one repository stays so: with its limited internet and only its own sign-ins, on providers that can, and with its tools", async () => {
+  const { bridge, vmId, name, machine, machinesOn } = await movingVm();
+  const { moves, settings, secrets, store } = bridge;
+  settings.set("providers", [...settings.get("providers"), "e2b"]);
+  saveEnvVars(secrets, { SHOP_KEY: "for-every-other-vm" });
+  const setupScript = 'echo ran >> "$HOME/tool"';
+  settings.set("repoRules", [{ repo: "acme/shop", provider: null, size: null, separate: { github: false, agent: null }, limitInternet: { hosts: ["shop.example.com"] }, setupScript }]);
+  store.insertProject({ id: "p2", url: "https://github.com/acme/shop", branch: null, title: "shop", createdAt: 2 });
+  store.addProjectVm("p2", vmId);
+  store.setCheckout("p2", vmId, "/workspace/app");
+  const own = { repo: "acme/shop", separate: { github: false, agent: null }, internet: { hosts: ["github.com", "shop.example.com"], added: ["shop.example.com"] } };
+  store.db.run("UPDATE vms SET own = ? WHERE id = ?", JSON.stringify(own), vmId);
+  // The old machine ran it, and has another CPU's program for an agent.
+  save(machine.path("workspace/.vmbridge/init/done-there/done"), "yes");
+  save(machine.path("workspace/.vmbridge/pi-cli/vmbridge-version"), "1");
+
+  await expect(moves.start(vmId, { provider: "daytona" })).rejects.toThrow("acme/shop has limited internet access, which Daytona cannot do.");
+  await expect(moves.start(vmId, { provider: "aws" })).rejects.toThrow("acme/shop is kept separate");
+  expect([machinesOn("daytona"), machinesOn("aws")]).toEqual([[], []]);
+
+  // A provider that drops the limit gets no sign-ins and none of the files.
+  let given = false;
+  bridge.life.before = async (asked) => {
+    const [made] = machinesOn("e2b");
+    if (made) made.hosts = undefined;
+    given ||= asked.what === "e2b write" || asked.what === "e2b run";
+  };
+  await moves.start(vmId, { provider: "e2b" });
+  await moves.settled();
+  expect(moves.status(vmId)?.note).toStartWith("E2B does not confirm this VM's limited internet access");
+  expect([given, store.vm(vmId)?.provider]).toEqual([false, "boxd"]);
+  await until(() => !machinesOn("e2b").length, "the copy to go");
+
+  bridge.life.before = async () => {};
+  await moves.start(vmId, { provider: "e2b" });
+  await moves.settled();
+  const [moved] = machinesOn("e2b");
+  expectWork(moved!);
+  expect(moved!.hosts).toEqual(own.internet.hosts);
+  expect(readFileSync(moved!.path("workspace/.vmbridge/env"), "utf8")).not.toContain("SHOP_KEY");
+  expect(readFileSync(moved!.path("home/tool"), "utf8")).toBe("ran\n");
+  expect([existsSync(moved!.path("workspace/.vmbridge/init/done-there")), existsSync(moved!.path("workspace/.vmbridge/pi-cli"))]).toEqual([false, false]);
+  // The old VM still has the repository's files, so it is kept to it as well.
+  const old = store.vms().find((vm) => vm.movedTo === vmId)!;
+  expect([store.vm(vmId), old].map((vm) => vm?.own)).toEqual([own, own]);
+  expect(old.name).toBe(`${name} (old)`);
+}, 90_000);

@@ -156,6 +156,8 @@ export interface Machine extends ReturnType<typeof folderBox> {
   key: string;
   provider: ProviderId;
   state: "running" | "paused" | "stopped";
+  /** All it reaches, when it was made with such a limit. */
+  hosts?: string[];
 }
 
 /** What a provider or a machine is asked to do: such as "daytona create", or a program's text on "boxd run". */
@@ -245,12 +247,14 @@ export function folderProviders(dir: string) {
         id: provider,
         verify: async () => {},
         options: async () => [],
-        create: ({ key }) =>
+        create: ({ key, hosts }) =>
           act("create", async () => {
             const machine = add(key, join(dir, key));
+            machine.hosts = hosts;
             events.push(`${provider} create ${machine.id}`);
             return reach(machine);
           }),
+        reachableHosts: (id) => act("reachable hosts", async () => find(id).hosts ?? null),
         connect: (id) => act("connect", async () => reach(find(id))),
         list: async ({ vmbridge }) =>
           act("list", async () =>

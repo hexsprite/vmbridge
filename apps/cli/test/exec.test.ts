@@ -135,6 +135,15 @@ test("--rm runs on a new VM and deletes it, however the command ends", async () 
   expect(await listed()).toHaveLength(before);
 }, 30_000);
 
+test("--rm in a repository kept separate runs on a VM without the shared variables", async () => {
+  await bridge.dashboard("/env", { vars: { SHOP_KEY: "for-other-vms" } }, "PUT");
+  const key = async () => (await bridge.vb(["exec", "--rm", "--", "sh", "-c", '. /workspace/.vmbridge/env; echo "key: $SHOP_KEY"'], repository)).out;
+  expect(await key()).toBe("key: for-other-vms\n");
+  bridge.settings.set("repoRules", [{ repo: "acme/app", provider: null, size: null, separate: { github: false, agent: null } }]);
+  expect(await key()).toBe("key: \n");
+  bridge.settings.set("repoRules", []);
+}, 30_000);
+
 test("passes on long output whole, and says when a provider dropped some", async () => {
   const { out, code } = await exec("seq", "1", "1000000");
   expect(code).toBe(0);

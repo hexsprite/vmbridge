@@ -140,7 +140,7 @@ export class Commands {
     if (vmId) return vmId;
     if (temporary) {
       send({ step: "Creating a VM" });
-      return (await fleet.create({ ...(remote ? fleet.placement(remote) : {}), discardOnError: true, signal, deleteAt: Date.now() + temporaryMs })).id;
+      return (await fleet.create({ ...(remote ? { ...fleet.placement(remote), url: remote } : {}), discardOnError: true, signal, deleteAt: Date.now() + temporaryMs })).id;
     }
     return fleet.place(this.clones.add(remote!).id, (step) => send({ step }), { signal, detail: (detail) => send({ detail }), forOpenCode: true });
   }

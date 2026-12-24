@@ -643,19 +643,21 @@ export class Fleet extends EventEmitter<FleetEvents> {
     return null;
   }
 
-  /** The size a new VM would get. Throws why there can be none of it now. */
-  checkCreate(provider: ProviderId, size = this.defaultSize(provider)): VmSize {
+  /** The size a new VM kept to `kept` would get. Throws why there can be none of it now. */
+  checkCreate(provider: ProviderId, size = this.defaultSize(provider), kept: OwnVm | null = null): VmSize {
     this.refuse(provider);
     if (!this.settings.get("providers").includes(provider)) throw new Error(`Add ${providers[provider].label} in Accounts first.`);
     if (this.settingUp(provider)) throw new SettingUp(provider);
     if (!hasSize(provider, size)) throw new Error(`${providers[provider].label} has no ${size} size.`);
+    const problem = this.cannotKeep(provider, kept);
+    if (problem) throw new Error(problem);
     return size;
   }
 
   /**
    * Creates a VM, on the default provider and size unless told otherwise. It is not started or connected yet. `url` is the
-   * repository it is for, which it is kept to when its rule says so, or when it is made for one `thread` of it. `recorded`
-   * gets its ID before the provider is asked for it.
+   * repository it is for, which it is kept to when its rule says so, or when it is made for one `thread` of it. One that
+   * a move fills is kept to what the moving VM is (`own`). `recorded` gets its ID before the provider is asked for it.
    */
   async create(
     choice: {
@@ -666,6 +668,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       init?: InitScript;
       url?: string;
       thread?: boolean;
+      own?: OwnVm | null;
       /** For ComputeSDK: the provider behind it to use, and its name. */
       at?: Target["at"];
       /** Why VM Bridge picked its provider and size. */
@@ -676,13 +679,11 @@ export class Fleet extends EventEmitter<FleetEvents> {
   ): Promise<VmRow> {
     choice.signal?.throwIfAborted();
     const provider = choice.provider ?? this.available(choice.url);
-    const size = this.checkCreate(provider, choice.size);
+    const kept = choice.own ?? ownVm(this.settings.get("repoRules"), choice.url);
+    const size = this.checkCreate(provider, choice.size, kept);
     const repo = choice.thread && choice.url ? githubName(choice.url)?.toLowerCase() : undefined;
-    const kept = ownVm(this.settings.get("repoRules"), choice.url);
-    const problem = this.cannotKeep(provider, kept);
-    if (problem) throw new Error(problem);
     const own: OwnVm | null = repo ? { repo, ...kept, thread: true } : kept;
-    if (own?.internet) {
+    if (own?.internet && !choice.own) {
       // Claude's own service may be the user's, at any address.
       const claude = URL.parse((await this.agents.vmSecrets()).anthropicBaseUrl ?? "")?.hostname;
       if (claude && hostPattern.test(claude)) own.internet.hosts = [...new Set([...own.internet.hosts, claude])];
@@ -1974,11 +1975,20 @@ export class Fleet extends EventEmitter<FleetEvents> {
    * starting T3. It gets the T3 the VM would move to before its next sleep, as nobody uses it during a move either.
    */
   async install(newVmId: string, box: Box, vm: VmRow, signal?: AbortSignal) {
+    const { provider } = this.store.vm(newVmId)!;
+    if (vm.own?.internet) await this.checkInternet(provider, this.driver(provider), box.id, vm.own.internet.hosts);
     const version = this.t3Update(vm)?.version ?? vm.t3Version ?? (await this.t3Version());
     const credentials = await this.credentialsFor(vm.id);
     signal?.throwIfAborted();
     this.noteGiven(newVmId, credentials);
     await prepareVm(box, version, credentials, credentialsFingerprint(credentials, this.store.encryption), signal);
+  }
+
+  /** Runs the setup scripts of a VM's repositories on the machine it moves to: what they installed outside /workspace does not move. */
+  async installToolsOf(vmId: string, box: Box, signal?: AbortSignal) {
+    for (const project of this.store.projects()) {
+      if (project.vms.some((entry) => entry.vmId === vmId && entry.checkoutPath)) await this.installTools(vmId, project, () => {}, signal, box);
+    }
   }
 
   /** Hands the machine of a new VM to the move that fills it. From here it counts as awake, for its cost and the idle sweep. */
@@ -3196,8 +3206,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
    * installs. Before the clone, as in the snapshot, so the script does the same in both. A failure is reported and the
    * repository set up without the tools: its agents can still install what they need.
    */
-  private async installTools(vmId: string, project: ProjectRow, progress: (detail: string) => void, signal?: AbortSignal) {
-    const box = this.boxes.get(vmId);
+  private async installTools(vmId: string, project: ProjectRow, progress: (detail: string) => void, signal?: AbortSignal, box = this.boxes.get(vmId)) {
     // Again here for a VM that was picked before, as when setting it up failed. Placement read it just now otherwise.
     await this.refreshInitFile(project.url);
     const init = this.initScript(project.url);

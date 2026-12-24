@@ -30,7 +30,11 @@ export class MoveRefused extends Error {}
  * Bridge writes on every connect. The rest is work and is copied, such as OpenCode's data and password.
  */
 const installed: Record<string, string[]> = {
-  ".": ["node", "npm", "gh", "t3-home", "env", "gitconfig", "git-credentials", "github-owners", "github-bin", "setup.sh", "start-t3.sh", "setup-stamp"],
+  ".": [
+    ...["node", "npm", "npm-cache", "gh", "t3-home", "env", "gitconfig", "git-credentials", "github-owners", "github-bin", "setup.sh", "start-t3.sh", "setup-stamp"],
+    // Which setup scripts ran, and the agents in terminals, which their next start installs.
+    ...["init", "pi-cli", "grok-cli", "droid-cli"],
+  ],
   opencode: ["cli", "npm-cache", "cli.lock", "install.log", "server.log", "server.pid"],
   // T3's browser.
   t3: ["tools"],
@@ -197,7 +201,7 @@ export class Moves {
     if (leftover) throw new MoveRefused(`Delete ${this.store.vm(leftover)?.name} first. It holds the unfinished copy of the last try.`);
     let size: VmSize;
     try {
-      size = this.fleet.checkCreate(target.provider, target.size);
+      size = this.fleet.checkCreate(target.provider, target.size, vm.own);
     } catch (error) {
       throw new MoveRefused(message(error));
     }
@@ -314,7 +318,7 @@ export class Moves {
     if (outside.length) throw new Error(`${some(outside.map(({ path }) => path))} would stay behind, as only ${checkoutRoot} moves. Move it into ${checkoutRoot} first.`);
     await stopMover(inUse);
 
-    const made = await this.fleet.create({ provider, size, discardOnError: true, signal, recorded: (id) => this.store.updateMove(vmId, { newVmId: id }) });
+    const made = await this.fleet.create({ provider, size, own: vm.own, discardOnError: true, signal, recorded: (id) => this.store.updateMove(vmId, { newVmId: id }) });
     const target = this.fleet.fill(made.id);
     const alive = setInterval(() => {
       for (const id of [vmId, made.id]) {
@@ -333,6 +337,7 @@ export class Moves {
       if (room.free !== null && room.free < total + spareBytes) {
         throw new Error(`${vm.name} holds ${gigabytes(total)}, and the new VM has ${gigabytes(room.free)} free. Pick a bigger size.`);
       }
+      await this.fleet.installToolsOf(vmId, target, signal);
 
       const { box: source, shell } = await this.detach(vmId, label, signal);
       signal.throwIfAborted();
