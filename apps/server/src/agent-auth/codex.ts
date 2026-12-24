@@ -1,5 +1,5 @@
 // ChatGPT sign-in for Codex, the same device flow `codex login --device-auth` runs.
-// The saved file is a Codex `auth.json`, so VMs use it as is.
+// The saved file is a Codex `auth.json`, which VMs get without its refresh token (see `vmCodexAuth`).
 
 import { sleep } from "../runtime.ts";
 
@@ -59,6 +59,15 @@ export function parseCodexAuth(text: string): CodexAuthFile | null {
     tokens: { id_token, access_token, refresh_token, account_id: typeof account_id === "string" ? account_id : null },
     last_refresh,
   };
+}
+
+/**
+ * The auth.json VMs get. Without the refresh token, a copied file stops working once its access token ends, and no VM can
+ * renew the sign-in, which would retire VM Bridge's. Codex accepts an empty one, and reads the file again before it renews
+ * anything, so a running Codex picks up the tokens VM Bridge writes there.
+ */
+export function vmCodexAuth(file: CodexAuthFile) {
+  return JSON.stringify({ ...file, tokens: { ...file.tokens, refresh_token: "" } }, null, 2);
 }
 
 function authFile(tokens: { id_token: string; access_token: string; refresh_token: string }): CodexAuthFile {

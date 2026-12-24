@@ -4,6 +4,8 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { FieldError } from "@/components/ui/field";
 import { useAction } from "@/hooks/use-action";
+import { copyText } from "@/lib/clipboard";
+import { setupPrompt } from "@/lib/setup-prompt";
 import { cn } from "@/lib/utils";
 import { api } from "./api.ts";
 import { ScriptEditor } from "./ScriptEditor.tsx";
@@ -37,6 +39,25 @@ export function SetupStatus({ setup }: { setup: RepoSetup }) {
         </Button>
       )}
     </div>
+  );
+}
+
+/** Copies the prompt that has an agent write the repository's vb-init.sh. */
+function CopyPrompt({ repo }: { repo: string }) {
+  const [result, setResult] = useState<"Copied" | "Copy failed" | null>(null);
+  return (
+    <Button
+      type="button"
+      variant="outline"
+      size="xs"
+      className="shrink-0"
+      onClick={async (event) => {
+        setResult((await copyText(setupPrompt(repo), event.currentTarget)) ? "Copied" : "Copy failed");
+        setTimeout(() => setResult(null), 1500);
+      }}
+    >
+      {result ?? "Copy prompt"}
+    </Button>
   );
 }
 
@@ -80,13 +101,16 @@ export function SetupScriptDialog({ repo, saved, onSave, onClose }: { repo: stri
             readOnly={saving.busy}
             onChange={(event) => setDraft(event.target.value)}
           />
-          <p className="text-[13px] text-muted-foreground">
-            {file
-              ? saved
-                ? "Used instead of vb-init.sh in the repository."
-                : "From vb-init.sh in the repository. A script saved here is used instead."
-              : "Or add it to the repository as vb-init.sh."}
-          </p>
+          <div className="flex items-start justify-between gap-3 text-[13px] text-muted-foreground">
+            <p>
+              {file
+                ? saved
+                  ? "Used instead of vb-init.sh in the repository."
+                  : "From vb-init.sh in the repository. A script saved here is used instead."
+                : "Or have an agent add it to the repository as vb-init.sh."}
+            </p>
+            <CopyPrompt repo={repo} />
+          </div>
           {reading.error && <FieldError>{reading.error}</FieldError>}
           {saving.error && <FieldError>{saving.error}</FieldError>}
         </div>

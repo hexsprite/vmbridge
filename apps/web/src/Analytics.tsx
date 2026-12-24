@@ -1,34 +1,39 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { Analytics01Icon } from "@hugeicons/core-free-icons";
-import { agentKinds, providerIds, type AnalyticsDay, type AnalyticsReport, type Overview, type ProviderActivity, type ProviderId } from "@vmbridge/contracts";
+import { agentKinds, providerIds, type AnalyticsDay, type AnalyticsReport, type Overview, type PastProviderId, type ProviderActivity, type ProviderId } from "@vmbridge/contracts";
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import { FieldError } from "@/components/ui/field";
 import { cn } from "@/lib/utils";
 import { api, useTick } from "./api.ts";
 import { AgentLogo, ProviderLogo } from "./brand.tsx";
-import { Bars, days, hours, money, rangeStart, Rows, Tile, type Range } from "./Costs.tsx";
+import { Bars, days, hours, money, nameFromId, rangeStart, Rows, Tile, type Range } from "./Costs.tsx";
+import { usePresence } from "./motion.tsx";
 import { Section } from "./Page.tsx";
 
 /** One fixed color per provider, so a provider keeps its color in every chart and range. */
-const providerColors: Record<ProviderId, string> = {
+const providerColors = {
   agent37: "#c047d1",
   aws: "#1aa3c9",
   boat: "#3987e5",
   boxd: "#d95926",
+  computesdk: "#94a3b8",
   cubicle: "#b35b31",
   daytona: "#199e70",
+  docker: "#1d63ed",
   e2b: "#c98500",
   freestyle: "#d55181",
   instabox: "#0ca30c",
-  kubi: "#4ca464",
   microsandbox: "#bf84fe",
   railway: "#9085e9",
+  ssh: "#8b98a5",
   superserve: "#e66767",
   vast: "#315fff",
   bead: "#2f5bea",
-};
+} satisfies Record<ProviderId, string>;
 const otherColor = "#5c5c5c";
+/** Gray for a provider VM Bridge no longer supports, whose history stays. */
+const colorOf = (id: PastProviderId | null) => (id !== null && id in providerColors ? providerColors[id as ProviderId] : otherColor);
 
 export function Analytics({ overview, range }: { overview: Overview; range: Range }) {
   const [report, setReport] = useState<AnalyticsReport | null>(null);
@@ -49,7 +54,7 @@ export function Analytics({ overview, range }: { overview: Overview; range: Rang
     };
   }, [range, tick, fleet]);
 
-  const label = (id: ProviderId) => overview.providers.find((provider) => provider.id === id)?.label ?? id[0]!.toUpperCase() + id.slice(1);
+  const label = (id: PastProviderId) => overview.providers.find((provider) => provider.id === id)?.label ?? nameFromId(id);
 
   return (
     <>
@@ -59,13 +64,14 @@ export function Analytics({ overview, range }: { overview: Overview; range: Rang
   );
 }
 
-function Report({ report, label }: { report: AnalyticsReport; label: (id: ProviderId) => string }) {
+function Report({ report, label }: { report: AnalyticsReport; label: (id: PastProviderId) => string }) {
   const sum = (value: (day: AnalyticsDay) => number) => report.days.reduce((total, day) => total + value(day), 0);
   const awake = sum((day) => day.providers.reduce((total, provider) => total + provider.awakeMs, 0));
   const turns = sum((day) => day.turns);
   const errors = sum((day) => day.errors.reduce((total, entry) => total + entry.count, 0));
-  const used = providerIds.filter((id) => report.days.some((day) => day.providers.some((provider) => provider.provider === id && provider.awakeMs > 0)));
-  const spent = providerIds.filter((id) => report.days.some((day) => day.providers.some((provider) => provider.provider === id)));
+  const time = report.days.flatMap((day) => day.providers);
+  const spent = [...new Set<PastProviderId>([...providerIds, ...time.map((entry) => entry.provider)])].filter((id) => time.some((entry) => entry.provider === id));
+  const used = spent.filter((id) => time.some((entry) => entry.provider === id && entry.awakeMs > 0));
   const errorProviders = [...new Set(report.days.flatMap((day) => day.errors.map((entry) => entry.provider)))];
 
   return (
@@ -83,7 +89,7 @@ function Report({ report, label }: { report: AnalyticsReport; label: (id: Provid
         {used.length ? (
           <DayChart
             days={report.days}
-            series={used.map((id) => ({ key: id, label: label(id), color: providerColors[id], value: (day) => day.providers.find((provider) => provider.provider === id)?.awakeMs ?? 0 }))}
+            series={used.map((id) => ({ key: id, label: label(id), color: colorOf(id), value: (day) => day.providers.find((provider) => provider.provider === id)?.awakeMs ?? 0 }))}
             format={hours}
           />
         ) : (
@@ -98,7 +104,7 @@ function Report({ report, label }: { report: AnalyticsReport; label: (id: Provid
             series={spent.map((id) => ({
               key: id,
               label: label(id),
-              color: providerColors[id],
+              color: colorOf(id),
               value: (day) => day.providers.find((provider) => provider.provider === id)?.estimate.amount ?? 0,
             }))}
             format={(amount) => money({ amount, partial: false })}
@@ -131,7 +137,7 @@ function Report({ report, label }: { report: AnalyticsReport; label: (id: Provid
         )}
       </Section>
 
-      <div className="grid items-start gap-10 xl:grid-cols-2">
+      <div className="grid grid-cols-1 items-start gap-10 xl:grid-cols-2">
         {report.sizes.length > 0 && (
           <Section title="Sizes">
             <Rows
@@ -181,7 +187,9 @@ function Report({ report, label }: { report: AnalyticsReport; label: (id: Provid
                     <span className="flex min-w-0 items-center gap-2">
                       {kind ? <AgentLogo agent={kind} className="size-5" /> : <span className="size-5 shrink-0 rounded-md bg-muted" />}
                       <span className="truncate">
-                        {agent.agent} {agent.model && <span className="font-mono text-xs text-muted-foreground">{agent.model}</span>}
+                        {/* "Claude Opus 5.5" already says Claude. */}
+                        {!agent.model?.startsWith(agent.agent) && `${agent.agent} `}
+                        {agent.model && <span className={agent.model.startsWith(agent.agent) ? undefined : "text-muted-foreground"}>{agent.model}</span>}
                       </span>
                     </span>,
                     String(agent.threads),
@@ -223,7 +231,7 @@ function Report({ report, label }: { report: AnalyticsReport; label: (id: Provid
             series={errorProviders.map((id) => ({
               key: id ?? "other",
               label: id ? label(id) : "Other",
-              color: id ? providerColors[id] : otherColor,
+              color: colorOf(id),
               value: (day) => day.errors.find((entry) => entry.provider === id)?.count ?? 0,
             }))}
             format={String}
@@ -295,7 +303,8 @@ function DayChart({ days, series, format, detail }: { days: AnalyticsDay[]; seri
   const [hovered, setHovered] = useState<number | null>(null);
   const totals = days.map((day) => series.reduce((total, entry) => total + entry.value(day), 0));
   const max = Math.max(...totals);
-  const shown = hovered === null ? null : days[hovered];
+  const tip = usePresence(hovered, 180);
+  const shown = tip.shown === null ? null : days[tip.shown];
   // Labels at the ends, and the middle when there is room.
   const ticks = days.length > 6 ? [0, Math.floor((days.length - 1) / 2), days.length - 1] : days.map((_, index) => index);
 
@@ -321,17 +330,20 @@ function DayChart({ days, series, format, detail }: { days: AnalyticsDay[]; seri
               key={day.start}
               type="button"
               aria-label={`${dayLabel(day.start)}: ${format(totals[index]!)}`}
-              className={cn("flex h-full min-w-0 flex-1 flex-col-reverse gap-[2px] overflow-hidden rounded-t-[4px] outline-none", hovered === index && "bg-muted/60")}
+              className={cn("h-full min-w-0 flex-1 overflow-hidden rounded-t-[4px] transition-[background-color,opacity] outline-none", hovered === index ? "bg-muted/60" : hovered !== null && "opacity-45")}
               onPointerEnter={() => setHovered(index)}
               onFocus={() => setHovered(index)}
               onBlur={() => setHovered(null)}
               onClick={() => setHovered(index)}
             >
-              {series.map((entry) => {
-                const value = entry.value(day);
-                if (!value || !max) return null;
-                return <span key={entry.key} className="w-full shrink-0 last:rounded-t-[4px]" style={{ height: `${(value / max) * 100}%`, background: entry.color, minHeight: 2 }} />;
-              })}
+              {/* The days grow one after the other, all of them within a third of a second. */}
+              <span className="grow-up flex h-full flex-col-reverse gap-[2px]" style={{ animationDelay: `${(index / days.length) * 320}ms` }}>
+                {series.map((entry) => {
+                  const value = entry.value(day);
+                  if (!value || !max) return null;
+                  return <span key={entry.key} className="w-full shrink-0 transition-[height] duration-500 last:rounded-t-[4px]" style={{ height: `${(value / max) * 100}%`, background: entry.color, minHeight: 2 }} />;
+                })}
+              </span>
             </button>
           ))}
         </div>
@@ -352,13 +364,17 @@ function DayChart({ days, series, format, detail }: { days: AnalyticsDay[]; seri
             </span>
           ))}
         </div>
-        {shown && hovered !== null && (
+        {shown && tip.shown !== null && (
+          // Beside the day, gliding from one to the next.
           <div
-            className="pointer-events-none absolute top-0 z-10 flex min-w-36 flex-col gap-1 rounded-md border bg-popover px-3 py-2 text-xs shadow-md"
+            className={cn(
+              "pointer-events-none absolute top-0 z-10 flex min-w-36 flex-col gap-1 rounded-md border bg-popover px-3 py-2 text-xs shadow-md transition-[left,translate,opacity] duration-220 motion-reduce:transition-none starting:opacity-0",
+              tip.leaving && "opacity-0",
+            )}
             style={
-              hovered < days.length / 2
-                ? { left: `${((hovered + 1) / days.length) * 100}%`, marginLeft: 4 }
-                : { right: `${((days.length - hovered) / days.length) * 100}%`, marginRight: 4 }
+              tip.shown < days.length / 2
+                ? { left: `${((tip.shown + 1) / days.length) * 100}%`, translate: "4px" }
+                : { left: `${(tip.shown / days.length) * 100}%`, translate: "calc(-100% - 4px)" }
             }
           >
             <span className="font-medium">{dayLabel(shown.start)}</span>

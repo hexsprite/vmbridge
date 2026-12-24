@@ -9,14 +9,16 @@ const fakeValues: Record<ProviderId, Record<string, string>> = {
   aws: { accessKeyId: "AKIAFAKE", secretAccessKey: "fake" },
   boat: { apiKey: "boat_fake" },
   boxd: { apiKey: "bxd_fake" },
+  computesdk: { apiKey: "csdk_fake" },
   cubicle: { apiKey: "cbk_fake" },
   daytona: { apiKey: "dtn_fake" },
+  docker: {},
   e2b: { apiKey: "e2b_fake" },
   freestyle: { apiKey: "fs_fake" },
   instabox: { apiKey: "ib_fake" },
-  kubi: { apiKey: "kubi_fake" },
   microsandbox: { apiKey: "msb_fake" },
   railway: { token: "00000000-0000-0000-0000-000000000000", environmentId: "00000000-0000-0000-0000-000000000000" },
+  ssh: { machines: "fake@192.0.2.1" },
   superserve: { apiKey: "ss_live_fake" },
   vast: { apiKey: "vast_fake" },
   bead: { apiKey: "bead_fake" },
@@ -31,8 +33,9 @@ export interface Result {
 
 function checks() {
   const open = (id: ProviderId) => providers[id].open({ values: fakeValues[id] });
-  // Vast.ai and AWS reach VMs with the `ssh` command, which Workers do not have, so they are not checked here.
-  const verify = Object.keys(providers).filter((id) => id !== "vast" && id !== "aws").map((id) => ({ name: id, call: () => open(id as ProviderId).verify() }));
+  // Not on Workers: Vast.ai, AWS and SSH reach VMs with the `ssh` command, and Docker needs a computer.
+  const elsewhere = ["aws", "docker", "ssh", "vast"];
+  const verify = Object.keys(providers).filter((id) => !elsewhere.includes(id)).map((id) => ({ name: id, call: () => open(id as ProviderId).verify() }));
   return [
     ...verify,
     // Railway's verify uses the SDK adapter's own fetch. These two go through the `railway` package.

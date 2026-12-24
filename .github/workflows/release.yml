@@ -1,15 +1,21 @@
-# Builds VM Bridge for macOS and Linux and attaches the files to a GitHub release.
-# install.sh downloads from the latest release and checks it against SHA256SUMS.
+# Builds VM Bridge for macOS and Linux, and its menu bar app for macOS, and attaches the files to a GitHub release.
+# install.sh, `vmbridge update` and `vmbridge menubar` download from it and check against SHA256SUMS.
 #
 # Every merge to main is released: once checks pass, the patch version in
 # package.json goes up by one (1.1.14 -> 1.1.15), a "chore: release X.Y.Z"
 # commit and a vX.Y.Z tag are pushed to main, and that tag is built and published
-# in this same run. Pushing a v* tag by hand still releases that tag as is.
+# in this same run. Pushing a v* tag by hand still releases that tag as is, but
+# `vmbridge update` refuses it: it only installs what this workflow built on main
+# (see apps/cli/src/provenance.ts, which also names this file).
 #
 # Repository setup:
 # - Secret VMBRIDGE_BOAT_CLIENT_ID: baked into release builds (may be empty).
-# - Branch protection on main must let GitHub Actions push (add it to the
-#   bypass list), or the release commit is rejected.
+# - The "Protect main" ruleset only takes changes through pull requests. GitHub
+#   Actions cannot bypass rules on a personal repository, so the release commit is
+#   pushed with a deploy key: the one actor on the ruleset's bypass list.
+# - Environment "release", open to main and v* tags only, holds that key's private
+#   half as RELEASE_DEPLOY_KEY, so a workflow on another branch cannot read it.
+#   Without the secret the Actions token is used, which the ruleset refuses.
 # - Instabox's GitHub App connected to this repository, on a paid Instabox plan:
 #   every job runs on Instabox, and its Free plan refuses macOS jobs. A refused
 #   job stays queued on GitHub and holds up every later release.
@@ -31,8 +37,7 @@ concurrency:
 
 jobs:
   # A release must pass the same checks as CI before anything is built or published.
-  # Release commits are skipped so they don't release again (pushes made with the
-  # Actions token don't start workflows anyway).
+  # Release commits are skipped so they don't release again.
   check:
     if: >-
       github.ref_type == 'tag' ||
@@ -55,6 +60,7 @@ jobs:
   version:
     needs: check
     runs-on: instabox-medium
+    environment: release
     permissions:
       contents: write
     outputs:
@@ -62,6 +68,8 @@ jobs:
     steps:
       - if: github.ref_type == 'branch'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ssh-key: ${{ secrets.RELEASE_DEPLOY_KEY }}
       - id: tag
         run: |
           if [ "$GITHUB_REF_TYPE" = tag ]; then
@@ -79,7 +87,8 @@ jobs:
           test "$(jq -r .version package.json)" = "$new"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit -am "chore: release $new"
+          # Unlike the Actions token's, a deploy key's push starts workflows: this commit and its tag would release twice.
+          git commit -am "chore: release $new" -m "[skip actions]"
           git tag "v$new"
           git push --atomic origin HEAD:refs/heads/main "refs/tags/v$new"
           echo "tag=v$new" >> "$GITHUB_OUTPUT"
@@ -112,11 +121,29 @@ jobs:
           name: ${{ matrix.target }}
           path: dist/vmbridge-*
 
+  # The menu bar app, one build for both kinds of Mac.
+  menubar:
+    needs: version
+    runs-on: instabox-macos
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ needs.version.outputs.tag }}
+          persist-credentials: false
+      - run: |
+          command -v rustup || curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - run: apps/menubar/bundle.sh --release
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: menubar
+          path: apps/menubar/target/vmbridge-menubar-darwin.zip
+
   # The only job with write access to releases. It never checks out the repo or
   # runs package code: it downloads the built files, signs their provenance and
   # publishes them.
   release:
-    needs: [version, build]
+    needs: [version, build, menubar]
     runs-on: instabox-medium
     permissions:
       contents: write

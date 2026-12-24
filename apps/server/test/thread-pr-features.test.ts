@@ -51,7 +51,7 @@ function setup({ awake = {}, asleep = {}, configs = {}, shells = {}, wake }: Opt
   const store = new Store(openDatabase(":memory:"), testEncryption);
   for (const [index, vmId] of ["vm1", "vm2", "vm3"].entries()) {
     const n = index + 1;
-    store.insertVm({ id: vmId, provider: "kubi", name: vmId, size: "4x8", state: awake[vmId] ? "ready" : "sleeping", createdAt: 0 });
+    store.insertVm({ id: vmId, provider: "instabox", name: vmId, size: "4x8", state: awake[vmId] ? "ready" : "sleeping", createdAt: 0 });
     store.insertProject({ id: `p${n}`, url: `https://github.com/acme/app${n}.git`, branch: null, title: `app${n}`, createdAt: 0 });
     store.addProjectVm(`p${n}`, vmId);
     store.setCheckout(`p${n}`, vmId, `/workspace/app${n}`);
@@ -74,6 +74,7 @@ function setup({ awake = {}, asleep = {}, configs = {}, shells = {}, wake }: Opt
       leases++;
       return () => leases--;
     },
+    join: () => undefined,
     machineAway: () => false,
     refusal: () => null,
   }) as unknown as Fleet;
@@ -392,5 +393,179 @@ describe("pull requests across VMs", () => {
     vm1.push([2]);
     expect(sent.filter((frame) => frame.requestId === 2)).toHaveLength(2);
     expect(hub.listenerCount("shell")).toBe(listeners);
+  });
+});
+
+describe("issues across the fleet", () => {
+  const withIssues: ServerConfig = { environment: { orchestrationProtocolVersion: 2, capabilities: { issues: true, issueLinkedThreads: true } }, providers: [] };
+  const configs = { vm1: withIssues, vm2: withIssues, vm3: withIssues };
+  const ref = (n: number, key = "7") => ({ projectId: `p${n}`, tracker: "github", host: "github.com", scope: `acme/app${n}`, key });
+  const issue = (n: number, key: string, updatedAt: string, createdAt = updatedAt) => ({ ...ref(n, key), projectTitle: `app${n}`, title: key, updatedAt, createdAt });
+  const list = (n: number, entries: Wire[], extra: Wire = {}) => ({
+    viewers: { "github.com": "octo" },
+    trackers: [{ tracker: "github", host: "github.com", projectCount: 1, capabilities: {}, configured: true, detail: null }],
+    entries,
+    errors: [],
+    nextCursors: { [`github.com acme/app${n}`]: `c${n}` },
+    scopes: [{ projectId: `p${n}`, tracker: "github", host: "github.com", scope: `acme/app${n}` }],
+    ...extra,
+  });
+
+  test("show only once every VM's T3 has them", () => {
+    const capabilities = (reported: Record<string, ServerConfig>) => setup({ configs: reported }).hub.descriptor().capabilities as Wire;
+    expect(capabilities({ vm1: withIssues, vm2: older })).not.toHaveProperty("issues");
+    expect(capabilities({ vm1: withIssues, vm2: older })).not.toHaveProperty("issueLinkedThreads");
+    expect(capabilities(configs)).toMatchObject({ issues: true, issueLinkedThreads: true });
+  });
+
+  test("are listed per primary VM and merged, each once, with projects no VM reads now as errors and hidden ones left out", async () => {
+    // A fork on vm2 also lists its source's issue, and an older T3 there does not know which projects to leave out.
+    const vm1 = fakeVm(() => list(1, [issue(1, "1", "2026-11-01T00:00:00Z", "2026-10-09T00:00:00Z")]));
+    const vm2 = fakeVm(() =>
+      list(2, [issue(2, "2", "2026-11-02T00:00:00Z", "2026-10-01T00:00:00Z"), { ...issue(1, "1", "2026-11-01T00:00:00Z"), projectId: "p2" }, issue(3, "3", "2026-11-03T00:00:00Z")], {
+        trackers: [{ tracker: "github", host: "github.com", projectCount: 2, capabilities: {}, configured: false, detail: "Signed out." }],
+      }),
+    );
+    const { rpc, store, woken } = setup({ awake: { vm1: vm1.backend, vm2: vm2.backend }, configs });
+    // p1 has a second checkout on vm2, which must not read it too.
+    store.addProjectVm("p1", "vm2");
+    store.setCheckout("p1", "vm2", "/workspace/app1");
+    const { sent, rpcClient } = client();
+    await rpc.handle(rpcClient, request(1, "issues.list", { state: "open", limit: 20 }));
+    expect(vm1.requests).toEqual([{ tag: "issues.list", payload: { state: "open", limit: 20, excludeProjectIds: ["p2", "p3", "p4"] } }]);
+    expect(vm2.requests).toEqual([{ tag: "issues.list", payload: { state: "open", limit: 20, excludeProjectIds: ["p1", "p3", "p4"] } }]);
+    const merged = valueOf(sent, 1);
+    expect((merged.entries as Wire[]).map(({ projectId, key }) => [projectId, key])).toEqual([["p2", "2"], ["p1", "1"]]);
+    expect(merged).toMatchObject({
+      viewers: { "github.com": "octo" },
+      trackers: [{ host: "github.com", projectCount: 3, configured: true, detail: null }],
+      errors: [
+        { projectId: "p3", projectTitle: "app3", message: "Its VM is asleep. Sending a message in one of its threads wakes it." },
+        { projectId: "p4", projectTitle: "app4", message: "This project is not on a VM yet." },
+      ],
+      nextCursors: { "github.com acme/app1": "c1", "github.com acme/app2": "c2" },
+      scopes: [{ scope: "acme/app1" }, { scope: "acme/app2" }],
+    });
+
+    await rpc.handle(rpcClient, request(2, "issues.list", { state: "open", sort: "created", excludeProjectIds: ["p3", "p4"] }));
+    expect((valueOf(sent, 2).entries as Wire[]).map(({ key }) => key)).toEqual(["1", "2"]);
+    expect(valueOf(sent, 2).errors).toEqual([]);
+    expect(woken).toEqual([]);
+  });
+
+  test("a list of one project or scope is read by its VM alone, and a VM that fails it is an error", async () => {
+    const vm1 = fakeVm(() => list(1, []));
+    const vm2 = fakeVm(() => {
+      throw new Error("gone");
+    });
+    const { rpc } = setup({ awake: { vm1: vm1.backend, vm2: vm2.backend }, configs });
+    const { sent, rpcClient } = client();
+    const { key: _, ...from } = ref(1);
+    await rpc.handle(rpcClient, request(1, "issues.list", { state: "all", projectId: "p1" }));
+    await rpc.handle(rpcClient, request(2, "issues.list", { state: "all", from }));
+    expect(vm1.requests.map(({ payload }) => payload)).toEqual([{ state: "all", projectId: "p1" }, { state: "all", from }]);
+    expect(vm2.requests).toEqual([]);
+    expect(valueOf(sent, 2).errors).toEqual([]);
+    await rpc.handle(rpcClient, request(3, "issues.list", { state: "all", projectId: "p2" }));
+    expect(valueOf(sent, 3).errors).toEqual([{ projectId: "p2", projectTitle: "app2", message: "Its issues could not be read." }]);
+  });
+
+  test("the reads T3 makes on its own leave a sleeping VM alone, and the ones someone asks for wake it", async () => {
+    const vm1 = fakeVm();
+    const { rpc, woken } = setup({ asleep: { vm1: vm1.backend }, configs });
+    const { sent, rpcClient } = client();
+    // As the sidebar reads the state of every thread's linked issue.
+    await rpc.handle(rpcClient, request(1, "issues.detail", ref(1)));
+    await rpc.handle(rpcClient, request(2, "issues.candidates", ref(1)));
+    expect(errorOf(sent, 1)).toEqual({ _tag: "IssueOperationError", operation: "detail", detail: "This VM is asleep. Sending a message wakes it." });
+    expect([errorOf(sent, 2).operation, woken]).toEqual(["candidates", []]);
+
+    for (const [id, tag, extra] of [[3, "issues.detail", { refresh: true }], [4, "issues.comments", { cursor: "c" }], [5, "issues.templates", {}]] as const) {
+      await rpc.handle(rpcClient, request(id, tag, { ...ref(1), ...extra }));
+      await Bun.sleep(0);
+      expect(valueOf(sent, id)).toEqual({ from: tag });
+    }
+    expect(woken).toEqual(["vm1", "vm1", "vm1"]);
+  });
+
+  test("changes go to the VM of the project they name and no other, waking it, and are refused without one", async () => {
+    const held: number[] = [];
+    const vm1 = fakeVm((tag) => (held.push(leases()), { from: tag }));
+    const vm2 = fakeVm();
+    const { rpc, store, woken, leases } = setup({ awake: { vm2: vm2.backend }, asleep: { vm1: vm1.backend }, configs });
+    store.addProjectVm("p1", "vm2");
+    store.setCheckout("p1", "vm2", "/workspace/app1");
+    const { sent, rpcClient } = client();
+    const changes: [string, Wire][] = [
+      ["issues.create", { title: "Broken", body: "See p2 at /workspace/app2", labels: [], assignees: [] }],
+      ["issues.comment", { body: "Done" }],
+      ["issues.updateComment", { commentId: "1", body: "Done" }],
+      ["issues.deleteComment", { commentId: "1" }],
+      ["issues.update", { title: "Fixed" }],
+      ["issues.setState", { state: "Closed" }],
+      ["issues.react", { content: "heart", reacted: true }],
+    ];
+    for (const [index, [tag, change]] of changes.entries()) {
+      await rpc.handle(rpcClient, request(index, tag, { ...ref(1), ...change }));
+      await Bun.sleep(0);
+      expect([valueOf(sent, index), leases()]).toEqual([{ from: tag }, 0]);
+    }
+    // Held awake until T3 answered.
+    expect(held).toEqual(changes.map(() => 1));
+    expect(vm1.requests).toEqual(changes.map(([tag, change]) => ({ tag, payload: { ...ref(1), ...change } })));
+    expect(woken).toEqual(changes.map(() => "vm1"));
+
+    const { projectId: _, ...nameless } = ref(1);
+    for (const [id, payload] of [[20, nameless], [21, { ...ref(1), projectId: "p9" }], [22, { ...ref(1), threadId: "t3" }]] as const) {
+      await rpc.handle(rpcClient, request(id, "issues.comment", { ...payload, body: "Done" }));
+      expect(errorOf(sent, id)).toMatchObject({ _tag: "IssueOperationError", operation: "comment" });
+    }
+    expect([vm1.requests.length, vm2.requests]).toEqual([changes.length, []]);
+  });
+
+  test("a VM whose T3 turns out not to have issues says so", async () => {
+    const vm1 = fakeVm();
+    const { rpc } = setup({ asleep: { vm1: vm1.backend }, configs: { vm1: older } });
+    const { sent, rpcClient } = client();
+    await rpc.handle(rpcClient, request(1, "issues.setState", { ...ref(1), state: "Closed" }));
+    expect([errorOf(sent, 1).detail, vm1.requests]).toEqual(["This project's VM runs a T3 release without issues.", []]);
+  });
+
+  test("a link goes to the thread's VM whichever VM the issue is read on, and linked threads include a sleeping VM's", async () => {
+    const link = { ...ref(1), url: "https://github.com/acme/app1/issues/7", displayKey: "#7", title: "Broken", source: "manual" };
+    const row = (id: string, updatedAt: string, extra: Wire = {}) => ({ id, title: id, projectId: "p2", updatedAt, archivedAt: null, ...extra });
+    const vm1 = fakeVm(() => ({ threads: [{ id: "t1", projectId: "p1", title: "t1", archivedAt: null, settled: false }] }));
+    const vm2 = fakeVm();
+    const { hub, store, rpc, woken } = setup({
+      awake: { vm1: vm1.backend },
+      asleep: { vm2: vm2.backend },
+      configs,
+      shells: {
+        vm1: { threads: [row("t1", "2026-12-01T00:00:00.000Z")] },
+        vm2: {
+          threads: [
+            row("t2", "2026-12-02T00:00:00.000Z", { issues: [{ ...link, scope: "Acme/App1" }] }),
+            row("t2-side", "2026-12-03T00:00:00.000Z", { issues: [link], lineage: { sideChat: true } }),
+            row("t2-other", "2026-12-03T00:00:00.000Z", { issues: [{ ...link, key: "8" }] }),
+          ],
+        },
+      },
+    });
+    for (const id of ["t2-side", "t2-other"]) store.setThreadVm(id, "vm2");
+    const { sent, rpcClient } = client();
+    const { projectId: _, ...key } = ref(1);
+    await rpc.handle(rpcClient, request(1, "issues.linkedThreads", key));
+    expect((valueOf(sent, 1).threads as Wire[]).map(({ id }) => id)).toEqual(["t2", "t1"]);
+    expect(woken).toEqual([]);
+
+    // The same signal tells clients to read them again.
+    await rpc.handle(rpcClient, request(2, "pullRequests.subscribeLinkedThreadRefreshes"));
+    await rpc.handle(rpcClient, dispatch(3, { type: "thread.settle", threadId: "t2" }));
+    expect(sent.filter((frame) => frame.requestId === 2).map((frame) => frame.values)).toEqual([[1]]);
+
+    await rpc.handle(rpcClient, dispatch(4, { type: "thread.issue.link", threadId: "t2", ...link }));
+    await Bun.sleep(0);
+    expect(vm2.requests.at(-1)?.payload).toEqual({ commandId: "c4", type: "thread.issue.link", threadId: "t2", ...link });
+    hub.close();
   });
 });

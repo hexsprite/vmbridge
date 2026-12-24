@@ -9,7 +9,7 @@ RUN bun install --frozen-lockfile
 RUN bun run compile
 
 FROM debian:trixie-slim
-# openssh-client: VM Bridge reaches Vast.ai and AWS VMs with ssh, and makes its key with ssh-keygen.
+# openssh-client: VM Bridge reaches Vast.ai, AWS and the user's own machines with ssh, and makes its key with ssh-keygen.
 # procps: `ps` tells a pid file left by the last container apart from a live VM Bridge.
 # tini: passes the stop signal on to VM Bridge, which puts idle VMs to sleep before it exits, and reaps ssh's processes.
 RUN apt-get update \

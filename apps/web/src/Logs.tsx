@@ -1,7 +1,8 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { parseAsString, useQueryState, useQueryStates } from "nuqs";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { ArrowDown01Icon, File01Icon, LaptopIcon, PauseIcon, PlayIcon, Search01Icon } from "@hugeicons/core-free-icons";
-import type { Overview, TrafficEvent } from "@vmbridge/contracts";
+import type { Overview, TrafficEvent, VmInfo } from "@vmbridge/contracts";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ButtonGroup } from "@/components/ui/button-group";
@@ -9,6 +10,7 @@ import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/
 import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group";
 import { Kbd } from "@/components/ui/kbd";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { durationTone, loggedVms, logFilters, type LogFilter } from "@/lib/logs";
 import { cn } from "@/lib/utils";
 import { clock, duration, useTick } from "./api.ts";
 import { Logo, ProviderLogo } from "./brand.tsx";
@@ -56,13 +58,6 @@ const kindLabel: Record<TrafficEvent["kind"], string> = {
   system: "System",
 };
 
-/** Slow requests stand out; fast ones stay quiet. */
-function durationTone(ms: number) {
-  if (ms >= 1000) return "text-destructive";
-  if (ms >= 300) return "text-warning";
-  return "text-muted-foreground";
-}
-
 const histogramBuckets = 40;
 const histogramSpanMs = 10 * 60_000;
 
@@ -87,7 +82,7 @@ function Histogram({ events, now }: { events: TrafficEvent[]; now: number }) {
               <TooltipTrigger asChild>
                 <div className="flex h-full flex-1 flex-col justify-end">
                   {total > 0 ? (
-                    <div className="flex flex-col overflow-hidden rounded-[2px]" style={{ height: `${Math.max(8, (total / peak) * 100)}%` }}>
+                    <div className="flex flex-col overflow-hidden rounded-[2px] transition-[height] duration-300" style={{ height: `${Math.max(8, (total / peak) * 100)}%` }}>
                       {bucket.error > 0 && <div className="bg-destructive" style={{ flex: bucket.error }} />}
                       {bucket.ok > 0 && <div className="bg-primary/60" style={{ flex: bucket.ok }} />}
                     </div>
@@ -111,29 +106,42 @@ function Histogram({ events, now }: { events: TrafficEvent[]; now: number }) {
   );
 }
 
+const filterIds = Object.keys(logFilters) as LogFilter[];
+
+/** Opens Logs with only this VM's lines. */
+export function VmLogsLink({ vm }: { vm: VmInfo }) {
+  const [, setUrl] = useQueryStates({ view: parseAsString, tab: parseAsString, q: parseAsString, vm: parseAsString });
+  return (
+    <Button variant="outline" size="sm" className="self-start" onClick={() => void setUrl({ view: "logs", tab: null, q: vm.name, vm: null })}>
+      <HugeiconsIcon icon={File01Icon} data-icon="inline-start" strokeWidth={1.75} />
+      Show logs
+    </Button>
+  );
+}
+
 export function Logs({ overview, traffic }: { overview: Overview; traffic: TrafficEvent[] }) {
   const now = useTick(5_000);
-  const [query, setQuery] = useState("");
-  const [errorsOnly, setErrorsOnly] = useState(false);
+  const [query, setQuery] = useQueryState("q", parseAsString.withDefault(""));
+  const [filter, setFilter] = useState<LogFilter>("vms");
   const [paused, setPaused] = useState<TrafficEvent[] | null>(null);
   const [atBottom, setAtBottom] = useState(true);
   const list = useRef<HTMLDivElement>(null);
   const search = useRef<HTMLInputElement>(null);
 
   const clients = useMemo(() => new Map(overview.clients.map((client) => [client.id, client.name])), [overview.clients]);
-  const vms = useMemo(() => new Map(overview.vms.map((vm) => [vm.id, vm])), [overview.vms]);
   const events = paused ?? traffic;
+  const vms = useMemo(() => loggedVms(overview.vms, events), [overview.vms, events]);
 
-  const rows = useMemo(() => {
+  const shown = useMemo(() => {
     const needle = query.trim().toLowerCase();
-    const shown = events.filter((event) => {
-      if (errorsOnly && event.status !== "error") return false;
+    return events.filter((event) => {
+      if (!logFilters[filter].match(event)) return false;
       if (!needle) return true;
       const haystack = [event.operation, event.reason, event.provider, event.kind, clients.get(event.clientId ?? ""), vms.get(event.vmId ?? "")?.name].join(" ").toLowerCase();
       return haystack.includes(needle);
     });
-    return fold(shown);
-  }, [events, query, errorsOnly, clients, vms]);
+  }, [events, query, filter, clients, vms]);
+  const rows = useMemo(() => fold(shown), [shown]);
 
   // Follow new lines while the view is at the bottom, like a terminal.
   useLayoutEffect(() => {
@@ -151,7 +159,8 @@ export function Logs({ overview, traffic }: { overview: Overview; traffic: Traff
     return () => removeEventListener("keydown", onKey);
   }, []);
 
-  const failures = events.filter((event) => event.status === "error").length;
+  const failures = events.filter(logFilters.errors.match).length;
+  const shownFailures = shown.filter(logFilters.errors.match).length;
 
   return (
     <div className="flex h-full flex-col">
@@ -160,19 +169,18 @@ export function Logs({ overview, traffic }: { overview: Overview; traffic: Traff
           <InputGroupAddon>
             <HugeiconsIcon icon={Search01Icon} strokeWidth={1.75} />
           </InputGroupAddon>
-          <InputGroupInput ref={search} placeholder="Filter by request, device or VM" value={query} onChange={(event) => setQuery(event.target.value)} />
+          <InputGroupInput ref={search} placeholder="Filter by request, device or VM" value={query} onChange={(event) => void setQuery(event.target.value)} />
           <InputGroupAddon align="inline-end" className="max-sm:hidden">
             <Kbd>/</Kbd>
           </InputGroupAddon>
         </InputGroup>
         <ButtonGroup>
-          <Button variant={errorsOnly ? "outline" : "secondary"} size="lg" className="h-9" onClick={() => setErrorsOnly(false)}>
-            All
-          </Button>
-          <Button variant={errorsOnly ? "secondary" : "outline"} size="lg" className="h-9" onClick={() => setErrorsOnly(true)}>
-            Errors
-            {failures > 0 && <Badge variant="destructive">{failures}</Badge>}
-          </Button>
+          {filterIds.map((id) => (
+            <Button key={id} variant={filter === id ? "secondary" : "outline"} size="lg" className="h-9" aria-pressed={filter === id} onClick={() => setFilter(id)}>
+              {logFilters[id].label}
+              {id === "errors" && failures > 0 && <Badge variant="destructive">{failures}</Badge>}
+            </Button>
+          ))}
         </ButtonGroup>
         <Button variant="outline" size="lg" className="h-9" onClick={() => setPaused(paused ? null : traffic)}>
           <HugeiconsIcon icon={paused ? PlayIcon : PauseIcon} data-icon="inline-start" strokeWidth={1.75} />
@@ -180,7 +188,7 @@ export function Logs({ overview, traffic }: { overview: Overview; traffic: Traff
         </Button>
       </div>
 
-      <Histogram events={events} now={now} />
+      <Histogram events={shown} now={now} />
 
       <div className="grid grid-cols-[3px_4.75rem_1fr_4.5rem] gap-x-3 border-b px-4 py-2 text-xs text-muted-foreground sm:grid-cols-[3px_6.5rem_11rem_1fr_5rem]">
         <span />
@@ -214,6 +222,9 @@ export function Logs({ overview, traffic }: { overview: Overview; traffic: Traff
             const { last } = row;
             const failed = last.status === "error";
             const vm = last.vmId ? vms.get(last.vmId) : undefined;
+            const provider = vm?.provider ?? last.provider;
+            // Phones have no room for the source column, so what a line is about goes above it.
+            const subject = vm?.name ?? provider;
             const device = last.clientId ? clients.get(last.clientId) : undefined;
             const average = row.count > 0 ? Math.round(row.totalMs / row.count) : 0;
             return (
@@ -230,15 +241,10 @@ export function Logs({ overview, traffic }: { overview: Overview; traffic: Traff
                   <span className="max-sm:hidden">{clock(last.at).slice(8)}</span>
                 </span>
                 <span className="flex min-w-0 items-center gap-1.5 font-sans text-[13px] text-muted-foreground max-sm:hidden">
-                  {vm ? (
+                  {subject ? (
                     <>
-                      <ProviderLogo id={vm.provider} className="size-4 rounded" />
-                      <span className="truncate">{vm.name}</span>
-                    </>
-                  ) : last.provider ? (
-                    <>
-                      <ProviderLogo id={last.provider} className="size-4 rounded" />
-                      <span className="truncate">{last.provider}</span>
+                      {provider && <ProviderLogo id={provider} className="size-4 rounded" />}
+                      <span className="truncate">{subject}</span>
                     </>
                   ) : device ? (
                     <>
@@ -255,6 +261,7 @@ export function Logs({ overview, traffic }: { overview: Overview; traffic: Traff
                 <span className={cn("flex min-w-0 items-center gap-2", failed ? "text-destructive" : "text-foreground")}>
                   {/* Phones wrap instead of cutting off, so a failure's reason stays readable. */}
                   <span className="min-w-0 break-words sm:truncate">
+                    {subject && <span className="block font-sans text-[13px] text-muted-foreground sm:hidden">{subject}</span>}
                     {last.operation}
                     {last.reason && `: ${last.reason}`}
                   </span>
@@ -265,7 +272,7 @@ export function Logs({ overview, traffic }: { overview: Overview; traffic: Traff
                   )}
                   {vm && device && <span className="truncate font-sans text-[13px] text-faint max-sm:hidden">from {device}</span>}
                 </span>
-                <span className={cn("text-right tabular-nums", last.durationMs === undefined ? "text-faint" : durationTone(row.maxMs))}>
+                <span className={cn("text-right tabular-nums", last.durationMs === undefined ? "text-faint" : durationTone(last, row.maxMs))}>
                   {last.durationMs === undefined ? "" : row.count > 1 ? duration(average) : duration(last.durationMs)}
                 </span>
               </div>
@@ -286,7 +293,8 @@ export function Logs({ overview, traffic }: { overview: Overview; traffic: Traff
       </div>
       <div className="flex items-center justify-between border-t px-4 py-2 text-xs text-muted-foreground">
         <span>
-          {events.length} requests{failures > 0 ? `, ${failures} failed` : ""}
+          {shown.length} {shown.length === 1 ? "event" : "events"}
+          {shownFailures > 0 && `, ${shownFailures} failed`}
         </span>
         <span className="flex items-center gap-2">
           <span className={cn("size-2 rounded-full", paused ? "bg-faint" : "bg-success")} />

@@ -1,6 +1,7 @@
 import type { Preview } from "@opencoredev/sandbox-sdk";
 import { hashToken } from "../auth/tokens.ts";
-import type { OpenSocket } from "../runtime.ts";
+import { sleep, type OpenSocket } from "../runtime.ts";
+import { descriptorPath } from "./runtime.ts";
 
 /** One Effect RPC frame. VM Bridge forwards T3's payloads without modelling them. */
 export type Frame = { _tag: string; [key: string]: unknown };
@@ -29,6 +30,25 @@ export function previewTarget(preview: Preview | URL, path: string) {
   return url;
 }
 
+/** How long one try to reach T3 may take. From Mumbai to a VM in Oregon, a first request took up to 2.6 seconds. */
+const previewTryMs = 10_000;
+
+/**
+ * Waits until T3 answers through a VM's preview. Right after T3 starts, the VM's address may not work yet: a new route on
+ * boxd takes up to about 20 seconds.
+ */
+export async function previewAnswers(preview: Preview, limitMs = 120_000) {
+  const url = previewTarget(preview, descriptorPath);
+  const deadline = Date.now() + limitMs;
+  for (;;) {
+    const response = await fetch(url, { headers: preview.headers, redirect: "error", signal: AbortSignal.timeout(previewTryMs) }).catch(() => null);
+    await response?.body?.cancel();
+    if (response?.ok) return;
+    if (Date.now() >= deadline) throw new Error(`T3 runs on the VM, but the VM's address ${response ? `answers ${response.status}` : "does not answer"}.`);
+    await sleep(250);
+  }
+}
+
 /**
  * A connection to the T3 server on one VM: authenticated HTTP plus the RPC WebSocket.
  * The bearer token and preview headers never leave this class.
@@ -38,6 +58,8 @@ export class Backend {
   private serial = 0;
   private readonly handlers = new Map<string, (frame: Frame) => void>();
   private readonly viewers = new Set<Promise<Backend>>();
+  /** Opened ahead by `prepareViewer`. */
+  private spare?: Promise<Backend>;
   private heartbeat?: ReturnType<typeof setInterval>;
   private closing = false;
   onClose?: () => void;
@@ -69,9 +91,10 @@ export class Backend {
     return previewTarget(this.preview, path);
   }
 
-  private headers(extra?: RequestInit["headers"]) {
+  private headers(extra: RequestInit["headers"], session: boolean) {
     const headers = new Headers(extra);
     for (const [name, value] of Object.entries(this.preview.headers ?? {})) headers.set(name, value);
+    if (!session) return headers;
     if (new Headers(this.preview.headers).has("authorization")) {
       // Remote web servers scope their session cookie to the environment and read it before
       // Authorization. Leave that header to the provider, even if its proxy passes it through.
@@ -85,11 +108,12 @@ export class Backend {
     return headers;
   }
 
-  async http(path: string, init: RequestInit = {}): Promise<Response> {
+  /** Without `session`, the request carries no sign-in to T3, as for a public route that shows an agent its headers. */
+  async http(path: string, init: RequestInit = {}, { session = true } = {}): Promise<Response> {
     try {
       return await fetch(this.url(path), {
         ...init,
-        headers: this.headers(init.headers),
+        headers: this.headers(init.headers, session),
         // A redirect could carry the bearer token to another origin.
         redirect: "error",
         signal: init.signal ?? AbortSignal.timeout(30_000),
@@ -144,10 +168,25 @@ export class Backend {
     this.heartbeat = setInterval(() => this.open && this.socket?.send('{"_tag":"Ping"}'), 5_000);
   }
 
-  /** T3 identifies a terminal viewer by its RPC socket. Close even a pending connection before the VM sleeps. */
+  /** Opens the socket the next viewer takes, which is several round trips, for a terminal about to be opened. */
+  prepareViewer() {
+    if (this.spare) return;
+    this.spare = this.openViewer();
+    this.spare.catch(() => {});
+  }
+
+  /** T3 identifies a terminal viewer by its RPC socket, so each gets one of its own. */
   async connectViewer() {
+    const { spare } = this;
+    this.spare = undefined;
+    const viewer = await spare?.catch(() => undefined);
+    return viewer?.open ? viewer : this.openViewer();
+  }
+
+  /** Close even a pending connection before the VM sleeps. */
+  private async openViewer() {
     if (!this.open) throw new Error(`VM ${this.vmId} is disconnected.`);
-    const viewer = new Backend(this.vmId, this.preview, this.token, this.openSocket);
+    const viewer = new Backend(this.vmId, this.preview, this.token, this.openSocket, this.environmentId);
     const ready = viewer.connect().then(() => viewer);
     this.viewers.add(ready);
     try {
@@ -176,7 +215,9 @@ export class Backend {
     for (const [key, value] of query) url.searchParams.set(key, value);
     url.searchParams.set("wsTicket", ((await ticket.json()) as { ticket: string }).ticket);
     try {
-      return await this.openSocket(url, this.preview.headers ?? {}, timeoutMs);
+      // Not compressed, or a pause would not hold: Bun keeps what a compressed read still had, and hands all of it over
+      // once it goes on, however often it is paused again. That can be over 100 MB (see `tunnelRelay`).
+      return await this.openSocket(url, this.preview.headers ?? {}, timeoutMs, undefined, false);
     } catch (error) {
       throw new Error(`Cannot open ${path} on VM ${this.vmId}: ${error instanceof Error ? error.message : String(error)}`);
     }

@@ -3,8 +3,9 @@ import { connectSandbox, SandboxError, type ErrorCode } from "@opencoredev/sandb
 import { createHttpClient, type ExecInput, type ExecResult, type Fetch, type FileInfo, type HttpClient, type Provider, type SandboxInfo } from "@opencoredev/sandbox-sdk/provider";
 import type { SelectOption } from "@vmbridge/contracts";
 import { sleep } from "../runtime.ts";
+import { quote } from "../vm/runtime.ts";
 import { notFound, sdkDriver } from "./sdk.ts";
-import { bySize, required, shape, type Box, type Credentials, type ProviderConfig, type ProviderDefinition, type ProviderState } from "./types.ts";
+import { bySize, required, shape, type Box, type Credentials, type ProviderConfig, type ProviderDefinition } from "./types.ts";
 
 /**
  * Boat (boat.dev) over its HTTP API (https://boat.dev/api/v1), as a sandbox-sdk provider, so the SDK builds the same
@@ -74,7 +75,6 @@ const plainEnv = new Set(["CI", "PAGER", "GIT_TERMINAL_PROMPT", "DEBIAN_FRONTEND
 /** Runs once per VM: the SDK runs commands in /workspace, which the VM's user cannot create alone. */
 const prepareWorkspace = `flock -x /tmp/.sandbox-sdk-workspace-ready.lock sh -c 'if [ ! -f /tmp/.sandbox-sdk/prepared-workspace ]; then sudo mkdir -p /workspace && sudo chown "$(id -u):$(id -g)" /workspace && mkdir -p /tmp/.sandbox-sdk && touch /tmp/.sandbox-sdk/prepared-workspace || exit 1; fi'`;
 
-const quote = (value: string) => `'${value.replaceAll("'", `'\\''`)}'`;
 const fail = (message: string, code: ErrorCode = "provider", sandboxId?: string) => new SandboxError(message, { code, provider: "boat", sandboxId });
 
 /** The SDK's metadata in a VM name. Writing the same encoding keeps VMs from either version readable by both. */
@@ -624,6 +624,7 @@ export const boatProvider: ProviderDefinition = {
   },
   sizes: machines.map((machine) => machine.size),
   defaultSize: "2x4",
+  idleMinutes: 30,
 
   open(config) {
     const signedIn = () => config.signIn?.connected() === true;
@@ -709,8 +710,9 @@ export const boatProvider: ProviderDefinition = {
 
       connect,
 
-      // Boat keeps saved snapshots until deleted. A plan includes at least 10; past that each one is billed to the
-      // wallet, and a save with an empty wallet fails with credit_required.
+      // Boat keeps saved snapshots until deleted. New accounts need the $100 plan to save one (plan_required below it),
+      // which includes 50; past that each one is billed to the wallet, and a save with an empty wallet fails with
+      // credit_required.
       async snapshot(box) {
         const name = `vmbridge-base-${crypto.randomUUID().replaceAll("-", "").slice(0, 16)}`;
         try {
@@ -731,17 +733,6 @@ export const boatProvider: ProviderDefinition = {
       },
 
       deleteCheckpoint: deleteSaved,
-
-      async states(labels) {
-        const states = await base.states(labels);
-        // Boat's transitional states list as stopped. Keep them apart so a waking VM is not slept again.
-        for (const [id, state] of states) {
-          if (state !== "stopped") continue;
-          const { state: native } = await get(id);
-          if (running.has(native) || settling.has(native)) states.set(id, "running" satisfies ProviderState);
-        }
-        return states;
-      },
 
       async sleep(box) {
         await client.request({ method: "POST", path: "/sandboxes/{sandboxId}/stop", params: { sandboxId: box.id }, sandboxId: box.id, body: {} });

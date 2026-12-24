@@ -36,7 +36,7 @@ function fakeVm(answer: (tag: string, payload: Wire) => unknown = (tag, payload)
 
 function setup(backends: Record<string, Backend | undefined>, settings: Record<string, Wire> = {}) {
   const store = new Store(openDatabase(":memory:"), testEncryption);
-  for (const id of ["vm1", "vm2", "vm3"]) store.insertVm({ id, provider: "kubi", name: id, size: "4x8", state: "ready", createdAt: 0 });
+  for (const id of ["vm1", "vm2", "vm3"]) store.insertVm({ id, provider: "instabox", name: id, size: "4x8", state: "ready", createdAt: 0 });
   for (const [id, value] of Object.entries(settings)) store.saveSnapshot(id, "config", { settings: value });
   store.setThreadVm("thread-a", "vm1");
   store.setThreadVm("Thread One", "vm2");
@@ -46,6 +46,7 @@ function setup(backends: Record<string, Backend | undefined>, settings: Record<s
   const fleet = Object.assign(new EventEmitter(), {
     backend: (id: string) => backends[id],
     connected: () => Object.keys(backends).filter((id) => backends[id]),
+    join: () => undefined,
     ensure: async (id: string) => {
       woken.push(id);
       await wake;

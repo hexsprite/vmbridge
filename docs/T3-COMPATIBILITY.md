@@ -21,14 +21,16 @@ On the released 1.1.33 baseline against nightly 6120, 51 of 274 RPC methods were
 <!-- t3-compat:totals:start -->
 | Surface | Compatible | Partial | Unsupported | Total |
 | --- | --- | --- | --- | --- |
-| RPC methods | 80 | 89 | 106 | 275 |
-| HTTP and media routes | 13 | 17 | 70 | 100 |
+| RPC methods | 92 | 93 | 90 | 275 |
+| HTTP and media routes | 13 | 21 | 66 | 100 |
 
-- RPC methods: 80 of 275 compatible (29%), 169 of 275 at least partly (61%).
-- HTTP and media routes: 13 of 100 compatible (13%), 30 of 100 at least partly (30%).
+- RPC methods: 92 of 275 compatible (33%), 185 of 275 at least partly (67%).
+- HTTP and media routes: 13 of 100 compatible (13%), 34 of 100 at least partly (34%).
 <!-- t3-compat:totals:end -->
 
 The first percentage counts compatible methods or routes. The second includes partial support. Every entry has the same weight, so the score does not measure how much of a typical session works.
+
+T3's own phone alerts do not arrive through VM Bridge: they need T3 Connect, whose routes it refuses. VM Bridge sends its own instead, to the address under Settings, Notifications.
 
 These ratings describe how the gateway handles a request. The client may hide a feature when a capability flag is missing. Live command output and PR checks require support from every reporting VM. Force stop, side chats and fresh context are checked again on the target VM. The checker verifies names and totals. It does not run each method or assign its rating.
 
@@ -75,7 +77,7 @@ Forwarding a prefix is not support. VM Bridge forwards whole prefixes such as `o
 | --- | --- | --- |
 | `orchestration.dispatchCommand` | Partial | Side chats follow their source VM. Fresh context and side chats require support there. Ordinary stop is advertised when the fleet supports it. VM Bridge can acknowledge metadata changes and messages before replaying them on wake. A later rejection can appear as a reverted change. |
 | `orchestration.launchThread` | Partial | Honors root on the primary VM. A managed repository defaults to a worktree when no strategy is supplied. Scratch threads stay on the home VM. |
-| `orchestration.subscribeShell` | Compatible | Answered by VM Bridge with every VM's projects and threads merged. Always a full snapshot; resume cursors are not used. |
+| `orchestration.subscribeShell` | Compatible | Answered by VM Bridge with every VM's projects and threads merged: a full snapshot, then only what changed, at most twice a second. Resume cursors are not used. |
 | `orchestration.subscribeThread` | Compatible | Live from the VM while it is awake, the saved copy while it sleeps. |
 | `orchestration.getThreadProjection` | Partial | Asleep: the saved copy, which ignores `fields` and `subagentId`. |
 | `orchestration.getArchivedShellSnapshot` | Compatible | Answered by VM Bridge from the merged shell. |
@@ -258,6 +260,24 @@ Forwarding a prefix is not support. VM Bridge forwards whole prefixes such as `o
 | `pullRequests.reportState` | Partial | Broadcasts to awake VMs. Others read the host when they wake. |
 | `pullRequests.routingIdentity` | Partial | Uses the first awake VM that answers for the host. Fails if none can answer. |
 
+### Issues
+
+| Method | Status | Notes |
+| --- | --- | --- |
+| `issues.list` | Partial | Merged from the awake primary VMs. Projects on sleeping VMs are listed as errors. |
+| `issues.summaries` | Partial | Awake only. |
+| `issues.detail` | Partial | Awake only, as T3 reads it for every linked issue its sidebar shows. A refresh someone asks for wakes. |
+| `issues.comments` | Compatible | Wakes. |
+| `issues.templates` | Compatible | Wakes. |
+| `issues.candidates` | Partial | Awake only. |
+| `issues.linkedThreads` | Compatible | Live results for awake VMs, and the links in the saved thread list for sleeping ones. |
+| `issues.create` | Compatible | Wakes the owning VM and keeps it awake until T3 replies. |
+| `issues.comment` | Compatible | Wakes the owning VM and keeps it awake until T3 replies. |
+| `issues.update` | Compatible | Wakes the owning VM and keeps it awake until T3 replies. |
+| `issues.setState` | Compatible | Wakes the owning VM and keeps it awake until T3 replies. |
+| `issues.react` | Compatible | Wakes the owning VM and keeps it awake until T3 replies. |
+| `issueTrackers.list` | Partial | Answers with none: trackers with their own sign-in, such as Linear, cannot be connected through VM Bridge. |
+
 ### Preview
 
 | Method | Status | Notes |
@@ -283,13 +303,13 @@ Forwarding a prefix is not support. VM Bridge forwards whole prefixes such as `o
 | `secrets.answerRequest` | Compatible | A sleeping VM's run has ended, so it answers `agent_stopped`, as T3 does. |
 | `agentFeedback.answerRequest` | Compatible | Wakes. |
 | `scheduledTasks.subscribe` | Compatible | Every VM's schedules, merged. |
-| `scheduledTasks.upsert` | Partial | Webhook schedules are refused: they need a T3 server reachable directly. |
+| `scheduledTasks.upsert` | Compatible | Wakes. |
 | `scheduledTasks.setEnabled` | Compatible | Wakes. |
 | `scheduledTasks.delete` | Compatible | Wakes. |
 | `scheduledTasks.runNow` | Compatible | Wakes. |
-| `scheduledTasks.rotateWebhookToken` | Unsupported | Refused. |
-| `scheduledTasks.listWebhookDeliveries` | Unsupported | Refused. |
-| `scheduledTasks.getWebhookDelivery` | Unsupported | Refused. |
+| `scheduledTasks.rotateWebhookToken` | Compatible | Wakes. |
+| `scheduledTasks.listWebhookDeliveries` | Compatible | Wakes. Shows requests once they reached the VM. |
+| `scheduledTasks.getWebhookDelivery` | Compatible | Wakes. |
 
 ### Terminals
 
@@ -373,19 +393,6 @@ The gateway refuses the methods below, including device management and workflow 
 | `device.detail` | Unsupported | Refused. |
 | `device.action` | Unsupported | Refused. |
 | `guestShare.create` | Unsupported | Refused. |
-| `issues.list` | Unsupported | Refused. |
-| `issues.summaries` | Unsupported | Refused. |
-| `issues.detail` | Unsupported | Refused. |
-| `issues.comments` | Unsupported | Refused. |
-| `issues.templates` | Unsupported | Refused. |
-| `issues.candidates` | Unsupported | Refused. |
-| `issues.linkedThreads` | Unsupported | Refused. |
-| `issues.create` | Unsupported | Refused. |
-| `issues.comment` | Unsupported | Refused. |
-| `issues.update` | Unsupported | Refused. |
-| `issues.setState` | Unsupported | Refused. |
-| `issues.react` | Unsupported | Refused. |
-| `issueTrackers.list` | Unsupported | Refused. |
 | `issueTrackers.connect` | Unsupported | Refused. |
 | `issueTrackers.bindProject` | Unsupported | Refused. |
 | `provider.consumeResetCredit` | Unsupported | Refused. |
@@ -513,10 +520,10 @@ Devices pair with VM Bridge from its own Settings, so T3's pairing and session r
 | `POST /api/t3-connect/health` | Unsupported | T3 Connect. |
 | `POST /api/t3-connect/mint-credential` | Unsupported | T3 Connect. |
 | `POST /api/peer-link/client-pairing` | Unsupported | Peer links. |
-| `GET /api/hooks/:hookId/:token` | Unsupported | Webhook schedules. |
-| `POST /api/hooks/:hookId/:token` | Unsupported | Webhook schedules. |
-| `PUT /api/hooks/:hookId/:token` | Unsupported | Webhook schedules. |
-| `PATCH /api/hooks/:hookId/:token` | Unsupported | Webhook schedules. |
+| `GET /api/hooks/:hookId/:token` | Partial | Kept, answered with 202, then passed to the VM, which wakes. Workflow hooks are not served. |
+| `POST /api/hooks/:hookId/:token` | Partial | Kept, answered with 202, then passed to the VM, which wakes. Workflow hooks are not served. |
+| `PUT /api/hooks/:hookId/:token` | Partial | Kept, answered with 202, then passed to the VM, which wakes. Workflow hooks are not served. |
+| `PATCH /api/hooks/:hookId/:token` | Partial | Kept, answered with 202, then passed to the VM, which wakes. Workflow hooks are not served. |
 | `POST /api/guest/redeem` | Unsupported | Guest shares. |
 | `POST /api/guest/messages` | Unsupported | Guest shares. |
 | `GET /api/guest/stream` | Unsupported | Guest shares. |

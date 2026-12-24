@@ -3,14 +3,16 @@ import type { ProviderId, ProviderSetup, VmSize } from "@vmbridge/contracts";
 import { providers, sizeOf, type Driver } from "../providers/index.ts";
 import type { BaseSnapshot, Store } from "../store.ts";
 import type { Traffic } from "../traffic.ts";
-import { initHash, InitScriptFailed, runInitScript, type InitScript } from "./init-script.ts";
+import { initHash, InitScriptFailed, runInitScript, snapshotOwner, type InitScript } from "./init-script.ts";
 import { prepareBase, setupStamp, t3Port } from "./runtime.ts";
 import { saveCheckout, warmCheckout, warmFileName } from "./saved-checkout.ts";
 
-/** A base snapshot this old is rebuilt, so new VMs get recent agent CLIs, which setup installs at their latest. */
+/** A base snapshot this old is rebuilt, so new VMs get a recent image from the provider. New agent CLIs and T3 versions rebuild it sooner. */
 export const baseMaxAgeMs = 7 * 24 * 60 * 60_000;
 /** How long to wait after a failed build before trying again, when an older snapshot is still on record. */
 export const baseRetryMs = 10 * 60_000;
+/** The same after a build that was to replace a snapshot's outdated checkout: new VMs manage without, and most such failures last until someone commits a fix. */
+export const renewRetryMs = 24 * 60 * 60_000;
 /**
  * A build running longer than this is given up: its VM is deleted and it counts as failed, so a hung provider call
  * cannot hold its provider back, and Retry or a new key can start another.
@@ -37,6 +39,8 @@ interface Failure {
   script?: string;
   /** The script itself failed, so only a changed one or a person asks for another build. */
   broken: boolean;
+  /** It was only to replace an outdated checkout. */
+  renew: boolean;
 }
 
 /**
@@ -87,7 +91,7 @@ export class Bases {
     private readonly traffic: Traffic,
     private readonly labels: () => Record<string, string>,
     private readonly added: (provider: ProviderId) => boolean,
-    private readonly githubToken: () => string | undefined,
+    private readonly githubToken: (repository: string) => Promise<string | undefined>,
     /** Called when a build starts, ends, or is given up. */
     private readonly changed: () => void,
   ) {}
@@ -98,12 +102,12 @@ export class Bases {
    * A build that failed otherwise, such as with no VM to spare, leaves them as they were.
    */
   status(provider: ProviderId, size: VmSize, init?: InitScript, now = Date.now()): ProviderSetup {
-    const key = baseKey(provider, size, init?.repo);
+    const key = baseKey(provider, size, init && snapshotOwner(init));
     const build = this.building.get(key);
     const inTime = build && now - build.startedAt < build.limitMs;
     const failure = this.failures.get(key);
     const failed = failure && failure.script === init?.script ? failure : undefined;
-    if (this.store.base(provider, size, init?.repo)?.snapshot && !(init && failed?.broken && !build)) {
+    if (this.store.base(provider, size, init && snapshotOwner(init))?.snapshot && !(init && failed?.broken && !build)) {
       return { state: "ready", updatingSince: inTime ? build.startedAt : null };
     }
     if (inTime) return { state: "building", startedAt: build.startedAt };
@@ -127,17 +131,17 @@ export class Bases {
    */
   choose(provider: ProviderId, size: VmSize, t3Version: string, init?: InitScript): { from: string | null; rebuild: boolean } {
     if (!this.driver(provider).snapshot) return { from: null, rebuild: false };
-    return chooseBase(this.store.base(provider, size, init?.repo), baseStamp(t3Version, init), Date.now());
+    return chooseBase(this.store.base(provider, size, init && snapshotOwner(init)), baseStamp(t3Version, init), Date.now());
   }
 
   /** Whether a repository's snapshot is missing or made by another script. One only behind on T3 waits for its next new VM. */
   lacks(provider: ProviderId, size: VmSize, init: InitScript) {
     if (!this.supported(provider)) return false;
-    const base = this.store.base(provider, size, init.repo);
+    const base = this.store.base(provider, size, init && snapshotOwner(init));
     return !base?.snapshot || !base.stamp?.endsWith(`.${initHash(init)}`);
   }
 
-  /** Forgets a snapshot a VM could not start from, which may be gone or belong to another account. */
+  /** Forgets a snapshot VMs cannot start from: it may be gone, belong to another account, or be in another region. */
   failed(provider: ProviderId, size: VmSize, snapshot: string, repo = "") {
     if (this.store.base(provider, size, repo)?.snapshot !== snapshot) return;
     this.store.saveBase(provider, size, { snapshot: null, stamp: null, createdAt: null }, repo);
@@ -146,8 +150,9 @@ export class Bases {
   }
 
   /**
-   * Deletes replaced snapshots. A provider can refuse while VMs made from one still exist (E2B), so each stays on
-   * record until its delete goes through: on the next build, or once a VM of the provider is deleted.
+   * Deletes snapshots no longer used. A provider can refuse while VMs made from one still exist (E2B) or while it is
+   * still being saved (ComputeSDK), so each stays on record until its delete goes through: on the next start or build,
+   * or once a VM of the provider sleeps or is deleted.
    */
   async sweep(provider: ProviderId) {
     const retired = this.store.retiredSnapshots(provider);
@@ -187,6 +192,22 @@ export class Bases {
     if (!base?.builder || (await this.removed(provider, size, base.builder, repo))) this.store.deleteBase(provider, size, repo);
     // The build VM stays on record so `reap` deletes it on the next start.
     else this.store.saveBase(provider, size, { snapshot: null, stamp: null, createdAt: null }, repo);
+  }
+
+  /**
+   * The provider's region changed. Snapshots stay in the region they were made in, so none is used again, and a build
+   * under way in the old one is abandoned: it stops at its next step and deletes whatever it made.
+   */
+  move(provider: ProviderId) {
+    const own = (key: string) => key.startsWith(`${provider}:`);
+    for (const [key, { abort }] of this.building) {
+      if (!own(key)) continue;
+      abort.abort();
+      this.building.delete(key);
+    }
+    for (const key of this.failures.keys()) if (own(key)) this.failures.delete(key);
+    for (const { size, repo, snapshot } of this.store.bases(provider)) if (snapshot) this.failed(provider, size, snapshot, repo);
+    void this.reap(provider);
   }
 
   /**
@@ -245,12 +266,12 @@ export class Bases {
    * no VM to spare) does not keep holding its provider back. With an older snapshot on record it is tried again later,
    * except when a repository's script failed, which it would again. A changed script always gets a try, and stops a
    * build of the one it replaces. `renew` replaces a snapshot only for its outdated checkout, so one without a checkout
-   * counts as failed.
+   * counts as failed, and waits longer for its next try.
    */
   rebuild(provider: ProviderId, size: VmSize, t3Version: string | Promise<string>, retry = false, init?: InitScript, renew = false) {
     // A lookup that fails after this returns early must not count as unhandled. A build awaits it itself.
     if (typeof t3Version !== "string") t3Version.catch(() => {});
-    const key = baseKey(provider, size, init?.repo);
+    const key = baseKey(provider, size, init && snapshotOwner(init));
     const running = this.building.get(key);
     if (running) {
       if (running.script !== init?.script) {
@@ -261,7 +282,8 @@ export class Bases {
     }
     const failure = this.failures.get(key);
     if (failure && !retry && failure.script === init?.script) {
-      if (failure.broken || !this.store.base(provider, size, init?.repo)?.snapshot || Date.now() - failure.at < baseRetryMs) return;
+      const waitMs = renew && failure.renew ? renewRetryMs : baseRetryMs;
+      if (failure.broken || !this.store.base(provider, size, init && snapshotOwner(init))?.snapshot || Date.now() - failure.at < waitMs) return;
     }
     // Logged so a failing provider shows on the console too, not only in the dashboard. Reasons are an error's first
     // line, and a build VM holds none of anyone's sign-ins.
@@ -270,7 +292,7 @@ export class Bases {
     console.log(`[base ${key}] build started`);
     const abort = new AbortController();
     const limitMs = init ? repoSetupLimitMs : baseSetupLimitMs;
-    const limit = setTimeout(() => this.giveUp(provider, size, abort, limitMs, init), limitMs);
+    const limit = setTimeout(() => this.giveUp(provider, size, abort, limitMs, init, renew), limitMs);
     const done = this.build(provider, size, t3Version, abort.signal, init, renew)
       .then(
         (built) => {
@@ -281,7 +303,7 @@ export class Bases {
           // Given up already, and a newer build may run under the same key.
           if (abort.signal.aborted) return;
           const reason = failureReason(provider, error);
-          this.failures.set(key, { at: Date.now(), reason, script: init?.script, broken: error instanceof InitScriptFailed });
+          this.failures.set(key, { at: Date.now(), reason, script: init?.script, broken: error instanceof InitScriptFailed, renew });
           console.error(`[base ${key}] build failed after ${took()}: ${reason}`);
         },
       )
@@ -301,13 +323,13 @@ export class Bases {
    * Stops waiting for a build stuck past its limit: it counts as failed and its VM is deleted. The stuck call
    * may still return later; the build then stops at its next step and deletes whatever it made.
    */
-  private giveUp(provider: ProviderId, size: VmSize, abort: AbortController, limitMs: number, init?: InitScript) {
-    const key = baseKey(provider, size, init?.repo);
+  private giveUp(provider: ProviderId, size: VmSize, abort: AbortController, limitMs: number, init?: InitScript, renew = false) {
+    const key = baseKey(provider, size, init && snapshotOwner(init));
     const reason = tookTooLong(limitMs);
     if (this.building.get(key)?.abort !== abort) return;
     abort.abort();
     this.building.delete(key);
-    this.failures.set(key, { at: Date.now(), reason, script: init?.script, broken: false });
+    this.failures.set(key, { at: Date.now(), reason, script: init?.script, broken: false, renew });
     console.error(`[base ${key}] build given up after ${limitMs / 60_000} minutes`);
     this.record(provider, buildOperation(size, init), "error", undefined, reason);
     this.changed();
@@ -328,7 +350,7 @@ export class Bases {
   /** False when the provider was removed before the build began. Stops at its next step once `signal` aborts. */
   private async build(provider: ProviderId, size: VmSize, pending: string | Promise<string>, signal: AbortSignal, init?: InitScript, renew = false) {
     const driver = this.driver(provider);
-    const repo = init?.repo ?? "";
+    const repo = (init && snapshotOwner(init)) ?? "";
     const started = performance.now();
     try {
       const t3Version = await pending;
@@ -340,7 +362,8 @@ export class Bases {
       const leftover = this.store.base(provider, size, repo)?.builder;
       if (leftover) await this.remove(provider, size, leftover, repo);
       const key = `base-${crypto.randomUUID().replaceAll("-", "").slice(0, 12)}`;
-      const input = { key, size: sizeOf(provider, size), labels: this.labels(), ports: [t3Port] };
+      if (init?.hosts && !providers[provider].features.limitsInternet) throw new Error(`${providers[provider].label} cannot limit internet access.`);
+      const input = { key, size: sizeOf(provider, size), labels: this.labels(), ports: [t3Port], hosts: init?.hosts };
       const plain = init && this.store.base(provider, size)?.snapshot;
       const box = plain
         ? await driver.create(input, plain).catch((error: unknown) => {
@@ -360,7 +383,7 @@ export class Bases {
           if (!init) return;
           await runInitScript(box, init, undefined, signal);
           // Without it the snapshot still has the tools, and new VMs clone the repository themselves.
-          const problem = await saveCheckout(box, init, this.githubToken(), signal);
+          const problem = await saveCheckout(box, init, init.tokenless ? undefined : await this.githubToken(init.name), signal);
           if (problem) this.record(provider, `clone ${init.name} into its snapshot`, "error", undefined, problem);
           if (problem && renew) throw new Error(problem);
           if (problem) return;

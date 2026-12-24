@@ -10,7 +10,17 @@ export interface InitScript {
   /** The same as its project or rule writes it. */
   name: string;
   script: string;
+  /** It is kept separate without the GitHub token, so no VM its script ran on may have had it either. */
+  tokenless?: boolean;
+  /** The only hosts its VMs reach, when its internet access is limited. The VM its snapshot is built on holds its code too. */
+  hosts?: string[];
 }
+
+/**
+ * Whose snapshot a repository's VMs start from, as `base_snapshots.repo` has it. One without the token is another, so none
+ * starts from a snapshot made while the token was within its script's reach.
+ */
+export const snapshotOwner = ({ repo, tokenless }: InitScript) => (tokenless ? `${repo} without token` : repo);
 
 /** The script a repository can hold itself, in its root. */
 export const initFileName = "vb-init.sh";

@@ -1,6 +1,6 @@
 import type { ClientSocket, T3Gateway, Upgrade } from "../gateway/http.ts";
 import type { OpenSocket } from "../runtime.ts";
-import type { WatchUpgrade } from "../watch/watch.ts";
+import type { RelayUpgrade } from "../gateway/relay.ts";
 
 /**
  * `OpenSocket` on Workers, whose `new WebSocket` cannot send headers: the upgrade is a `fetch` with them, over
@@ -78,8 +78,8 @@ export function upgrader(gateway: T3Gateway): Upgrade {
   };
 }
 
-/** Accepts relayed streams' sockets (watch pages', preview tabs') in the Durable Object, the same way as T3 clients'. */
-export function watchUpgrader(): WatchUpgrade {
+/** Accepts relayed streams' sockets (preview tabs', dev servers') in the Durable Object, the same way as T3 clients'. */
+export function relayUpgrader(): RelayUpgrade {
   return (request, viewer) => {
     if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") return null;
     const { 0: client, 1: server } = new WebSocketPair();
@@ -96,13 +96,15 @@ export function watchUpgrader(): WatchUpgrade {
     viewer.opened({
       send: (data) => server.send(data),
       close: (code, reason) => {
-        // Closing a socket the page already closed throws.
+        // Closing a socket the client already closed throws.
         try {
           server.close(code, reason);
         } catch {}
       },
     });
-    const init: WorkersResponseInit = { status: 101, webSocket: client };
+    // A browser that asks for a subprotocol, such as Vite's, drops a socket that answers none. Bun answers the first too.
+    const protocol = request.headers.get("sec-websocket-protocol")?.split(",")[0]?.trim();
+    const init: WorkersResponseInit = { status: 101, webSocket: client, ...(protocol ? { headers: { "sec-websocket-protocol": protocol } } : {}) };
     return new Response(null, init);
   };
 }

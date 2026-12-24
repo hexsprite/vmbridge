@@ -348,6 +348,34 @@ describe("rpc", () => {
     expect(b.payload.threadId).toBe(a.payload.threadId);
   });
 
+  test("a repository kept separate starts nothing new on the VM it shared, and nothing without a repository starts on its own", async () => {
+    const traffic = { record: () => {} } as unknown as Traffic;
+    const store = new Store(openDatabase(":memory:"), testEncryption);
+    const settings = new Settings(store.db);
+    const separate = { github: false, agent: null };
+    settings.set("repoRules", [{ repo: "acme/app", provider: null, size: null, separate }]);
+    store.insertVm({ id: "own1", provider: "boxd", name: "own1", size: "2x8", state: "ready", createdAt: 0, own: { repo: "acme/app", separate } });
+    store.insertVm({ id: "old1", provider: "boxd", name: "old1", size: "2x8", state: "ready", createdAt: 1 });
+    for (const vmId of ["own1", "old1"]) store.saveSnapshot(vmId, "config", { environment: { environmentId: vmId } });
+    for (const [id, name] of [["p1", "app"], ["p2", "web"]] as const) {
+      store.insertProject({ id, url: `https://github.com/acme/${name}.git`, branch: null, title: name, createdAt: 0 });
+      store.addProjectVm(id, "old1");
+      store.setCheckout(id, "old1", `/workspace/${name}`);
+    }
+    store.setThreadVm("old-thread", "old1");
+    store.saveSnapshot("old1", "scheduled_tasks", { tasks: [{ id: "task", projectId: "p2", enabled: false }, { id: "own-task", projectId: "p1", enabled: false }] });
+    const fleet = Object.assign(new EventEmitter(), { backend: () => undefined, any: async () => "old1" }) as unknown as Fleet;
+    const hub = new Hub(store, settings, fleet, traffic, unmeasured);
+    expect(hub.homeVm()).toBe("old1");
+    expect((await hub.prepare("projects.ensureScratch", {}, true)).vmId).toBe("old1");
+    const launch = { projectId: "p1", message: "Go on", parentThreadId: "old-thread" };
+    await expect(hub.prepare("orchestration.launchThread", launch, true)).rejects.toThrow("New threads of app cannot start on old1.");
+    expect((await hub.prepare("orchestration.launchThread", { ...launch, projectId: "p2" }, true)).vmId).toBe("old1");
+    // An automation already there can still be changed, but none moves in.
+    expect(await hub.scheduleTarget("scheduledTasks.upsert", { id: "own-task", projectId: "p1" })).toBe("old1");
+    await expect(hub.scheduleTarget("scheduledTasks.upsert", { id: "task", projectId: "p1" })).rejects.toThrow("Make a new automation");
+  });
+
   test("a project's branch list adds the branches only its other VMs have, and a launch from one goes to a VM that has it", async () => {
     const traffic = { record: () => {} } as unknown as Traffic;
     const store = new Store(openDatabase(":memory:"), testEncryption);

@@ -1,4 +1,4 @@
-import { githubHeaders } from "../github.ts";
+import { githubHeaders, type GitHubToken } from "../github.ts";
 import type { ProjectRow } from "../store.ts";
 import type { Wire } from "./types.ts";
 
@@ -130,7 +130,7 @@ export class RemoteBranches {
   private readonly hosts = new Map<string, { running: number; waiting: (() => void)[] }>();
 
   constructor(
-    private readonly githubToken: () => string | undefined,
+    private readonly githubToken: GitHubToken,
     private readonly resolve?: Resolve,
   ) {}
 
@@ -151,12 +151,12 @@ export class RemoteBranches {
     return branches;
   }
 
-  private lookup(url: string): Promise<Branches> {
+  private async lookup(url: string): Promise<Branches> {
     const github = githubName(url);
     if (!github) return lsRemote(url, { resolve: this.resolve });
     // Git's own protocol lists every branch in one request and has no API rate limit. The REST API is the fallback,
     // and explains a private or missing repository better.
-    const token = this.githubToken();
+    const token = await this.githubToken(github);
     return lsRemote(`https://github.com/${github}.git`, { token, resolve: this.resolve }).catch(() => this.github(github, token));
   }
 
