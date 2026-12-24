@@ -1203,8 +1203,11 @@ export class Hub extends EventEmitter<HubEvents> {
     // A cwd naming only a project is also a new thread's composer. Its first message goes where placement puts the
     // thread, which need not be the primary, and waiting for that VM's wake makes T3 show the send as slow.
     const { vms, projects } = cwd ? this.targets({ cwd }) : { vms: new Set<string>(), projects: [] };
-    const next = !vms.size && projects.length === 1 ? this.fleet.nextThreadVm(projects[0]!.id) : null;
+    const project = !vms.size && projects.length === 1 ? projects[0] : undefined;
+    const next = project ? this.fleet.nextThreadVm(project.id) : null;
     if (next && next !== routed) this.prewake(next, "new thread");
+    // Every VM is full. Like an early wake, this is only a guess that a message follows.
+    if (project && !next && (!this.budget || this.budget.allowsEarlyWake())) this.fleet.createEarly(project.id);
     const vmId = routed ?? this.fleet.connected()[0];
     const backend = vmId ? this.fleet.backend(vmId) : undefined;
     if (vmId && backend) {

@@ -1884,8 +1884,7 @@ describe("checkpoints", () => {
 describe("placing new threads", () => {
   /** A project already on its primary VM, and the live turns placement sees on each VM (2 vCPUs each). */
   async function placed() {
-    const context = setup();
-    context.fleet.onConnect = async () => {};
+    const context = idleFleet();
     context.store.insertProject({ id: "p1", url: "https://github.com/acme/app.git", branch: null, title: "app", createdAt: 0 });
     const turns = new Map<string, number>();
     context.fleet.load = (vm): VmLoad => ({ vmId: vm.id, awake: Boolean(context.fleet.backend(vm.id)), turns: turns.get(vm.id) ?? 0, vcpus: 2, memory: null, disk: null });
@@ -1917,6 +1916,109 @@ describe("placing new threads", () => {
     expect(second).not.toBe(primary);
     expect(fleet.nextThreadVm("p1")).toBe(second);
     expect((await placeThread()).vmId).toBe(second);
+  });
+
+  test("with every VM full, one created early takes the next thread, however often it is asked for", async () => {
+    const { primary, turns, fleet, store, events, driver, box, placeThread } = await placed();
+    fleet.createEarly("p1");
+    expect(events).toEqual(["create", "wake"]);
+
+    turns.set(primary, 4);
+    const creating = gate();
+    driver.create = async () => (events.push("create"), await creating.promise, box);
+    fleet.createEarly("p1");
+    fleet.createEarly("p1");
+    // Sent before it is there.
+    const placing = placeThread();
+    await until(() => events.length === 3);
+    creating.release();
+    const { vmId, notice } = await placing;
+    expect(notice).toBeNull();
+    expect(vmId).not.toBe(primary);
+    fleet.createEarly("p1");
+    expect(events).toEqual(["create", "wake", "create", "wake"]);
+    expect(store.project("p1")?.vms.map((entry) => entry.vmId)).toEqual([primary, vmId]);
+  });
+
+  test("one created early and not used sleeps once idle, and is woken early for a later thread", async () => {
+    const { primary, turns, fleet, store, events, hub, t3, placeThread } = await placed();
+    turns.set(primary, 4);
+    fleet.createEarly("p1");
+    await until(() => store.vms().length === 2 && store.vms().every((vm) => vm.state === "ready"));
+    const early = store.vms().find((vm) => vm.id !== primary)!.id;
+    expect(store.project("p1")?.vms).toHaveLength(1);
+    expect(fleet.nextThreadVm("p1")).toBe(early);
+
+    // The primary's threads keep it awake.
+    const release = fleet.lease(primary);
+    t3.state.shell = { threads: [] };
+    await hub.sweep(Date.now() + 60_000);
+    expect(store.vm(early)?.state).toBe("ready");
+    await hub.sweep(Date.now() + 6 * 60_000);
+    expect([store.vm(early)?.state, store.vm(primary)?.state]).toEqual(["sleeping", "ready"]);
+    release();
+
+    events.length = 0;
+    fleet.createEarly("p1");
+    expect(fleet.nextThreadVm("p1")).toBe(early);
+    expect(await placeThread()).toEqual({ vmId: early, notice: null });
+    expect(events).toEqual(["wake"]);
+  });
+
+  test("a VM that cannot be created early is not asked for again, by typing or by the thread, and leaves nothing behind", async () => {
+    const { primary, turns, fleet, store, driver, events, placeThread } = await placed();
+    turns.set(primary, 4);
+    const creating = gate();
+    driver.create = async () => {
+      events.push("create");
+      await creating.promise;
+      throw new Error("Quota exceeded.");
+    };
+    events.length = 0;
+    fleet.createEarly("p1");
+    const placing = placeThread();
+    creating.release();
+    expect((await placing).vmId).toBe(primary);
+    fleet.createEarly("p1");
+    expect((await placeThread()).notice).not.toBeNull();
+    expect(events).toEqual(["create"]);
+    expect(store.vms().map((vm) => vm.id)).toEqual([primary]);
+  });
+
+  test("when the provider is down as a VM is created early, the thread still gets one on the next provider", async () => {
+    const { primary, turns, fleet, store, settings, driver, box, events, placeThread } = await placed();
+    settings.set("providers", ["boxd", "e2b"]);
+    turns.set(primary, 4);
+    const boxd = { ...driver, create: async () => (events.push("create"), Promise.reject(new SandboxError("boxd is down.", { provider: "boxd", code: "unavailable" }))) };
+    const e2b = { ...driver, create: async () => (events.push("create elsewhere"), box) };
+    fleet.driver = (provider) => (provider === "boxd" ? boxd : e2b) as unknown as Driver;
+    events.length = 0;
+    fleet.createEarly("p1");
+    await until(() => store.vms().length === 1 && events.length === 1);
+    await Bun.sleep(5);
+    fleet.createEarly("p1");
+    expect(events).toEqual(["create"]);
+    const { vmId, notice } = await placeThread();
+    expect(store.vm(vmId)?.provider).toBe("e2b");
+    expect(notice).toContain("could not create a VM");
+    expect(events.filter((event) => event.startsWith("create"))).toEqual(["create", "create", "create elsewhere"]);
+  });
+
+  test("nothing is created early with the budget spent, or on machines the user picked that are all in use", async () => {
+    const { primary, turns, fleet, events } = await placed();
+    turns.set(primary, 4);
+    events.length = 0;
+    const definition = providers.boxd;
+    definition.machineCount = () => 1;
+    try {
+      fleet.createEarly("p1");
+    } finally {
+      delete definition.machineCount;
+    }
+    fleet.refusal = () => "VM Bridge reached this month's budget.";
+    fleet.createEarly("p1");
+    await Bun.sleep(10);
+    expect(events).toEqual([]);
   });
 
   test("a full VM gets a second one like it, which holds the same project under the same ID", async () => {

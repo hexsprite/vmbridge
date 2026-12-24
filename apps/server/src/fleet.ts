@@ -241,6 +241,10 @@ export class Fleet extends EventEmitter<FleetEvents> {
   private readonly codexGiven = new WeakMap<Box, string>();
   /** VMs installing a new T3 version while the old one still serves. */
   private readonly installingT3 = new Set<string>();
+  /** VMs being created before a thread needs them (see `createEarly`), by `provider:size`. */
+  private readonly early = new Map<string, Promise<string>>();
+  /** When creating one early last failed, by `provider:size`. */
+  private readonly earlyFailedAt = new Map<string, number>();
   /** When adding a VM to each project last failed. */
   private readonly overflowFailedAt = new Map<string, number>();
   /** When each provider was last checked for untracked VMs, and the check running now. */
@@ -1811,7 +1815,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
 
   /**
    * The VM a new thread of this project would go to now, for waking it early: the primary while it still needs the
-   * project set up, else the one `placeThread` would choose. Null when placement would add a VM, or there is no project.
+   * project set up, else the one `placeThread` would choose. Null when placement would create a VM, or there is no project.
    */
   nextThreadVm(projectId: string): string | null {
     const project = this.store.project(projectId);
@@ -1819,7 +1823,36 @@ export class Fleet extends EventEmitter<FleetEvents> {
     if (!project || !primary) return null;
     if (!primary.checkoutPath) return primary.vmId;
     const choice = this.threadChoice(project, primary.vmId, new Set());
-    return choice?.kind === "use" ? choice.load.vmId : null;
+    if (choice?.kind === "use") return choice.load.vmId;
+    const like = choice && this.store.vm(primary.vmId);
+    return (like && roomiest(this.shareable(project, like).map(this.load))?.vmId) || null;
+  }
+
+  /**
+   * Starts creating the VM `placeThread` would create for this project's next thread, which then takes it, or waits for
+   * it. Does nothing when a VM has room, or one like it is being created already. Unused, it sleeps once idle, with room
+   * for any later thread.
+   */
+  createEarly(projectId: string) {
+    const project = this.store.project(projectId);
+    const primary = project && primaryVm(project);
+    const like = primary?.checkoutPath ? this.store.vm(primary.vmId) : undefined;
+    if (!project || !like || this.settingUp(like.provider) || this.nextThreadVm(projectId)) return;
+    const { provider, size } = like;
+    const key = `${provider}:${size}`;
+    const retryAt = (this.earlyFailedAt.get(key) ?? -Infinity) + overflowRetryMs;
+    if (this.early.has(key) || Date.now() < retryAt || this.threadChoice(project, like.id, new Set())?.kind !== "create") return;
+    this.traffic.record({ kind: "system", operation: "Creating a VM early: new thread", provider });
+    const creating = this.create({ provider, size, discardOnError: true })
+      .then((vm) => vm.id)
+      .finally(() => this.early.delete(key));
+    this.early.set(key, creating);
+    creating.then(
+      // One that cannot be set up counts as this project's attempt, as when a thread added it.
+      (vmId) => this.ensure(vmId).catch(() => this.overflowFailedAt.set(projectId, Date.now())),
+      // Typing on does not try again. The thread still does, as another provider may have room.
+      () => this.earlyFailedAt.set(key, Date.now()),
+    );
   }
 
   private project(projectId: string): ProjectRow {
@@ -1907,7 +1940,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
   private async createFor(target: { provider: ProviderId; size: VmSize }, progress: (detail: string) => void, signal: AbortSignal | undefined, discardOnError: boolean) {
     const { existingMachines, label } = providers[target.provider];
     progress(existingMachines ? `Starting one of your ${label} instances` : `Creating a VM on ${label}`);
-    return (await this.create({ ...target, signal, discardOnError })).id;
+    return this.early.get(`${target.provider}:${target.size}`) ?? (await this.create({ ...target, signal, discardOnError })).id;
   }
 
   /** A VM on the first of `alternatives` with one to share or that can create one. Undefined when none can. */

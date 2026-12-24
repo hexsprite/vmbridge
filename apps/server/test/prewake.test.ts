@@ -34,6 +34,7 @@ function setup(files?: FileTrees, budget?: ConstructorParameters<typeof Hub>[5])
 
   const backends = new Map<string, Backend>([["vm2", { call: async () => null } as unknown as Backend]]);
   const woken: string[] = [];
+  const created: string[] = [];
   const fleet = Object.assign(new EventEmitter(), {
     backend: (id: string) => backends.get(id),
     connected: () => [...backends.keys()],
@@ -45,6 +46,7 @@ function setup(files?: FileTrees, budget?: ConstructorParameters<typeof Hub>[5])
     },
     // Placement keeps p1's new threads on its primary, vm1.
     nextThreadVm: (projectId: string) => (projectId === "p1" ? "vm1" : null),
+    createEarly: (id: string) => void created.push(id),
   }) as unknown as Fleet;
   const traffic = { record: () => {} } as unknown as Traffic;
   const hub = new Hub(store, new Settings(store.db), fleet, traffic, unmeasured, budget);
@@ -61,7 +63,7 @@ function setup(files?: FileTrees, budget?: ConstructorParameters<typeof Hub>[5])
       call("orchestration.dispatchCommand", { type: "thread.visit", commandId: crypto.randomUUID(), threadId, visitedAt: new Date().toISOString(), ...(opened && { opened }) });
     return { call, visit };
   };
-  return { woken, client, hub };
+  return { woken, created, client, hub };
 }
 
 const upload = { type: "file", name: "notes.txt", mimeType: "text/plain", sizeBytes: 3 };
@@ -99,6 +101,15 @@ describe("waking a thread's VM before its message", () => {
     Object.assign(hub.fleet, { nextThreadVm: () => "vm3" });
     expect(await client().call("server.refreshProviders", { cwd: "/projects/p1/app", workspaceSnapshotsOnDemand: true })).toBe("Success");
     expect(woken).toEqual(["vm1", "vm3"]);
+  });
+
+  test("opening a new thread's composer with every VM full starts creating one, unless the month's budget is spent", async () => {
+    for (const within of [true, false]) {
+      const { created, client, hub } = setup(undefined, { allowsEarlyWake: () => within, notice: () => null, refusal: () => null });
+      Object.assign(hub.fleet, { nextThreadVm: () => null });
+      expect(await client().call("server.refreshProviders", { cwd: "/projects/p1/app", workspaceSnapshotsOnDemand: true })).toBe("Success");
+      expect(created).toEqual(within ? ["p1"] : []);
+    }
   });
 
   test("refreshing agents with no workspace, as the model picker does, wakes nothing", async () => {
