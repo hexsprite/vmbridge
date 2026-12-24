@@ -12,7 +12,6 @@ import {
   type VmSize,
 } from "@vmbridge/contracts";
 import { agentName } from "./gateway/agents.ts";
-import type { Hub } from "./gateway/hub.ts";
 import { githubName } from "./gateway/repos.ts";
 import { sizeOf } from "./providers/index.ts";
 import type { Store, VmEvent } from "./store.ts";
@@ -77,7 +76,7 @@ export function analyticsReport(
   from: number,
   until: number,
   timeZone: string,
-  modelName: ReturnType<Hub["modelNames"]>,
+  modelName: (agent: string | null, model: string) => string,
   now = Date.now(),
 ): AnalyticsReport {
   const to = Math.min(until, now);

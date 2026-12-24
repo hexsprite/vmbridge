@@ -171,6 +171,28 @@ describe("report", () => {
   });
 });
 
+test("a model keeps the name its agent gave it when a later report leaves it out", async () => {
+  const store = new Store(openDatabase(":memory:"), testEncryption);
+  store.insertVm({ id: "vm1", provider: "boxd", name: "vm1", size: "2x8", state: "ready", createdAt: 0 });
+  const codex = (models: Wire[]) => [{ instanceId: "codex", driver: "codex", enabled: true, models }];
+  let report: (providers: Wire[]) => void = () => {};
+  const backend = {
+    call: async () => ({ environment: { orchestrationProtocolVersion: 2 }, providers: codex([]) }),
+    request: (tag: string, _payload: unknown, handler: (frame: unknown) => void) => {
+      if (tag === "subscribeServerConfig") report = (providers) => handler({ _tag: "Chunk", values: [{ type: "providerStatuses", payload: { providers } }] });
+      return () => {};
+    },
+  } as unknown as Backend;
+  const fleet = Object.assign(new EventEmitter(), { backend: () => backend, touch: () => {} }) as unknown as Fleet;
+  const hub = new Hub(store, new Settings(store.db), fleet, { record: () => {} } as unknown as Traffic, { get: () => null, lastDisk: () => null });
+  await fleet.onConnect("vm1", backend);
+  expect(hub.modelName("codex", "gpt-6.2-sol")).toBe("GPT 6.2 Sol");
+  report(codex([{ slug: "gpt-6.2-sol", name: "GPT-6.2-Sol" }]));
+  expect(hub.modelName("codex", "gpt-6.2-sol")).toBe("GPT-6.2-Sol");
+  report(codex([]));
+  expect(hub.modelName("codex", "gpt-6.2-sol")).toBe("GPT-6.2-Sol");
+});
+
 describe("turns from the shell", () => {
   test("each run is recorded once with its repository, agent and model", async () => {
     const store = new Store(openDatabase(":memory:"), testEncryption);

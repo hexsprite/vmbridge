@@ -176,6 +176,8 @@ export class Hub extends EventEmitter<HubEvents> {
   private readonly wokenForUpdate = new Set<string>();
   /** The release `updateForModels` last installed or tried to, by VM and agent instance, so each is tried once. */
   private readonly triedReleases = new Map<string, string>();
+  /** Models' names, by agent instance and model ID (see `learnModels`). */
+  private readonly modelNames = new Map<string, string>();
   /** Threads a VM reported that belong to another VM, logged once each. */
   private readonly refusedClaims = new Set<string>();
   /** The merged shell as last built, with what it was built from (see `shell`). */
@@ -216,6 +218,9 @@ export class Hub extends EventEmitter<HubEvents> {
     this.configs = store.snapshots<ServerConfig>("config");
     const fallback = settings.get("fallbackConfig");
     if (fallback && !this.configs.size) this.configs.set(fallback.vmId, fallback.config);
+    // The latest report last, so its names win.
+    const reportedAt = (config: ServerConfig) => Math.max(0, ...(config.providers ?? []).map(checkedAt));
+    for (const config of [...this.configs.values()].sort((a, b) => reportedAt(a) - reportedAt(b))) this.learnModels(config);
     this.schedules = store.snapshots<ScheduledTasks>("scheduled_tasks");
     this.sequence = settings.get("shellSequence");
     fleet.onConnect = (vmId, backend) => this.attach(vmId, backend);
@@ -303,6 +308,7 @@ export class Hub extends EventEmitter<HubEvents> {
       this.settings.set("fallbackConfig", null);
     }
     this.configs.set(vmId, config);
+    this.learnModels(config);
     this.store.saveSnapshot(vmId, "config", config);
     this.feedbackModes.set(vmId, (config.settings?.agentFeedback as Wire | undefined)?.mode);
     // Before the VM counts as awake, so the turns that woke it already use the mode.
@@ -323,7 +329,9 @@ export class Hub extends EventEmitter<HubEvents> {
             current.settings = (event.payload as { settings: Wire }).settings;
           }
           const latest = this.configs.get(vmId);
-          if (latest) this.store.saveSnapshot(vmId, "config", latest);
+          if (!latest) continue;
+          this.learnModels(latest);
+          this.store.saveSnapshot(vmId, "config", latest);
         }
         this.emit("config");
       },
@@ -1099,27 +1107,24 @@ export class Hub extends EventEmitter<HubEvents> {
     });
   }
 
-  /**
-   * Names models as their agent lists them, for one pass over many threads. Every VM's last report counts, the latest
-   * first, so a model newer releases dropped, or one of an agent that is switched off, keeps its name.
-   */
-  modelNames() {
-    const names = new Map<string, string>();
-    return (agent: string | null | undefined, model: string) => {
-      const key = `${agent}\n${model}`;
-      const name = names.get(key) ?? modelName(model, agent && this.listedModel(agent, model));
-      names.set(key, name);
-      return name;
-    };
+  /** A model's name as its agent lists it, or one made from its ID when no VM's agent ever did. */
+  modelName(instanceId: string | null | undefined, model: string) {
+    return modelName(model, this.modelNames.get(`${instanceId}\n${model}`));
   }
 
-  private listedModel(instanceId: string, id: string) {
-    const reports = [...this.configs.values()].flatMap((config) => config.providers?.filter((entry) => entry.instanceId === instanceId) ?? []);
-    for (const report of reports.sort((a, b) => checkedAt(b) - checkedAt(a))) {
-      const models = Array.isArray(report.models) ? (report.models as Wire[]) : [];
-      // Threads also keep names T3 takes for a model, such as "opus".
-      const listed = models.find((model) => model.slug === id) ?? models.find((model) => Array.isArray(model.aliases) && model.aliases.includes(id));
-      if (listed) return listed.name;
+  /**
+   * Keeps the names a VM's agents list their models by. A later report without one does not remove it: an agent lists no
+   * models while it starts, is signed out or is switched off, and drops the ones a new release replaced.
+   */
+  private learnModels(config: ServerConfig) {
+    for (const { instanceId, models } of config.providers ?? []) {
+      if (!Array.isArray(models)) continue;
+      const learn = (id: unknown, name: unknown) => {
+        if (typeof id === "string" && typeof name === "string") this.modelNames.set(`${instanceId}\n${id}`, name);
+      };
+      // Threads also keep the short names T3 takes for a model, such as "opus". Another model's own ID wins over one.
+      for (const { aliases, name } of models as Wire[]) if (Array.isArray(aliases)) for (const alias of aliases) learn(alias, name);
+      for (const { slug, name } of models as Wire[]) learn(slug, name);
     }
   }
 
@@ -1180,6 +1185,7 @@ export class Hub extends EventEmitter<HubEvents> {
             const merged = new Map((config.providers ?? []).map((entry) => [entry.instanceId, entry]));
             for (const entry of result.providers) merged.set(entry.instanceId, entry);
             config.providers = [...merged.values()];
+            this.learnModels(config);
             this.store.saveSnapshot(vmId, "config", config);
           }
           const outcome = result.providers?.find((entry) => entry.instanceId === instanceId)?.updateState as Wire | undefined;
@@ -1230,6 +1236,7 @@ export class Hub extends EventEmitter<HubEvents> {
         const merged = new Map((config.providers ?? []).map((entry) => [entry.instanceId, entry]));
         for (const entry of result.providers) merged.set(entry.instanceId, entry);
         config.providers = [...merged.values()];
+        this.learnModels(config);
         this.store.saveSnapshot(vmId, "config", config);
       }
     }

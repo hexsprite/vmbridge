@@ -273,7 +273,7 @@ export class Admin {
       // Days split at the dashboard's midnights.
       const timeZone = new URL(request.url).searchParams.get("tz") || Intl.DateTimeFormat().resolvedOptions().timeZone;
       try {
-        return json(analyticsReport(store, this.deps.usage, from, to, timeZone, this.deps.hub.modelNames()));
+        return json(analyticsReport(store, this.deps.usage, from, to, timeZone, (agent, model) => this.deps.hub.modelName(agent, model)));
       } catch (error) {
         if (error instanceof RangeError) throw new BadRequest("Unknown time zone.");
         throw error;
@@ -831,7 +831,6 @@ export class Admin {
     const problems = this.deps.traffic.problems();
     // What T3 lists for each agent, from the VMs' last reports, such as its name.
     const agentReports = new Map(hub.agents().map((report) => [report.instanceId, report]));
-    const modelName = hub.modelNames();
     // How long each VM was awake in the last week, for how likely its provider is to take it back.
     const now = Date.now();
     const awakeMs = new Map<string, number>();
@@ -883,7 +882,7 @@ export class Admin {
               threadId: thread.id,
               title: String(thread.title ?? "Untitled"),
               projectId: typeof thread.projectId === "string" ? thread.projectId : null,
-              model: model ? modelName(instance, model) : null,
+              model: model ? hub.modelName(instance, model) : null,
               agent: driver ? { kind: agentKind(driver), name: report?.displayName ?? agentName(driver) } : null,
               activity: threadActivity(thread),
               updatedAt: typeof thread.updatedAt === "string" ? thread.updatedAt : null,
