@@ -32,7 +32,12 @@ app="target/VM Bridge.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$binary" "$app/Contents/MacOS/VM Bridge"
-cp assets/AppIcon.icns "$app/Contents/Resources/"
+# The icon: Assets.car has a light and a dark version, and AppIcon.icns is for a macOS that does not read those. After a
+# change to assets/AppIcon.icon, rebuild Assets.car here on a Mac with Xcode 26 or later:
+#   xcrun actool "$PWD/assets/AppIcon.icon" --compile "$TMPDIR" --app-icon AppIcon --platform macosx \
+#     --minimum-deployment-target 26.0 --optimization space --skip-app-store-deployment \
+#     --output-partial-info-plist /dev/null && mv "$TMPDIR/Assets.car" assets/
+cp assets/AppIcon.icns assets/Assets.car "$app/Contents/Resources/"
 # The fonts are inside the binary, and their license asks for its text beside every copy.
 cp assets/fonts/MONA-SANS-LICENSE assets/fonts/FRAGMENT-MONO-LICENSE "$app/Contents/Resources/"
 cat > "$app/Contents/Info.plist" <<EOF
@@ -44,6 +49,7 @@ cat > "$app/Contents/Info.plist" <<EOF
   <key>CFBundleName</key><string>VM Bridge</string>
   <key>CFBundleExecutable</key><string>VM Bridge</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
+  <key>CFBundleIconName</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$version</string>
   <key>CFBundleVersion</key><string>$version</string>
