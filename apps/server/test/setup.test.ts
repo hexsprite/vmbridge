@@ -1,10 +1,10 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Box } from "../src/providers/index.ts";
 import agents from "../src/vm/agents/package.json" with { type: "json" };
-import { prepareVm, settledRelease, setupStamp, startT3, t3Port, type VmCredentials } from "../src/vm/runtime.ts";
+import { prepareVm, removeOldT3, settledRelease, setupStamp, startT3, t3Port, type VmCredentials } from "../src/vm/runtime.ts";
 
 // A curl that logs every URL and answers only GitHub CLI release downloads, with a fake gh of the asked version,
 // and only when GH_DOWNLOADS is set, and nodejs.org from the folder NODE_DIST. Everything else fails, as GitHub's API
@@ -410,4 +410,98 @@ describe("VM setup", () => {
     expect(printed()).not.toContain("t3-session-secret");
     expect(readdirSync(vmFile("")).filter((name) => name.startsWith("t3-session-"))).toEqual([]);
   });
+});
+
+describe("old T3 versions", () => {
+  const versions = () => vmFile("t3-home/runtime/versions");
+  const kept = () => readdirSync(versions()).toSorted();
+  /** A version as T3's launcher leaves it, with a program that can run from it. */
+  const install = (version: string, { marker = version as string | null } = {}) => {
+    const folder = join(versions(), version);
+    mkdirSync(folder, { recursive: true });
+    copyFileSync("/bin/sleep", join(folder, "t3"));
+    chmodSync(join(folder, "t3"), 0o755);
+    if (marker !== null) writeFileSync(join(folder, ".install-complete"), `${marker}\n`);
+    return folder;
+  };
+  const npmHas = (version: string) => {
+    mkdirSync(vmFile("npm/lib/node_modules/t3"), { recursive: true });
+    writeFileSync(vmFile("npm/lib/node_modules/t3/package.json"), JSON.stringify({ version }));
+  };
+  const remove = () => Bun.spawnSync(["bash", "-c", local(removeOldT3)], { env }).exitCode;
+
+  test("go, except the one npm installed and one a process still runs from", () => {
+    for (const version of ["1.0.0", "1.1.0", "1.2.0", "1.3.0"]) install(version);
+    npmHas("1.3.0");
+    const running = Bun.spawn([join(versions(), "1.1.0", "t3"), "60"]);
+    const inside = Bun.spawn(["/bin/sleep", "60"], { cwd: join(versions(), "1.2.0") });
+    try {
+      expect(remove()).toBe(0);
+      expect(kept()).toEqual(["1.1.0", "1.2.0", "1.3.0"]);
+    } finally {
+      running.kill();
+      inside.kill();
+    }
+  });
+
+  test("a removal cut short is finished by the next one", () => {
+    install("1.0.0");
+    install(".pruned-1.0.0", { marker: "1.0.0" });
+    install("1.1.0");
+    npmHas("1.1.0");
+    expect(remove()).toBe(0);
+    expect(kept()).toEqual(["1.1.0"]);
+  });
+
+  test("leaves everything that is not a finished T3 version", () => {
+    npmHas("1.1.0");
+    install("1.1.0");
+    // A download under way, a folder and a file of someone's, and a version whose marker names another.
+    install("1.2.0.staging-abc", { marker: null });
+    install("1.0.0", { marker: null });
+    install("notes", { marker: "1.0.0" });
+    writeFileSync(join(versions(), "file"), "");
+    // A link to a version installed elsewhere.
+    const elsewhere = join(dir, "elsewhere", "0.9.0");
+    mkdirSync(elsewhere, { recursive: true });
+    writeFileSync(join(elsewhere, ".install-complete"), "0.9.0\n");
+    symlinkSync(elsewhere, join(versions(), "0.9.0"));
+    const before = kept();
+    expect(remove()).toBe(0);
+    expect(kept()).toEqual(before);
+    expect(existsSync(join(elsewhere, ".install-complete"))).toBe(true);
+  });
+
+  test("nothing goes when the installed version is unknown, T3's own installer runs there, or the folder is a link", () => {
+    install("1.0.0");
+    install("1.1.0");
+    expect(remove()).not.toBe(0);
+    npmHas("1.1.0");
+    writeFileSync(vmFile("t3-home/runtime/launchers"), "/usr/local/bin/t3\n");
+    expect(remove()).toBe(0);
+    expect(kept()).toEqual(["1.0.0", "1.1.0"]);
+
+    // The user's own T3 home in place of VM Bridge's.
+    rmSync(vmFile("t3-home/runtime/launchers"));
+    renameSync(vmFile("t3-home"), join(dir, "own"));
+    symlinkSync(join(dir, "own"), vmFile("t3-home"));
+    expect(remove()).not.toBe(0);
+    expect(kept()).toEqual(["1.0.0", "1.1.0"]);
+  });
+
+  test("T3 starts right away, and the clean-up does not hold its output open", async () => {
+    await prepareVm(box, "1.1.0", {}, "fingerprint");
+    install("1.0.0");
+    install("1.1.0");
+    npmHas("1.1.0");
+    writeFileSync(join(dir, "bin", "t3"), '#!/bin/sh\necho "started $*"\n');
+    // Its wait before cleaning up, cut short.
+    writeFileSync(join(dir, "bin", "sleep"), "#!/bin/sh\nexec /bin/sleep 1\n");
+    chmodSync(join(dir, "bin", "sleep"), 0o755);
+    const { stdout } = Bun.spawnSync(["bash", vmFile("start-t3.sh")], { env });
+    expect(stdout.toString()).toStartWith("started --base-dir ");
+    expect(kept()).toEqual(["1.0.0", "1.1.0"]);
+    for (let i = 0; i < 200 && kept().length > 1; i++) await Bun.sleep(50);
+    expect(kept()).toEqual(["1.1.0"]);
+  }, 15_000);
 });

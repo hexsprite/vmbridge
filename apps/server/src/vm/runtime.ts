@@ -332,6 +332,48 @@ export function setupStamp(t3Version: string) {
   return createHash("sha256").update(`${setupScript}\n${t3Version}`).digest("hex");
 }
 
+/** Where T3's npm launcher keeps every version it ever ran, 460 to 490 MB each. It never removes one. */
+const t3Versions = `${root}/t3-home/runtime/versions`;
+
+/**
+ * Removes the T3 versions nothing uses, by the rules of T3's own prune, which only runs for its installer. A folder goes
+ * only when T3's marker in it names that same version, it is not the version npm installed, which starts next, and no
+ * process runs from it. When any of that cannot be told, nothing goes. It is renamed first, so a removal cut short never
+ * leaves half a version that still has its marker; the next run finishes it.
+ */
+const removeOldT3Script = `const fs = require("fs");
+const { dirname, join } = require("path");
+const [versions, installed] = process.argv.slice(1);
+const { version } = JSON.parse(fs.readFileSync(installed, "utf8"));
+if (typeof version !== "string" || !version) process.exit(1);
+const runtime = dirname(versions);
+// A link on the way could lead to T3 versions that are not VM Bridge's.
+for (const dir of [versions, runtime, dirname(runtime)]) if (!fs.lstatSync(dir).isDirectory()) process.exit(1);
+// Anything else here is from T3's own installer or service, which then looks after the versions itself.
+if (fs.readdirSync(runtime).length !== 1) process.exit(0);
+const read = (get) => { try { return get(); } catch { return ""; } };
+const remove = (name) => fs.rmSync(join(versions, name), { recursive: true, force: true });
+const names = fs.readdirSync(versions).filter((name) => fs.lstatSync(join(versions, name)).isDirectory());
+for (const name of names) if (name.startsWith(".pruned-")) remove(name);
+const old = names.filter((name) => name !== version && read(() => fs.readFileSync(join(versions, name, ".install-complete"), "utf8")).trim() === name);
+if (!old.length) process.exit(0);
+const used = fs.readdirSync("/proc").filter((pid) => /^[0-9]+$/.test(pid)).flatMap((pid) => [
+  read(() => fs.readlinkSync("/proc/" + pid + "/exe")),
+  read(() => fs.readlinkSync("/proc/" + pid + "/cwd")) + "/",
+  ...read(() => fs.readFileSync("/proc/" + pid + "/cmdline", "utf8")).split("\\0"),
+]);
+// Without this process in it, the list cannot be trusted to hold the others.
+if (!used.includes(process.execPath)) process.exit(1);
+const real = fs.realpathSync(versions);
+for (const name of old) {
+  if (used.some((path) => path.includes(join(versions, name) + "/") || path.includes(join(real, name) + "/"))) continue;
+  fs.renameSync(join(versions, name), join(versions, ".pruned-" + name));
+  remove(".pruned-" + name);
+}`;
+
+/** Fails when it could not tell what to remove. */
+export const removeOldT3 = `node -e ${quote(removeOldT3Script)} ${t3Versions} ${root}/npm/lib/node_modules/t3/package.json`;
+
 // Sets only VMBRIDGE_ variables, which the dashboard cannot: assigning a name the env file exported would change it for T3
 // and its agents, and a value set in the dashboard would change the script.
 const startScript = `#!/bin/bash
@@ -347,6 +389,10 @@ if [ -f "$VMBRIDGE_RUNTIME" ]; then
   if [ -z "$VMBRIDGE_PID" ] || ! tr '\\0' ' ' < "/proc/$VMBRIDGE_PID/cmdline" 2>/dev/null | grep -q -- ${t3DataDir}; then rm -f "$VMBRIDGE_RUNTIME"; fi
 fi
 cd ${checkoutRoot}
+# In the background, once T3 is up and the server it replaced has ended. Whatever happens to it, T3 starts.
+if [ "$(ls -A ${t3Versions} 2>/dev/null | wc -l)" -gt 1 ]; then
+  ( { sleep 30; ${removeOldT3}; } < /dev/null > /dev/null 2>&1 & )
+fi
 exec t3 --base-dir ${t3DataDir} --host 0.0.0.0 --port ${t3Port} --no-browser
 `;
 
