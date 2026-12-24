@@ -364,10 +364,12 @@ npm install -g --prefix ~/.local vercel`}</Block>
               </p>
               <List
                 items={[
-                  "On providers with snapshots, VM Bridge runs the script once, saves the result, and starts the repository's new VMs from it. On Kubi, Vast.ai and AWS it runs once on each new VM, before the first thread starts.",
-                  "It runs before the repository is cloned, so it cannot use its files, and it is not given your sign-ins or environment variables. Leave passwords and keys out of it. Install the repository's own dependencies with a project script in T3 Code.",
+                  "On providers with snapshots, VM Bridge runs the script once, clones the repository, installs its packages, saves the result, and starts the repository's new VMs from it. A new VM then only fetches newer commits. A snapshot over a week old is made again when the repository next needs a VM. On Kubi, Vast.ai and AWS it runs once on each new VM, before the first thread starts.",
+                  "It runs before the repository is cloned, so it cannot use its files, and it is not given your sign-ins or environment variables. Leave passwords and keys out of it.",
+                  "Packages are installed when the repository has a bun, pnpm, Yarn or npm lockfile in its root and the VM has that package manager, so install bun, pnpm or Yarn in the script. They are left out when the lockfile has changed since. For those, for worktrees and for other languages, use a project script in T3 Code.",
+                  "The snapshot holds the repository's code but not your GitHub token, and only this repository's VMs start from it. It is kept in your account at the provider, where members of the same organization may be able to use it.",
                   "It runs with bash, stops at the first command that fails, and has 30 minutes. sudo works on every provider, and agents find what is in ~/.local/bin.",
-                  "When it fails, the dashboard shows why, and new VMs start without the tools. When only the snapshot could not be made, as on a plan with no VM to spare, the script runs on each new VM instead.",
+                  "When it fails, the dashboard shows why, and new VMs start without the tools. When the clone or the packages fail, the snapshot has the tools only. When only the snapshot could not be made, as on a plan with no VM to spare, the script runs on each new VM instead.",
                   "A change to the file is read within the hour, or when the repository next needs a VM. It reaches new VMs, not the ones a repository already has.",
                 ]}
               />

@@ -64,7 +64,9 @@ function setup() {
   settings.set("defaultProvider", "boxd");
   settings.set("t3Version", "1.0.0");
   const store = new Store(db, testEncryption);
-  const traffic = { record: () => {} } as unknown as Traffic;
+  const recorded: { operation?: string; status?: string; reason?: string }[] = [];
+  const traffic = { record: (entry: (typeof recorded)[number]) => void recorded.push(entry) } as unknown as Traffic;
+  const secrets = new Secrets(db, testEncryption);
   const agents = { vmSecrets: async () => ({}), adoptCodex: () => {} } as unknown as AgentAuth;
   const events: string[] = [];
   let boxes = 0;
@@ -83,10 +85,10 @@ function setup() {
     destroy: async (sandboxId: string) => void events.push(`destroy ${sandboxId}`),
     deleteCheckpoint: async (snapshot: string) => void events.push(`delete ${snapshot}`),
   };
-  const fleet = new Fleet(store, settings, new Secrets(db, testEncryption), traffic, agents, new Skills(db, testEncryption), openSocket);
+  const fleet = new Fleet(store, settings, secrets, traffic, agents, new Skills(db, testEncryption), openSocket);
   fleet.driver = () => driver as unknown as Driver;
   fleets.push(fleet);
-  return { fleet, store, settings, driver, events };
+  return { fleet, store, settings, secrets, recorded, driver, events };
 }
 
 describe("base snapshots", () => {
@@ -518,7 +520,7 @@ describe("a repository's own snapshot", () => {
     await prepare();
     expect(events).toEqual(["create sb1 from plain", "snapshot sb1 as snap1", "destroy sb1"]);
     expect(ran).toEqual(["sb1: install meteor"]);
-    expect(own(store)).toMatchObject({ snapshot: "snap1", stamp: baseStamp("1.0.0", { repo: "acme/app", script: "install meteor" }), builder: null });
+    expect(own(store)).toMatchObject({ snapshot: "snap1", stamp: baseStamp("1.0.0", { script: "install meteor" }), builder: null });
     expect(store.base("boxd", "2x8")?.snapshot).toBe("plain");
     expect(fleet.repoSetups()).toEqual([{ repo: "Acme/app", source: "dashboard", snapshot: { state: "ready", updatingSince: null } }]);
 
@@ -526,6 +528,50 @@ describe("a repository's own snapshot", () => {
     await fleet.create({ init: fleet.initScript(url)! });
     await fleet.create();
     expect(events).toEqual(["create sb2 from snap1", "create sb3 from plain"]);
+  });
+
+  /** Every program the build runs on its VM, in order. `fail` makes the clone fail. */
+  function programs(context: ReturnType<typeof opened>, fail = false) {
+    const { driver } = context;
+    const seen: string[] = [];
+    const create = driver.create;
+    driver.create = async (input, from) => {
+      const box = await create(input, from);
+      const run = box.run.bind(box) as (command: string, options?: { stdin?: string }) => ReturnType<Box["run"]>;
+      return Object.assign(box, {
+        run: async (command: string, options?: { stdin?: string }) => {
+          const program = options?.stdin ?? command;
+          seen.push(program);
+          if (fail && program.includes("clone --quiet")) return { ok: false, exitCode: 128, stdout: "", stderr: "fatal: repository not found", output: "" };
+          return run(command, options);
+        },
+      });
+    };
+    return seen;
+  }
+
+  test("also holds the repository, cloned after its script by the one program that gets the GitHub token", async () => {
+    const context = opened();
+    context.secrets.set("github.token", "ghp_secret");
+    const seen = programs(context);
+    context.setScript("install meteor");
+    await context.prepare();
+    const clone = seen.findIndex((program) => program.includes("clone --quiet"));
+    expect(seen[clone]).toContain("-- 'https://github.com/Acme/app.git' '/workspace/app'");
+    expect(seen.flatMap((program, index) => (program.includes("ghp_secret") ? [index] : []))).toEqual([clone]);
+    expect(seen.findIndex((program) => program.includes("echo started"))).toBeLessThan(clone);
+    expect(own(context.store)?.snapshot).toBe("snap1");
+  });
+
+  test("still holds the tools when the repository cannot be cloned, and the logs say why", async () => {
+    const context = opened();
+    const seen = programs(context, true);
+    context.setScript("install meteor");
+    await context.prepare();
+    expect(seen.some((program) => program.includes("rm -rf -- '/workspace/app'"))).toBe(true);
+    expect(own(context.store)?.snapshot).toBe("snap1");
+    expect(context.fleet.repoSetups()[0]?.snapshot).toEqual({ state: "ready", updatingSince: null });
+    expect(context.recorded).toContainEqual(expect.objectContaining({ operation: "clone Acme/app into its snapshot", status: "error", reason: expect.stringContaining("repository not found") }));
   });
 
   test("comes from the repository's vb-init.sh, unless a script is saved in the dashboard", async () => {

@@ -26,6 +26,7 @@ import type { VmLoad } from "../src/placement.ts";
 import { Store } from "../src/store.ts";
 import type { Traffic } from "../src/traffic.ts";
 import { T3Rejected } from "../src/vm/backend.ts";
+import { takeCheckout } from "../src/vm/saved-checkout.ts";
 import { programFiles } from "./vm-program.ts";
 import { testEncryption } from "./key.ts";
 
@@ -1344,6 +1345,18 @@ describe("placing new threads", () => {
     await fleet.sleep(own);
     expect(await fleet.place("p2")).toBe(own);
     expect(steps).toEqual(["install meteor", "clone acme/meteor", "clone acme/web"]);
+  });
+
+  test("a checkout the VM's snapshot came with is brought up to date before anything is cloned", async () => {
+    const { fleet, box } = await withScript();
+    const commands: string[] = [];
+    const run = box.run.bind(box);
+    box.run = ((command: string, options?: { stdin?: string }) => (commands.push(command), run(command, options))) as typeof box.run;
+    await fleet.place("p2");
+    const clone = commands.find((command) => command.includes("git clone"))!;
+    const take = clone.indexOf(takeCheckout("acme/meteor", "https://github.com/acme/meteor.git", "/workspace/meteor", null));
+    expect(take).toBeGreaterThan(0);
+    expect(take).toBeLessThan(clone.indexOf("git clone"));
   });
 
   test("no repository joins a VM while the setup script it was made for still runs there", async () => {

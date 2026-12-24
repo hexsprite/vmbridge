@@ -38,6 +38,7 @@ import {
   worktreeStateProgram,
   type WorktreeState,
 } from "./vm/opencode.ts";
+import { takeCheckout } from "./vm/saved-checkout.ts";
 import { syncSkills } from "./vm/skills.ts";
 import { checkoutRoot, cloneProgram, credentialsFingerprint, prepareVm, quote, readCodexAuth, root, runProgram, resolveT3Version, startT3, t3Port, writeCodexAuth, writeCredentials, type VmCredentials } from "./vm/runtime.ts";
 
@@ -291,6 +292,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       traffic,
       () => this.labels(),
       (provider) => this.settings.get("providers").includes(provider),
+      () => this.secrets.get("github.token"),
       () => this.emit("changed"),
     );
   }
@@ -535,12 +537,13 @@ export class Fleet extends EventEmitter<FleetEvents> {
    * neither, or is not on GitHub.
    */
   initScript(url: string): (InitScript & { source: RepoSetup["source"] }) | null {
-    const repo = githubName(url)?.toLowerCase();
-    if (!repo) return null;
+    const name = githubName(url);
+    if (!name) return null;
+    const repo = name.toLowerCase();
     const saved = this.ruleFor(url)?.setupScript;
-    if (saved) return { repo, script: saved, source: "dashboard" };
+    if (saved) return { repo, name, script: saved, source: "dashboard" };
     const file = this.store.initFile(repo)?.script;
-    return file ? { repo, script: file, source: "file" } : null;
+    return file ? { repo, name, script: file, source: "file" } : null;
   }
 
   /** Reads a repository's vb-init.sh again, unless a script saved in the dashboard replaces it. A failed read keeps the last one. */
@@ -2043,12 +2046,13 @@ printf '%s' "$base"`,
     }
   }
 
-  /** Clones the project into `path` (see `cloneProgram`). */
+  /** Clones the project into `path` (see `cloneProgram`), or brings the checkout its snapshot came with up to date. */
   private async clone(vmId: string, project: ProjectRow, path: string, signal?: AbortSignal) {
     const box = this.boxes.get(vmId);
     if (!box) throw new Error(`VM ${vmId} is not connected.`);
     const staging = `${root}/clone-${crypto.randomUUID()}`;
-    const command = `set -eu\n. ${root}/env\n${cloneProgram(project.url, path, project.branch, staging)}`;
+    const saved = takeCheckout(githubName(project.url)?.toLowerCase() ?? "", project.url, path, project.branch);
+    const command = `set -eu\n. ${root}/env\n${saved}\n${cloneProgram(project.url, path, project.branch, staging)}`;
     try {
       const result = await box.run(command, { timeoutMs: 10 * 60_000, signal });
       signal?.throwIfAborted();

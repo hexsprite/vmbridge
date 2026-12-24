@@ -5,6 +5,7 @@ import type { BaseSnapshot, Store } from "../store.ts";
 import type { Traffic } from "../traffic.ts";
 import { initHash, InitScriptFailed, runInitScript, type InitScript } from "./init-script.ts";
 import { prepareBase, setupStamp, t3Port } from "./runtime.ts";
+import { saveCheckout } from "./saved-checkout.ts";
 
 /** A base snapshot this old is rebuilt, so new VMs get recent agent CLIs, which setup installs at their latest. */
 export const baseMaxAgeMs = 7 * 24 * 60 * 60_000;
@@ -15,11 +16,17 @@ export const baseRetryMs = 10 * 60_000;
  * cannot hold its provider back, and Retry or a new key can start another.
  */
 export const baseSetupLimitMs = 15 * 60_000;
-/** The same for a repository's snapshot, whose build can first wait for the plain one, then runs a script (`initLimitMs`). */
-export const repoSetupLimitMs = 60 * 60_000;
+/**
+ * The same for a repository's snapshot, whose build can first wait for the plain one, then runs a script (`initLimitMs`),
+ * clones the repository and installs its packages.
+ */
+export const repoSetupLimitMs = 80 * 60_000;
 
-/** Identifies what a snapshot holds: what setup installs and, in a repository's own, what its script does. */
-export const baseStamp = (t3Version: string, init?: InitScript) => (init ? `${setupStamp(t3Version)}.${initHash(init)}` : setupStamp(t3Version));
+/**
+ * Identifies what a snapshot holds: what setup installs and, in a repository's own, what its script does. Not the
+ * checkout, which every new VM brings up to date.
+ */
+export const baseStamp = (t3Version: string, init?: Pick<InitScript, "script">) => (init ? `${setupStamp(t3Version)}.${initHash(init)}` : setupStamp(t3Version));
 
 const baseKey = (provider: ProviderId, size: VmSize, repo = "") => [provider, size, ...(repo ? [repo] : [])].join(":");
 
@@ -58,7 +65,9 @@ interface Build {
  * needs its own sign-ins and a T3 start. Built when a provider is added, on start, and in the background when a VM is
  * created without a current one.
  *
- * A repository with a setup script has its own, made from the plain one by running the script (see init-script.ts).
+ * A repository with a setup script has its own, made from the plain one by running the script (see init-script.ts), then
+ * cloning the repository and installing its packages (see saved-checkout.ts). It can hold private code: only the
+ * account or organization that made it can use it (see docs/PROVIDERS.md), and only this repository's VMs start from it.
  */
 export class Bases {
   private readonly building = new Map<string, Build>();
@@ -77,6 +86,7 @@ export class Bases {
     private readonly traffic: Traffic,
     private readonly labels: () => Record<string, string>,
     private readonly added: (provider: ProviderId) => boolean,
+    private readonly githubToken: () => string | undefined,
     /** Called when a build starts, ends, or is given up. */
     private readonly changed: () => void,
   ) {}
@@ -344,7 +354,11 @@ export class Bases {
       let snapshot: string;
       try {
         await prepareBase(box, t3Version, async () => {
-          if (init) await runInitScript(box, init, undefined, signal);
+          if (!init) return;
+          await runInitScript(box, init, undefined, signal);
+          // Without it the snapshot still has the tools, and new VMs clone the repository themselves.
+          const problem = await saveCheckout(box, init, this.githubToken(), signal);
+          if (problem) this.record(provider, `clone ${init.name} into its snapshot`, "error", undefined, problem);
         });
         signal.throwIfAborted();
         if (!driver.snapshot) throw new Error(`${provider} cannot snapshot a VM.`);

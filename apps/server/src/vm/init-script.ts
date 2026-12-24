@@ -7,6 +7,8 @@ import { put, quote, root, runProgram, vmPath, writes } from "./runtime.ts";
 export interface InitScript {
   /** `owner/name`, in lower case. */
   repo: string;
+  /** The same as its project or rule writes it. */
+  name: string;
   script: string;
 }
 
@@ -23,7 +25,7 @@ const pollTries = 3;
 const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
 
 /** Identifies what a script installs, to tell whether a VM or a snapshot has it. */
-export const initHash = ({ script }: InitScript) => sha256(script);
+export const initHash = ({ script }: Pick<InitScript, "script">) => sha256(script);
 
 /** The script itself failed, so running it again unchanged would fail again. */
 export class InitScriptFailed extends Error {}
@@ -67,8 +69,15 @@ echo "$code" > "$dir/exit.new" && mv "$dir/exit.new" "$dir/exit"
  * Runs a repository's script on a VM, unless this VM, or the snapshot it started from, already ran this one. It runs in
  * the background and is looked at until it ends, because providers cut commands short (Instabox after 10 minutes).
  * Throws `InitScriptFailed` with the end of its output when it fails or runs too long. `started` is called once it runs.
+ * `what` names it in errors.
  */
-export async function runInitScript(box: Box, init: InitScript, started: () => void = () => {}, signal?: AbortSignal, limitMs = initLimitMs) {
+export async function runInitScript(
+  box: Box,
+  { what = "setup script", ...init }: Pick<InitScript, "repo" | "script"> & { what?: string },
+  started: () => void = () => {},
+  signal?: AbortSignal,
+  limitMs = initLimitMs,
+) {
   const dir = `${root}/init/${sha256(init.repo).slice(0, 16)}`;
   const hash = initHash(init);
   const begin = [
@@ -92,13 +101,13 @@ export async function runInitScript(box: Box, init: InitScript, started: () => v
   ].join("\n");
   let answer = "running";
   try {
-    if ((await runProgram(box, begin.join("\n"), "Starting the setup script", 120_000, signal)).trim() === "done") return;
+    if ((await runProgram(box, begin.join("\n"), `Starting the ${what}`, 120_000, signal)).trim() === "done") return;
     started();
     const deadline = Date.now() + limitMs;
     for (let failures = 0; answer === "running"; ) {
-      if (Date.now() >= deadline) throw new InitScriptFailed(`The setup script took longer than ${Math.round(limitMs / 60_000)} minutes.`);
+      if (Date.now() >= deadline) throw new InitScriptFailed(`The ${what} took longer than ${Math.round(limitMs / 60_000)} minutes.`);
       try {
-        answer = (await runProgram(box, look, "Waiting for the setup script", (pollSeconds + 40) * 1000, signal)).trim();
+        answer = (await runProgram(box, look, `Waiting for the ${what}`, (pollSeconds + 40) * 1000, signal)).trim();
         failures = 0;
       } catch (error) {
         signal?.throwIfAborted();
@@ -107,17 +116,17 @@ export async function runInitScript(box: Box, init: InitScript, started: () => v
       }
     }
   } catch (error) {
-    await runProgram(box, kill, "Stopping the setup script", 30_000).catch(() => {});
+    await runProgram(box, kill, `Stopping the ${what}`, 30_000).catch(() => {});
     throw error;
   }
-  if (answer === "lost") throw new Error("The VM stopped the setup script before it was done.");
+  if (answer === "lost") throw new Error(`The VM stopped the ${what} before it was done.`);
   const code = answer.replace("exit ", "");
   if (code !== "0") {
-    const log = await runProgram(box, `tail -c 1500 ${dir}/log`, "Reading the setup script's output", 30_000).catch(() => "");
+    const log = await runProgram(box, `tail -c 1500 ${dir}/log`, `Reading the ${what}'s output`, 30_000).catch(() => "");
     // Bash names the script by its path here, which says nothing to anyone reading the error.
     const lines = log.trim().replaceAll(/\S*\/init\/[0-9a-f]{16}\/script: /g, "").split("\n");
-    throw new InitScriptFailed(`The setup script failed (exit ${code}): ${lines.at(-1) || "it printed nothing."}\n${lines.slice(0, -1).join("\n")}`.trim());
+    throw new InitScriptFailed(`The ${what} failed (exit ${code}): ${lines.at(-1) || "it printed nothing."}\n${lines.slice(0, -1).join("\n")}`.trim());
   }
   // Only what tells that it ran stays, so a snapshot carries no log.
-  await runProgram(box, `cd ${dir} && rm -rf script run log pid exit bin`, "Clearing up after the setup script", 30_000);
+  await runProgram(box, `cd ${dir} && rm -rf script run log pid exit bin`, `Clearing up after the ${what}`, 30_000);
 }
