@@ -5,7 +5,7 @@ import type { BaseSnapshot, Store } from "../store.ts";
 import type { Traffic } from "../traffic.ts";
 import { prepareBase, setupStamp, t3Port } from "./runtime.ts";
 
-/** A base snapshot this old is rebuilt, so new VMs get recent agent CLIs, which setup installs at their latest. */
+/** A base snapshot this old is rebuilt, so new VMs get a recent image from the provider. New agent CLIs and T3 versions rebuild it sooner. */
 export const baseMaxAgeMs = 7 * 24 * 60 * 60_000;
 /** How long to wait after a failed build before trying again, when an older snapshot is still on record. */
 export const baseRetryMs = 10 * 60_000;

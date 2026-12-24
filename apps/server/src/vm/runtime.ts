@@ -3,6 +3,7 @@ import type { AgentSecrets } from "../agent-auth/profiles.ts";
 import type { Encryption } from "../encryption.ts";
 import type { Box } from "../providers/index.ts";
 import { isNewer } from "../release.ts";
+import agents from "./agents/package.json" with { type: "json" };
 
 /** Everything VM Bridge installs or keeps lives here, on the disk that survives sleep. */
 export const root = "/workspace/.vmbridge";
@@ -197,6 +198,9 @@ export const installOpenCodeCli = `if ! ${cliReady}; then
   ) 9>${openCodeDir}/cli.lock
 fi`;
 
+/** An agent CLI's npm package at the version this VM Bridge release installs. */
+const agentPackage = (name: keyof typeof agents.dependencies) => `${name}@${agents.dependencies[name]}`;
+
 /**
  * Idempotent: installs Node when missing, the exact `t3` version, the agent CLIs, gh, and Git access. Connecting skips
  * it while the VM's stamp matches, so changing this text makes every VM run it once more.
@@ -254,9 +258,10 @@ fi
 mkdir -p ${openCodeDir}
 setsid nohup bash -c ${quote(installOpenCodeCli)} > ${openCodeDir}/install.log 2>&1 < /dev/null &
 
-# Images usually have Node and the agent CLIs already: install only what is missing. T3 goes first, on its own: its
-# npm launcher downloads T3's runtime on first use, which takes about as long as installing the agent CLIs, so that
-# download runs beside their npm install rather than during a request.
+# Images usually have Node and the agent CLIs already: install only what is missing, so an agent that is newer than the
+# version pinned here, as after an update from T3, stays. T3 goes first, on its own: its npm launcher downloads T3's
+# runtime on first use, which takes about as long as installing the agent CLIs, so that download runs beside their npm
+# install rather than during a request.
 npm_install() { npm install -g --prefix "$root/npm" --no-audit --no-fund --loglevel=error "$@"; }
 installed="$(node -p "require('$root/npm/lib/node_modules/t3/package.json').version" 2>/dev/null || true)"
 [ "$installed" = "$version" ] || npm_install "t3@$version"
@@ -267,15 +272,15 @@ t3_pid=$!
 # without it and reports success. One that does not run is installed again, once, after removing what npm left.
 agents_to_install() {
   agents=()
-  codex --version >/dev/null 2>&1 || agents+=(@openai/codex)
-  claude --version >/dev/null 2>&1 || agents+=(@anthropic-ai/claude-code)
+  codex --version >/dev/null 2>&1 || agents+=(${agentPackage("@openai/codex")})
+  claude --version >/dev/null 2>&1 || agents+=(${agentPackage("@anthropic-ai/claude-code")})
 }
 agents_to_install
 if [ \${#agents[@]} -gt 0 ]; then
   npm_install "\${agents[@]}"
   agents_to_install
   if [ \${#agents[@]} -gt 0 ]; then
-    for package in "\${agents[@]}"; do rm -rf "$root/npm/lib/node_modules/$package"; done
+    for package in "\${agents[@]}"; do rm -rf "$root/npm/lib/node_modules/\${package%@*}"; done
     npm_install "\${agents[@]}"
     agents_to_install
     [ \${#agents[@]} -eq 0 ] || { echo "\${agents[*]} installed but does not run, twice. Setup will try again on the next connect." >&2; exit 1; }
@@ -420,7 +425,7 @@ export function credentialsFingerprint(credentials: VmCredentials, encryption: E
 }
 
 /** Installs the OpenCode CLI unless the VM has it. Its output goes to stderr, as stdout is for reports. */
-const installOpenCode = `command -v opencode >/dev/null || npm install -g --prefix ${root}/npm --no-audit --no-fund --loglevel=error opencode-ai >&2`;
+const installOpenCode = `command -v opencode >/dev/null || npm install -g --prefix ${root}/npm --no-audit --no-fund --loglevel=error ${agentPackage("opencode-ai")} >&2`;
 
 /**
  * Writes a file atomically, creating its folder, from base64 on stdin. Its temporary file gets a new name every time:

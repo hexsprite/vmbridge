@@ -3,6 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Box } from "../src/providers/index.ts";
+import agents from "../src/vm/agents/package.json" with { type: "json" };
 import { prepareVm, settledRelease, setupStamp, startT3, t3Port, type VmCredentials } from "../src/vm/runtime.ts";
 
 // A curl that logs every URL and answers only GitHub CLI release downloads, with a fake gh of the asked version,
@@ -30,9 +31,9 @@ const fakeNpm = [
   "while [ $# -gt 0 ]; do",
   '  case "$1" in',
   '    --prefix) prefix="$2"; shift ;;',
-  "    @openai/codex|@anthropic-ai/claude-code)",
-  '      name=codex; [ "$1" = @openai/codex ] || name=claude',
-  '      mkdir -p "$prefix/bin" "$prefix/lib/node_modules/$1"',
+  "    @openai/codex@*|@anthropic-ai/claude-code@*)",
+  '      name=codex; [[ "$1" == @openai/codex@* ]] || name=claude',
+  '      mkdir -p "$prefix/bin" "$prefix/lib/node_modules/${1%@*}"',
   '      count=$(cat "$NPM_LOG.broken" 2>/dev/null || echo 0)',
   '      if [ "$count" -lt "${BROKEN:-0}" ]; then echo $((count + 1)) > "$NPM_LOG.broken"; code=1; else code=0; fi',
   '      printf \'#!/bin/sh\\nexit %s\\n\' "$code" > "$prefix/bin/$name"; chmod +x "$prefix/bin/$name" ;;',
@@ -94,6 +95,8 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
+const claudePackage = `@anthropic-ai/claude-code@${agents.dependencies["@anthropic-ai/claude-code"]}`;
+
 const log = (name: string) => (existsSync(join(dir, name)) ? readFileSync(join(dir, name), "utf8").trim().split("\n") : []);
 const vmFile = (path: string) => join(dir, ".vmbridge", path);
 
@@ -153,7 +156,7 @@ describe("VM setup", () => {
     // OpenCode's CLI installs in the background, and may or may not have started by the time the log is read.
     const installs = () => log("npm.log").filter((line) => !line.includes("@opencode/cli@"));
     await prepareVm(box, "1.0.0", {}, "fingerprint");
-    expect(installs()).toEqual([expect.stringMatching(/ t3@1\.0\.0$/), expect.stringMatching(/ @anthropic-ai\/claude-code$/)]);
+    expect(installs()).toEqual([expect.stringMatching(/ t3@1\.0\.0$/), expect.stringMatching(new RegExp(` ${claudePackage}$`))]);
     expect(readFileSync(vmFile("setup-stamp"), "utf8")).toBe(setupStamp("1.0.0"));
 
     await prepareVm(box, "1.0.0", {}, "fingerprint");
@@ -166,20 +169,33 @@ describe("VM setup", () => {
     expect(readFileSync(vmFile("setup-stamp"), "utf8")).toBe(setupStamp("1.0.1"));
   });
 
+  test("agent CLIs are pinned to exact versions, and one already on the VM is left as it is", async () => {
+    // A range would let npm pick a release nobody here has seen.
+    for (const version of Object.values(agents.dependencies)) expect(version).toMatch(/^\d+\.\d+\.\d+$/);
+
+    // Newer than the pin, as after an update from T3.
+    const newer = '#!/bin/sh\necho "999.0.0 (Claude Code)"\n';
+    mkdirSync(vmFile("npm/bin"), { recursive: true });
+    writeFileSync(vmFile("npm/bin/claude"), newer, { mode: 0o755 });
+    await prepareVm(box, "1.0.0", {}, "fingerprint");
+    expect(log("npm.log").filter((line) => line.includes("claude-code"))).toEqual([]);
+    expect(readFileSync(vmFile("npm/bin/claude"), "utf8")).toBe(newer);
+  });
+
   test("T3's runtime downloads while npm installs the agent CLIs, and setup waits for both", async () => {
     // A launcher that takes a moment to download, and an npm that notes when it runs. Each writes to the same log.
     writeFileSync(join(dir, "bin", "t3"), '#!/bin/sh\necho "t3 start" >> "$NPM_LOG"; sleep 1; echo "t3 done" >> "$NPM_LOG"\n');
     await prepareVm(box, "1.0.0", {}, "fingerprint");
     const order = log("npm.log").filter((line) => !line.includes("@opencode/cli@")).map((line) => line.replace(/^install .* /, "npm "));
-    expect(order.toSorted()).toEqual(["npm @anthropic-ai/claude-code", "npm t3@1.0.0", "t3 done", "t3 start"]);
+    expect(order.toSorted()).toEqual([`npm ${claudePackage}`, "npm t3@1.0.0", "t3 done", "t3 start"]);
     // The download starts once T3 is installed, and the agents' install starts before it ends.
     expect(order.indexOf("npm t3@1.0.0")).toBeLessThan(order.indexOf("t3 start"));
-    expect(order.indexOf("npm @anthropic-ai/claude-code")).toBeLessThan(order.indexOf("t3 done"));
+    expect(order.indexOf(`npm ${claudePackage}`)).toBeLessThan(order.indexOf("t3 done"));
     expect(readFileSync(vmFile("setup-stamp"), "utf8")).toBe(setupStamp("1.0.0"));
   }, 15_000);
 
   test("an agent CLI npm left without its binary is installed again, and setup fails if it still does not run", async () => {
-    const claudeInstalls = () => log("npm.log").filter((line) => line.endsWith(" @anthropic-ai/claude-code"));
+    const claudeInstalls = () => log("npm.log").filter((line) => line.endsWith(` ${claudePackage}`));
     env.BROKEN = "1";
     await prepareVm(box, "1.0.0", {}, "fingerprint");
     expect(claudeInstalls()).toHaveLength(2);
@@ -191,7 +207,7 @@ describe("VM setup", () => {
     rmSync(vmFile("npm/bin/claude"));
     env.BROKEN = "9";
     await expect(prepareVm(box, "1.0.1", {}, "fingerprint")).rejects.toThrow();
-    expect(runs.at(-1)!.stderr).toContain("@anthropic-ai/claude-code installed but does not run, twice.");
+    expect(runs.at(-1)!.stderr).toContain(`${claudePackage} installed but does not run, twice.`);
     expect(claudeInstalls()).toHaveLength(4);
     expect(readFileSync(vmFile("setup-stamp"), "utf8")).toBe(setupStamp("1.0.0"));
   });
