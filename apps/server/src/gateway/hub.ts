@@ -321,16 +321,18 @@ export class Hub extends EventEmitter<HubEvents> {
       (frame) => {
         for (const event of chunks(frame)) {
           const current = this.configs.get(vmId);
-          if (event.type === "snapshot") this.configs.set(vmId, event.config as ServerConfig);
-          else if (event.type === "providerStatuses" && current) {
+          if (event.type === "snapshot") {
+            const config = event.config as ServerConfig;
+            this.configs.set(vmId, config);
+            this.learnModels(config.providers);
+          } else if (event.type === "providerStatuses" && current) {
             current.providers = (event.payload as { providers: ProviderEntry[] }).providers;
+            this.learnModels(current.providers);
           } else if (event.type === "settingsUpdated" && current) {
             current.settings = (event.payload as { settings: Wire }).settings;
           }
           const latest = this.configs.get(vmId);
-          if (!latest) continue;
-          this.learnModels(latest.providers);
-          this.store.saveSnapshot(vmId, "config", latest);
+          if (latest) this.store.saveSnapshot(vmId, "config", latest);
         }
         this.emit("config");
       },
@@ -1113,7 +1115,8 @@ export class Hub extends EventEmitter<HubEvents> {
 
   /**
    * Keeps the names a VM's agents list their models by. A later report without one does not remove it: an agent lists no
-   * models while it starts, is signed out or is switched off, and drops the ones a new release replaced.
+   * models while it starts, is signed out or is switched off, and drops the ones a new release replaced. Only for reports
+   * that just came: an older one, learned again, would bring back names another VM has replaced since.
    */
   private learnModels(reports: ProviderEntry[] = []) {
     for (const { instanceId, models } of reports) {
@@ -1184,7 +1187,7 @@ export class Hub extends EventEmitter<HubEvents> {
             const merged = new Map((config.providers ?? []).map((entry) => [entry.instanceId, entry]));
             for (const entry of result.providers) merged.set(entry.instanceId, entry);
             config.providers = [...merged.values()];
-            this.learnModels(config.providers);
+            this.learnModels(result.providers);
             this.store.saveSnapshot(vmId, "config", config);
           }
           const outcome = result.providers?.find((entry) => entry.instanceId === instanceId)?.updateState as Wire | undefined;
@@ -1235,7 +1238,7 @@ export class Hub extends EventEmitter<HubEvents> {
         const merged = new Map((config.providers ?? []).map((entry) => [entry.instanceId, entry]));
         for (const entry of result.providers) merged.set(entry.instanceId, entry);
         config.providers = [...merged.values()];
-        this.learnModels(config.providers);
+        this.learnModels(result.providers);
         this.store.saveSnapshot(vmId, "config", config);
       }
     }

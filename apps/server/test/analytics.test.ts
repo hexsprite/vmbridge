@@ -193,6 +193,28 @@ test("a model keeps the name its agent gave it when a later report leaves it out
   expect(hub.modelName("codex", "gpt-6.2-sol")).toBe("GPT-6.2-Sol");
 });
 
+test("a VM's new settings do not bring back a model name another VM has replaced", async () => {
+  const store = new Store(openDatabase(":memory:"), testEncryption);
+  for (const id of ["vm1", "vm2"]) store.insertVm({ id, provider: "boxd", name: id, size: "2x8", state: "ready", createdAt: 0 });
+  const streams: ((event: Wire) => void)[] = [];
+  const backend = {
+    call: async () => ({ environment: { orchestrationProtocolVersion: 2 } }),
+    request: (tag: string, _payload: unknown, handler: (frame: unknown) => void) => {
+      if (tag === "subscribeServerConfig") streams.push((event) => handler({ _tag: "Chunk", values: [event] }));
+      return () => {};
+    },
+  } as unknown as Backend;
+  const fleet = Object.assign(new EventEmitter(), { backend: () => backend, touch: () => {} }) as unknown as Fleet;
+  const hub = new Hub(store, new Settings(store.db), fleet, { record: () => {} } as unknown as Traffic, { get: () => null, lastDisk: () => null });
+  await fleet.onConnect("vm1", backend);
+  await fleet.onConnect("vm2", backend);
+  const reports = (name: string) => ({ type: "providerStatuses", payload: { providers: [{ instanceId: "codex", driver: "codex", enabled: true, models: [{ slug: "gpt-6.2-sol", name }] }] } });
+  streams[0]!(reports("GPT-6.2 Preview"));
+  streams[1]!(reports("GPT-6.2-Sol"));
+  streams[0]!({ type: "settingsUpdated", payload: { settings: {} } });
+  expect(hub.modelName("codex", "gpt-6.2-sol")).toBe("GPT-6.2-Sol");
+});
+
 test("after a restart, each agent's models have the names of its latest report on any VM", () => {
   const store = new Store(openDatabase(":memory:"), testEncryption);
   const config = (claude: [string, string], codex: [string, string]) => ({
