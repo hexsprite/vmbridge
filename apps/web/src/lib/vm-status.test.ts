@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { ProjectInfo, SessionActivity, VmInfo, VmSession } from "@vmbridge/contracts";
-import { costNow, fleetCost, interrupts, nextAction, restartInterrupts, startAction, unusedVms, vmFilters, vmRank, vmStatus, vmSubtitle, vmTitle, startLabel, works } from "./vm-status.ts";
+import { canMove, canSleep, canWake, costNow, fleetCost, interrupts, nextAction, restartInterrupts, startAction, unusedVms, vmFilters, vmRank, vmStatus, vmSubtitle, vmTitle, startLabel, works } from "./vm-status.ts";
 
 const now = 1_800_000_000_000;
 const min = 60_000;
@@ -49,6 +49,7 @@ const vm = (over: Partial<VmInfo>): VmInfo => ({
   fullDisk: null,
   move: null,
   movedTo: null,
+  movingFrom: null,
   cost: { hourly: 0.036, diskOnly: false, month: { amount: 1, partial: false } },
   ...over,
 });
@@ -193,4 +194,20 @@ test("VMs unused for 14 days are the ones to look at for deleting, most expensiv
     now,
   );
   expect(listed.map((entry) => entry.id)).toEqual(["awake", "disk", "new", "unknown", "free"]);
+});
+
+test("a VM that moves says how far it is, and the old one that it is only kept", () => {
+  const move = { provider: "daytona", providerLabel: "Daytona", step: "copying", copied: { bytes: 43, total: 100 }, note: null } as const;
+  const leaving = vm({ state: "starting", move });
+  expect(vmStatus(leaving, now).label).toBe("Moving to Daytona, 43%");
+  expect([canSleep(leaving), canWake(leaving), canMove(leaving), nextAction(leaving)]).toEqual([false, false, false, null]);
+  // Once it failed, everything is as before.
+  const failed = vm({ move: { ...move, step: "failed", copied: null, note: "It broke." } });
+  expect([canSleep(failed), canMove(failed), status(failed)[0]]).toEqual([true, true, "Idle, sleeps in 2 min"]);
+  const old = vm({ state: "sleeping", movedTo: "vm-a on Daytona", projects: [] });
+  expect(status(old)).toEqual(["Old VM, asleep", "Moved to vm-a on Daytona"]);
+  expect([canWake(old), canMove(old), nextAction(old)]).toEqual([false, false, "delete"]);
+  // It would not sleep: neither a wake nor another try at creating it is offered.
+  const awake = vm({ ...old, state: "error", lastConnectedAt: 2, lastSleptAt: 1 });
+  expect([startAction(awake), nextAction(awake)]).toEqual([null, "sleep"]);
 });

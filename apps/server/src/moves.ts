@@ -163,6 +163,18 @@ export class Moves {
     return { provider, providerLabel: providers[provider].label, step, note, copied: step === "copying" && this.running?.vmId === vmId ? this.copied : null };
   }
 
+  /** Where the work of an old VM is now, such as "vm-3f2a1c on Daytona". */
+  leftFor({ movedTo }: VmRow) {
+    const vm = movedTo && this.store.vmLabel(movedTo);
+    return vm ? `${vm.name} on ${providers[vm.provider].label}` : null;
+  }
+
+  /** The name of the VM whose move is filling this one. */
+  filledFrom(vmId: string) {
+    const move = this.store.moveWith(vmId);
+    return move?.newVmId === vmId ? (this.store.vmLabel(move.vmId)?.name ?? null) : null;
+  }
+
   /**
    * The VM, or throws why it may not move at all, wherever to. Asked as a move starts, and again just before the VM's
    * files leave it, as a move can wait half an hour for its agents.

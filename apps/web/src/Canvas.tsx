@@ -16,7 +16,7 @@ import {
   type NodeProps,
 } from "@xyflow/react";
 import { HugeiconsIcon } from "@hugeicons/react";
-import { Add01Icon, Alert02Icon, Cancel01Icon, CenterFocusIcon, Delete02Icon, InformationCircleIcon, LaptopIcon, Message01Icon, Moon02Icon, PowerIcon, ZoomInIcon, ZoomOutIcon } from "@hugeicons/core-free-icons";
+import { Add01Icon, Alert02Icon, ArrowDataTransferHorizontalIcon, Cancel01Icon, CenterFocusIcon, Delete02Icon, InformationCircleIcon, LaptopIcon, Message01Icon, Moon02Icon, PowerIcon, ZoomInIcon, ZoomOutIcon } from "@hugeicons/core-free-icons";
 import type { BridgeUpdate, ClientInfo, GpuStats, Overview, ProjectInfo, ProviderId, SessionAgent, TrafficEvent, Usage, VmInfo, VmSize, VmStats } from "@vmbridge/contracts";
 import {
   ContextMenu,
@@ -41,13 +41,14 @@ import { toast } from "sonner";
 import { useAction } from "@/hooks/use-action";
 import { sinceText } from "@/lib/devices";
 import { cn } from "@/lib/utils";
-import { actionLabel, canSleep, costNow, isAwake, removeLabel, sleepAction, startAction, vmStatus, vmSubtitle, vmTitle, type VmAction } from "@/lib/vm-status";
+import { actionLabel, canMove, canSleep, costNow, isAwake, moving, removeLabel, sleepAction, startAction, vmStatus, vmSubtitle, vmTitle, type VmAction } from "@/lib/vm-status";
 import { ago, api, useTick } from "./api.ts";
 import { Logo, ProjectIcon, ProviderLogo } from "./brand.tsx";
 import { SizeOption } from "./price.tsx";
 import { CopyButton } from "./CopyButton.tsx";
 import { VmLogsLink } from "./Logs.tsx";
 import { LargestFolders } from "./LargestFolders.tsx";
+import { MoveStatus, openMove } from "./MoveVm.tsx";
 import { ConnectOpenCode } from "./OpenCode.tsx";
 import { AgentAvatar, OpenCodeSessionItem, T3SessionItem } from "./SessionRow.tsx";
 import { RecentStarts, StartLine, StartSteps } from "./VmStarts.tsx";
@@ -274,7 +275,7 @@ function VmCard({ data }: NodeProps<VmNode>) {
           </span>
         ))}
         {projects.length > shown.length && <span className="pl-6">+{projects.length - shown.length} more</span>}
-        {projects.length === 0 && <span>No repository yet</span>}
+        {projects.length === 0 && <span>{vm.movedTo ? `Moved to ${vm.movedTo}` : vm.movingFrom ? `${vm.movingFrom} is moving here` : "No repository yet"}</span>}
         {vm.progress && <StartLine progress={vm.progress} />}
         {vm.state === "error" && vm.error && <p className="line-clamp-2 text-xs text-destructive">{vm.error}</p>}
         {vm.state !== "error" && vm.problem && <p className="line-clamp-2 text-xs text-destructive">{vm.problem}</p>}
@@ -585,8 +586,14 @@ function CanvasMenu({
                 {actionLabel(start, target)}
               </ContextMenuItem>
             )}
+            {canMove(target) && (
+              <ContextMenuItem onSelect={() => openMove(target.id)}>
+                <HugeiconsIcon icon={ArrowDataTransferHorizontalIcon} strokeWidth={1.75} />
+                Move to another provider
+              </ContextMenuItem>
+            )}
             <ContextMenuSeparator />
-            <ContextMenuItem variant="destructive" onSelect={() => onAct("delete", [target])}>
+            <ContextMenuItem variant="destructive" disabled={moving(target)} onSelect={() => onAct("delete", [target])}>
               <HugeiconsIcon icon={Delete02Icon} strokeWidth={1.75} />
               {removeLabel([target])}
             </ContextMenuItem>
@@ -862,6 +869,7 @@ export function VmDetails({
           {status.kind === "working" && status.detail && <p className="text-[13px] text-muted-foreground">{status.detail}</p>}
         </div>
         {vm.progress && <StartSteps progress={vm.progress} />}
+        <MoveStatus vm={vm} />
         {vm.error && <p className="rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-[13px] text-destructive">{vm.error}</p>}
         {vm.state === "error" && vm.fullDisk && <LargestFolders vm={vm} folders={vm.fullDisk} />}
         {vm.state !== "error" && vm.problem && (
@@ -875,6 +883,12 @@ export function VmDetails({
             </div>
           ))}
         </dl>
+        {canMove(vm) && !vm.move && (
+          <Button variant="outline" size="sm" className="self-start" onClick={() => openMove(vm.id)}>
+            <HugeiconsIcon icon={ArrowDataTransferHorizontalIcon} data-icon="inline-start" strokeWidth={1.75} />
+            Move to another provider
+          </Button>
+        )}
         {vm.spotRisk && vm.spotRisk.reasons.length > 0 && (
           <p className={cn("rounded-lg border p-3 text-[13px]", vm.spotRisk.level === "high" ? "border-warning/40 bg-warning/10" : "text-muted-foreground")}>{vm.spotRisk.reasons.join(" ")}</p>
         )}
@@ -882,7 +896,7 @@ export function VmDetails({
         {awake && <Resources stats={vm.stats} now={now} />}
         <section className="flex flex-col gap-2">
           <h3 className="text-xs font-medium text-muted-foreground">Repositories</h3>
-          {projects.length === 0 && <p className="text-[13px] text-muted-foreground">None yet. Clone one from T3.</p>}
+          {projects.length === 0 && <p className="text-[13px] text-muted-foreground">{vm.movedTo || vm.movingFrom ? "None." : "None yet. Clone one from T3."}</p>}
           <ItemGroup className="gap-1.5">
             {projects.map((project) => (
               <Item key={project.id} variant="outline" size="sm">
@@ -930,7 +944,7 @@ export function VmDetails({
             {actionLabel(sleep, vm)}
           </Button>
         )}
-        <Button variant="destructive" size="lg" className="flex-1" disabled={busy} onClick={() => onAct("delete", [vm])}>
+        <Button variant="destructive" size="lg" className="flex-1" disabled={busy || moving(vm)} onClick={() => onAct("delete", [vm])}>
           <HugeiconsIcon icon={Delete02Icon} data-icon="inline-start" strokeWidth={1.75} />
           {removeLabel([vm])}
         </Button>

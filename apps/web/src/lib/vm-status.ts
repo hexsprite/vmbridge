@@ -52,6 +52,12 @@ function highMemory({ stats }: VmInfo) {
   return stats.memory ? `High memory, ${gb(stats.memory.used)} of ${gb(stats.memory.total)} GB` : "High memory";
 }
 
+/** On its way to another provider. The server refuses to put it to sleep, wake it or delete it until that ends. */
+export const moving = ({ move }: VmInfo) => move !== null && move.step !== "failed" && move.step !== "done";
+
+/** Whether it can move now. */
+export const canMove = (vm: VmInfo) => vm.sandboxId !== null && !vm.movedTo && !vm.movingFrom && !moving(vm) && vm.state !== "provisioning";
+
 const quoted = (title: string) => `“${title}”`;
 
 /** Why a VM is in its state. The list, the canvas and the details all show this. */
@@ -60,6 +66,13 @@ export function vmStatus(vm: VmInfo, now: number): VmStatus {
   // What a VM on its way up does right now.
   const step = vm.progress?.steps.at(-1)?.name;
   const latest = sessions.toSorted((a, b) => b.updatedAt - a.updatedAt)[0]?.title ?? (vm.projects.length === 0 ? "No repository yet" : null);
+  if (vm.move && moving(vm)) {
+    const { copied, providerLabel } = vm.move;
+    const share = copied?.total ? `, ${Math.floor((copied.bytes / copied.total) * 100)}%` : "";
+    return { kind: "starting", label: `Moving to ${providerLabel}${share}`, detail: latest };
+  }
+  if (vm.movingFrom && vm.state !== "error") return { kind: "starting", label: "Being filled", detail: `${vm.movingFrom} is moving here` };
+  if (vm.movedTo && vm.state === "sleeping") return { kind: "asleep", label: "Old VM, asleep", detail: `Moved to ${vm.movedTo}` };
   switch (vm.state) {
     case "provisioning":
       // A VM on a machine the user already has (AWS) is started, never created.
@@ -151,12 +164,12 @@ export const works = (vm: VmInfo) => isAwake(vm) && (sessionsOf(vm).some(runs) |
 
 /** Without a sandbox there is nothing to wake or put to sleep: the provider refused to create it. */
 const failedWithSandbox = (vm: VmInfo) => vm.state === "error" && vm.sandboxId !== null;
-export const canSleep = (vm: VmInfo) => isAwake(vm) || failedWithSandbox(vm);
+export const canSleep = (vm: VmInfo) => !moving(vm) && (isAwake(vm) || failedWithSandbox(vm));
 /** A sleep, or taking back one that waits for the VM's work. */
 export const sleepAction = (vm: VmInfo): "sleep" | "cancel-sleep" | null => (!canSleep(vm) ? null : vm.sleepWhenDone ? "cancel-sleep" : "sleep");
-export const canWake = (vm: VmInfo) => vm.state === "sleeping" || failedWithSandbox(vm);
+export const canWake = (vm: VmInfo) => !moving(vm) && !vm.movedTo && !vm.movingFrom && (vm.state === "sleeping" || failedWithSandbox(vm));
 /** What brings up a VM that is not awake: a wake, or making it again when it was never created. */
-export const startAction = (vm: VmInfo): "wake" | "create" | null => (canWake(vm) ? "wake" : vm.state === "error" ? "create" : null);
+export const startAction = (vm: VmInfo): "wake" | "create" | null => (canWake(vm) ? "wake" : vm.state === "error" && vm.sandboxId === null ? "create" : null);
 export const startLabel = (vm: VmInfo) => (vm.state === "error" && !mayStillRun(vm) ? "Try again" : "Wake");
 
 /** Deleting a VM on a machine the user already has (AWS) keeps the machine, so it is a release. */
@@ -169,7 +182,10 @@ export const actionLabel = (action: NonNullable<ReturnType<typeof nextAction>> |
   action === "delete" ? removeLabel([vm]) : action === "cancel-sleep" ? "Cancel sleep" : action === "wake" || action === "create" ? startLabel(vm) : "Sleep";
 
 /** The one most useful thing to do with the VM now. Null while it starts. */
-export const nextAction = (vm: VmInfo) => (isAwake(vm) || mayStillRun(vm) ? sleepAction(vm) : startAction(vm));
+export function nextAction(vm: VmInfo) {
+  if (vm.movedTo && vm.state === "sleeping") return "delete";
+  return isAwake(vm) || mayStillRun(vm) ? sleepAction(vm) : startAction(vm);
+}
 
 const hourly = new Intl.NumberFormat(undefined, { style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: 3 });
 

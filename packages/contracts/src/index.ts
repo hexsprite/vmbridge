@@ -488,8 +488,10 @@ export interface VmInfo {
   fullDisk: VmFolder[] | null;
   /** The move to another provider this VM is in, or its last one while there is something to say about it. */
   move: VmMove | null;
-  /** This is the old VM a move left asleep: the name of the VM that has its work now. It only waits to be deleted. */
+  /** This is the old VM a move left asleep: where its work is now, such as "vm-3f2a1c on Daytona". It only waits to be deleted. */
   movedTo: string | null;
+  /** This VM is new and being filled by a move: the name of the VM moving here. */
+  movingFrom: string | null;
 }
 
 /** What a VM costs, estimated in US dollars as the Usage page does. */

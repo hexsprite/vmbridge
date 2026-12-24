@@ -1109,11 +1109,12 @@ export class Admin {
           }),
           openCodeSessions,
           t3Version: vm.t3Version,
-          updatePending: fleet.behind(vm),
-          t3Update: fleet.t3Update(vm),
+          // An old VM never wakes, so nothing is on its way to it.
+          updatePending: !vm.movedTo && fleet.behind(vm),
+          t3Update: vm.movedTo ? null : fleet.t3Update(vm),
           stats: vm.state === "ready" || vm.state === "busy" ? this.deps.stats.get(vm.id) : null,
           peak: peaks.get(vm.id) ?? null,
-          skillsPending: this.skillsPending(vm, skills),
+          skillsPending: !vm.movedTo && this.skillsPending(vm, skills),
           problem: problems.vms.get(vm.id) ?? null,
           spotRisk: spotRisk(
             {
@@ -1128,7 +1129,8 @@ export class Admin {
           progress: fleet.progress(vm.id),
           fullDisk: fleet.fullDisk(vm.id),
           move: this.deps.moves.status(vm.id),
-          movedTo: vm.movedTo && (store.vmLabel(vm.movedTo)?.name ?? null),
+          movedTo: this.deps.moves.leftFor(vm),
+          movingFrom: this.deps.moves.filledFrom(vm.id),
         };
       });
     return {

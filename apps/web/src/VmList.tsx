@@ -261,7 +261,7 @@ function VmRow({
         {next && (
           <Button
             data-control="act"
-            variant={failed ? "default" : "outline"}
+            variant={next === "delete" ? "destructive" : failed ? "default" : "outline"}
             size="sm"
             className="relative z-10 aria-disabled:opacity-50"
             aria-label={`${label}: ${title}`}

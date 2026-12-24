@@ -16,6 +16,7 @@ import { Logo } from "./brand.tsx";
 import { Accounts } from "./Accounts.tsx";
 import { BudgetBanner } from "./Budget.tsx";
 import { Logs } from "./Logs.tsx";
+import { MoveDialog } from "./MoveVm.tsx";
 import { boxStyle, NavIndicator, useSlidingNav } from "./nav.tsx";
 import { Onboarding } from "./Onboarding.tsx";
 import { Settings, type SettingsTab } from "./Settings.tsx";
@@ -147,6 +148,7 @@ function Dashboard({ onLoggedOut }: { onLoggedOut: () => void }) {
         </div>
       </header>
       {overview && <VmMenu overview={overview} onOpen={(vm) => go({ view: "canvas", vm })} />}
+      {overview && <MoveDialog overview={overview} />}
       {overview && <BudgetBanner budget={overview.budget} onView={() => go({ view: "usage", tab: "costs" })} />}
 
       <div className="flex min-h-0 flex-1 flex-col sm:flex-row">
