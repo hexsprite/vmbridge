@@ -140,7 +140,7 @@ function Report({ report, added }: { report: UsageReport; added: string[] }) {
         </div>
         <p className="text-xs text-muted-foreground">
           Estimate from each provider's published prices, at full use of each VM's size
-          {report.vms.some((vm) => vm.machine) && ", or from the machine's own price on AWS and Vast.ai"}. Storage billed per GiB is not included
+          {report.vms.some((vm) => vm.machine && (vm.provider === "aws" || vm.provider === "vast")) && ", or from the machine's own price on AWS and Vast.ai"}. Storage billed per GiB is not included
           {report.total.partial && ", and + marks time without a known price"}.
           {report.repos.length > 0 && " A VM's cost is split over its repositories and threads by the turns they ran."}
         </p>

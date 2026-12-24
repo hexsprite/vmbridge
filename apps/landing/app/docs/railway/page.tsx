@@ -264,7 +264,7 @@ vb opencode`}</Block>
                   ],
                 ]}
               />
-              <p>Two more are optional:</p>
+              <p>Three more are optional:</p>
               <List
                 items={[
                   <>
@@ -280,6 +280,10 @@ vb opencode`}</Block>
                       AWS
                     </a>
                     , which is experimental.
+                  </>,
+                  <>
+                    <Code>VMBRIDGE_ENABLE_SSH_PROVIDER</Code>: set it to <Code>1</Code> to use your own Linux machines over SSH, which is experimental
+                    too.
                   </>,
                 ]}
               />

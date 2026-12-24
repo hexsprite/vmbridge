@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { networkInterfaces, tmpdir } from "node:os";
 import { join } from "node:path";
 import { devRelayHeaders, devRelayScript, findWorktreeProgram, fixWorktreeLinks, listWorktreesProgram, readWorktreeState, removeWorktreeProgram, worktreePath, worktreeStateProgram } from "../src/vm/opencode.ts";
 import { cloneProgram, fetchRefProgram, fetchRestProgram, partialClone, quote } from "../src/vm/runtime.ts";
@@ -277,13 +277,16 @@ describe("relaying a dev server on its VM", () => {
     dirs.push(dir);
     const [passwordFile, file] = [join(dir, "password"), join(dir, "relay")];
     writeFileSync(passwordFile, "secret");
-    const relay = Bun.spawn(["node", "-e", devRelayScript, "0", passwordFile, file], { stdio: ["ignore", "ignore", "inherit"] });
+    const relay = Bun.spawn(["node", "-e", devRelayScript, "0", passwordFile, file, "127.0.0.1"], { stdio: ["ignore", "ignore", "inherit"] });
     try {
       let port = "";
       for (let tries = 0; !port && tries < 100; tries++) {
         await Bun.sleep(50);
         port = (await Bun.file(file).exists()) ? (await Bun.file(file).text()).split("\t")[1]! : "";
       }
+      // On a machine the user owns it listens for that machine alone.
+      const network = Object.values(networkInterfaces()).flat().find((entry) => entry?.family === "IPv4" && !entry.internal)?.address;
+      if (network) await expect(fetch(`http://${network}:${port}/`)).rejects.toThrow();
       const ask = (headers: Record<string, string>) =>
         fetch(`http://127.0.0.1:${port}/`, { headers: { host: "box-4797.provider.dev", "x-forwarded-host": "box-4797.provider.dev", ...headers } });
       expect((await ask({ [devRelayHeaders.port]: String(dev.port) })).status).toBe(403);

@@ -8,6 +8,7 @@ import type { CreateInput, Provider, SandboxInfo } from "@opencoredev/sandbox-sd
 import { beadNative } from "../src/providers/bead-native.ts";
 import { boxdWeb, type BoxdWebClient } from "../src/providers/boxd-web.ts";
 import { sshSandbox, type RunOptions, type Transport } from "../src/providers/ssh.ts";
+import { sshMachineDriver } from "../src/providers/ssh-machine.ts";
 import { conformanceChecks, vitestExpect } from "./conformance.ts";
 import { connectFrame, fakeProvider, restoreProviders, type Call } from "./provider-fakes.ts";
 
@@ -99,6 +100,29 @@ function sshProvider(): Provider {
     files,
     previewUrl,
     native: (id) => ({ id }),
+  };
+}
+
+/** The user's own machines, each a folder here. Their claims and clean-up run as they would there. */
+function ownMachines(): Provider {
+  const machines = new Map(Array.from({ length: 8 }, (_, index) => [`user@machine-${index}:22`, new LocalVm(`machine-${index}`)]));
+  const transport: Transport = {
+    run: (address, command, options) => machines.get(address)!.run(command, options),
+    forward: async (_address, port) => port,
+    close: () => {},
+  };
+  const provider = sshMachineDriver({ machines: [...machines.keys()], transport }).sdk!;
+  return {
+    ...provider,
+    // No port is asked for, as one can be in use on this computer, which a machine is refused for.
+    create: (input) => provider.create({ ...input, key: input.key ?? crypto.randomUUID(), ports: [] }),
+    // The checks want each VM's disk empty. This driver leaves what is outside its folder to the next VM, as it should.
+    async destroy(id) {
+      await provider.destroy(id);
+      const address = id.slice(0, id.indexOf("#"));
+      machines.get(address)!.destroy();
+      machines.set(address, new LocalVm(`machine-${crypto.randomUUID()}`));
+    },
   };
 }
 
@@ -236,11 +260,10 @@ function beadProvider() {
 // The drivers need what every VM has: a Linux with GNU timeout, git and Python.
 const canRun = process.platform === "linux" && ["timeout", "pgrep", "setsid", "git", "python3"].every((tool) => Bun.which(tool));
 const drivers = { "SSH, as AWS and Vast.ai use it": sshProvider(), "boxd over gRPC-web": boxdProvider(), bead: beadProvider() };
-const suites = Object.entries(drivers).map(([name, provider]) => ({
-  name,
+const checksOn = (provider: Provider) =>
   // `live` only means that this is not one of the SDK's two built-in fakes.
-  checks: conformanceChecks(() => provider, { live: true, timeoutMs: 30_000, unsupported: { httpProbe: "the port may be in use on this computer" } }),
-}));
+  conformanceChecks(() => provider, { live: true, timeoutMs: 30_000, unsupported: { httpProbe: "the port may be in use on this computer" } });
+const suites = Object.entries(drivers).map(([name, provider]) => ({ name, checks: checksOn(provider) }));
 
 test("a check that waits for a failure does not hold up the drivers beside it", async () => {
   const order: string[] = [];
@@ -269,4 +292,9 @@ describe.skipIf(!canRun)(`the sandbox SDK's checks on ${Object.keys(drivers).joi
     };
     test(name, async () => void (await Promise.all(suites.map(run))), 2 * timeoutMs);
   }
+});
+
+// After the others rather than beside them: with more commands at once, Bun now and then loses the end of one's output.
+describe.skipIf(!canRun)("the sandbox SDK's checks on your own machines over SSH", () => {
+  for (const { name, timeoutMs, run } of checksOn(ownMachines())) test(name, async () => void (await run()), 2 * timeoutMs);
 });

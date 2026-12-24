@@ -1014,6 +1014,9 @@ export class Fleet extends EventEmitter<FleetEvents> {
       return await connect();
     } catch (error) {
       if (signal?.aborted || !(await isDiskFull(box, error))) throw error;
+      // On a machine that is not only VM Bridge's, what fills the disk is the user's own, and none of it is offered for deletion.
+      const provider = this.store.vm(vmId)?.provider;
+      if (provider && providers[provider].staysOn) throw new DiskFull([]);
       this.step(vmId, "vm", "Disk full, finding the largest folders");
       throw new DiskFull(await largestFolders(box));
     }
@@ -1479,7 +1482,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
    */
   async watchMachines(now = Date.now()) {
     // Only providers whose machines VM Bridge does not own can start without it.
-    const watched = this.store.vms().filter((vm) => providers[vm.provider].existingMachines && (this.waiting.has(vm.id) || vm.state === "sleeping"));
+    const watched = this.store.vms().filter((vm) => providers[vm.provider].existingMachines && !providers[vm.provider].staysOn && (this.waiting.has(vm.id) || vm.state === "sleeping"));
     const running = new Set<string>();
     for (const provider of new Set(watched.map((vm) => vm.provider))) {
       const states = await this.driver(provider)
@@ -2036,7 +2039,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
 
   private async createFor(target: { provider: ProviderId; size: VmSize }, progress: (detail: string) => void, signal: AbortSignal | undefined, discardOnError: boolean) {
     const { existingMachines, label } = providers[target.provider];
-    progress(existingMachines ? `Starting one of your ${label} instances` : `Creating a VM on ${label}`);
+    progress(existingMachines ? `Starting one of your ${label} machines` : `Creating a VM on ${label}`);
     return this.early.get(`${target.provider}:${target.size}`) ?? (await this.create({ ...target, signal, discardOnError })).id;
   }
 

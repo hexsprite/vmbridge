@@ -118,11 +118,12 @@ Data lives in `~/.vmbridge` (set `VMBRIDGE_HOME` to move it).
 encryption key that opens them, so keep it private. There is no restore command yet: VM Bridge deletes VMs
 it does not know, so one started from an old backup would delete the VMs made since.
 
-Two providers are experimental. Each shows under **Accounts** only when VM Bridge starts with its flag (on `run` or
+Three providers are experimental. Each shows under **Accounts** only when VM Bridge starts with its flag (on `run` or
 `service install`) or with its variable set to `1`:
 
 - AWS, on EC2 instances you already have: `--enable-aws-provider`, `VMBRIDGE_ENABLE_AWS_PROVIDER`
 - Docker, on the computer VM Bridge runs on: `--enable-docker-provider`, `VMBRIDGE_ENABLE_DOCKER_PROVIDER`
+- Your own Linux machines, over SSH: `--enable-ssh-provider`, `VMBRIDGE_ENABLE_SSH_PROVIDER`
 
 See [docs/PROVIDERS.md](docs/PROVIDERS.md).
 

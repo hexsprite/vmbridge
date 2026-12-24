@@ -26,13 +26,14 @@ export class VmFacts {
 
   private facts(vm: VmRow) {
     const { monthlyUsd, spent } = this.budget.status();
-    const { label, features } = providers[vm.provider];
+    const { label, features, staysOn } = providers[vm.provider];
     return {
       name: vm.name,
       provider: label,
       size: vm.machine ?? sizeOf(vm.provider, vm.size).label,
       sleepsAfterIdleMinutes: this.fleet.idleMinutes(vm.provider),
       memorySurvivesSleep: features.keepsMemory,
+      ...(staysOn && { usersOwnMachine: true }),
       // Whole dollars, so an awake VM's own cost does not change the file every minute.
       budget: monthlyUsd === null ? null : { monthlyUsd, leftUsd: Math.max(0, Math.floor(monthlyUsd - spent.amount)) },
     };

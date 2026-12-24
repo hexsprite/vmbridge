@@ -167,8 +167,12 @@ export function sshTransport(target: (id: string) => Promise<SshTarget>, key: ()
     const timer = options.timeoutMs === undefined ? undefined : setTimeout(end, options.timeoutMs);
     try {
       if (options.stdin && child.stdin) {
-        child.stdin.write(options.stdin);
-        await child.stdin.end();
+        try {
+          child.stdin.write(options.stdin);
+          await child.stdin.end();
+        } catch {
+          // An `ssh` that could not connect can end before it reads any of it. Its exit code and stderr say why.
+        }
       }
       const [stdout, stderr, exitCode] = await Promise.all([drain(child.stdout, options.onStdout), drain(child.stderr, options.onStderr), child.exited]);
       return { exitCode: ended ? null : exitCode, stdout, stderr: stderr.toString() };

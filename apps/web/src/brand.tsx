@@ -16,6 +16,7 @@ import freestyle from "./assets/providers/freestyle.png";
 import instabox from "./assets/providers/instabox.svg";
 import microsandbox from "./assets/providers/microsandbox.svg";
 import railway from "./assets/providers/railway.svg";
+import ssh from "./assets/providers/ssh.svg";
 import superserve from "./assets/providers/superserve.svg";
 import vast from "./assets/providers/vast.svg";
 
@@ -48,6 +49,7 @@ const providerLogos: Record<string, { src: string; tile: string; inset: string }
   docker: { src: docker, tile: "bg-[#1d63ed]", inset: "p-[14%]" },
   e2b: { src: e2b, tile: "bg-black", inset: "" },
   freestyle: { src: freestyle, tile: "bg-white", inset: "p-[18%]" },
+  ssh: { src: ssh, tile: "bg-[#18181b]", inset: "p-[20%]" },
   superserve: { src: superserve, tile: "bg-[#141414]", inset: "" },
   vast: { src: vast, tile: "bg-black", inset: "p-[22%]" },
   bead: { src: bead, tile: "bg-white", inset: "" },

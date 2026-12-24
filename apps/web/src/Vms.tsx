@@ -3,7 +3,7 @@ import { useQueryState } from "nuqs";
 import { toast } from "sonner";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { FlowConnectionIcon, ListViewIcon } from "@hugeicons/core-free-icons";
-import type { Overview, ProjectInfo, TrafficEvent, VmInfo } from "@vmbridge/contracts";
+import { releaseWarning, type Overview, type ProjectInfo, type TrafficEvent, type VmInfo } from "@vmbridge/contracts";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -293,7 +293,7 @@ export function Confirm({
 
 /** What deleting a VM loses. It names the repositories on it, as several can share one VM. */
 function deleteWarning(vm: VmInfo, projects: ProjectInfo[]) {
-  if (vm.existingMachine) return "VM Bridge stops the instance and frees it for another VM. Its disk is kept, but its T3 threads are cleared when a VM uses it again.";
+  if (vm.existingMachine) return releaseWarning(vm.provider);
   const lost = "Its disk and any work that is not pushed are lost.";
   if (projects.length === 0) return lost;
   // Two repositories with the same name, from different owners, get their owner's name too.
@@ -307,7 +307,7 @@ function deleteWarning(vm: VmInfo, projects: ProjectInfo[]) {
 }
 
 function deleteManyWarning(vms: VmInfo[]) {
-  if (vms.every((vm) => vm.existingMachine)) return "VM Bridge stops the instances and frees them for other VMs. Their disks are kept, but their T3 threads are cleared when a VM uses them again.";
-  const kept = vms.some((vm) => vm.existingMachine) ? ", except on your own instances, which VM Bridge only stops" : "";
+  if (vms.every((vm) => vm.existingMachine)) return [...new Set(vms.map((vm) => vm.provider))].map((provider) => releaseWarning(provider, true)).join(" ");
+  const kept = vms.some((vm) => vm.existingMachine) ? ", except on your own machines, which keep their disks but not these VMs' threads" : "";
   return `Their disks and any work that is not pushed are lost${kept}.`;
 }

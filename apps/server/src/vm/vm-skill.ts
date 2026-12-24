@@ -17,6 +17,7 @@ VM Bridge runs this VM and puts it to sleep when no agent works on it. The user 
 - \`sleepsAfterIdleMinutes\`: how long after work ends the VM sleeps.
 - \`memorySurvivesSleep\`: when true, processes stop during sleep and go on after it. When false, sleep ends every process and only files stay.
 - \`size\`: its vCPUs and memory. \`df -h /workspace\` shows the disk.
+- \`usersOwnMachine\`: when it is there, this is the user's own computer and not a VM made for you. It stays on when the VM sleeps. Change and delete only what you made, and ask before you install system packages, change system settings or restart it.
 - \`budget\`: the user's budget for all VMs this month and what is left of it, in dollars. Null when none is set.
 
 ## Work that takes long

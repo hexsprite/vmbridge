@@ -582,6 +582,12 @@ bun run compile        # dist/vmbridge
                     <Code>--enable-docker-provider</Code> to see it. It needs Docker 25 or later, and does not run on Cloudflare Workers.
                   </>,
                   <>
+                    <strong>SSH</strong> (experimental) runs one VM on each Linux machine you list, with no account. Start VM Bridge with{" "}
+                    <Code>--enable-ssh-provider</Code> to see it. Use a machine, or at least a user, you set aside for this: agents can do anything that
+                    user can. Sleep stops T3 and OpenCode and leaves the machine on. Deleting the VM removes <Code>/workspace/.vmbridge</Code> and
+                    nothing else. It does not run on Cloudflare Workers.
+                  </>,
+                  <>
                     <strong>Superserve</strong> has one machine size. Some sizes need a paid plan: 8 and 16 vCPU on <strong>Boat</strong> and <strong>Cubicle</strong>, anything above 4 vCPU, 8 GB on <strong>Freestyle</strong>, and any size but 4 vCPU, 8 GB on <strong>Instabox</strong>. The provider refuses a size the plan does not allow.
                   </>,
                 ]}

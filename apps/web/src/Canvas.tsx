@@ -827,7 +827,8 @@ export function VmDetails({
     ["This month (estimate)", monthCost(vm.cost)],
     ["Provider", vm.providerLabel],
     [vm.existingMachine ? "Machine" : "Size", vm.sizeLabel],
-    vm.existingMachine ? ["Instance", sandbox ?? "Not picked yet"] : ["Sandbox", sandbox ?? "Not created"],
+    // An SSH machine's ID is its address, then the VM that has it.
+    vm.provider === "ssh" ? ["Address", vm.sandboxId?.split("#")[0] ?? "Not picked yet"] : vm.existingMachine ? ["Instance", sandbox ?? "Not picked yet"] : ["Sandbox", sandbox ?? "Not created"],
     ["T3", vm.t3Version ?? "Not installed"],
     ["Created", ago(vm.createdAt, now)],
     ["Last activity", ago(vm.lastActivityAt, now)],

@@ -438,8 +438,8 @@ describe("costs", () => {
     }
   });
 
-  test("only VMs on the user's own computer are free, and their cost is known to be nothing", () => {
-    expect(providerIds.filter(isFree)).toEqual(["docker"]);
+  test("only VMs on the user's own computer or machines are free, and their cost is known to be nothing", () => {
+    expect(providerIds.filter(isFree)).toEqual(["docker", "ssh"]);
     expect(estimate("docker", "2x4", 100 * hour, 100 * hour)).toEqual({ amount: 0, partial: false });
     expect(asleepDiskOnly("docker")).toBe(false);
   });

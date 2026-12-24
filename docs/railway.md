@@ -29,11 +29,12 @@ For OpenCode, [install VM Bridge](../README.md#install) on each computer too, wh
 | `PORT` | The port VM Bridge listens on. The service's domain forwards to it. | `3774` |
 | `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` | How long Railway waits after asking VM Bridge to stop before ending it. On stop, VM Bridge spends up to 15 seconds putting idle VMs to sleep, best effort, so this leaves it room. VM Bridge doesn't read this variable itself. | `30` |
 
-Two variables are optional:
+Three variables are optional:
 
 - `VMBRIDGE_OPENCODE_DOMAIN`: a wildcard domain that gives each project its own OpenCode address, which OpenCode needs in a browser. See
   [OpenCode connections](../README.md#opencode-connections).
 - `VMBRIDGE_ENABLE_AWS_PROVIDER`: set it to `1` to use AWS, which is experimental. See [PROVIDERS.md](PROVIDERS.md).
+- `VMBRIDGE_ENABLE_SSH_PROVIDER`: set it to `1` to use your own Linux machines over SSH, which is experimental too.
 
 ## Deploy from this repository without the template
 
@@ -71,7 +72,7 @@ update. T3 Code reconnects on its own.
 - No machine to read skills or `AGENTS.md` from: upload skills and paste `AGENTS.md` and `CLAUDE.md` under
   **Skills**.
 - Visitors all reach VM Bridge through Railway's proxy, so they share one limit on login tries.
-- Vast.ai and AWS work: the image has the `ssh` command they need. Docker (experimental) does not: there is none in the container.
+- Vast.ai, AWS and your own machines over SSH (experimental) work: the image has the `ssh` command they need. Docker (experimental) does not: there is none in the container.
 
 ## Cost
 

@@ -167,10 +167,15 @@ export interface ProviderDefinition {
    */
   idleMinutes?: number;
   /**
-   * Its VMs run on machines the user already has (AWS): a new VM starts one instead of creating it, and deleting the VM
-   * stops the machine and frees it instead of deleting it. Sizes mean nothing, so none is asked for.
+   * Its VMs run on machines the user already has (AWS, SSH): a new VM starts one instead of creating it, and deleting the
+   * VM frees the machine instead of deleting it. Sizes mean nothing, so none is asked for.
    */
   existingMachines?: boolean;
+  /**
+   * With `existingMachines`: the user has the machine for more than its VM (SSH). Sleep leaves it on, so one that runs
+   * says nothing about its VM being awake, and VM Bridge keeps to its own folder there.
+   */
+  staysOn?: boolean;
   /** With `existingMachines`: how many VMs its settings allow at once, one for each machine picked. */
   machineCount?(values: Record<string, string>): number;
   /** The address of a VM's own page at the provider, from its ID and the provider's options. Absent: not known. */

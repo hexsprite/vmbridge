@@ -1183,6 +1183,19 @@ describe("waking", () => {
     expect(fleet.fullDisk(vm.id)).toEqual([{ path: "/workspace/app/node_modules", bytes: 2 * 2 ** 30 }]);
   });
 
+  test("on a machine that is not only VM Bridge's, no folder of the user's is looked for or offered", async () => {
+    const { fleet, store, vm, box, cleared } = await fullDisk(false);
+    store.db.run("UPDATE vms SET provider = 'ssh', size = 'machine' WHERE id = ?", vm.id);
+    const commands: string[] = [];
+    const run = box.run.bind(box);
+    box.run = ((command: string, options?: { stdin?: string }) => (commands.push(command), run(command, options))) as Box["run"];
+    await expect(fleet.ensure(vm.id)).rejects.toThrow(/^Disk full\.$/);
+    expect(cleared).toHaveLength(1);
+    expect(commands.filter((command) => command.includes("du -xk"))).toEqual([]);
+    expect(fleet.fullDisk(vm.id)).toEqual([]);
+    expect(() => fleet.deleteFolder(vm.id, "/home/user/photos")).toThrow("no longer listed");
+  });
+
   test("a listed folder is deleted once the user says so, as part of the wake that follows, and never later", async () => {
     const { fleet, vm, box } = await fullDisk(false);
     const path = "/workspace/app/node_modules";
@@ -1584,7 +1597,7 @@ describe("a provider that is down or full when a new VM is needed", () => {
   });
 
   test("the user's own computer and the clouds never stand in for each other, either way", async () => {
-    for (const [first, second] of [["docker", "daytona"], ["boxd", "docker"]] as const) {
+    for (const [first, second] of [["docker", "daytona"], ["ssh", "daytona"], ["boxd", "docker"], ["aws", "ssh"]] as const) {
       const { fleet, settings, boxd, daytona, events, placeThread } = twoProviders();
       settings.set("providers", [first, second]);
       settings.set("defaultProvider", first);
@@ -3912,6 +3925,18 @@ describe("what agents can look up about their VM", () => {
     expect(files[path]).toBeUndefined();
     await fleet.ensure(vm.id);
     await until(() => files[path] !== undefined);
+  });
+
+  test("says so on the user's own computer, where an agent has to leave the rest alone", async () => {
+    const { fleet, store, files } = setup();
+    const facts = new VmFacts(store, { status: () => ({ monthlyUsd: null, spent: { amount: 0 } }) as BudgetStatus }, fleet);
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    await until(() => files[path] !== undefined);
+    expect(files[path]).not.toContain("usersOwnMachine");
+    store.db.run("UPDATE vms SET provider = 'ssh', size = 'machine' WHERE id = ?", vm.id);
+    await facts.refresh();
+    expect(JSON.parse(files[path]!)).toMatchObject({ provider: "SSH", usersOwnMachine: true, sleepsAfterIdleMinutes: 30 });
   });
 
   test("is tried again after a write that failed", async () => {

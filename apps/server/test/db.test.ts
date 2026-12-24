@@ -235,7 +235,7 @@ test("without a saved idle time each provider keeps its own, and none sleeps soo
   const db = openDatabase(":memory:");
   expect(new Settings(db).get("providerIdleMinutes")).toEqual({});
   expect(providerIds.filter((id) => defaultIdleMinutes(id) < 5)).toEqual([]);
-  expect(providerIds.filter((id) => defaultIdleMinutes(id) > 5)).toEqual(["boat", "microsandbox", "vast"]);
+  expect(providerIds.filter((id) => defaultIdleMinutes(id) > 5)).toEqual(["boat", "microsandbox", "ssh", "vast"]);
   db.close();
 });
 

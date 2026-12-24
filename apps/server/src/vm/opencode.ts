@@ -3,7 +3,7 @@ import type { Preview } from "@opencoredev/sandbox-sdk";
 import type { Box } from "../providers/index.ts";
 import type { OpenSocket } from "../runtime.ts";
 import { previewTarget } from "./backend.ts";
-import { installOpenCodeCli, openCodeCli, openCodeCliVersion, openCodeDir, put, quote, root, runProgram, toolPath, writes } from "./runtime.ts";
+import { installOpenCodeCli, listenHost, openCodeCli, openCodeCliVersion, openCodeDir, put, quote, root, runProgram, toolPath, writes } from "./runtime.ts";
 
 export const opencodePort = 4096;
 const dir = openCodeDir;
@@ -90,7 +90,7 @@ export const devRelayPort = 4797;
 export const devRelayHeaders = { port: "x-vmbridge-port", password: "x-vmbridge-relay" };
 
 /**
- * An HTTP relay on every address to the dev server on `localhost:<port>`, where the request's port header names the
+ * An HTTP relay on `listenHost` to the dev server on `localhost:<port>`, where the request's port header names the
  * port, so one port a provider opens reaches them all. It answers only requests carrying the VM's OpenCode password,
  * read from the file each time. It tells the server the request is for `localhost:<port>` and drops the proxy's
  * forwarding headers, as dev servers refuse other hosts (Vite) or check them against the page's origin (Next).
@@ -100,7 +100,7 @@ export const devRelayScript = `const http = require("http");
 const net = require("net");
 const fs = require("fs");
 const crypto = require("crypto");
-const [listen, passwordFile, file] = [Number(process.argv[1]), process.argv[2], process.argv[3]];
+const [listen, passwordFile, file, host] = [Number(process.argv[1]), ...process.argv.slice(2)];
 const digest = (text) => crypto.createHash("sha256").update(String(text)).digest();
 // The dev server's port, or 0 when the request lacks the password or a port.
 const target = (request) => {
@@ -146,9 +146,9 @@ server.on("upgrade", (request, socket, head) => {
   upstream.on("error", () => socket.destroy());
   socket.on("error", () => upstream.destroy());
 });
-server.listen(listen, "0.0.0.0", () => fs.writeFileSync(file, process.pid + "\\t" + server.address().port));`;
+server.listen(listen, host, () => fs.writeFileSync(file, process.pid + "\\t" + server.address().port));`;
 
-const devRelayFile = "/tmp/vmbridge-dev-relay";
+export const devRelayFile = "/tmp/vmbridge-dev-relay";
 /**
  * Leaves `password` in the VM's password file, which only its user can read. runProgram sends this on stdin, so it stays
  * out of process arguments.
@@ -169,7 +169,7 @@ export const devRelayProgram = (password: string) => `${savePassword(password)}
 if [ -s ${devRelayFile} ] && kill -0 "$(cut -f1 ${devRelayFile})" 2>/dev/null; then exit 0; fi
 rm -f ${devRelayFile}
 . ${root}/env
-nohup node -e ${quote(devRelayScript)} ${devRelayPort} ${passwordPath} ${devRelayFile} >/dev/null 2>&1 &
+nohup node -e ${quote(devRelayScript)} ${devRelayPort} ${passwordPath} ${devRelayFile} ${listenHost} >/dev/null 2>&1 &
 for _ in $(seq 50); do [ -s ${devRelayFile} ] && exit 0; sleep 0.1; done
 echo "The relay to the VM's dev servers did not start." >&2
 exit 1`;
@@ -233,7 +233,7 @@ echo $$ > ${pidPath}
 OPENCODE_PASSWORD="$(<${passwordPath})"
 export OPENCODE_PASSWORD XDG_DATA_HOME=${dir}/v2/data XDG_STATE_HOME=${dir}/v2/state XDG_CACHE_HOME=${dir}/v2/cache
 cd "$1"
-exec ${openCodeCli} serve --hostname 0.0.0.0 --port ${opencodePort}
+exec ${openCodeCli} serve --hostname ${listenHost} --port ${opencodePort}
 `;
 
 /**
@@ -307,9 +307,9 @@ check()`;
  * one an older VM Bridge started, then waits until nothing listens there. It fails while something still does.
  */
 const stopScript = `if [ -f ${pidPath} ]; then kill -TERM -- -"$(cat ${pidPath})" 2>/dev/null || true; rm -f ${pidPath}; fi
-pkill -TERM -f -- "serve --hostname 0.0.0.0 --port ${opencodePort}" 2>/dev/null || true
+pkill -TERM -f -- "serve --hostname [0-9.]+ --port ${opencodePort}" 2>/dev/null || true
 for _ in $(seq 50); do [ "$(${probe})" = down ] && exit 0; sleep 0.2; done
-pkill -KILL -f -- "serve --hostname 0.0.0.0 --port ${opencodePort}" 2>/dev/null || true
+pkill -KILL -f -- "serve --hostname [0-9.]+ --port ${opencodePort}" 2>/dev/null || true
 for _ in $(seq 10); do [ "$(${probe})" = down ] && exit 0; sleep 0.2; done
 echo "VM Bridge could not stop OpenCode on the VM." >&2
 exit 1`;

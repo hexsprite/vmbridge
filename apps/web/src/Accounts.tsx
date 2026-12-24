@@ -3,7 +3,7 @@ import { parseAsStringLiteral, useQueryState } from "nuqs";
 import { toast } from "sonner";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { GithubIcon, LinkSquare02Icon, Plug01Icon, Robot01Icon } from "@hugeicons/core-free-icons";
-import { type AgentAuthMethod, type AgentKind, agentKinds, type AgentProfile, boatOutcomes, type ClaudeLogin, type CodexLogin, type GitHubAccount, type Overview, type ProviderField, type ProviderId, type ProviderInfo, type ProviderListing, type SelectOption } from "@vmbridge/contracts";
+import { type AgentAuthMethod, type AgentKind, agentKinds, type AgentProfile, boatOutcomes, type ClaudeLogin, type CodexLogin, type GitHubAccount, type Overview, type ProviderField, type ProviderId, type ProviderInfo, type ProviderListing, releaseWarning, type SelectOption } from "@vmbridge/contracts";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -426,7 +426,7 @@ function RemoveProvider({ provider, overview, disabled, onRemoved }: { provider:
             {!withVms
               ? removalWarning(provider, vms.length)
               : provider.existingMachines
-                ? "VM Bridge stops the instances and frees them for other VMs. Their disks are kept, but their T3 threads are cleared when a VM uses them again."
+                ? releaseWarning(provider.id, true)
                 : "Their disks and any work that is not pushed are lost."}
           </AlertDialogDescription>
         </AlertDialogHeader>
@@ -559,7 +559,7 @@ function ProviderForm({ provider, overview, onSaved }: { provider: ProviderInfo;
         }}
       >
         <div className="flex flex-wrap gap-1.5">
-          <Badge variant="secondary">{sleepModes[provider.features.sleep]}</Badge>
+          <Badge variant="secondary">{provider.id === "ssh" ? "Stops T3 and OpenCode: the machine stays on" : sleepModes[provider.features.sleep]}</Badge>
         </div>
         {featured && !provider.added && (
           <Button asChild variant="outline" size="lg" className="h-10 self-start px-4">
@@ -677,7 +677,7 @@ function ProviderForm({ provider, overview, onSaved }: { provider: ProviderInfo;
             );
           })}
         </FieldGroup>
-        {save.error && <FieldError>{save.error}</FieldError>}
+        {save.error && <FieldError className="break-words">{save.error}</FieldError>}
         <div className="flex flex-wrap items-center gap-2">
           <Button type="submit" size="lg" className="h-9 px-4" disabled={save.busy}>
             {provider.added ? "Save" : `Add ${provider.label}`}

@@ -24,6 +24,7 @@ const providerColors = {
   instabox: "#0ca30c",
   microsandbox: "#bf84fe",
   railway: "#9085e9",
+  ssh: "#8b98a5",
   superserve: "#e66767",
   vast: "#315fff",
   bead: "#2f5bea",

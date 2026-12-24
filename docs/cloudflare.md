@@ -79,7 +79,7 @@ Object, so nothing has to be set up again.
   pairing link from **Devices**.
 - No machine to read skills or `AGENTS.md` from: upload skills and paste `AGENTS.md` and `CLAUDE.md`
   under **Skills**.
-- Vast.ai and AWS do not work here. VM Bridge reaches their VMs with the `ssh` command, which Workers
+- Vast.ai, AWS and your own machines over SSH (experimental) do not work here. VM Bridge reaches their VMs with the `ssh` command, which Workers
   do not have. Docker (experimental) does not work here either: it runs VMs on the computer VM Bridge runs on. Run
   VM Bridge on your own computer to use them.
 - Passwords are hashed with PBKDF2-SHA256 at 100,000 rounds, the most Workers allows, instead of

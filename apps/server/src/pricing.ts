@@ -167,6 +167,17 @@ const published: Record<ProviderId, Published> = {
     plans: "Hobby $5 a month with $5 usage included, Pro $20. Trial: $5 credit, 2 vCPU and 2 GB at most.",
     caveat: "Railway bills only the CPU and memory in use, so the estimate is the most it could cost.",
   },
+  ssh: {
+    source: "https://vmbridge.ordinity.com/docs#providers",
+    asOf: "2026-12-24",
+    running: { perSize: { machine: 0 } },
+    asleep: 0,
+    storageGibMonth: 0,
+    sleeping: "Free here. The machine stays on, so whoever you rent it from still charges for it.",
+    snapshots: "Not available.",
+    plans: "Your own Linux machines, reached over SSH.",
+    caveat: "Budgets and estimates count these VMs as free. They leave out anything you pay to rent or run the machine.",
+  },
   superserve: {
     source: "https://superserve.ai/pricing",
     asOf: "2026-12-24",

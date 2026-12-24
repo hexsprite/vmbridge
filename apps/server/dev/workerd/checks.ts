@@ -17,6 +17,7 @@ const fakeValues: Record<ProviderId, Record<string, string>> = {
   instabox: { apiKey: "ib_fake" },
   microsandbox: { apiKey: "msb_fake" },
   railway: { token: "00000000-0000-0000-0000-000000000000", environmentId: "00000000-0000-0000-0000-000000000000" },
+  ssh: { machines: "fake@192.0.2.1" },
   superserve: { apiKey: "ss_live_fake" },
   vast: { apiKey: "vast_fake" },
   bead: { apiKey: "bead_fake" },
@@ -31,8 +32,8 @@ export interface Result {
 
 function checks() {
   const open = (id: ProviderId) => providers[id].open({ values: fakeValues[id] });
-  // Not on Workers: Vast.ai and AWS reach VMs with the `ssh` command, and Docker needs a computer.
-  const elsewhere = ["aws", "docker", "vast"];
+  // Not on Workers: Vast.ai, AWS and SSH reach VMs with the `ssh` command, and Docker needs a computer.
+  const elsewhere = ["aws", "docker", "ssh", "vast"];
   const verify = Object.keys(providers).filter((id) => !elsewhere.includes(id)).map((id) => ({ name: id, call: () => open(id as ProviderId).verify() }));
   return [
     ...verify,

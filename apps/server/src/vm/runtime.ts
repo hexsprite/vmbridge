@@ -11,6 +11,13 @@ export const t3Port = 3773;
 export const t3DataDir = `${root}/t3`;
 /** VM Bridge clones each project's repository here. */
 export const checkoutRoot = "/workspace";
+/** In `root` on a machine the user owns: which VM has it (see providers/ssh-machine.ts). */
+export const claimFile = "claim.json";
+/**
+ * A shell word for the address T3, OpenCode and the dev server relay listen on. The ports of a machine the user owns can
+ * be open to its network or the internet, and VM Bridge reaches them over SSH, so there it is loopback.
+ */
+export const listenHost = `"$([ -e ${root}/${claimFile} ] && echo 127.0.0.1 || echo 0.0.0.0)"`;
 
 /** `value` as one word for any POSIX shell, whatever it holds. A shell word cannot hold a NUL byte. */
 export const quote = (value: string) => `'${value.replaceAll("'", `'\\''`)}'`;
@@ -454,7 +461,7 @@ cd ${checkoutRoot}
 if [ "$(ls -A ${t3Versions} 2>/dev/null | wc -l)" -gt 1 ]; then
   ( { sleep 30; ${removeOldT3}; } < /dev/null > /dev/null 2>&1 & )
 fi
-exec t3 --base-dir ${t3DataDir} --host 0.0.0.0 --port ${t3Port} --no-browser
+exec t3 --base-dir ${t3DataDir} --host ${listenHost} --port ${t3Port} --no-browser
 `;
 
 /** Prints T3's environment descriptor, or exits 1 when no server answers. */

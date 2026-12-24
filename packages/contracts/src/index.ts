@@ -1,6 +1,6 @@
 // Types shared by the VM Bridge server and its web dashboard. The admin API returns these shapes.
 
-export const providerIds = ["agent37", "aws", "boat", "boxd", "cubicle", "daytona", "docker", "e2b", "freestyle", "instabox", "microsandbox", "railway", "superserve", "vast", "bead"] as const;
+export const providerIds = ["agent37", "aws", "boat", "boxd", "cubicle", "daytona", "docker", "e2b", "freestyle", "instabox", "microsandbox", "railway", "ssh", "superserve", "vast", "bead"] as const;
 export type ProviderId = (typeof providerIds)[number];
 
 /** A provider's ID in usage history, which outlives support for it: it can be one no longer in `providerIds`. */
@@ -46,6 +46,18 @@ export interface ProviderField {
   keyOnly?: boolean;
 }
 
+/** What releasing a VM on a machine the user already has does to it. The dashboard and `vb rm` ask with these words. */
+export function releaseWarning(provider: ProviderId, several = false) {
+  if (provider === "ssh") {
+    return several
+      ? "VM Bridge removes /workspace/.vmbridge from the machines: T3, OpenCode, sign-ins and these VMs' threads, with any work in their worktrees that is not pushed. The machines stay on and keep everything else, such as the repositories in /workspace."
+      : "VM Bridge removes /workspace/.vmbridge from the machine: T3, OpenCode, sign-ins and this VM's threads, with any work in their worktrees that is not pushed. The machine stays on and keeps everything else, such as the repositories in /workspace.";
+  }
+  return several
+    ? "VM Bridge stops the instances and frees them for other VMs. Their disks are kept, but their T3 threads are cleared when a VM uses them again."
+    : "VM Bridge stops the instance and frees it for another VM. Its disk is kept, but its T3 threads are cleared when a VM uses it again.";
+}
+
 /** How a provider keeps a VM between bursts of work. */
 export type SleepMode = "pause" | "stop" | "checkpoint";
 
@@ -82,7 +94,7 @@ export interface ProviderInfo {
   /** New VMs go here unless a repository rule picks another provider. */
   isDefault: boolean;
   setup: ProviderSetup;
-  /** Its VMs run on machines the user already has (AWS), so new VMs take no size. */
+  /** Its VMs run on machines the user already has (AWS, SSH), so new VMs take no size. */
   existingMachines: boolean;
   /** The latest background failure on this provider not since put right, such as a VM or snapshot it could not delete. */
   problem: string | null;

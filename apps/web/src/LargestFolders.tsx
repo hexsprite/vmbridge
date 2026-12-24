@@ -20,7 +20,13 @@ const size = (bytes: number) => (bytes >= 2 ** 30 ? `${(bytes / 2 ** 30).toFixed
 /** What fills a VM that cannot wake for a full disk. Only the user decides that one of these goes. */
 export function LargestFolders({ vm, folders }: { vm: VmInfo; folders: VmFolder[] }) {
   const action = useAction();
-  if (!folders.length) return <p className="text-[13px] text-muted-foreground">No large folder was found. Free space in {vm.providerLabel}&apos;s own console.</p>;
+  if (!folders.length) {
+    return (
+      <p className="text-[13px] text-muted-foreground">
+        {vm.provider === "ssh" ? "Free some space on the machine, then wake the VM." : `No large folder was found. Free space in ${vm.providerLabel}'s own console.`}
+      </p>
+    );
+  }
   return (
     <section className="flex flex-col gap-2">
       <h3 className="text-xs font-medium text-muted-foreground">Largest folders</h3>
