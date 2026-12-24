@@ -117,6 +117,8 @@ export const reconcileEveryMs = 10 * 60_000;
  * awake from before a port was added reaches it once it sleeps and wakes. Other providers open any port on demand.
  */
 const vmPorts = [t3Port, opencodePort, devRelayPort];
+/** How long after a failed delete `Fleet.deleteExpired` tries again. */
+const deleteAgainMs = 10 * 60_000;
 /** How often the sidebar's look at a worktree fetches its base branch, to say how far behind it is. */
 const baseFetchMs = 10 * 60_000;
 /** Provider keys VM Bridge creates: a VM's ID, with a suffix when it starts from a snapshot or checkpoint. */
@@ -380,7 +382,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
   }
 
   /** Creates a VM, on the default provider and size unless told otherwise. It is not started or connected yet. */
-  async create(choice: { provider?: ProviderId; size?: VmSize; discardOnError?: boolean; signal?: AbortSignal } = {}): Promise<VmRow> {
+  async create(choice: { provider?: ProviderId; size?: VmSize; discardOnError?: boolean; signal?: AbortSignal; deleteAt?: number } = {}): Promise<VmRow> {
     choice.signal?.throwIfAborted();
     this.refuse();
     const provider = choice.provider ?? this.available();
@@ -390,6 +392,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
     if (!hasSize(provider, size)) throw new Error(`${providers[provider].label} has no ${size} size.`);
     const driver = this.driver(provider);
     const id = shortId();
+    if (choice.deleteAt) this.deleteAt(id, choice.deleteAt);
     this.store.insertVm({ id, provider, name: `vm-${id.slice(0, 6)}`, size, state: "provisioning", createdAt: Date.now() });
     this.emit("changed");
     // Under the VM's lock, so deleting a VM that is still being created waits and then deletes it at the provider too.
@@ -761,6 +764,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
       if (!usedByOpenCode) this.prepared.delete(vmId);
       if (error instanceof SandboxError && error.code === "not_found") this.markGone(vmId);
       else {
+        // It may have failed before T3 answered, which is what else marks a VM as up for the idle sweep.
+        if (wasAsleep && usedByOpenCode) this.store.updateVm(vmId, { lastConnectedAt: Date.now() });
         // Woken but unusable: put it back to sleep so it does not run, and bill, outside the idle sweep.
         if (box && wasAsleep && !usedByOpenCode) await this.sleepBox(vmId, this.driver(vm.provider), box).catch((sleepError) => this.failed("sleep VM", sleepError, { vmId, provider: vm.provider }));
         this.setState(vmId, "error", reason);
@@ -1365,6 +1370,32 @@ export class Fleet extends EventEmitter<FleetEvents> {
     });
   }
 
+  /**
+   * Has a VM deleted at `at`, unless something holds it awake then. Saved, so a VM made for one command goes even when
+   * VM Bridge stops before the command ends.
+   */
+  deleteAt(vmId: string, at: number) {
+    this.settings.set("temporaryVms", { ...this.settings.get("temporaryVms"), [vmId]: at });
+  }
+
+  /** Whether a VM was made for one command and goes after it, so nothing else may be put on it. */
+  temporary(vmId: string) {
+    return vmId in this.settings.get("temporaryVms");
+  }
+
+  /** Deletes the VMs whose time from `deleteAt` has come. One the provider would not delete is tried again later. */
+  deleteExpired(now = Date.now()) {
+    const saved = Object.entries(this.settings.get("temporaryVms"));
+    const kept = saved.filter(([vmId]) => this.store.vmState(vmId) !== null);
+    if (kept.length < saved.length) this.settings.set("temporaryVms", Object.fromEntries(kept));
+    for (const [vmId, at] of kept) {
+      if (now < at || this.leased(vmId)) continue;
+      this.deleteAt(vmId, now + deleteAgainMs);
+      this.traffic.record({ kind: "system", operation: "Deleting a VM made for one command", vmId });
+      void this.destroy(vmId).catch((error: unknown) => this.failed("delete VM", error, { vmId, provider: this.store.vm(vmId)?.provider }));
+    }
+  }
+
   /** Provider and size for a new VM holding this repository: its rule, else the defaults. */
   placement(url: string): { provider: ProviderId; size: VmSize } {
     const name = githubName(url)?.toLowerCase();
@@ -1381,7 +1412,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
   /** A VM to read T3's configuration from when none is cached: any existing VM, or a new one. Concurrent callers share one. */
   any(): Promise<string> {
     const added = this.settings.get("providers");
-    const vms = this.store.vms().filter((vm) => added.includes(vm.provider) && vm.state !== "gone" && vm.sandboxId);
+    const vms = this.store.vms().filter((vm) => added.includes(vm.provider) && vm.state !== "gone" && vm.sandboxId && !this.temporary(vm.id));
     const awake = vms.find((vm) => this.backend(vm.id));
     if (awake) return Promise.resolve(awake.id);
     this.bootstrapping ??= (async () => {
@@ -1544,6 +1575,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
           vm.state !== "gone" &&
           vm.state !== "error" &&
           vm.sandboxId &&
+          !this.temporary(vm.id) &&
           !project.vms.some((entry) => entry.vmId === vm.id),
       );
     const loads = candidates.map(this.load);
@@ -1680,27 +1712,36 @@ export class Fleet extends EventEmitter<FleetEvents> {
    * Makes a worktree on a new `opencode/<name>` branch in the project's checkout on this awake VM, from origin's `base`
    * when it has that branch, else origin's default branch. Returns the branch it started from.
    */
-  async worktree(vmId: string, projectId: string, base: string | null): Promise<{ name: string; path: string; branch: string; base: string }> {
-    const box = this.boxes.get(vmId);
+  async worktree(vmId: string, projectId: string, base: string | null) {
     const checkout = this.project(projectId).vms.find((entry) => entry.vmId === vmId)?.checkoutPath;
-    if (!box || !checkout) throw new Error(`VM ${vmId} is not ready.`);
+    if (!checkout) throw new Error(`VM ${vmId} is not ready.`);
+    return this.worktreeOf(vmId, checkout, base);
+  }
+
+  /** `worktree`, from a checkout in any folder on the VM. */
+  async worktreeOf(vmId: string, checkout: string, base: string | null): Promise<{ name: string; path: string; branch: string; base: string }> {
+    const box = this.boxes.get(vmId);
+    if (!box) throw new Error(`VM ${vmId} is not ready.`);
     const name = randomBytes(4).toString("hex");
     const path = worktreePath(checkout, name);
     const branch = `opencode/${name}`;
     const named = base ? `git rev-parse --verify --quiet ${quote(`refs/remotes/origin/${base}`)} >/dev/null && base=${quote(base)}` : "";
     const release = this.lease(vmId);
     try {
+      // Several can be made at once. Of two fetches git fails the one that finds a branch already moved, and again it
+      // works. Neither may note in the repository's config what its branch follows, as only one could write there.
       const used = await runProgram(
         box,
         `. ${checkoutRoot}/.vmbridge/env
 cd ${quote(checkout)}
-GIT_TERMINAL_PROMPT=0 git fetch --quiet origin
+export GIT_TERMINAL_PROMPT=0
+git fetch --quiet origin 2>/dev/null || git fetch --quiet origin
 base=""
 ${named}
 [ -n "$base" ] || base="$(git symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's|^origin/||')"
 [ -n "$base" ] || base="$(git rev-parse --abbrev-ref HEAD)"
 mkdir -p ${quote(path.slice(0, path.lastIndexOf("/")))}
-git worktree add --quiet -b ${quote(branch)} ${quote(path)} "origin/$base" >&2
+git worktree add --quiet --no-track -b ${quote(branch)} ${quote(path)} "origin/$base" >&2
 ${fixWorktreeLinks(quote(checkout), quote(path))}
 printf '%s' "$base"`,
         "Making a worktree",
@@ -1712,7 +1753,7 @@ printf '%s' "$base"`,
   }
 
   /** The step a wake shows, such as "Waking vm-3f2a1c on Daytona". */
-  private wakeStep(vmId: string) {
+  wakeStep(vmId: string) {
     const vm = this.store.vm(vmId);
     return `${vm?.state === "sleeping" ? "Waking" : "Starting"} ${vm ? `${vm.name} on ${providers[vm.provider].label}` : "the VM"}`;
   }
@@ -1861,8 +1902,15 @@ printf '%s' "$base"`,
     }
   }
 
+  /** Clones a repository onto a VM without adding it to the project's VMs, so no thread is placed there. Answers its folder. */
+  async cloneAside(vmId: string, url: string, signal?: AbortSignal) {
+    const path = `${checkoutRoot}/${repoName(url)}`;
+    await this.clone(vmId, { url, branch: null }, path, signal);
+    return path;
+  }
+
   /** Clones the project into `path` (see `cloneProgram`). */
-  private async clone(vmId: string, project: ProjectRow, path: string, signal?: AbortSignal) {
+  private async clone(vmId: string, project: Pick<ProjectRow, "url" | "branch">, path: string, signal?: AbortSignal) {
     const box = this.boxes.get(vmId);
     if (!box) throw new Error(`VM ${vmId} is not connected.`);
     const staging = `${root}/clone-${crypto.randomUUID()}`;

@@ -171,7 +171,7 @@ export async function start(options: StartOptions = {}) {
       if (!migrated) markMigrated();
     },
   });
-  const { settings, key: encryptionKey, secrets, traffic, skills, fleet, boat, stats, openCodeSessions, usage, budget, hub, gateway, opencode, auth } = bridge;
+  const { settings, key: encryptionKey, secrets, traffic, skills, fleet, boat, stats, openCodeSessions, usage, budget, hub, gateway, commands, opencode, auth } = bridge;
   if (process.platform === "darwin") fleet.on("notice", notifyMac);
   // Defined before the server starts listening; its listener only opens once the tunnel is on.
   let tunnel: CloudflareTunnel;
@@ -360,6 +360,7 @@ export async function start(options: StartOptions = {}) {
       stopJobs();
       gateway.close(restarting);
       peers?.close();
+      await commands.ended();
       await Promise.all([tunnel.stop(), listeners.stop(), dashboard.stop()]);
       // Some providers have no idle timeout of their own: a VM left awake here would run until VM Bridge starts again.
       // On a restart that is moments away, and the next one's idle sweep puts them to sleep as usual.

@@ -728,6 +728,43 @@ describe("creating and deleting VMs", () => {
   });
 });
 
+describe("a VM made for one command", () => {
+  test("is deleted at its time, though not while it is in use, and again later when the provider refuses", async () => {
+    const { fleet, store, events, driver } = setup();
+    const { id } = await fleet.create({ deleteAt: 1_000 });
+    const other = await fleet.create();
+    fleet.deleteExpired(999);
+    const release = fleet.lease(id);
+    fleet.deleteExpired(1_000);
+    expect(events).toEqual(["create", "create"]);
+    release();
+
+    const { destroy } = driver;
+    driver.destroy = async () => {
+      events.push("refused");
+      throw new Error("Not now");
+    };
+    fleet.deleteExpired(1_000);
+    await until(() => events.includes("refused"));
+    driver.destroy = destroy;
+    fleet.deleteExpired(2_000);
+    expect(events).toEqual(["create", "create", "refused"]);
+    fleet.deleteExpired(1_000 + 10 * 60_000);
+    await until(() => store.vm(id) === null);
+    expect(store.vms().map((vm) => vm.id)).toEqual([other.id]);
+    fleet.deleteExpired(0);
+    expect(fleet.temporary(id)).toBe(false);
+  });
+
+  test("gets no repository, though it has room", async () => {
+    const { fleet, store } = setup();
+    const { id } = await fleet.create({ deleteAt: Date.now() + 60_000 });
+    store.insertProject({ id: "p1", url: "https://github.com/acme/app.git", branch: null, title: "app", createdAt: 0 });
+    expect(await fleet.place("p1")).not.toBe(id);
+    expect(await fleet.any()).not.toBe(id);
+  });
+});
+
 describe("VMs on machines the user already has", () => {
   test("take the machine's name and prices once it runs, and keep their own name when it has none", async () => {
     const { fleet, store, driver } = setup();

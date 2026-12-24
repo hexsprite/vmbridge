@@ -424,6 +424,12 @@ export type DeviceVm = Omit<VmInfo, "projects"> & { projects: Pick<ProjectInfo, 
  */
 export type VmActionEvent = { step: string } | { detail: string } | { error: string } | { vm: DeviceVm };
 
+/**
+ * One line of what `POST /api/vmbridge/exec` answers, for `vmbridge exec`: how the VM gets ready, the command's output as
+ * it comes, then its exit code. An error instead means VM Bridge could not run it, or not to its end.
+ */
+export type ExecEvent = { step: string } | { detail: string } | { notice: string } | { stdout: string } | { stderr: string } | { exit: number } | { error: string };
+
 /** Where an installed skill comes from: skills.sh, a folder on the machine running VM Bridge, or the dashboard. */
 export type SkillSource = "skills.sh" | "local" | "upload";
 

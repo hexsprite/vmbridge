@@ -253,7 +253,8 @@ export class Hub extends EventEmitter<HubEvents> {
   }
 
   private workspaceHosts() {
-    return this.store.vms().filter((vm) => vm.state !== "gone" && this.configs.has(vm.id));
+    const temporary = this.settings.get("temporaryVms");
+    return this.store.vms().filter((vm) => vm.state !== "gone" && this.configs.has(vm.id) && !(vm.id in temporary));
   }
 
   /** Only the home VM creates projects from scratch threads. Any VM can own a workspace being moved. */
@@ -1913,13 +1914,18 @@ export class Hub extends EventEmitter<HubEvents> {
     if (backend && shell) await this.saveThreads(vmId, backend, shell, this.sleepSaveMs);
   }
 
+  /** Stops the commands `vmbridge exec` runs on a VM that is about to go. Set by them (see exec.ts). */
+  stopCommands: (vmId: string, why: string) => Promise<void> = async () => {};
+
   /** Puts a VM to sleep because someone asked to, whatever runs on it. */
   async sleepNow(vmId: string) {
+    await this.stopCommands(vmId, "The VM was put to sleep");
     await Promise.all([this.saveBeforeSleep(vmId), this.keepFiles(vmId)]);
     await this.fleet.sleep(vmId);
   }
 
   async deleteVm(vmId: string) {
+    await this.stopCommands(vmId, "The VM was deleted");
     await this.fleet.destroy(vmId);
     this.emit("shell");
   }

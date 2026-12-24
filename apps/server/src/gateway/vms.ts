@@ -5,6 +5,7 @@ import { mayBeAwake, message, type Fleet } from "../fleet.ts";
 import { providers } from "../providers/index.ts";
 import type { Store, VmRow } from "../store.ts";
 import { describeOpenCodeSessions, type OpenCodeSessions } from "../vm/opencode-sessions.ts";
+import type { Commands } from "./exec.ts";
 import type { Hub } from "./hub.ts";
 import { jsonLines } from "./json-lines.ts";
 import { hasLiveWork, str, threadActivity, threadsOf, type Shell } from "./types.ts";
@@ -29,11 +30,12 @@ interface Deps {
   store: Store;
   hub: Hub;
   openCodeSessions: OpenCodeSessions;
+  commands: Commands;
   overview: () => Overview;
 }
 
 /** Titles of what runs on a VM, which a sleep or delete would cut off. */
-async function runningOn({ store, hub, openCodeSessions }: Deps, vm: VmRow): Promise<string[]> {
+async function runningOn({ store, hub, openCodeSessions, commands }: Deps, vm: VmRow): Promise<string[]> {
   const { fleet } = hub;
   if (!mayBeAwake(vm) && !fleet.machineReady(vm.id)) return [];
   const backend = fleet.backend(vm.id);
@@ -51,16 +53,25 @@ async function runningOn({ store, hub, openCodeSessions }: Deps, vm: VmRow): Pro
     .map((session) => session.title);
   // Its sessions are read only every few seconds, so OpenCode itself says whether any agent runs now.
   if (openCodeBusy ?? openCode.length) running.push(...(openCode.length ? openCode : ["OpenCode"]));
-  return running;
+  return [...running, ...commands.on(vm.id)];
 }
 
-/** Wakes a VM, passing on what the wake does. Throws the reason the dashboard shows when it fails. */
+/** Why a wake failed, as the dashboard shows it. */
+export function wakeError(store: Store, vmId: string, error: unknown) {
+  const vm = store.vm(vmId);
+  return new Error((vm?.state === "error" && vm.error) || message(error));
+}
+
+/** Wakes a VM, passing on what the wake does. */
 async function wake(fleet: Fleet, store: Store, vmId: string, send: (event: VmActionEvent) => void) {
   await fleet.ensureTelling(vmId, (detail) => send({ detail })).catch((error: unknown) => {
-    const vm = store.vm(vmId);
-    throw new Error((vm?.state === "error" && vm.error) || message(error));
+    throw wakeError(store, vmId, error);
   });
 }
+
+/** The answer to a request that was refused before anything started. */
+export const refused = (error: unknown) =>
+  Response.json({ error: message(error) }, { status: error instanceof BadRequest ? 400 : error instanceof NoSuchVm ? 404 : 409 });
 
 /**
  * `/api/vmbridge/vms`: GET lists the VMs, POST makes one. `/api/vmbridge/vms/<name or ID>`: GET shows it with what runs
@@ -132,8 +143,5 @@ export function vmRoutes(deps: Deps) {
     });
   }
 
-  return (request: Request) =>
-    route(request).catch((error: unknown) =>
-      Response.json({ error: message(error) }, { status: error instanceof BadRequest ? 400 : error instanceof NoSuchVm ? 404 : 409 }),
-    );
+  return (request: Request) => route(request).catch(refused);
 }

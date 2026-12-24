@@ -77,6 +77,8 @@ interface SettingValues {
   incomingRuns: (Pin & { launchProjectId?: string; requestedGrant?: string; manager: string; expiresAt: number; environmentId: string })[];
   peerRoutes: { source: string; target: string; environmentId: string; port: number; bearerHash?: string }[];
   provisionedLinks: Record<string, string>;
+  /** VMs `vmbridge exec --rm` made, by ID, and when each is deleted unless its command still runs (see `Fleet.deleteAt`). */
+  temporaryVms: Record<string, number>;
 }
 
 /** The dashboard password's hash. Older versions kept it unencrypted, as the `dashboardKeyHash` setting. */
@@ -126,6 +128,7 @@ const defaults: { [K in keyof SettingValues]: () => SettingValues[K] } = {
   peerOwners: () => [],
   peerRoutes: () => [],
   provisionedLinks: () => ({}),
+  temporaryVms: () => ({}),
 };
 
 export class Settings {

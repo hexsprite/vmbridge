@@ -4,6 +4,7 @@ import { message } from "../fleet.ts";
 import type { Frame } from "../vm/backend.ts";
 import type { RelayUpgrade } from "./relay.ts";
 import { assetPrefix, bridgeAssetUrl, heldOwner, relayedAsset, uploadPrefix } from "./attachments.ts";
+import type { Commands } from "./exec.ts";
 import { bridgeAuth, bridgeScopes, type Hub } from "./hub.ts";
 import { mcpUpPrefix, mcpUpstream } from "./mcp-upstream.ts";
 import { InboundPeers, managerPath, peerPath } from "./inbound-peers.ts";
@@ -149,6 +150,8 @@ export class T3Gateway {
   private troubleCheck?: ReturnType<typeof setTimeout>;
   /** `vb ls` and the other commands on VMs (see vms.ts). Set once the dashboard's side, which lists the VMs, is there. */
   vms?: (request: Request) => Promise<Response>;
+  /** `vb exec`. */
+  commands?: Commands;
 
   constructor(
     private readonly hub: Hub,
@@ -338,6 +341,7 @@ export class T3Gateway {
     if (path === "/api/vmbridge/links/prepare" && (request.method === "POST" || request.method === "GET")) return prepareRunRequest(this.hub, client.id, request);
     if (path === "/api/vmbridge/opencode" && this.openCodeWorktrees) return this.openCodeWorktrees(request);
     if (/^\/api\/vmbridge\/vms(\/|$)/.test(path) && this.vms) return this.vms(request);
+    if (path === "/api/vmbridge/exec" && request.method === "POST" && this.commands) return this.command(this.commands, request, client.id);
     if (path === "/api/orchestration/shell" && request.method === "GET") return json(this.hub.shell());
     if (path === "/api/projects" && request.method === "GET") {
       const projects = (this.hub.shell().projects ?? []).map((project) => ({ ...project, deletedAt: null }));
@@ -349,6 +353,14 @@ export class T3Gateway {
     if (path === pullRequestDiffPath && request.method === "POST") return this.pullRequestDiff(request);
     seen.failure = "not a route VM Bridge serves";
     return json({ error: "unsupported_bridge_route" }, 404);
+  }
+
+  /** A command ends with its device's access, as the device's streams do. */
+  private command(commands: Commands, request: Request, clientId: string) {
+    const ended = new AbortController();
+    const stream = { clientId, end: (_code: number, reason: string) => ended.abort(new Error(`${reason}, so the command was stopped.`)) };
+    this.streams.add(stream);
+    return commands.fetch(request, ended.signal, () => this.streams.delete(stream));
   }
 
   private async previewFile(request: Request, url: URL, clientId: string) {

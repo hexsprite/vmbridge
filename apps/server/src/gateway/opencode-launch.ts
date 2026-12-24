@@ -14,7 +14,7 @@ import { openCodePrefix } from "./opencode.ts";
 import { issueSession } from "./opencode-auth.ts";
 
 /** A branch as the clone flow takes one. */
-const branchName = (branch: string) => /^[\w./-]+$/.test(branch) && !branch.startsWith("-") && !branch.includes("..");
+export const branchName = (branch: string) => /^[\w./-]+$/.test(branch) && !branch.startsWith("-") && !branch.includes("..");
 
 type Deps = { store: Store; hub: Hub; clones: Clones; traffic: Traffic; githubToken: () => string | undefined };
 

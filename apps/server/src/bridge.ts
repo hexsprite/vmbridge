@@ -8,6 +8,7 @@ import { type Encryption, openEncryption, type KeySource } from "./encryption.ts
 import { Fleet } from "./fleet.ts";
 import { PullRequests, fetchPullRequestStatus } from "./github.ts";
 import { Clones } from "./gateway/clones.ts";
+import { Commands } from "./gateway/exec.ts";
 import { FileTrees } from "./gateway/files.ts";
 import { T3Gateway } from "./gateway/http.ts";
 import { openCodeLauncher } from "./gateway/opencode-launch.ts";
@@ -84,6 +85,8 @@ export function openBridge(runtime: BridgeRuntime) {
   });
   const rpc = new Rpc(hub, clones, branches, traffic, () => secrets.has("github.token"), files, new Terminals(hub), runtime.peers?.(hub));
   const gateway = new T3Gateway(hub, rpc, clients, openCodeLauncher({ store, hub, clones, traffic, githubToken: () => secrets.get("github.token") }));
+  const commands = new Commands(hub, clones);
+  gateway.commands = commands;
   const opencode = new OpenCodeGateway(
     store,
     fleet,
@@ -92,7 +95,7 @@ export function openBridge(runtime: BridgeRuntime) {
     runtime.openCodeDomain,
   );
   const auth = new DashboardAuth(db, secrets, runtime.passwords);
-  return { settings, encryption, key, secrets, store, traffic, agents, skills, fleet, boat, stats, openCodeSessions, pullRequests, usage, budget, hub, gateway, opencode, clients, auth };
+  return { settings, encryption, key, secrets, store, traffic, agents, skills, fleet, boat, stats, openCodeSessions, pullRequests, usage, budget, hub, gateway, commands, opencode, clients, auth };
 }
 
 export type Bridge = ReturnType<typeof openBridge>;

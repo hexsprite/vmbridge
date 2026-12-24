@@ -62,6 +62,17 @@ export async function listVms(base: string, device: Paired) {
   check(response.ok && Array.isArray(((await response.json()) as { vms?: unknown }).vms), "the device lists the VMs");
 }
 
+/** `vb exec` with no provider to make a VM on, which comes back as a line of the answer's stream. */
+export async function runCommand(base: string, device: Paired) {
+  const response = await fetch(`${base}/api/vmbridge/exec`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${device.accessToken}`, "content-type": "application/json" },
+    body: JSON.stringify({ command: ["true"], rm: true }),
+  });
+  const lines = (await response.text()).split("\n").filter(Boolean);
+  check(response.ok && (JSON.parse(lines.at(-1)!) as { error?: string }).error?.startsWith("Choose a VM provider") === true, "a command says why it could not run");
+}
+
 /** Opens the T3 socket and returns the first reply to each frame sent. */
 export async function rpc(base: string, device: Paired, frames: unknown[]) {
   const ticketResponse = await fetch(`${base}/api/auth/websocket-ticket`, { method: "POST", headers: { authorization: `Bearer ${device.accessToken}` } });
@@ -143,6 +154,7 @@ export async function smoke(base: string, password: string) {
   const cookie = await login(base, password);
   const device = await pair(base, cookie);
   await listVms(base, device);
+  await runCommand(base, device);
   const replies = await rpc(base, device, [{ _tag: "Ping" }, { _tag: "Request", id: "1", tag: "server.probe", payload: {} }]);
   check(replies.some((reply) => reply._tag === "Pong"), "the T3 socket answers a ping");
   check(replies.some((reply) => reply._tag === "Exit" && reply.requestId === "1"), "the T3 socket answers an RPC request");
