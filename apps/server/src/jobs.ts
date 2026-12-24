@@ -40,6 +40,8 @@ export function bridgeJobs(deps: { hub: Hub; fleet: Fleet; boat: BoatSignIn; sta
         }),
     },
     { name: "watch running VMs", everyMs: watchRunningMs, run: () => fleet.watchRunning() },
+    // Asks a provider only in the minutes after a create there failed.
+    { name: "clear failed creates", everyMs: 60_000, run: () => fleet.clearFailedCreates() },
     // AWS warns two minutes before it takes a spot instance back. Looking every 15 seconds leaves most of that to save in.
     {
       name: "watch reclaims",

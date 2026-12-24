@@ -150,7 +150,7 @@ export class Hub extends EventEmitter<HubEvents> {
   private readonly setupProgress = new Map<string, Wire>();
   /** The agent feedback mode each connected VM's T3 last reported or was sent. */
   private readonly feedbackModes = new Map<string, unknown>();
-  /** Threads placed on a VM without room, with the notice their setup shows. */
+  /** Threads placed on a VM without room or on another provider than usual, with the notice their setup shows. */
   private readonly busyNotices = new Map<string, string>();
   /** Top-level threads placed on a VM, by thread ID, counted toward its load until T3 lists them. */
   private readonly launches = new Map<string, { vmId: string; at: number }>();
@@ -1533,8 +1533,10 @@ export class Hub extends EventEmitter<HubEvents> {
         if (threadId && inCheckout) {
           // Clients see one folder for the project, which requests without a thread take to its primary VM's checkout.
           // A thread working in the checkout goes there too, so they show the files it changes.
-          vmId = await this.fleet.place(project.id, report, { signal });
+          let moved: string | undefined;
+          vmId = await this.fleet.place(project.id, report, { signal, onMoved: (notice) => (moved = notice) });
           reserve(threadId, vmId);
+          if (moved) this.busyNotices.set(threadId, moved);
         } else if (threadId) {
           const only = await this.branchHolders(project.id, launchBranch(payload.workspaceStrategy));
           signal?.throwIfAborted();

@@ -127,6 +127,8 @@ const deleteAgainMs = 10 * 60_000;
 const baseFetchMs = 10 * 60_000;
 /** Provider keys VM Bridge creates: a VM's ID, with a suffix when it starts from a snapshot or checkpoint. */
 const vmKey = /^([0-9a-f]{12})(?:-[0-9a-z]+)?$/;
+/** How long after a failed create its provider is asked for a VM it made all the same. */
+const failedCreateMs = 10 * 60_000;
 /** Provider keys of base snapshot build VMs (see vm/bases.ts). */
 const buildKey = /^base-[0-9a-f]{12}$/;
 
@@ -144,7 +146,13 @@ export function providerValues(settings: Settings, secrets: Secrets, id: Provide
 const repoName = (url: string) =>
   new URL(url).pathname.split("/").filter(Boolean).pop()?.replace(/\.git$/, "") || "repository";
 
-/** Where a new top-level thread went. `notice` is set when that VM had no room for it. */
+/**
+ * Whether a create failed because the provider is down or full, which another provider may not be. A timeout and an
+ * unknown outcome are how some providers' outages show. Others, such as a refused key, are for the user to fix.
+ */
+const downOrFull = (error: unknown) => error instanceof SandboxError && ["unavailable", "quota", "timeout", "outcome_unknown"].includes(error.code);
+
+/** Where a new top-level thread went. `notice` is set when that VM had no room for it, or is not on the provider it should be. */
 export interface ThreadPlacement {
   vmId: string;
   notice: string | null;
@@ -167,6 +175,8 @@ interface PlacementOptions {
   detail?: (text: string) => void;
   /** OpenCode needs the VM prepared but does not wait for T3. */
   forOpenCode?: boolean;
+  /** Told why, when the project got a VM on another provider than it should have. */
+  onMoved?: (notice: string) => void;
 }
 
 /**
@@ -222,6 +232,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
   /** When each provider was last checked for untracked VMs, and the check running now. */
   private readonly reconciledAt = new Map<ProviderId, number>();
   private readonly reconciling = new Map<ProviderId, Promise<void>>();
+  /** Creates that failed, by VM ID, until it is clear they left no VM behind (see `clearFailedCreates`). */
+  private readonly failedCreates = new Map<string, { provider: ProviderId; at: number }>();
   /** VMs the provider had no machine for, such as AWS without spot capacity or a full Cubicle, when VM Bridge last tried each, and how often it tried again. */
   private readonly waiting = new Map<string, { at: number; tries: number }>();
   /** VMs whose machine the provider took back, or is about to, recorded once each until the VM connects again. */
@@ -448,7 +460,9 @@ export class Fleet extends EventEmitter<FleetEvents> {
         const steps = this.endSteps(id);
         if (!choice.signal?.aborted) this.store.recordStart({ id, provider, size }, "create", Math.round(performance.now() - started), steps, shortReason(message(error)));
         this.failed("create VM", error, { vmId: id, provider });
-        // A refused create leaves nothing at the provider, so a caller with its own error report drops the row.
+        this.failedCreates.set(id, { provider, at: Date.now() });
+        void this.clearFailedCreates();
+        // Nothing at the provider is on record, so a caller with its own error report drops the row.
         if (choice.discardOnError || choice.signal?.aborted) {
           this.store.deleteVm(id);
           this.emit("changed");
@@ -484,6 +498,28 @@ export class Fleet extends EventEmitter<FleetEvents> {
       this.store.recordStart(vm, "create", durationMs, steps);
       return vm;
     });
+  }
+
+  /**
+   * Deletes the VMs failed creates left at their providers, as when the provider made one but its answer was lost, so
+   * none is billed unseen. Only a VM with the key of such a create is touched. A provider that is down cannot say, and
+   * one may list a VM late, so each is looked for until a look some minutes later. A restart has `reconcile` do this.
+   */
+  async clearFailedCreates(now = Date.now()) {
+    const labels = this.labels();
+    const clear = async (provider: ProviderId) => {
+      const driver = this.driver(provider);
+      for (const sandbox of await driver.list(labels)) {
+        const id = vmKey.exec(sandbox.key ?? "")?.[1];
+        if (!id || this.failedCreates.get(id)?.provider !== provider || sandbox.labels.vmbridge !== labels.vmbridge) continue;
+        await driver.destroy(sandbox.id);
+        this.traffic.record({ kind: "provider", operation: "delete VM of a failed create", vmId: id, provider, status: "ok" });
+      }
+      for (const [id, failed] of this.failedCreates) if (failed.provider === provider && now - failed.at >= failedCreateMs) this.failedCreates.delete(id);
+    };
+    const toAsk = new Set([...this.failedCreates.values()].map((failed) => failed.provider));
+    // The next look tries again.
+    await Promise.all([...toAsk].map((provider) => clear(provider).catch(() => {})));
   }
 
   /**
@@ -1505,10 +1541,30 @@ export class Fleet extends EventEmitter<FleetEvents> {
     }
   }
 
+  private ruleFor(url: string) {
+    const name = githubName(url)?.toLowerCase();
+    return name ? this.settings.get("repoRules").find((entry) => entry.repo.toLowerCase() === name) : undefined;
+  }
+
+  /**
+   * The other added providers a new VM for this repository may go to when `provider` is down or full: the default one
+   * first, then in the order they were added. None when its rule names a provider: that says where its code may go, and
+   * a provider being down does not change it.
+   */
+  private alternatives(url: string, provider: ProviderId): { provider: ProviderId; size: VmSize }[] {
+    const added = this.settings.get("providers");
+    const rule = this.ruleFor(url);
+    if (rule?.provider && added.includes(rule.provider)) return [];
+    const preferred = this.settings.get("defaultProvider");
+    return added
+      .filter((other) => other !== provider && !this.settingUp(other))
+      .sort((a, b) => Number(b === preferred) - Number(a === preferred))
+      .map((other) => ({ provider: other, size: rule?.size && hasSize(other, rule.size) ? rule.size : this.defaultSize(other) }));
+  }
+
   /** Provider and size for a new VM holding this repository: its rule, else the defaults. */
   placement(url: string): { provider: ProviderId; size: VmSize } {
-    const name = githubName(url)?.toLowerCase();
-    const rule = name ? this.settings.get("repoRules").find((entry) => entry.repo.toLowerCase() === name) : undefined;
+    const rule = this.ruleFor(url);
     // A rule naming a provider that was removed since falls back to the default.
     // So does one naming a provider still setting up.
     const ruled = rule?.provider && this.settings.get("providers").includes(rule.provider) && !this.settingUp(rule.provider) ? rule.provider : null;
@@ -1568,7 +1624,9 @@ export class Fleet extends EventEmitter<FleetEvents> {
   ): Promise<ThreadPlacement> {
     const { only, placed, progress, forOpenCode, signal } = options;
     return this.exclusive(`project:${projectId}`, async () => {
-      const primary = await this.placePrimary(projectId, progress, options);
+      let moved: string | null = null;
+      const onMoved = (notice: string) => void (moved = notice);
+      const primary = await this.placePrimary(projectId, progress, { ...options, onMoved });
       // VMs that failed to wake or set up during this placement.
       const failed = new Set<string>();
       for (;;) {
@@ -1581,12 +1639,12 @@ export class Fleet extends EventEmitter<FleetEvents> {
           const target = like && !this.settingUp(like.provider) ? { provider: like.provider, size: like.size } : this.placement(project.url);
           let vmId: string | undefined;
           try {
-            vmId = await this.addVm(project, progress, { ...target, discardOnError: true }, signal);
+            vmId = await this.addVm(project, progress, { ...target, discardOnError: true }, { signal, onMoved });
             await this.setUp(vmId, projectId, progress, options);
             signal?.throwIfAborted();
             this.overflowFailedAt.delete(projectId);
             placed(vmId);
-            return { vmId, notice: null };
+            return { vmId, notice: moved };
           } catch (error) {
             signal?.throwIfAborted();
             this.overflowFailedAt.set(projectId, Date.now());
@@ -1610,7 +1668,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
         }
         signal?.throwIfAborted();
         placed(vmId);
-        return { vmId, notice: choice.room ? null : busyNotice(choice.load) };
+        return { vmId, notice: choice.room ? moved : busyNotice(choice.load) };
       }
     });
   }
@@ -1657,7 +1715,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       options.onCommit?.();
       return primary.vmId;
     }
-    const vmId = primary?.vmId ?? (await this.addVm(project, progress, this.placement(project.url), signal));
+    const vmId = primary?.vmId ?? (await this.addVm(project, progress, this.placement(project.url), options));
     await this.setUp(vmId, projectId, progress, options);
     return vmId;
   }
@@ -1665,43 +1723,37 @@ export class Fleet extends EventEmitter<FleetEvents> {
   /**
    * Gives a project another VM: one of the provider and size it asks for that has room (see `roomiest`), whichever
    * repositories it already holds, else a new one. Repositories share VMs so a VM's memory and CPUs are not left idle.
-   * When no new VM can be made, such as when every AWS instance picked is in use, it shares one of them anyway.
+   * When the provider is down or full, the next one gets the project (see `alternatives`). When no new VM can be made at
+   * all, or every AWS instance picked is in use, it shares one of the provider's VMs anyway.
    */
   private async addVm(
     project: ProjectRow,
     progress: (detail: string) => void,
     target: { provider: ProviderId; size: VmSize; discardOnError?: boolean },
-    signal?: AbortSignal,
+    { signal, onMoved }: Pick<PlacementOptions, "signal" | "onMoved">,
   ): Promise<string> {
-    const definition = providers[target.provider];
-    const candidates = this.store
-      .vms()
-      .filter(
-        (vm) =>
-          vm.provider === target.provider &&
-          // A VM on the user's own machine has no size to match: it is whatever the machine is.
-          (definition.existingMachines || vm.size === target.size) &&
-          vm.state !== "gone" &&
-          vm.state !== "error" &&
-          vm.sandboxId &&
-          !this.temporary(vm.id) &&
-          !project.vms.some((entry) => entry.vmId === vm.id),
-      );
+    const candidates = this.shareable(project, target);
     const loads = candidates.map(this.load);
     let vmId = roomiest(loads)?.vmId;
     // Every machine picked is in use: share the least busy VM rather than ask for one that cannot start.
     const busy = choose(loads, false);
     if (!vmId && busy?.kind === "use" && this.full(target.provider)) vmId = busy.load.vmId;
     if (!vmId) {
-      progress(definition.existingMachines ? `Starting one of your ${definition.label} instances` : `Creating a VM on ${definition.label}`);
+      const alternatives = this.alternatives(project.url, target.provider);
       try {
-        // With a VM to fall back to, a failed create leaves no error card behind.
-        vmId = (await this.create({ ...target, signal, discardOnError: target.discardOnError || loads.length > 0 })).id;
+        // With a VM or provider to fall back to, a failed create leaves no error card behind.
+        vmId = await this.createFor(target, progress, signal, target.discardOnError || loads.length > 0 || alternatives.length > 0);
       } catch (error) {
         signal?.throwIfAborted();
-        // The least loaded VM there is, busy or asleep, rather than none. A spent budget refuses every VM.
-        if (busy?.kind !== "use" || error instanceof BudgetReached) throw error;
-        vmId = busy.load.vmId;
+        if (downOrFull(error)) vmId = await this.addElsewhere(project, progress, alternatives, signal);
+        if (vmId) {
+          const label = providers[this.store.vm(vmId)!.provider].label;
+          onMoved?.(`This thread is on ${label}, as ${providers[target.provider].label} could not create a VM: ${message(error)}`);
+        } else {
+          // The least loaded VM there is, busy or asleep, rather than none. A spent budget refuses every VM.
+          if (busy?.kind !== "use" || error instanceof BudgetReached) throw error;
+          vmId = busy.load.vmId;
+        }
       }
     }
     if (candidates.some((vm) => vm.id === vmId)) progress(`Using ${this.store.vm(vmId)?.name}`);
@@ -1713,6 +1765,45 @@ export class Fleet extends EventEmitter<FleetEvents> {
       this.emit("changed");
     }
     return vmId;
+  }
+
+  /** The VMs of this provider and size the project could share: usable, and not its own already. */
+  private shareable(project: ProjectRow, target: { provider: ProviderId; size: VmSize }) {
+    return this.store.vms().filter(
+      (vm) =>
+        vm.provider === target.provider &&
+        // A VM on the user's own machine has no size to match: it is whatever the machine is.
+        (providers[target.provider].existingMachines || vm.size === target.size) &&
+        vm.state !== "gone" &&
+        vm.state !== "error" &&
+        vm.sandboxId &&
+        !this.temporary(vm.id) &&
+        !project.vms.some((entry) => entry.vmId === vm.id),
+    );
+  }
+
+  private async createFor(target: { provider: ProviderId; size: VmSize }, progress: (detail: string) => void, signal: AbortSignal | undefined, discardOnError: boolean) {
+    const { existingMachines, label } = providers[target.provider];
+    progress(existingMachines ? `Starting one of your ${label} instances` : `Creating a VM on ${label}`);
+    return (await this.create({ ...target, signal, discardOnError })).id;
+  }
+
+  /** A VM on the first of `alternatives` with one to share or that can create one. Undefined when none can. */
+  private async addElsewhere(project: ProjectRow, progress: (detail: string) => void, alternatives: { provider: ProviderId; size: VmSize }[], signal?: AbortSignal) {
+    for (const target of alternatives) {
+      const shared = roomiest(this.shareable(project, target).map(this.load))?.vmId;
+      if (shared) {
+        progress(`Using ${this.store.vm(shared)?.name}`);
+        return shared;
+      }
+      if (this.full(target.provider)) continue;
+      try {
+        return await this.createFor(target, progress, signal, true);
+      } catch (error) {
+        signal?.throwIfAborted();
+        if (error instanceof BudgetReached) throw error;
+      }
+    }
   }
 
   async prepareLinkedProject(vmId: string, projectId: string) {

@@ -1251,6 +1251,183 @@ describe("machines that stop and start without VM Bridge", () => {
   });
 });
 
+describe("a provider that is down or full when a new VM is needed", () => {
+  const down = (code: "unavailable" | "quota" | "timeout" | "outcome_unknown" = "unavailable") => new SandboxError("boxd did not answer.", { code, provider: "boxd" });
+  const notice = "This thread is on Daytona, as boxd could not create a VM: boxd did not answer.";
+
+  /** boxd, which is down, as the default provider, with Daytona added after it, and one project. */
+  function twoProviders() {
+    const context = idleFleet();
+    const { fleet, store, settings, driver, box, events } = context;
+    // The VMs share one fake T3 server, so setting up a second drops the first one's connection.
+    fleet.reconnectPausesMs = [60_000];
+    settings.set("providers", ["boxd", "daytona"]);
+    const boxd = { ...driver };
+    const daytonaBox = { ...box, id: "sb-daytona" };
+    const daytona = {
+      ...driver,
+      create: async () => (events.push("create on Daytona"), daytonaBox),
+      wake: async () => (events.push("wake on Daytona"), daytonaBox),
+    };
+    fleet.driver = (id) => (id === "daytona" ? daytona : boxd) as unknown as Driver;
+    boxd.create = async () => {
+      events.push("create on boxd");
+      throw down();
+    };
+    store.insertProject({ id: "p1", url: "https://github.com/acme/app.git", branch: null, title: "app", createdAt: 0 });
+    const steps: string[] = [];
+    const placeThread = () => fleet.placeThread("p1", { placed: () => {}, progress: (step) => steps.push(step) });
+    return { ...context, boxd, daytona, steps, placeThread };
+  }
+
+  for (const code of ["unavailable", "quota", "timeout", "outcome_unknown"] as const) {
+    test(`a new project goes to the next provider at its own size, and the thread says so (${code})`, async () => {
+      const { store, settings, boxd, steps, placeThread } = twoProviders();
+      settings.set("vmSizes", { daytona: "4x8" });
+      boxd.create = async () => {
+        throw down(code);
+      };
+      const placed = await placeThread();
+      expect(placed.notice).toBe(notice);
+      // No error card is left for boxd.
+      expect(store.vms().map((vm) => [vm.id, vm.provider, vm.size, vm.state])).toEqual([[placed.vmId, "daytona", "4x8", "ready"]]);
+      expect(store.project("p1")?.vms.map((entry) => entry.vmId)).toEqual([placed.vmId]);
+      expect(steps.slice(0, 2)).toEqual(["Creating a VM on boxd", "Creating a VM on Daytona"]);
+      // Only the thread that caused it is told.
+      expect((await placeThread()).notice).toBeNull();
+    });
+  }
+
+  test("a thread that works in the project's checkout says so too", async () => {
+    const { hub } = twoProviders();
+    await hub.prepare("orchestration.launchThread", { commandId: "c1", projectId: "p1", threadId: "t9", workspaceStrategy: { type: "root" } }, true);
+    expect(hub.withBusyNotice("t9", { stages: [{ id: "agent", detail: null }] }).stages).toEqual([{ id: "agent", detail: notice }]);
+  });
+
+  test("a VM with room on the next provider is shared rather than another one made", async () => {
+    const { fleet, events, placeThread } = twoProviders();
+    const other = await fleet.create({ provider: "daytona" });
+    events.length = 0;
+    expect(await placeThread()).toEqual({ vmId: other.id, notice });
+    expect(events).toEqual(["create on boxd", "wake on Daytona"]);
+  });
+
+  test("an extra VM for a busy project goes there too, and with every provider down it shares the busy one", async () => {
+    const { fleet, store, driver, boxd, daytona, events, placeThread } = twoProviders();
+    const refuse = boxd.create;
+    boxd.create = driver.create;
+    const turns = new Map<string, number>();
+    fleet.load = (vm): VmLoad => ({ vmId: vm.id, awake: true, turns: turns.get(vm.id) ?? 0, vcpus: 2, memory: null, disk: null });
+    const primary = (await placeThread()).vmId;
+    turns.set(primary, 4);
+    boxd.create = refuse;
+    const second = await placeThread();
+    expect(second.notice).toBe(notice);
+    expect(store.vm(second.vmId)?.provider).toBe("daytona");
+
+    turns.set(second.vmId, 5);
+    daytona.create = async () => {
+      events.push("create on Daytona");
+      throw down();
+    };
+    events.length = 0;
+    expect(await placeThread()).toEqual({ vmId: primary, notice: "This VM is running 4 threads on 2 vCPUs, so this one may be slow." });
+    expect(events).toEqual(["create on boxd", "create on Daytona"]);
+  });
+
+  test("with every provider down, the thread fails with the first one's reason", async () => {
+    const { daytona, placeThread } = twoProviders();
+    daytona.create = async () => {
+      throw new SandboxError("Daytona is down too.", { code: "unavailable" });
+    };
+    await expect(placeThread()).rejects.toThrow("boxd did not answer.");
+  });
+
+  test("a repository rule that names a provider is kept to, and one with only a size is not in the way", async () => {
+    const { settings, events, store, placeThread } = twoProviders();
+    settings.set("repoRules", [{ repo: "Acme/App", provider: "boxd", size: null }]);
+    await expect(placeThread()).rejects.toThrow("boxd did not answer.");
+    expect(events).toEqual(["create on boxd"]);
+
+    settings.set("repoRules", [{ repo: "acme/app", provider: null, size: "4x8" }]);
+    const { vmId } = await placeThread();
+    expect(store.vm(vmId)).toMatchObject({ provider: "daytona", size: "4x8" });
+  });
+
+  test("a VM someone makes themselves, as with `vb new`, stays with the provider they named or the default one", async () => {
+    const { fleet, events } = twoProviders();
+    await expect(fleet.create({ provider: "boxd" })).rejects.toThrow("boxd did not answer.");
+    await expect(fleet.create()).rejects.toThrow("boxd did not answer.");
+    expect(events).toEqual(["create on boxd", "create on boxd"]);
+  });
+
+  test("a key the provider refuses is for the user to fix, so nothing is made elsewhere", async () => {
+    const { boxd, events, placeThread } = twoProviders();
+    boxd.create = async () => {
+      throw new SandboxError("boxd refused the API key.", { code: "auth" });
+    };
+    await expect(placeThread()).rejects.toThrow("refused the API key");
+    expect(events).toEqual([]);
+  });
+
+  test("a budget spent meanwhile stops it before the next provider is asked", async () => {
+    const { fleet, boxd, events, placeThread } = twoProviders();
+    boxd.create = async () => {
+      fleet.refusal = () => "VM Bridge reached this month's budget of $1.00.";
+      throw down();
+    };
+    await expect(placeThread()).rejects.toBeInstanceOf(BudgetReached);
+    expect(events).toEqual([]);
+  });
+
+  test("a project whose VM cannot wake stays on it, as its files are there", async () => {
+    const { fleet, store, driver, boxd, events, placeThread } = twoProviders();
+    boxd.create = driver.create;
+    const { vmId } = await placeThread();
+    await fleet.sleep(vmId);
+    boxd.wake = async () => {
+      throw down();
+    };
+    events.length = 0;
+    await expect(placeThread()).rejects.toThrow("boxd did not answer.");
+    expect(events).toEqual([]);
+    expect(store.vms()).toHaveLength(1);
+  });
+
+  test("a VM the failed create made all the same is deleted, even when it shows up later, and nothing else is", async () => {
+    const { fleet, settings, boxd, events, placeThread } = twoProviders();
+    const vmbridge = settings.get("bridgeId").slice(0, 12);
+    const sandbox = (id: string, key: string, bridge = vmbridge): SandboxInfo => ({ id, key, labels: { vmbridge: bridge }, state: "running", createdAt: 0 });
+    let asked = 0;
+    let key = "";
+    let answer: () => SandboxInfo[] = () => {
+      throw down();
+    };
+    Object.assign(boxd, {
+      create: async (input: { key: string }) => {
+        key = input.key;
+        throw down("outcome_unknown");
+      },
+      list: async () => (asked++, answer()),
+    });
+    const { vmId } = await placeThread();
+    expect(events).toEqual(["create on Daytona", "wake on Daytona"]);
+
+    // boxd is back, and lists what it made.
+    answer = () => [sandbox("sb-left", `${key}-m1abc`), sandbox("sb-untracked", "aaaaaaaaaaaa"), sandbox("sb-kept", vmId), sandbox("sb-other-bridge", key, "otherbridge0")];
+    events.length = 0;
+    await fleet.clearFailedCreates();
+    expect(events).toEqual(["destroy sb-left"]);
+
+    // Looked for once more after ten minutes, then never again.
+    answer = () => [];
+    asked = 0;
+    await fleet.clearFailedCreates(Date.now() + 11 * 60_000);
+    await fleet.clearFailedCreates(Date.now() + 12 * 60_000);
+    expect(asked).toBe(1);
+  });
+});
+
 describe("a provider with no room to wake a VM", () => {
   // As on Cubicle, whose machines are its own, so it never takes one back.
   test("is tried again until it has, then says the VM is up, and does not count as a risk of losing the VM", async () => {

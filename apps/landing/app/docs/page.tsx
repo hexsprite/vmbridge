@@ -429,6 +429,7 @@ bun run compile        # dist/vmbridge
               <List
                 items={[
                   "New threads and OpenCode worktrees follow the same rules, so a busy repository spreads over up to 4 VMs, including VMs other repositories use.",
+                  "If a provider is down or full, a new VM goes to another provider you added, and the thread says so. A repository rule that names a provider is kept to.",
                   "If no VM can be added, the thread runs on the least loaded VM and says it may be slow. VM Bridge tries adding a VM again after 10 minutes.",
                   "A thread's worktree, branch and unpushed changes live on its VM, so a running thread never moves. A new thread from a branch only one VM has starts on that VM.",
                   "Deleting a VM on the dashboard names every repository on it first.",
