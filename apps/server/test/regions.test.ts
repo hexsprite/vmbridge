@@ -102,5 +102,6 @@ describe("saving a provider in Accounts", () => {
       await bridge.stop();
       rmSync(dir, { recursive: true, force: true });
     }
-  });
+    // It starts a whole VM Bridge, which takes seconds on a busy machine.
+  }, 30_000);
 });
