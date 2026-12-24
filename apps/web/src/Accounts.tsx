@@ -3,7 +3,7 @@ import { parseAsStringLiteral, useQueryState } from "nuqs";
 import { toast } from "sonner";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { GithubIcon, LinkSquare02Icon, Plug01Icon, Robot01Icon } from "@hugeicons/core-free-icons";
-import { agentKinds, boatOutcomes, type AgentAuthMethod, type AgentKind, type AgentProfile, type ClaudeLogin, type CodexLogin, type GitHubAccount, type Overview, type ProviderField, type ProviderId, type ProviderInfo, type SelectOption } from "@vmbridge/contracts";
+import { agentKinds, boatOutcomes, type AgentAuthMethod, type AgentKind, type AgentProfile, type ClaudeLogin, type CodexLogin, type GitHubAccount, type Overview, type ProviderField, type ProviderId, type ProviderInfo, type SelectOption, type VmInfo } from "@vmbridge/contracts";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -239,7 +239,7 @@ export function Providers({ overview, bare }: { overview: Overview; bare?: boole
   return (
     <>
       {bare ? <div className="flex flex-col gap-5">{picker}</div> : <Section title="Providers">{picker}</Section>}
-      {provider && <ProviderForm key={provider.id} provider={provider} vms={overview.vms.filter((vm) => vm.provider === provider.id).length} onSaved={replace} />}
+      {provider && <ProviderForm key={provider.id} provider={provider} overview={overview} onSaved={replace} />}
     </>
   );
 }
@@ -341,7 +341,133 @@ function removalWarning(provider: ProviderInfo, vms: number) {
   return `${stay} VM Bridge signs out of ${provider.label}, so it can no longer put ${vms === 1 ? "it" : "them"} to sleep or delete ${vms === 1 ? "it" : "them"}.`;
 }
 
-function ProviderForm({ provider, vms, onSaved }: { provider: ProviderInfo; vms: number; onSaved: (provider: ProviderInfo) => void }) {
+/** The work deleting a VM would cut short, one line each. */
+function unfinished(vm: VmInfo) {
+  if (vm.state !== "ready" && vm.state !== "busy") return [];
+  const lines = [...vm.sessions, ...vm.openCodeSessions].flatMap(({ title, activity: { state } }) => {
+    if (state === "approval" || state === "input") return [`“${title}” is waiting for your answer`];
+    return state === "working" || state === "starting" || state === "waiting" ? [`“${title}” is still running`] : [];
+  });
+  return lines.length === 0 && vm.state === "busy" ? ["Something is still running"] : lines;
+}
+
+/** Removes a provider. Deleting its VMs too is a second step, which names them and the work on them. */
+function RemoveProvider({ provider, overview, disabled, onRemoved }: { provider: ProviderInfo; overview: Overview; disabled: boolean; onRemoved: (provider: ProviderInfo) => void }) {
+  const [open, setOpen] = useState(false);
+  const [withVms, setWithVms] = useState(false);
+  const action = useAction();
+  const on = (from: Overview) => from.vms.filter((vm) => vm.provider === provider.id);
+  // Read on each render, so it names a VM or work that started while the dialog was open.
+  const vms = on(overview);
+  const drop = provider.existingMachines ? "release" : "delete";
+
+  const remove = async (message: string) => {
+    const next = await api<ProviderInfo>(`/providers/${provider.id}`, { method: "DELETE" });
+    toast.success(message);
+    setOpen(false);
+    onRemoved(next);
+  };
+
+  const removeOnly = () =>
+    action.run(() => remove(vms.length === 0 ? `${provider.label} removed.` : `${provider.label} removed. ${vms.length === 1 ? "1 VM stays" : `${vms.length} VMs stay`} on it.`));
+
+  // The VMs go first: removing the provider can end the sign-in that deletes them. It stays until all of them are gone.
+  const removeWithVms = () =>
+    action.run(async () => {
+      const reasons = new Map<string, string>();
+      await Promise.all(vms.map((vm) => api(`/vms/${vm.id}`, { method: "DELETE" }).catch((error: Error) => reasons.set(vm.id, error.message))));
+      // Asked again, as the live list can be a moment behind, and a new VM may have started there meanwhile.
+      const left = on(await api<Overview>("/overview"));
+      if (left.length > 0) {
+        const lines = left.map((vm) => `${vm.name}: ${reasons.get(vm.id) ?? "started just now."}`);
+        throw new Error([`${provider.label} was not removed, as ${left.length === 1 ? "1 VM is" : `${left.length} VMs are`} still on it.`, ...lines].join("\n"));
+      }
+      await remove(`${provider.label} and its VMs removed.`);
+    });
+
+  return (
+    <AlertDialog
+      open={open}
+      onOpenChange={(next) => {
+        if (action.busy) return;
+        setOpen(next);
+        if (!next) return;
+        setWithVms(false);
+        action.setError(null);
+      }}
+    >
+      <AlertDialogTrigger asChild>
+        <Button type="button" variant="ghost" size="lg" className="h-9 px-4 text-destructive" disabled={disabled}>
+          Remove
+        </Button>
+      </AlertDialogTrigger>
+      <AlertDialogContent className="grid-cols-1 data-[size=default]:sm:max-w-md">
+        <AlertDialogHeader>
+          <AlertDialogTitle>{withVms ? `Remove ${provider.label} and ${drop} its VMs?` : `Remove ${provider.label}?`}</AlertDialogTitle>
+          <AlertDialogDescription>
+            {!withVms
+              ? removalWarning(provider, vms.length)
+              : provider.existingMachines
+                ? "VM Bridge stops the instances and frees them. Their disks are kept."
+                : "Their disks and any work that is not pushed are lost."}
+          </AlertDialogDescription>
+        </AlertDialogHeader>
+        {withVms && vms.length > 0 && (
+          <ul className="flex max-h-56 flex-col gap-2.5 overflow-y-auto text-sm">
+            {vms.map((vm) => (
+              <li key={vm.id} className="flex flex-col gap-0.5 break-words">
+                <span>
+                  {vm.name}
+                  {vm.projects.length > 0 && (
+                    <span className="text-muted-foreground">
+                      {" "}
+                      with{" "}
+                      {overview.projects
+                        .filter((project) => vm.projects.includes(project.id))
+                        .map((project) => project.title)
+                        .join(", ")}
+                    </span>
+                  )}
+                </span>
+                {unfinished(vm).map((line, index) => (
+                  <span key={index} className="text-warning">
+                    {line}
+                  </span>
+                ))}
+              </li>
+            ))}
+          </ul>
+        )}
+        {action.error && <FieldError className="max-h-40 overflow-y-auto break-words whitespace-pre-line">{action.error}</FieldError>}
+        <AlertDialogFooter>
+          <AlertDialogCancel disabled={action.busy}>Cancel</AlertDialogCancel>
+          {!withVms && vms.length > 0 && (
+            <Button
+              type="button"
+              variant="outline"
+              disabled={action.busy}
+              onClick={() => {
+                setWithVms(true);
+                action.setError(null);
+              }}
+            >
+              Remove and {drop} its VMs
+            </Button>
+          )}
+          {/*
+            Not the dialog's own action, which would close it before the VMs are gone or a failure shows. A double click on
+            the button above opens the second step and can land here, so only a click of its own counts.
+          */}
+          <Button type="button" variant="destructive" disabled={action.busy} onClick={(event) => event.detail < 2 && void (withVms ? removeWithVms() : removeOnly())}>
+            {!withVms ? "Remove" : action.busy ? "Removing" : `Remove and ${drop} ${vms.length === 1 ? "1 VM" : `${vms.length} VMs`}`}
+          </Button>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
+  );
+}
+
+function ProviderForm({ provider, overview, onSaved }: { provider: ProviderInfo; overview: Overview; onSaved: (provider: ProviderInfo) => void }) {
   const [values, setValues] = useState<Record<string, string>>(provider.values);
   const [options, setOptions] = useState<Record<string, SelectOption[]>>({});
   const save = useAction();
@@ -401,12 +527,6 @@ function ProviderForm({ provider, vms, onSaved }: { provider: ProviderInfo; vms:
   const retry = () =>
     save.run(async () => {
       onSaved(await api<ProviderInfo>(`/providers/${provider.id}/setup`, { body: {} }));
-    });
-
-  const remove = () =>
-    save.run(async () => {
-      onSaved(await api<ProviderInfo>(`/providers/${provider.id}`, { method: "DELETE" }));
-      toast.success(vms === 0 ? `${provider.label} removed.` : `${provider.label} removed. ${vms === 1 ? "1 VM stays" : `${vms} VMs stay`} on it.`);
     });
 
   const featured = featuredProvider(provider.id);
@@ -554,9 +674,7 @@ function ProviderForm({ provider, vms, onSaved }: { provider: ProviderInfo; vms:
             </Button>
           )}
           {provider.added && (
-            <ConfirmButton label="Remove" title={`Remove ${provider.label}?`} size="lg" className="h-9 px-4" disabled={save.busy} onConfirm={() => void remove()}>
-              {removalWarning(provider, vms)}
-            </ConfirmButton>
+            <RemoveProvider provider={provider} overview={overview} disabled={save.busy} onRemoved={onSaved} />
           )}
           <Button asChild variant="link" className="ml-auto text-muted-foreground">
             <a href={provider.website} target="_blank" rel="noreferrer">
