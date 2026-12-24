@@ -495,6 +495,8 @@ export const migrations = [
   ALTER TABLE new_base_snapshots RENAME TO base_snapshots;
   CREATE TABLE repo_init_files (repo TEXT PRIMARY KEY, script TEXT, checked_at INTEGER NOT NULL);
   `,
+  // The one repository a VM was made for and may hold, as JSON (see `OwnVm`). Null: any may join it.
+  `ALTER TABLE vms ADD COLUMN own TEXT;`,
 ];
 
 /**

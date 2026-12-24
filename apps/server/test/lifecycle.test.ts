@@ -1460,6 +1460,96 @@ describe("placing new threads", () => {
     expect(steps).toEqual(["install meteor", "clone acme/meteor", "install meteor"]);
   });
 
+  /** `placed`, with every kind of sign-in and a shared variable, and the repository then kept separate with only Claude's. */
+  async function separated() {
+    const context = await placed();
+    const { settings, secrets, signIns, files, server } = context;
+    secrets.set("github.token", "ghp_secret");
+    settings.set("github", { login: "me", name: null, email: "me@example.com" } as never);
+    saveEnvVars(secrets, { DATABASE_URL: "postgres://main" });
+    Object.assign(signIns, { claudeOAuthToken: "claude-token", opencodeApiKey: "opencode-key", codexAuthJson: "{}", codexSignIn: "codex" });
+    const keep = (separate?: { github: boolean; agent: "claude" | null }) =>
+      settings.set("repoRules", [{ repo: "Acme/app", provider: null, size: null, ...(separate && { separate }) }]);
+    keep({ github: false, agent: "claude" });
+    /** The secrets the last VM to connect got, in its files and in what T3 started with. */
+    const given = () => ["ghp_secret", "postgres://main", "claude-token", "opencode-key"].filter((secret) => `${files[envPath]}${server.env}`.includes(secret));
+    const codex = () => files["/workspace/.vmbridge/codex/auth.json"];
+    return { ...context, keep, given, codex };
+  }
+
+  test("a repository kept separate gets a new VM with only what it is allowed, and everything of it goes there", async () => {
+    const { primary, fleet, store, files, given, codex, keep, placeThread } = await separated();
+    expect(fleet.nextThreadVm("p1")).toBeNull();
+    const own = (await placeThread()).vmId;
+    expect(own).not.toBe(primary);
+    expect(store.vm(own)?.own).toEqual({ repo: "acme/app", separate: { github: false, agent: "claude" } });
+    expect(given()).toEqual(["claude-token"]);
+    expect(codex()).toBeUndefined();
+    expect(files["/workspace/.vmbridge/git-credentials"]).toBeUndefined();
+    // New automations, threads in the project's folder and OpenCode ask for the project's own VM.
+    expect(await fleet.place("p1")).toBe(own);
+    expect(await fleet.place("p1", undefined, { forOpenCode: true })).toBe(own);
+    expect(store.project("p1")?.vms.map((entry) => entry.vmId)).toEqual([own, primary]);
+    expect((await placeThread()).vmId).toBe(own);
+
+    // Allowed later, it reaches the VM it has.
+    keep({ github: true, agent: null });
+    await fleet.shareCredentials();
+    expect(given()).toContain("ghp_secret");
+    expect(given()).not.toContain("postgres://main");
+  });
+
+  test("nothing else joins the VM of a repository kept separate, however full the others are", async () => {
+    const { primary, turns, fleet, store, settings, placeThread } = await separated();
+    const own = (await placeThread()).vmId;
+    turns.set(primary, 4);
+    store.insertProject({ id: "p2", url: "https://github.com/acme/web.git", branch: null, title: "web", createdAt: 0 });
+    const second = await fleet.place("p2");
+    expect([primary, own]).not.toContain(second);
+    await expect(fleet.prepareLinkedProject(own, "p2")).rejects.toThrow("may not go on that VM");
+    await expect(fleet.prepareLinkedProject(primary, "p1")).rejects.toThrow("may not go on that VM");
+    // Nor does work without a repository.
+    await fleet.destroy(primary);
+    await fleet.destroy(second);
+    expect(await fleet.any()).not.toBe(own);
+    // No longer separate: the VM stays its own and limited, and new threads go back to VMs with everything.
+    settings.set("repoRules", []);
+    const shared = (await placeThread()).vmId;
+    expect(shared).not.toBe(own);
+    expect(store.vm(shared)?.own).toBeNull();
+  });
+
+  test("it never shares when it can have no VM of its own, and never takes a machine others used", async () => {
+    const { primary, driver, store, placeThread } = await separated();
+    const create = driver.create;
+    driver.create = async () => {
+      throw new SandboxError("Machine limit reached.", { code: "quota" });
+    };
+    await expect(placeThread()).rejects.toThrow("Machine limit reached.");
+    expect(store.project("p1")?.vms.map((entry) => entry.vmId)).toEqual([primary]);
+    driver.create = create;
+    // A branch only the VM it left has.
+    await placeThread();
+    await expect(placeThread(new Set([primary]))).rejects.toThrow("This branch is only on a VM");
+    const definition = providers.boxd;
+    definition.existingMachines = true;
+    try {
+      for (const vm of store.vms()) if (vm.own) store.deleteVm(vm.id);
+      await expect(placeThread()).rejects.toThrow("can hold files of other repositories");
+    } finally {
+      delete definition.existingMachines;
+    }
+  });
+
+  test("a Codex sign-in that refreshes does not reach a VM limited to another agent", async () => {
+    const { primary, fleet, agents, codex, placeThread } = await separated();
+    await placeThread();
+    await fleet.sleep(primary);
+    Object.assign(agents, { codexDue: () => true, refreshCodex: async () => "refreshed" });
+    await fleet.syncCodexAuth();
+    expect(codex()).toBeUndefined();
+  });
+
   test("a repository named like one already on the VM goes in under its owner's name", async () => {
     const { primary, fleet, store } = await placed();
     store.insertProject({ id: "p2", url: "https://github.com/other/app.git", branch: null, title: "app", createdAt: 0 });

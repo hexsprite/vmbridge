@@ -51,6 +51,16 @@ test("a rule's size must be its provider's, or any provider's when the rule name
   expect(await put("/repo-rules", { rules: [{ repo: "acme/api", provider: null, size: "4x16" }] })).toMatchObject({ status: 200 });
 });
 
+test("a repository is kept separate with the sign-ins it is allowed, and nothing else is saved", async () => {
+  const rules = (separate: unknown) => put("/repo-rules", { rules: [{ repo: "acme/api", provider: null, size: null, separate }] });
+  expect((await rules({ github: false, agent: "claude", token: "x" })).body).toEqual([
+    { repo: "acme/api", provider: null, size: null, separate: { github: false, agent: "claude" } },
+  ] as never);
+  expect((await rules({ github: false, agent: "someone" })).status).toBe(400);
+  expect((await rules({ agent: null })).status).toBe(400);
+  expect((await rules(null)).status).toBe(400);
+});
+
 test("a repository's setup script is saved with its rule and listed, and a blank one is left out", async () => {
   const rules = (setupScript?: unknown) => put("/repo-rules", { rules: [{ repo: "acme/api", provider: null, size: null, setupScript }] });
   expect((await rules("sudo apt-get install -y jq\r\nmeteor --version\n")).body).toEqual([

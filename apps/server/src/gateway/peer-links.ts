@@ -1,4 +1,5 @@
 import { providerIds } from "@vmbridge/contracts";
+import { mayLink, ownVm } from "../placement.ts";
 import { preparePeerRun } from "./peer-runs.ts";
 import type { Backend } from "../vm/backend.ts";
 import type { ToolCall } from "./agent-tools.ts";
@@ -146,13 +147,18 @@ export class PeerLinks {
     }
     const key = JSON.stringify([source, threadId, itemId]);
     const { settings, fleet, store } = this.hub;
+    const projectId = str(this.hub.vmThreads(source).find((row) => row.id === threadId)?.projectId);
+    const saved = projectId ? store.project(projectId) : undefined;
+    const project = saved?.vms.some((row) => row.vmId === source) ? saved : undefined;
+    // Before a VM is made that the link would then be refused to.
+    if (!mayLink(store.vmOwn(source), ownVm(settings.get("repoRules"), project?.url))) throw new Error();
     const reservations = settings.get("provisionedLinks");
     if (reservations[key] === "pending") throw new Error();
     let target = reservations[key];
     if (!target) {
       settings.set("provisionedLinks", { ...reservations, [key]: "pending" });
       try {
-        target = (await fleet.create({ discardOnError: true })).id;
+        target = (await fleet.create({ discardOnError: true, url: project?.url })).id;
       } finally {
         const next = settings.get("provisionedLinks");
         if (target) next[key] = target;
@@ -161,8 +167,7 @@ export class PeerLinks {
       }
     }
     signal.throwIfAborted();
-    const projectId = str(this.hub.vmThreads(source).find((row) => row.id === threadId)?.projectId);
-    if (projectId && store.project(projectId)?.vms.some((row) => row.vmId === source)) await fleet.prepareLinkedProject(target, projectId);
+    if (project) await fleet.prepareLinkedProject(target, project.id);
     return target;
   }
 
@@ -194,7 +199,7 @@ export class PeerLinks {
       if (!namedVm && !card) throw new Error();
       target = namedVm ? managed : await this.provision(source, backend, call, signal, managed, code === "CREATE");
       const vm = this.hub.store.vm(target);
-      if (!vm || vm.state === "gone") throw new Error();
+      if (!vm || vm.state === "gone" || !mayLink(this.hub.store.vmOwn(source), vm.own)) throw new Error();
       signal.throwIfAborted();
       const peer = await this.hub.fleet.ensure(target);
       environmentId = str(this.hub.nativeConfig(target)?.environment?.environmentId);
@@ -206,7 +211,8 @@ export class PeerLinks {
       if (result.purpose !== "peer-link" || result.access !== access) throw new Error();
       code = str(result.credential);
     }
-    if (!environmentId || !code) throw new Error();
+    // This computer is not a VM of the repository kept separate either.
+    if (!environmentId || !code || (!managed && this.hub.store.vmOwn(source)?.separate)) throw new Error();
     signal.throwIfAborted();
     // T3 rejects a picked machine at a loopback address. Our relay checks the picked ID itself
     // and redeems this short-lived ticket only on its private route, never on an alternate URL.

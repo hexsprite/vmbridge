@@ -206,7 +206,8 @@ export class PeerMcp {
     try {
       if (thread || project || run) {
         const registered = project ? store.project(project) : undefined;
-        const primary = registered?.vms.find((row) => row.checkoutPath && current.targets.some((target) => target.vmId === row.vmId));
+        const primary = registered?.vms.find((row) => row.checkoutPath && current.targets.some((target) => target.vmId === row.vmId) &&
+          (!launch || this.hub.mayHold(registered, row.vmId)));
         if (registered && !primary) return;
         const selected = previous?.vmId ?? pin?.vmId ?? knownRun?.vmId;
         vmId = this.hub.route(
@@ -215,7 +216,8 @@ export class PeerMcp {
         );
         if (registered && !registered.vms.some((row) => row.vmId === vmId && row.checkoutPath)) return;
       } else if (["orchestrator_capabilities", "t3_project_create", "t3_project_clone"].includes(name) || (launch && args.scratch === true)) {
-        vmId = previous?.vmId ?? (name === "orchestrator_capabilities" ? prepared?.vmId : undefined) ?? current.targets[0]?.vmId;
+        vmId = previous?.vmId ?? (name === "orchestrator_capabilities" ? prepared?.vmId : undefined) ??
+          current.targets.find((target) => name === "orchestrator_capabilities" || this.hub.mayHold(undefined, target.vmId))?.vmId;
       }
     } catch {
       return;

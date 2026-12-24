@@ -1,4 +1,6 @@
-import type { Usage } from "@vmbridge/contracts";
+import type { RepoRule, Usage } from "@vmbridge/contracts";
+import { githubName } from "./gateway/repos.ts";
+import type { OwnVm } from "./store.ts";
 
 /**
  * When a VM has room for one more top-level thread. From a load test on 2 vCPU / 8 GB with each turn
@@ -14,6 +16,33 @@ export const minDiskFree = 3 * 1024 ** 3;
 export const maxVmsPerProject = 4;
 /** After a failed attempt to add a VM (quota, billing), new threads stop trying for this long. */
 export const overflowRetryMs = 10 * 60_000;
+
+/** The rule for a repository, however its URL spells the name. */
+export function ruleFor(rules: readonly RepoRule[], url: string): RepoRule | undefined {
+  const name = githubName(url)?.toLowerCase();
+  return name ? rules.find((rule) => rule.repo.toLowerCase() === name) : undefined;
+}
+
+/** What a new VM for a repository is kept to, by its rule now. Null for one that others may join, or for no repository. */
+export function ownVm(rules: readonly RepoRule[], url: string | undefined): OwnVm | null {
+  const rule = url === undefined ? undefined : ruleFor(rules, url);
+  return rule?.separate ? { repo: rule.repo.toLowerCase(), separate: rule.separate } : null;
+}
+
+/**
+ * Whether new work of a repository, or of none, may go on a VM kept to `own`. A repository kept separate goes only on VMs
+ * made for it while it was, as an older one held others' files and sign-ins, and nothing else ever goes on those.
+ */
+export function mayHold(rules: readonly RepoRule[], url: string | undefined, own: OwnVm | null) {
+  const wanted = ownVm(rules, url);
+  return wanted?.repo === own?.repo && !wanted?.separate === !own?.separate;
+}
+
+/** Whether agents on one VM may be linked to another. A VM kept separate links only with its repository's others. */
+export function mayLink(one: OwnVm | null, other: OwnVm | null) {
+  if (!one?.separate && !other?.separate) return true;
+  return Boolean(one?.separate && other?.separate) && one?.repo === other?.repo;
+}
 
 /** What VM Bridge knows about one of a project's VMs when placing a thread. Unknown readings are null. */
 export interface VmLoad {

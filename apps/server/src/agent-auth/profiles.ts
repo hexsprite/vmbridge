@@ -42,6 +42,16 @@ export interface AgentSecrets {
   opencodeApiKey?: string;
 }
 
+const agentSecrets: Record<AgentKind, (keyof AgentSecrets)[]> = {
+  claude: ["claudeOAuthToken", "anthropicAuthToken", "anthropicBaseUrl"],
+  codex: ["codexAuthJson", "codexSignIn"],
+  opencode: ["opencodeApiKey"],
+};
+
+/** Only one agent's part of the sign-ins. */
+export const onlyAgent = (secrets: AgentSecrets, agent: AgentKind): AgentSecrets =>
+  Object.fromEntries(agentSecrets[agent].flatMap((key) => (secrets[key] === undefined ? [] : [[key, secrets[key]]])));
+
 export type TokenInput =
   | { agent: "claude"; method: "setup-token"; name: string; token: string }
   | { agent: "claude"; method: "auth-token"; name: string; token: string; baseUrl: string | null }

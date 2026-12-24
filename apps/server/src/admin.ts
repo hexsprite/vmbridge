@@ -430,10 +430,23 @@ export class Admin {
         if (rule.setupScript !== undefined && typeof rule.setupScript !== "string") throw new BadRequest("The setup script must be text.");
         const script = (rule.setupScript ?? "").replaceAll("\r\n", "\n");
         if (Buffer.byteLength(script) > initMaxBytes) throw new BadRequest(`Keep the setup script under ${initMaxBytes / 1024} KB.`);
-        return { repo, provider: rule.provider, size: rule.size, ...(script.trim() ? { setupScript: script } : {}) };
+        const separate = rule.separate;
+        if (separate !== undefined && (typeof separate?.github !== "boolean" || (separate.agent !== null && !agentKinds.includes(separate.agent)))) {
+          throw new BadRequest("Say which sign-ins a repository kept separate gets.");
+        }
+        return {
+          repo,
+          provider: rule.provider,
+          size: rule.size,
+          ...(script.trim() ? { setupScript: script } : {}),
+          ...(separate ? { separate: { github: separate.github, agent: separate.agent } } : {}),
+        };
       });
+      const signIns = (list: RepoRule[]) => JSON.stringify(list.flatMap((rule) => (rule.separate ? [[rule.repo.toLowerCase(), rule.separate]] : [])).sort());
+      const changed = signIns(settings.get("repoRules")) !== signIns(parsed);
       settings.set("repoRules", parsed);
       fleet.emit("changed");
+      if (changed) void hub.credentialsChanged().catch(() => {});
       // A new or changed script gets its snapshot now, before the next new VM needs it.
       void fleet.prepareRepos().catch(() => {});
       return json(parsed);

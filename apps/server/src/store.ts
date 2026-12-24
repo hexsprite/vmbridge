@@ -1,8 +1,16 @@
 import { EventEmitter } from "node:events";
 import type { Sql } from "./sql.ts";
-import type { ProviderId, SpotCapacity, VmSize, VmState } from "@vmbridge/contracts";
+import type { ProviderId, SeparateRepo, SpotCapacity, VmSize, VmState } from "@vmbridge/contracts";
 import { Encryption, EncryptionKeyError } from "./encryption.ts";
 import type { Plaintext } from "./settings.ts";
+
+/** What a VM made for one repository is kept to. Set as it is made and never changed, whatever the repository's rule says later. */
+export interface OwnVm {
+  /** The only repository it may hold: `owner/name`, in lower case. */
+  repo: string;
+  /** The sign-ins the rule allowed then, for a repository kept separate. */
+  separate?: SeparateRepo;
+}
 
 export interface VmRow {
   id: string;
@@ -31,10 +39,12 @@ export interface VmRow {
   asleepHourly: number | null;
   /** For VMs on spot machines, the provider's spot capacity for the machine (see `MachineInfo.spotCapacity`). */
   spotCapacity: SpotCapacity | null;
+  /** Null for a VM any repository may join. */
+  own: OwnVm | null;
 }
 
-/** A VM as its row holds it: the spot capacity as JSON. */
-type StoredVm = Omit<VmRow, "spotCapacity"> & { spotCapacity: string | null };
+/** A VM as its row holds it: the spot capacity and what it is kept to as JSON. */
+type StoredVm = Omit<VmRow, "spotCapacity" | "own"> & { spotCapacity: string | null; own: string | null };
 
 /** One VM holding a project. */
 export interface ProjectVm {
@@ -74,7 +84,7 @@ export const primaryVm = (project: ProjectRow): ProjectVm | undefined => project
 const vmColumns = `id, provider, sandbox_id AS sandboxId, name, size, state, error, t3_token AS t3Token, opencode_password AS opencodePassword,
   t3_version AS t3Version, t3_credentials AS t3Credentials, skills, checkpoint, created_at AS createdAt, last_activity_at AS lastActivityAt,
   last_connected_at AS lastConnectedAt, last_slept_at AS lastSleptAt, machine, running_hourly AS runningHourly, asleep_hourly AS asleepHourly,
-  spot_capacity AS spotCapacity`;
+  spot_capacity AS spotCapacity, own`;
 
 const projectColumns = `id, url, branch, title, created_at AS createdAt`;
 
@@ -206,6 +216,12 @@ export class Store extends EventEmitter<{ openCodeRevoked: [projectId: string] }
     return vm ? this.openVm(vm) : null;
   }
 
+  /** What a VM is kept to, without opening its secrets as `vm` does. Null too for one that is gone. */
+  vmOwn(id: string): OwnVm | null {
+    const own = this.db.one<{ own: string | null }>("SELECT own FROM vms WHERE id = ?", id)?.own;
+    return own ? (JSON.parse(own) as OwnVm) : null;
+  }
+
   /** A VM's state alone, without opening its secrets as `vm` does: cheap enough to check on every read. */
   vmState(id: string): VmState | null {
     return this.db.one<{ state: VmState }>("SELECT state FROM vms WHERE id = ?", id)?.state ?? null;
@@ -216,6 +232,7 @@ export class Store extends EventEmitter<{ openCodeRevoked: [projectId: string] }
     return {
       ...vm,
       spotCapacity: vm.spotCapacity ? (JSON.parse(vm.spotCapacity) as SpotCapacity) : null,
+      own: vm.own ? (JSON.parse(vm.own) as OwnVm) : null,
       t3Token: vm.t3Token && this.encryption.open(vm.t3Token, `vm:${vm.id}:t3Token`),
       opencodePassword: vm.opencodePassword && this.encryption.open(vm.opencodePassword, `vm:${vm.id}:opencodePassword`),
     };
@@ -245,10 +262,10 @@ export class Store extends EventEmitter<{ openCodeRevoked: [projectId: string] }
     ];
   }
 
-  insertVm(vm: Pick<VmRow, "id" | "provider" | "name" | "size" | "state" | "createdAt">) {
+  insertVm(vm: Pick<VmRow, "id" | "provider" | "name" | "size" | "state" | "createdAt"> & { own?: OwnVm | null }) {
     this.db.run(
-      "INSERT INTO vms (id, provider, name, size, state, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-      vm.id, vm.provider, vm.name, vm.size, vm.state, vm.createdAt,
+      "INSERT INTO vms (id, provider, name, size, state, created_at, own) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      vm.id, vm.provider, vm.name, vm.size, vm.state, vm.createdAt, vm.own ? JSON.stringify(vm.own) : null,
     );
   }
 
@@ -449,6 +466,16 @@ export class Store extends EventEmitter<{ openCodeRevoked: [projectId: string] }
   addProjectVm(projectId: string, vmId: string) {
     this.db.run("INSERT OR IGNORE INTO project_vms (project_id, vm_id, added_at) VALUES (?, ?, ?)", projectId, vmId, Date.now());
     this.projectCache = null;
+  }
+
+  /** Makes one of a project's VMs its primary. What clients have open on the one before ends, so they come back to this one. */
+  setPrimaryVm(projectId: string, vmId: string) {
+    this.db.run(
+      "UPDATE project_vms SET added_at = (SELECT MIN(added_at) - 1 FROM project_vms WHERE project_id = ?1) WHERE project_id = ?1 AND vm_id = ?2",
+      projectId, vmId,
+    );
+    this.projectCache = null;
+    this.revokeOpenCode(projectId);
   }
 
   setCheckout(projectId: string, vmId: string, checkoutPath: string) {

@@ -1,4 +1,5 @@
 import { providerIds, type ProviderId } from "@vmbridge/contracts";
+import { mayLink, ownVm } from "../placement.ts";
 import type { Hub } from "./hub.ts";
 import { githubName } from "./repos.ts";
 import { str, type Wire } from "./types.ts";
@@ -53,10 +54,15 @@ export async function preparePeerRun(
   const projectId = run.externalProject ?? str(hub.vmThreads(source).find((row) => row.id === threadId)?.projectId);
   const project = projectId ? store.project(projectId) : undefined;
   if (run.externalProject && !project) throw new Error("Choose a registered repository.");
+  /** The repository the VM will hold. */
+  const held = project && (run.externalProject || project.vms.some((row) => row.vmId === source)) ? project : undefined;
+  if (!run.externalProject && !mayLink(store.vmOwn(source), ownVm(settings.get("repoRules"), held?.url))) {
+    throw new Error("A repository kept separate can only link its own VMs.");
+  }
   if (!target) {
     if (!provider) throw new Error("Prepare a machine for this run first.");
     const candidates = store.vms().filter((vm) => vm.id !== source && vm.provider === provider && (!run.vmId || vm.id === run.vmId) &&
-      (vm.state === "ready" || vm.state === "sleeping") && vm.sandboxId && !fleet.leased(vm.id));
+      (vm.state === "ready" || vm.state === "sleeping") && vm.sandboxId && !fleet.leased(vm.id) && hub.mayHold(held, vm.id));
     const ranked = (id: string) => Number(project?.vms.some((row) => row.vmId === id) ?? false) * 2 + Number(!!fleet.backend(id));
     candidates.sort((a, b) => ranked(b.id) - ranked(a.id) || a.id.localeCompare(b.id));
     target = candidates[0]?.id;
@@ -64,7 +70,7 @@ export async function preparePeerRun(
     if (!target && !create) throw new CreationRequired("No available machine. Creating one requires confirmation and may incur charges.");
     settings.set("provisionedLinks", { ...reservations, [key]: "pending" });
     try {
-      target ??= (await fleet.create({ provider, discardOnError: true, signal })).id;
+      target ??= (await fleet.create({ provider, discardOnError: true, signal, url: held?.url })).id;
     } finally {
       const next = settings.get("provisionedLinks");
       if (target) next[key] = target;
@@ -79,7 +85,7 @@ export async function preparePeerRun(
   try {
     await fleet.ensure(target);
     check();
-    if (project && (run.externalProject || project.vms.some((row) => row.vmId === source))) await fleet.prepareLinkedProject(target, project.id);
+    if (held) await fleet.prepareLinkedProject(target, held.id);
     check();
     return vm;
   } finally {

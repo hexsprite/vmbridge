@@ -1,17 +1,17 @@
 import { randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { SandboxError, type Preview } from "@opencoredev/sandbox-sdk";
-import type { ProviderId, ProviderSetup, RepoSetup, VmSize, VmState } from "@vmbridge/contracts";
+import type { ProviderId, ProviderSetup, RepoSetup, SeparateRepo, VmSize, VmState } from "@vmbridge/contracts";
 import { hasScreen, hasSize, providers, sizeOf, type Box, type Driver } from "./providers/index.ts";
 import { isNoCapacity, isTakenBack, type CreateVm, type SignIn } from "./providers/types.ts";
 import { BudgetReached } from "./budget.ts";
 import { envVars, type Settings, type Secrets } from "./settings.ts";
-import { busyNotice, choose, maxVmsPerProject, overflowRetryMs, roomiest, type VmLoad } from "./placement.ts";
-import { primaryVm, type ProjectRow, type Store, type VmRow } from "./store.ts";
+import { busyNotice, choose, maxVmsPerProject, mayHold, overflowRetryMs, ownVm, roomiest, ruleFor, type VmLoad } from "./placement.ts";
+import type { ProjectRow, Store, VmRow } from "./store.ts";
 import { sleep, type OpenSocket } from "./runtime.ts";
 import type { Traffic } from "./traffic.ts";
 import { Backend, TokenRejected } from "./vm/backend.ts";
-import type { AgentAuth } from "./agent-auth/profiles.ts";
+import { onlyAgent, type AgentAuth } from "./agent-auth/profiles.ts";
 import { githubName } from "./gateway/repos.ts";
 import { hasLiveWork, type Shell } from "./gateway/types.ts";
 import type { Skills } from "./skills.ts";
@@ -205,8 +205,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
   private readonly drivers = new Map<ProviderId, { signature: string; driver: Driver }>();
   /** The first VM started to read T3's configuration, shared by everyone asking at once. */
   private bootstrapping?: Promise<string>;
-  /** Fingerprint of the sign-ins and variables VM Bridge last gave out on each provider's VMs, once it has. */
-  private readonly latest = new Map<ProviderId, string>();
+  /** Fingerprint of the sign-ins and variables VM Bridge last gave out to each kind of VM (see `credentialsKind`), once it has. */
+  private readonly latest = new Map<string, string>();
   /** VMs whose T3 server could not be restarted for these sign-ins, so the idle sweep stops trying. */
   private readonly unrestartable = new Map<string, string>();
   /** The T3 version VMs should run, as last looked up: the pinned one or npm's latest. */
@@ -399,8 +399,13 @@ export class Fleet extends EventEmitter<FleetEvents> {
     return other;
   }
 
-  /** Creates a VM, on the default provider and size unless told otherwise. It is not started or connected yet. */
-  async create(choice: { provider?: ProviderId; size?: VmSize; discardOnError?: boolean; signal?: AbortSignal; init?: InitScript } = {}): Promise<VmRow> {
+  /**
+   * Creates a VM, on the default provider and size unless told otherwise. It is not started or connected yet. `url` is the
+   * repository it is for, which it is kept to when its rule says so.
+   */
+  async create(
+    choice: { provider?: ProviderId; size?: VmSize; discardOnError?: boolean; signal?: AbortSignal; init?: InitScript; url?: string } = {},
+  ): Promise<VmRow> {
     choice.signal?.throwIfAborted();
     this.refuse();
     const provider = choice.provider ?? this.available();
@@ -408,9 +413,13 @@ export class Fleet extends EventEmitter<FleetEvents> {
     if (this.settingUp(provider)) throw new SettingUp(provider);
     const size = choice.size ?? this.defaultSize(provider);
     if (!hasSize(provider, size)) throw new Error(`${providers[provider].label} has no ${size} size.`);
+    const own = ownVm(this.settings.get("repoRules"), choice.url);
+    if (own?.separate && providers[provider].existingMachines) {
+      throw new Error(`${own.repo} is kept separate, and ${providers[provider].label} machines can hold files of other repositories. Pick another provider for it.`);
+    }
     const driver = this.driver(provider);
     const id = shortId();
-    this.store.insertVm({ id, provider, name: `vm-${id.slice(0, 6)}`, size, state: "provisioning", createdAt: Date.now() });
+    this.store.insertVm({ id, provider, name: `vm-${id.slice(0, 6)}`, size, state: "provisioning", createdAt: Date.now(), own });
     this.emit("changed");
     // Under the VM's lock, so deleting a VM that is still being created waits and then deletes it at the provider too.
     return this.exclusive(id, async () => {
@@ -913,12 +922,12 @@ export class Fleet extends EventEmitter<FleetEvents> {
     }
     // Codex on this VM may have refreshed its own tokens while VM Bridge could not reach it. Refreshing here with the
     // refresh token that retired would fail, so take the VM's first. Otherwise `prepareVm` keeps the newer file.
-    if (this.agents.codexDue()) {
+    if (this.agents.codexDue() && this.getsCodex(vm)) {
       const codexAuth = await readCodexAuth(box);
       if (codexAuth) await this.agents.adoptCodex(codexAuth, vm.id);
       watch.lap("read Codex sign-in");
     }
-    const credentials = await this.credentials(vm.provider);
+    const credentials = await this.credentials(vm);
     const fingerprint = credentialsFingerprint(credentials, this.store.encryption);
     this.emit("wakeDetail", vm.id, vm.t3Version && vm.t3Version !== version ? `Updating T3 to ${version}` : "Preparing the VM");
     signal?.throwIfAborted();
@@ -936,7 +945,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
     if (setup.codexAuth) {
       await this.agents.adoptCodex(setup.codexAuth, vm.id);
       // A file VM Bridge did not adopt, such as another account's, is replaced after all.
-      const ours = (await this.credentials(vm.provider)).codexAuthJson;
+      const ours = (await this.credentials(vm)).codexAuthJson;
       if (ours && ours !== setup.codexAuth) await writeCodexAuth(box, ours);
       watch.lap("adopt Codex sign-in");
     }
@@ -1012,13 +1021,13 @@ export class Fleet extends EventEmitter<FleetEvents> {
   stale(vmId: string) {
     const vm = this.store.vm(vmId);
     if (!vm) return false;
-    const latest = this.latest.get(vm.provider);
+    const latest = this.latest.get(this.credentialsKind(vm));
     return Boolean((latest && vm.t3Credentials !== latest && this.unrestartable.get(vmId) !== latest) || this.t3Update(vm));
   }
 
   /** True when a VM, awake or asleep, has yet to start T3 with the current sign-ins and variables. */
   behind(vm: VmRow) {
-    const latest = this.latest.get(vm.provider);
+    const latest = this.latest.get(this.credentialsKind(vm));
     return Boolean(latest && vm.t3Credentials !== null && vm.t3Credentials !== latest);
   }
 
@@ -1034,7 +1043,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       const backend = this.backend(vmId);
       const box = this.boxes.get(vmId);
       if (!vm || !backend || !box) return;
-      const credentials = await this.credentials(vm.provider);
+      const credentials = await this.credentials(vm);
       const fingerprint = credentialsFingerprint(credentials, this.store.encryption);
       const update = this.t3Update(vm)?.version;
       if (vm.t3Credentials === fingerprint && !update) return;
@@ -1085,20 +1094,23 @@ export class Fleet extends EventEmitter<FleetEvents> {
     });
     // A VM's Codex may have refreshed its tokens since VM Bridge last saw them. Keep the newest before overwriting.
     for (const { vmId, box } of awake) {
-      const current = await readCodexAuth(box);
+      const vm = this.store.vm(vmId);
+      const current = vm && this.getsCodex(vm) ? await readCodexAuth(box) : null;
       if (current) await this.agents.adoptCodex(current, vmId);
     }
-    // One after another, as reading them can refresh the Codex sign-in.
-    const byProvider = new Map<ProviderId, { credentials: VmCredentials; fingerprint: string }>();
-    for (const provider of new Set(awake.flatMap(({ vmId }) => this.store.vm(vmId)?.provider ?? []))) {
-      const credentials = await this.credentials(provider);
-      byProvider.set(provider, { credentials, fingerprint: credentialsFingerprint(credentials, this.store.encryption) });
+    // One after another, as reading them can refresh the Codex sign-in. Sleeping VMs' too, to tell which are behind.
+    const byKind = new Map<string, { credentials: VmCredentials; fingerprint: string }>();
+    for (const vm of this.store.vms()) {
+      const kind = this.credentialsKind(vm);
+      if (vm.state === "gone" || byKind.has(kind)) continue;
+      const credentials = await this.credentials(vm);
+      byKind.set(kind, { credentials, fingerprint: credentialsFingerprint(credentials, this.store.encryption) });
     }
     await Promise.all(
       awake.map(({ vmId, box }) =>
         this.exclusive(vmId, async () => {
           const vm = this.store.vm(vmId);
-          const given = vm && byProvider.get(vm.provider);
+          const given = vm && byKind.get(this.credentialsKind(vm));
           if (given && this.backend(vmId)) await writeCredentials(box, given.credentials, given.fingerprint);
         }).catch(() => this.traffic.record({ kind: "provider", operation: "write sign-ins", vmId, status: "error" })),
       ),
@@ -1496,8 +1508,22 @@ export class Fleet extends EventEmitter<FleetEvents> {
   }
 
   private ruleFor(url: string) {
-    const name = githubName(url)?.toLowerCase();
-    return name ? this.settings.get("repoRules").find((entry) => entry.repo.toLowerCase() === name) : undefined;
+    return ruleFor(this.settings.get("repoRules"), url);
+  }
+
+  private mayHold(url: string, vm: VmRow) {
+    return mayHold(this.settings.get("repoRules"), url, vm.own);
+  }
+
+  /**
+   * The VM a project's root folder and new automations go to: its first one, or once its rule keeps it separate, the first
+   * made for it since. Undefined until it has one.
+   */
+  home(project: ProjectRow) {
+    return project.vms.find(({ vmId }) => {
+      const vm = this.store.vm(vmId);
+      return vm && this.mayHold(project.url, vm);
+    });
   }
 
   /** `placement` while every provider is ready. Null before one is added. */
@@ -1522,7 +1548,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
   /** A VM to read T3's configuration from when none is cached: any existing VM, or a new one. Concurrent callers share one. */
   any(): Promise<string> {
     const added = this.settings.get("providers");
-    const vms = this.store.vms().filter((vm) => added.includes(vm.provider) && vm.state !== "gone" && vm.sandboxId);
+    const vms = this.store.vms().filter((vm) => added.includes(vm.provider) && vm.state !== "gone" && vm.sandboxId && !vm.own);
     const awake = vms.find((vm) => this.backend(vm.id));
     if (awake) return Promise.resolve(awake.id);
     this.bootstrapping ??= (async () => {
@@ -1616,17 +1642,21 @@ export class Fleet extends EventEmitter<FleetEvents> {
 
   /**
    * Where `placeThread` puts a new thread now: one of the project's VMs (`failed` left out), or a new one. VMs of another
-   * provider or size than the repository's rule names now get no new threads, unless no VM like that can be added.
+   * provider or size than the repository's rule names now get no new threads, unless no VM like that can be added. Those
+   * the repository may not go on now, as once it is kept separate, never do.
    */
   private threadChoice(project: ProjectRow, failed: ReadonlySet<string>, only?: ReadonlySet<string>) {
     const all = project.vms.flatMap(({ vmId }) => {
       const vm = this.store.vm(vmId);
-      return vm && vm.state !== "gone" ? [vm] : [];
+      return vm && vm.state !== "gone" && this.mayHold(project.url, vm) ? [vm] : [];
     });
     const usable = (vms: VmRow[]) => vms.filter((vm) => !failed.has(vm.id));
     const holders = only ? usable(all).filter((vm) => only.has(vm.id)) : [];
     // A new VM would not have the branch either.
     if (holders.length) return choose(holders.map(this.load), false);
+    if (only && project.vms.some(({ vmId }) => only.has(vmId)) && !all.some((vm) => only.has(vm.id))) {
+      throw new Error("This branch is only on a VM this repository no longer uses for new threads. Push it there first.");
+    }
     const target = this.newVmTarget(project.url);
     const suited = target ? all.filter((vm) => this.suits(project.url, vm, target)) : all;
     const retryAt = (this.overflowFailedAt.get(project.id) ?? -Infinity) + overflowRetryMs;
@@ -1660,7 +1690,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
    */
   nextThreadVm(projectId: string): string | null {
     const project = this.store.project(projectId);
-    const primary = project && primaryVm(project);
+    const primary = project && this.home(project);
     if (!project || !primary) return null;
     if (!primary.checkoutPath) return primary.vmId;
     const choice = this.threadChoice(project, new Set());
@@ -1677,21 +1707,27 @@ export class Fleet extends EventEmitter<FleetEvents> {
     const { signal } = options;
     signal?.throwIfAborted();
     const project = this.project(projectId);
-    const primary = primaryVm(project);
-    if (primary?.checkoutPath) {
-      options.onCommit?.();
-      return primary.vmId;
+    const primary = this.home(project);
+    let vmId = primary?.vmId;
+    if (primary?.checkoutPath) options.onCommit?.();
+    else {
+      vmId ??= await this.addVm(project, progress, this.placement(project.url), signal);
+      await this.setUp(vmId, projectId, progress, options).finally(() => this.reserved.delete(vmId!));
     }
-    const vmId = primary?.vmId ?? (await this.addVm(project, progress, this.placement(project.url), signal));
-    await this.setUp(vmId, projectId, progress, options).finally(() => this.reserved.delete(vmId));
-    return vmId;
+    // Its folder, terminals and new automations follow to the VM its rule keeps it on now.
+    if (vmId && this.project(projectId).vms[0]?.vmId !== vmId) {
+      this.store.setPrimaryVm(projectId, vmId);
+      this.emit("changed");
+    }
+    return vmId!;
   }
 
   /**
    * Gives a project another VM: one of the provider and size it asks for that has room (see `roomiest`), whichever
    * repositories it already holds, else a new one. Repositories share VMs so a VM's memory and CPUs are not left idle.
    * One with a setup script keeps its VMs to itself (see `mayShare`), as two scripts may want different versions of a tool.
-   * When no new VM can be made, such as when every AWS instance picked is in use, it shares one of them anyway.
+   * When no new VM can be made, such as when every AWS instance picked is in use, it shares one of them anyway. One kept
+   * separate never shares: it fails instead.
    */
   private async addVm(
     project: ProjectRow,
@@ -1713,6 +1749,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
           vm.state !== "gone" &&
           vm.state !== "error" &&
           vm.sandboxId &&
+          this.mayHold(project.url, vm) &&
           !project.vms.some((entry) => entry.vmId === vm.id),
       );
     const loads = candidates.map(this.load);
@@ -1724,7 +1761,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       progress(definition.existingMachines ? `Starting one of your ${definition.label} instances` : `Creating a VM on ${definition.label}`);
       try {
         // With a VM to fall back to, a failed create leaves no error card behind.
-        vmId = (await this.create({ ...target, init, signal, discardOnError: target.discardOnError || loads.length > 0 })).id;
+        vmId = (await this.create({ ...target, init, signal, url: project.url, discardOnError: target.discardOnError || loads.length > 0 })).id;
       } catch (error) {
         signal?.throwIfAborted();
         // The least loaded VM there is, busy or asleep, rather than none. A spent budget refuses every VM.
@@ -1754,6 +1791,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
 
   async prepareLinkedProject(vmId: string, projectId: string) {
     await this.exclusive(`project:${projectId}`, async () => {
+      const vm = this.store.vm(vmId);
+      if (!vm || !this.mayHold(this.project(projectId).url, vm)) throw new Error("This repository may not go on that VM.");
       if (!this.project(projectId).vms.some((entry) => entry.vmId === vmId)) this.store.addProjectVm(projectId, vmId);
       await this.setUp(vmId, projectId, () => {});
     });
@@ -2077,6 +2116,8 @@ printf '%s' "$base"`,
       if (result.ok) return;
       const output = result.stderr.slice(-400);
       if (/not found|could not read|authentication|403|404/i.test(output)) {
+        const vm = this.store.vm(vmId);
+        if (vm && this.limits(vm)?.github === false) throw new Error("This repository is kept separate, without the GitHub token. If it is private, allow the token for it in Settings.");
         throw new Error("The VM could not read this repository. Check GitHub access in the VM Bridge dashboard.");
       }
       throw new Error(`Cloning failed: ${output}`);
@@ -2177,7 +2218,7 @@ printf '%s' "$base"`,
     // Providers removed since still hold their VMs.
     const used = new Set([...this.settings.get("providers"), ...this.store.vms().map((vm) => vm.provider)]);
     // So the dashboard can tell sleeping VMs behind on sign-ins or variables before any VM wakes.
-    for (const provider of used) void this.credentials(provider).catch(() => {});
+    for (const vm of new Map(this.store.vms().map((vm) => [this.credentialsKind(vm), vm])).values()) void this.credentials(vm).catch(() => {});
     // Builds first, so `reap` leaves their VMs alone.
     this.prepareBases();
     void this.prepareRepos().catch(() => {});
@@ -2193,22 +2234,41 @@ printf '%s' "$base"`,
     }
   }
 
-  /** What VM Bridge gives a VM on `provider`. Kubi VMs also get the agents' screen tools, and Kubi's key for agents when set. */
-  private async credentials(provider: ProviderId): Promise<VmCredentials> {
+  /** The sign-ins a VM is limited to, when it is of a repository kept separate: its rule's, or once it has none, those it was made with. */
+  private limits({ own }: Pick<VmRow, "own">): SeparateRepo | undefined {
+    return own?.separate && (this.ruleFor(own.repo)?.separate ?? own.separate);
+  }
+
+  private getsCodex(vm: Pick<VmRow, "own">) {
+    const agent = this.limits(vm)?.agent ?? "codex";
+    return agent === "codex";
+  }
+
+  /** VMs of one kind get the same sign-ins and variables. */
+  private credentialsKind(vm: Pick<VmRow, "provider" | "own">) {
+    return JSON.stringify([vm.provider, this.limits(vm) ?? null]);
+  }
+
+  /** What VM Bridge gives a VM. Kubi VMs also get the agents' screen tools, and Kubi's key for agents when set. */
+  private async credentials(vm: Pick<VmRow, "provider" | "own">): Promise<VmCredentials> {
+    const { provider } = vm;
+    const limits = this.limits(vm);
     const token = this.secrets.get("github.token");
     const account = this.settings.get("github");
-    const github = token && account ? { token, login: account.login, name: account.name ?? account.login, email: account.email } : undefined;
-    const env = envVars(this.secrets);
-    const kubiKey = provider === "kubi" ? providerValues(this.settings, this.secrets, provider).agentKey : undefined;
+    const github = token && account && limits?.github !== false ? { token, login: account.login, name: account.name ?? account.login, email: account.email } : undefined;
+    const env = limits ? {} : envVars(this.secrets);
+    const kubiKey = provider === "kubi" && !limits ? providerValues(this.settings, this.secrets, provider).agentKey : undefined;
+    const signIns = await this.agents.vmSecrets();
     const credentials: VmCredentials = {
-      ...(await this.agents.vmSecrets()),
+      ...(limits?.agent ? onlyAgent(signIns, limits.agent) : signIns),
       github,
       ...(Object.keys(env).length ? { env } : {}),
       ...(provider === "kubi" ? { screen: kubiKey ? { kubiKey } : {} } : {}),
     };
     const fingerprint = credentialsFingerprint(credentials, this.store.encryption);
-    if (fingerprint !== this.latest.get(provider)) {
-      this.latest.set(provider, fingerprint);
+    const kind = this.credentialsKind(vm);
+    if (fingerprint !== this.latest.get(kind)) {
+      this.latest.set(kind, fingerprint);
       this.emit("changed");
     }
     return credentials;
@@ -2220,7 +2280,10 @@ printf '%s' "$base"`,
    */
   async syncCodexAuth() {
     if (!this.agents.codexDue()) return;
-    const boxes = [...this.boxes];
+    const boxes = [...this.boxes].filter(([vmId]) => {
+      const vm = this.store.vm(vmId);
+      return vm && this.getsCodex(vm);
+    });
     let adopted = false;
     for (const [vmId, box] of boxes) {
       const current = await readCodexAuth(box);

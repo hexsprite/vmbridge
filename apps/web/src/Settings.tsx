@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { parseAsStringLiteral, useQueryState } from "nuqs";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { toast } from "sonner";
-import { Add01Icon, Cancel01Icon, CommandLineIcon, ComputerIcon, Delete02Icon, GitBranchIcon, GithubIcon, GlobalIcon, Key01Icon, LaptopIcon, Tick02Icon, UnfoldMoreIcon } from "@hugeicons/core-free-icons";
+import { Add01Icon, Cancel01Icon, CommandLineIcon, ComputerIcon, Delete02Icon, GitBranchIcon, GithubIcon, GlobalIcon, Key01Icon, LaptopIcon, SlidersHorizontalIcon, Tick02Icon, UnfoldMoreIcon } from "@hugeicons/core-free-icons";
 import { agentFeedbackModes, machineNameMaxLength, type AddressTest, type AgentFeedbackMode, type BridgeNetworkInfo, type BridgeSettings, type CloudflareInfo, type Overview, type ProviderId, type RepoRule, type TrafficEvent } from "@vmbridge/contracts";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -22,6 +22,7 @@ import { CopyButton } from "./CopyButton.tsx";
 import { Devices } from "./Devices.tsx";
 import { Environment } from "./Environment.tsx";
 import { Page, Section, type Tab } from "./Page.tsx";
+import { optionNotes, RepoOptionsDialog } from "./RepoOptions.tsx";
 import { SetupScriptDialog, SetupStatus } from "./RepoSetup.tsx";
 
 export type SettingsTab = "vms" | "repos" | "env" | "devices" | "addresses" | "password";
@@ -289,6 +290,7 @@ function RepoRules({ overview }: { overview: Overview }) {
   const [repos, setRepos] = useState<string[]>([]);
   const [draft, setDraft] = useState<RepoRule>({ repo: "", provider: null, size: null });
   const [editing, setEditing] = useState<string | null>(null);
+  const [choosing, setChoosing] = useState<string | null>(null);
   const action = useAction();
   useEffect(() => void api<string[]>("/github/repos").then(setRepos, () => {}), []);
   // Each save sends the whole list, so saves run one at a time, each applied to what the last one saved.
@@ -314,6 +316,7 @@ function RepoRules({ overview }: { overview: Overview }) {
         ? list.map((entry) => (same(entry.repo, repo) ? { ...entry, ...update } : entry))
         : [...list, { repo, provider: null, size: null, ...update }],
     );
+  const chosen = rows.find((rule) => choosing !== null && same(rule.repo, choosing));
   return (
     <Section title="Repositories">
       <div className="flex flex-col gap-3">
@@ -321,6 +324,7 @@ function RepoRules({ overview }: { overview: Overview }) {
           {rows.map((rule) => {
             const [owner, name] = rule.repo.split("/");
             const setup = overview.repoSetups.find((entry) => same(entry.repo, rule.repo));
+            const notes = optionNotes(rule);
             return (
               <div key={rule.repo} className="flex flex-col gap-2 p-3">
                 <div className="flex flex-wrap items-center gap-3 sm:flex-nowrap">
@@ -335,6 +339,14 @@ function RepoRules({ overview }: { overview: Overview }) {
                     <RuleChoices overview={overview} rule={rule} onChange={(update) => void change(rule.repo, update)} />
                   </div>
                   <div className="flex shrink-0">
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <Button variant="ghost" size="icon-sm" aria-label={`Options for ${rule.repo}`} className="text-muted-foreground" onClick={() => setChoosing(rule.repo)}>
+                          <HugeiconsIcon icon={SlidersHorizontalIcon} strokeWidth={1.75} />
+                        </Button>
+                      </TooltipTrigger>
+                      <TooltipContent>Options</TooltipContent>
+                    </Tooltip>
                     <Tooltip>
                       <TooltipTrigger asChild>
                         <Button variant="ghost" size="icon-sm" aria-label={`Setup script for ${rule.repo}`} className="text-muted-foreground" onClick={() => setEditing(rule.repo)}>
@@ -361,9 +373,10 @@ function RepoRules({ overview }: { overview: Overview }) {
                     </Tooltip>
                   </div>
                 </div>
-                {setup && (
-                  <div className="sm:pl-12">
-                    <SetupStatus setup={setup} />
+                {(setup || notes.length > 0) && (
+                  <div className="flex flex-col gap-1 sm:pl-12">
+                    {notes.length > 0 && <p className="text-[13px] text-muted-foreground">{notes.join(", ")}</p>}
+                    {setup && <SetupStatus setup={setup} />}
                   </div>
                 )}
               </div>
@@ -387,8 +400,18 @@ function RepoRules({ overview }: { overview: Overview }) {
           </form>
         </div>
         {action.error && <FieldError>{action.error}</FieldError>}
-        <p className="text-[13px] text-muted-foreground">New threads use this provider{sizedProviders(overview).length ? " and size" : ""}. Older threads stay on their VM. A repository with a setup script gets VMs of its own.</p>
+        <p className="text-[13px] text-muted-foreground">New threads use this provider{sizedProviders(overview).length ? " and size" : ""}. Older threads and automations stay on their VM. A repository with a setup script gets VMs of its own.</p>
       </div>
+      {chosen && (
+        <RepoOptionsDialog
+          overview={overview}
+          rule={chosen}
+          busy={action.busy}
+          error={action.error}
+          onChange={(update) => void change(chosen.repo, update)}
+          onClose={() => setChoosing(null)}
+        />
+      )}
       {editing && (
         <SetupScriptDialog
           repo={editing}

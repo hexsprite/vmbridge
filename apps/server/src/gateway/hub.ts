@@ -5,7 +5,7 @@ import { median } from "../analytics.ts";
 import type { Budget } from "../budget.ts";
 import { providers, sizeOf } from "../providers/index.ts";
 import { mayBeAwake, message, type Fleet } from "../fleet.ts";
-import type { VmLoad } from "../placement.ts";
+import { mayHold, type VmLoad } from "../placement.ts";
 import type { Settings } from "../settings.ts";
 import { sleep } from "../runtime.ts";
 import { primaryVm, type ProjectRow, type Store, type VmRow } from "../store.ts";
@@ -249,7 +249,12 @@ export class Hub extends EventEmitter<HubEvents> {
    * VM has reported a config.
    */
   homeVm(): string | undefined {
-    return this.workspaceHosts()[0]?.id;
+    return this.workspaceHosts().find((vm) => !vm.own)?.id;
+  }
+
+  /** Whether new work of a project, or of none, may go on a VM (see `mayHold` in placement.ts). */
+  mayHold(project: Pick<ProjectRow, "url"> | null | undefined, vmId: string) {
+    return mayHold(this.settings.get("repoRules"), project?.url, this.store.vmOwn(vmId));
   }
 
   private workspaceHosts() {
@@ -1070,7 +1075,11 @@ export class Hub extends EventEmitter<HubEvents> {
    */
   agents(preferredVm?: string): AgentReport[] {
     const byId = new Map<string, { vmId: string | null; entry: ProviderEntry }>();
-    const rank = (vmId: string) => (vmId === preferredVm ? 2 : this.fleet.backend(vmId) ? 1 : 0);
+    // A VM kept separate comes last: it reports the agents whose sign-in it does not get as signed out.
+    const ranks = new Map(
+      [...this.configs.keys()].map((vmId) => [vmId, vmId === preferredVm ? 3 : this.store.vmOwn(vmId)?.separate ? 0 : this.fleet.backend(vmId) ? 2 : 1]),
+    );
+    const rank = (vmId: string) => ranks.get(vmId) ?? 0;
     const entries = [...this.configs].sort(([a], [b]) => rank(a) - rank(b));
     for (const [vmId, config] of entries) {
       for (const entry of config.providers ?? []) {
@@ -1191,7 +1200,8 @@ export class Hub extends EventEmitter<HubEvents> {
     const { vms, projects } = cwd ? this.targets({ cwd }) : { vms: new Set<string>(), projects: [] };
     const next = !vms.size && projects.length === 1 ? this.fleet.nextThreadVm(projects[0]!.id) : null;
     if (next && next !== routed) this.prewake(next, "new thread");
-    const vmId = routed ?? this.fleet.connected()[0];
+    const awake = this.fleet.connected();
+    const vmId = routed ?? awake.find((id) => !this.store.vmOwn(id)) ?? awake[0];
     const backend = vmId ? this.fleet.backend(vmId) : undefined;
     if (vmId && backend) {
       const request = this.into({ ...input }, vmId);
@@ -1298,7 +1308,11 @@ export class Hub extends EventEmitter<HubEvents> {
     if (taskId) {
       const owners = [...this.schedules].filter(([, value]) => value.tasks.some((task) => task.id === taskId));
       if (owners.length !== 1) throw new Error("Could not find the VM that owns this automation.");
-      return owners[0]![0];
+      const [vmId, { tasks }] = owners[0]!;
+      const moved = str(payload.projectId);
+      const project = moved && tasks.find((task) => task.id === taskId)?.projectId !== moved ? this.store.project(moved) : null;
+      if (project && !this.mayHold(project, vmId)) throw new Error(`This automation's VM cannot run ${project.title}. Make a new automation for it.`);
+      return vmId;
     }
     if (tag !== "scheduledTasks.upsert") throw new Error("An automation ID is required.");
     const projectId = str(payload.projectId);
@@ -1389,7 +1403,7 @@ export class Hub extends EventEmitter<HubEvents> {
     if (project?.vms.some((entry) => entry.vmId === source && entry.checkoutPath)) return;
     const destination = this.routeOrNull({ projectId });
     if (!destination || destination === source || this.store.vmState(destination) === "gone") return;
-    if (project && !project.vms.some((entry) => entry.vmId === destination && entry.checkoutPath)) return;
+    if (project && (!project.vms.some((entry) => entry.vmId === destination && entry.checkoutPath) || !this.mayHold(project, destination))) return;
     if (!this.settings.get("peerRoutes").some((row) => row.source === source && row.target === destination && row.bearerHash)) return;
     return destination;
   }
@@ -1411,6 +1425,9 @@ export class Hub extends EventEmitter<HubEvents> {
       }
       throw new Error("VM Bridge cannot move a thread between VMs without a linked project for the same repository.");
     }
+    const from = this.vmThreads(vmId).find((row) => row.id === threadId)?.projectId;
+    const refused = projects.find((project) => project.id !== from && !this.mayHold(project, vmId));
+    if (refused) throw new Error(`Threads cannot move into ${refused.title} on this VM, which it no longer uses for new work.`);
   }
 
   /**
@@ -1510,7 +1527,13 @@ export class Hub extends EventEmitter<HubEvents> {
     // A thread asking for the checkout itself rather than a worktree of its own.
     const inCheckout = (payload.workspaceStrategy as Wire | undefined)?.type === "root";
     let vmId: string;
-    if (previous || vms.size) vmId = this.route(payload, previous?.vmId);
+    if (previous || vms.size) {
+      vmId = this.route(payload, previous?.vmId);
+      // As when it asks for the worktree of an older thread.
+      if (launching && !previous && !this.mayHold(project, vmId)) {
+        throw new Error(`New threads${project ? ` of ${project.title}` : ""} cannot start on ${this.store.vm(vmId)?.name ?? "this VM"}. Start in a new worktree instead.`);
+      }
+    }
     else if (homeMethods.has(tag)) vmId = this.homeVm() ?? (await this.fleet.any());
     else if (project && allocate) {
       const listener = (projectId: string, detail: string) => projectId === project.id && progress?.(detail);

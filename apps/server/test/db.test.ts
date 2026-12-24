@@ -68,7 +68,7 @@ test("the upgrade enables existing devices and pending links once, then preserve
   const pending = clients.createLink("Phone");
   // Roll back the OpenCode timer, repositories' setup files and device permissions before replaying their migrations.
   db.exec(
-    "DROP TABLE repo_init_files; ALTER TABLE vm_snapshots DROP COLUMN opencode_due; ALTER TABLE clients DROP COLUMN manage_links; ALTER TABLE pairing_links DROP COLUMN manage_links;",
+    "ALTER TABLE vms DROP COLUMN own; DROP TABLE repo_init_files; ALTER TABLE vm_snapshots DROP COLUMN opencode_due; ALTER TABLE clients DROP COLUMN manage_links; ALTER TABLE pairing_links DROP COLUMN manage_links;",
   );
   db.run(
     "DELETE FROM migrations WHERE version > ?",
@@ -100,6 +100,7 @@ test("the move to each provider's own sizes keeps every VM's machine, and one ba
   store.saveBase("freestyle", "small", { snapshot: "older", createdAt: 1 });
   store.saveBase("freestyle", "medium", { builder: "build-vm" });
   store.saveBase("freestyle", "large", { snapshot: "newest", createdAt: 2 });
+  db.exec("ALTER TABLE vms DROP COLUMN own");
 
   migrate(db);
 

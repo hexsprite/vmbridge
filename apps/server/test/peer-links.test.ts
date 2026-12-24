@@ -305,6 +305,31 @@ test("read-only devices can resolve names without seeing addresses or access lev
   expect(t.sent.at(-1)?.exit).toEqual({ _tag: "Success", value: { links: [{ environmentId: "mac", label: "Mac" }] } });
 });
 
+test("the VM of a repository kept separate links only with that repository's others", async () => {
+  const t = setup();
+  const { store } = t.hub;
+  const keep = (vmId: string, own: object | null) => store.db.run("UPDATE vms SET own = ? WHERE id = ?", own && JSON.stringify(own), vmId);
+  const separate = { github: false, agent: null };
+  const link = (name: string, code: string) => t.call("answerRequest", card("https://" + name + ".vmbridge.invalid", code));
+  keep("source", { repo: "acme/app", separate });
+  await link(target, "LINK");
+  await link("local", "LINK");
+  await link("new", "CREATE");
+  await link("daytona", "CREATE");
+  expect(t.prepared).toHaveLength(0);
+  expect(t.counts().creates).toBe(0);
+  keep(target, { repo: "acme/web", separate });
+  await link(target, "LINK");
+  // Nor may another VM reach into one.
+  keep("source", null);
+  await link(target, "LINK");
+  await link("daytona", "LINK");
+  expect(t.prepared).toHaveLength(0);
+  keep("source", { repo: "acme/web", separate });
+  await link(target, "LINK");
+  expect(t.prepared[0]?.[1]).toBe(target);
+});
+
 test("prepare Daytona before linking, then keep the same machine for this run", async () => {
   const t = setup();
   const prepare = (create = false) => t.gateway.fetch(new Request("http://bridge/api/vmbridge/links/prepare", {

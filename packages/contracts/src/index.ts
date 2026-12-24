@@ -118,6 +118,16 @@ export interface RepoRule {
   size: VmSize | null;
   /** Installs the repository's tools on its VMs, instead of the `vb-init.sh` it may hold. Missing: that file, if any. */
   setupScript?: string;
+  /** Its new threads get VMs of its own, which no other repository joins. Missing: it shares VMs. */
+  separate?: SeparateRepo;
+}
+
+/** The sign-ins the VMs of a repository kept separate get. They never get the environment variables of every VM. */
+export interface SeparateRepo {
+  /** VM Bridge's GitHub token. */
+  github: boolean;
+  /** The one agent whose sign-in they get. Null: every agent's. */
+  agent: AgentKind | null;
 }
 
 /** A repository with a setup script, which gets VMs of its own. */
