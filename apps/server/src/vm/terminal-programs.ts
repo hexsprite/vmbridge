@@ -37,7 +37,10 @@ export interface TerminalProgram {
    * Without one, a question shows as work.
    */
   asks?: string;
-  /** A JavaScript function of a worktree: the last prompt the user sent there, as `lastEntry` answers it. It can use `read` and `newest` too. */
+  /**
+   * A JavaScript function of a worktree: the last prompt the user sent there, as `lastEntry` answers it. It can
+   * use `read` and `newest` too. An empty text means one that cannot be read, which keeps the worktree.
+   */
   lastPrompt: string;
 }
 

@@ -53,8 +53,12 @@ if installed; then cat ${app}/droid >/dev/null 2>&1 & exit 0; fi
  */
 export const settingsScript = editJson(`const [sent, last, worktrees] = args;
 const mine = json(sent);
-const changed = changedSince(json(last), mine);
-for (const key of changed) state[key] = mine[key];
+const before = json(last);
+const changed = changedSince(before, mine);
+for (const key of changed) {
+  if (!["sessionDefaultSettings", "telemetry"].includes(key)) state[key] = mine[key];
+  else for (const name of changedSince(before[key] ?? {}, mine[key] ?? {})) state[key] = { ...state[key], [name]: mine[key]?.[name] };
+}
 const trusted = state.trustedFolders?.[worktrees];
 if (!trusted) state.trustedFolders = { ...state.trustedFolders, [worktrees]: { trustedAt: new Date().toISOString() } };
 const animated = state.logoAnimation === undefined;
@@ -63,11 +67,21 @@ if (changed.length) replace(last, mine);
 return changed.length > 0 || !trusted || animated;`);
 
 /**
+ * Writes what Droid gets with `--settings`, which counts more than the settings on the VM: the hooks, and that Factory
+ * gets no copy of the sessions or no telemetry, when the user said so. That must hold even if the VM's settings cannot be read.
+ */
+const runtimeScript = `const fs = require("fs");
+const [sent, file, hooks] = process.argv.slice(1);
+const { cloudSessionSync, telemetry } = JSON.parse(fs.readFileSync(sent, "utf8"));
+const off = { ...(cloudSessionSync === false && { cloudSessionSync }), ...(telemetry?.enabled === false && { telemetry }) };
+fs.writeFileSync(file, JSON.stringify({ hooks: JSON.parse(hooks), ...off }));`;
+
+/**
  * Hooks that note whether Droid works or waits, and what the user asked. They come with this Droid only, beside those
  * the user or the repository has. Droid tells of a rest once it lasted a minute, however the turn ended. `Stop` says
  * less: it also runs while a helper goes on in the background, and not when the user stops a turn. Helpers start sessions
  * too, which name the one that called them. A hook that fails with a 2 would block Droid, and without the answer each
- * would show in the conversation.
+ * would show in the conversation. The file for the prompts is there from the start, as a sign that hooks run.
  */
 function hooks(worktree: string, folder: string) {
   const asked = askedIn(worktree);
@@ -79,7 +93,7 @@ function hooks(worktree: string, folder: string) {
 printf '%s\\n' "$session_id" "$transcript_path" > ${quote(`${asked}/session`)}
 { printf '{"timestamp":"%s","hook":' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"; tr -d '\\n'; echo '}'; } >> ${quote(`${asked}/prompts.jsonl`)}`;
   return {
-    SessionStart: hook(`grep -q '"calling_session_id"' || ${note("idle")}`, "startup|resume|clear"),
+    SessionStart: hook(`grep -q '"calling_session_id"' || { ${note("idle")}; : >> ${quote(`${asked}/prompts.jsonl`)}; }`, "startup|resume|clear"),
     UserPromptSubmit: hook(prompt),
     PreToolUse: hook(note("busy")),
     Notification: hook(note("idle"), "idle_prompt"),
@@ -96,7 +110,7 @@ export const droid: TerminalProgram = {
   prepare: (worktree, folder) => `mkdir -p ${config} ${quote(askedIn(worktree))}
 [ -e ${config}/AGENTS.md ] || ln -sfn "$CODEX_HOME/AGENTS.md" ${config}/AGENTS.md
 [ -e ${home}/.agents ] || ln -sfn "$HOME/.agents" ${home}/.agents
-printf %s ${quote(JSON.stringify({ hooks: hooks(worktree, folder) }))} > ${quote(`${folder}/hooks.json`)}
+node -e ${quote(runtimeScript)} ${quote(`${folder}/settings.json`)} ${quote(`${folder}/runtime.json`)} ${quote(JSON.stringify(hooks(worktree, folder)))}
 node -e ${quote(settingsScript)} ${config}/settings.json ${quote(`${folder}/settings.json`)} ${config}/vmbridge-settings.json ${quote(dirname(worktree))} >&2 || echo "Droid starts without the user's settings." >&2`,
   /**
    * It goes on with the conversation the user last asked something in. Not with `--last`, which ends with an error when
@@ -108,7 +122,7 @@ rm -f ${quote(`${folder}/state`)}
 { read -r session; read -r transcript; } 2>/dev/null < ${quote(`${askedIn(worktree)}/session`)}
 if [ -n "$session" ] && [ -e "$transcript" ]; then set -- --resume "$session"; fi
 ${ready}
-exec ${app}/droid --settings ${quote(`${folder}/hooks.json`)} "$@"`,
+exec ${app}/droid --settings ${quote(`${folder}/runtime.json`)} "$@"`,
   redraw: "SIGWINCH",
   quitLetters: ["c"],
   /**
@@ -129,5 +143,11 @@ exec ${app}/droid --settings ${quote(`${folder}/hooks.json`)} "$@"`,
     return false;
   }
 }`,
-  lastPrompt: `(worktree) => lastEntry("${home}/asked/" + worktree.split("/").slice(-2).join("/") + "/prompts.jsonl", ({ hook }) => hook.prompt)`,
+  /** A repository or an organization can turn hooks off. A conversation then still counts as one the user asked something in. */
+  lastPrompt: `(worktree) => {
+  const prompts = "${home}/asked/" + worktree.split("/").slice(-2).join("/") + "/prompts.jsonl";
+  if (fs.existsSync(prompts)) return lastEntry(prompts, ({ hook }) => hook.prompt);
+  const conversation = newest("${config}/sessions/" + worktree.replaceAll("/", "-"));
+  return conversation ? { text: "", at: fs.statSync(conversation).mtimeMs } : null;
+}`,
 };

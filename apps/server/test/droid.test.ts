@@ -15,7 +15,7 @@ describe("the settings Droid takes along", () => {
     reasoningEffort: "high",
     cloudSessionSync: false,
     theme: "factory-dark",
-    sessionDefaultSettings: { interactionMode: "spec", autonomyLevel: "low" },
+    sessionDefaultSettings: { model: "claude-opus-4-8", interactionMode: "spec", autonomyMode: "auto-low" },
     telemetry: { enabled: false },
   };
 
@@ -48,7 +48,7 @@ test("only Ctrl+C can quit Droid", () => {
 async function prepared(settings: object = {}) {
   const made = vm(droid);
   await prepareProgram(made.box, droid, worktree, settings);
-  const { hooks } = JSON.parse(made.read(`${made.folder}/hooks.json`)) as { hooks: Record<string, { matcher?: string; hooks: { command: string }[] }[]> };
+  const { hooks } = JSON.parse(made.read(`${made.folder}/runtime.json`)) as { hooks: Record<string, { matcher?: string; hooks: { command: string }[] }[]> };
   const transcript = made.at(`${root}/droid/.factory/sessions/x/s1.jsonl`);
   const hook = (event: string, input: Record<string, unknown> = {}, matched?: string) => {
     for (const { matcher, hooks: commands } of hooks[event] ?? []) {
@@ -73,7 +73,7 @@ describe("starting Droid on a VM", () => {
       expect(before).toBe("");
       const [cwd, mark, home, updates, ...args] = printed.split("|").slice(0, -1);
       expect([cwd, mark, home, updates]).toEqual([at(worktree), at(folder), at(`${root}/droid`), "false"]);
-      expect(args.slice(0, 2)).toEqual(["--settings", at(`${folder}/hooks.json`)]);
+      expect(args.slice(0, 2)).toEqual(["--settings", at(`${folder}/runtime.json`)]);
       return args.slice(2);
     };
     expect(start()).toEqual([]);
@@ -104,12 +104,26 @@ describe("starting Droid on a VM", () => {
     expect(onVm()).toMatchObject({ theme: "three" });
   });
 
+  test("changes only the session defaults that the user changed on their computer", async () => {
+    const { box, read, write } = await prepared({ sessionDefaultSettings: { interactionMode: "spec", autonomyLevel: "low" } });
+    const onVm = () => JSON.parse(read(settingsFile)) as Record<string, unknown>;
+    write(settingsFile, JSON.stringify({ ...onVm(), sessionDefaultSettings: { interactionMode: "spec", autonomyLevel: "high", other: 1 } }));
+    await prepareProgram(box, droid, worktree, { sessionDefaultSettings: { interactionMode: "auto", autonomyLevel: "low" } });
+    expect(onVm().sessionDefaultSettings).toEqual({ interactionMode: "auto", autonomyLevel: "high", other: 1 });
+    await prepareProgram(box, droid, worktree, {});
+    expect(onVm().sessionDefaultSettings).toEqual({ other: 1 });
+  });
+
   test("starts with a settings file on the VM that it cannot read, and leaves that as it is", async () => {
     const { at, box, folder, read, write } = vm(droid);
     write(settingsFile, '{ // mine\n "theme": "one" }');
-    expect(await prepareProgram(box, droid, worktree, { theme: "two" })).toBeNull();
+    expect(await prepareProgram(box, droid, worktree, { theme: "two", cloudSessionSync: false, telemetry: { enabled: false } })).toBeNull();
     expect(read(settingsFile)).toBe('{ // mine\n "theme": "one" }');
     expect(existsSync(at(`${folder}/start.sh`))).toBe(true);
+    // Factory gets no copy all the same.
+    expect(JSON.parse(read(`${folder}/runtime.json`))).toEqual({ hooks: expect.any(Object), cloudSessionSync: false, telemetry: { enabled: false } });
+    await prepareProgram(box, droid, worktree, { cloudSessionSync: true, telemetry: { enabled: true } });
+    expect(Object.keys(JSON.parse(read(`${folder}/runtime.json`)) as object)).toEqual(["hooks"]);
   });
 });
 
@@ -181,6 +195,17 @@ test("the last prompt in a worktree is what the user typed, also once Droid's fi
   const { text, at: time } = (await last())!;
   expect(text).toBe(prompt);
   expect(Math.abs(Date.now() - time)).toBeLessThan(10_000);
+});
+
+test("a conversation without notes counts as one with a prompt, but not one that hooks saw no prompt in", async () => {
+  const { at, box, hook, write } = await prepared();
+  const last = async () => (await programSessions(box, [{ program: droid, worktree }])).get(worktree)!.prompt;
+  write(`${root}/droid/.factory/sessions/${at(worktree).replaceAll("/", "-")}/s1.jsonl`, "{}\n");
+  expect(await last()).toEqual({ text: "", at: expect.any(Number) });
+  hook("SessionStart", { source: "startup", calling_session_id: "s0" }, "startup");
+  expect(await last()).toEqual({ text: "", at: expect.any(Number) });
+  hook("SessionStart", { source: "startup" }, "startup");
+  expect(await last()).toBeNull();
 });
 
 describe("installing Droid", () => {
