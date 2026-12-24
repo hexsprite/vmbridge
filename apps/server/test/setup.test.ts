@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Box } from "../src/providers/index.ts";
-import { prepareVm, setupStamp, startT3, t3Port, type VmCredentials } from "../src/vm/runtime.ts";
+import { prepareVm, settledRelease, setupStamp, startT3, t3Port, type VmCredentials } from "../src/vm/runtime.ts";
 
 // A curl that logs every URL and answers only GitHub CLI release downloads, with a fake gh of the asked version,
 // and only when GH_DOWNLOADS is set. Everything else fails, as GitHub's API does for anonymous calls from boxd.
@@ -96,6 +96,35 @@ afterEach(() => {
 
 const log = (name: string) => (existsSync(join(dir, name)) ? readFileSync(join(dir, name), "utf8").trim().split("\n") : []);
 const vmFile = (path: string) => join(dir, ".vmbridge", path);
+
+describe("the T3 release VMs take on their own", () => {
+  const now = Date.parse("2026-12-24T12:00:00Z");
+  /** A registry answer, given each version's age in days. */
+  const released = (latest: string, ages: Record<string, number>, deprecated?: string) => ({
+    "dist-tags": { latest },
+    time: Object.fromEntries(Object.entries(ages).map(([version, days]) => [version, new Date(now - days * 24 * 60 * 60_000).toISOString()])),
+    versions: Object.fromEntries(Object.keys(ages).map((version) => [version, version === deprecated ? { deprecated: "Broken." } : {}])),
+  });
+
+  test("is the newest one that has been out for 3 days", () => {
+    expect(settledRelease(released("0.1.10", { "0.1.8": 20, "0.1.9": 3, "0.1.10": 2.9 }), now)).toBe("0.1.9");
+    expect(settledRelease(released("0.1.10", { "0.1.8": 20, "0.1.9": 6, "0.1.10": 3 }), now)).toBe("0.1.10");
+  });
+
+  test("is never a nightly, a deprecated release, or one npm's latest tag was moved back from", () => {
+    expect(settledRelease(released("0.1.9", { "0.1.9": 9, "0.1.10-nightly.1": 5 }), now)).toBe("0.1.9");
+    expect(settledRelease(released("0.1.10", { "0.1.9": 9, "0.1.10": 5 }, "0.1.10"), now)).toBe("0.1.9");
+    expect(settledRelease(released("0.1.9", { "0.1.9": 9, "0.1.10": 5 }), now)).toBe("0.1.9");
+  });
+
+  test("is never one npm has no date for, or has removed", () => {
+    const removed = released("0.1.10", { "0.1.8": 20, "0.1.9": 9, "0.1.10": 5 });
+    delete (removed.versions as Record<string, object>)["0.1.10"];
+    delete removed.time["0.1.9"];
+    expect(settledRelease(removed, now)).toBe("0.1.8");
+    expect(() => settledRelease(released("0.1.10", { "0.1.10": 1 }), now)).toThrow("3 days old");
+  });
+});
 
 describe("VM setup", () => {
   test("finishes without the GitHub CLI when GitHub refuses its download", async () => {

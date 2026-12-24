@@ -9,6 +9,7 @@ import { BudgetReached } from "./budget.ts";
 import { envVars, type Settings, type Secrets } from "./settings.ts";
 import { busyNotice, choose, maxVmsPerProject, overflowRetryMs, roomiest, type VmLoad } from "./placement.ts";
 import { primaryVm, type ProjectRow, type Store, type VmRow } from "./store.ts";
+import { isNewer } from "./release.ts";
 import { sleep, type OpenSocket } from "./runtime.ts";
 import { shortReason, type Traffic } from "./traffic.ts";
 import { Backend, TokenRejected } from "./vm/backend.ts";
@@ -612,12 +613,20 @@ export class Fleet extends EventEmitter<FleetEvents> {
   }
 
   /**
-   * The T3 version a VM moves to once nothing runs on it, or as it wakes. Null when it runs that one already, never
-   * started T3 (it installs the current one as it does), or could not move to it.
+   * Whether a VM stays on a newer T3 than VMs take on their own, such as one chosen in Settings and cleared since: an
+   * older T3 may not read the data a newer one wrote. A chosen version always applies.
+   */
+  private keepsT3(vm: VmRow, version: string) {
+    return !this.settings.get("t3Version") && vm.t3Version !== null && isNewer(vm.t3Version, version);
+  }
+
+  /**
+   * The T3 version a VM moves to once nothing runs on it, or as it wakes. Null when it runs that one or a newer one
+   * already, never started T3 (it installs the current one as it does), or could not move to it.
    */
   t3Update(vm: VmRow): { version: string; installing: boolean } | null {
     const version = this.t3Target;
-    if (!version || !vm.t3Version || vm.t3Version === version || this.notUpdated.get(vm.id) === version) return null;
+    if (!version || !vm.t3Version || vm.t3Version === version || this.keepsT3(vm, version) || this.notUpdated.get(vm.id) === version) return null;
     return { version, installing: this.installingT3.has(vm.id) };
   }
 
@@ -761,10 +770,13 @@ export class Fleet extends EventEmitter<FleetEvents> {
     let box: Box | undefined;
     // Looked up while the VM wakes. Awaited below; until then, a failed lookup must not count as unhandled. A VM that ran
     // T3 before keeps that version when the npm registry cannot be reached, rather than failing to wake.
-    const version = this.t3Version().catch((error: unknown) => {
-      if (vm.t3Version) return vm.t3Version;
-      throw error;
-    });
+    const version = this.t3Version().then(
+      (current) => (vm.t3Version && this.keepsT3(vm, current) ? vm.t3Version : current),
+      (error: unknown) => {
+        if (vm.t3Version) return vm.t3Version;
+        throw error;
+      },
+    );
     version.catch(() => {});
     try {
       const driver = this.driver(vm.provider);

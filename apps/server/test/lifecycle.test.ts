@@ -3206,6 +3206,51 @@ describe("the npm registry being unreachable", () => {
   });
 });
 
+describe("a T3 version chosen in Settings", () => {
+  const realFetch = globalThis.fetch;
+  afterEach(() => {
+    globalThis.fetch = realFetch;
+  });
+
+  test("applies at once however new it is, and clearing it moves no VM back", async () => {
+    const { fleet, store, settings } = setup();
+    let release = "1.0.1";
+    let asked = 0;
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      if (!String(input instanceof Request ? input.url : input).includes("registry.npmjs.org")) return realFetch(input, init);
+      asked++;
+      return Response.json({ "dist-tags": { latest: release }, time: { [release]: "2026-01-01T00:00:00Z" }, versions: { [release]: {} } });
+    }) as typeof fetch;
+    // An urgent fix, out for minutes. npm is not asked how old it is.
+    settings.set("t3Version", "1.0.2");
+    await fleet.checkT3();
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    expect(asked).toBe(0);
+    expect(store.vm(vm.id)?.t3Version).toBe("1.0.2");
+
+    settings.set("t3Version", null);
+    await fleet.checkT3();
+    expect(asked).toBe(1);
+    expect(fleet.t3Update(store.vm(vm.id)!)).toBeNull();
+    await fleet.sleep(vm.id);
+    await fleet.ensure(vm.id);
+    expect(store.vm(vm.id)?.t3Version).toBe("1.0.2");
+
+    // Choosing the older one is still possible.
+    settings.set("t3Version", "1.0.1");
+    await fleet.checkT3();
+    expect(fleet.t3Update(store.vm(vm.id)!)?.version).toBe("1.0.1");
+
+    settings.set("t3Version", null);
+    release = "1.0.3";
+    await fleet.checkT3();
+    await fleet.sleep(vm.id);
+    await fleet.ensure(vm.id);
+    expect(store.vm(vm.id)?.t3Version).toBe("1.0.3");
+  });
+});
+
 describe("automations", () => {
   const minute = 60_000;
 

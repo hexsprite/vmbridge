@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import type { AgentSecrets } from "../agent-auth/profiles.ts";
 import type { Encryption } from "../encryption.ts";
 import type { Box } from "../providers/index.ts";
+import { isNewer } from "../release.ts";
 
 /** Everything VM Bridge installs or keeps lives here, on the disk that survives sleep. */
 export const root = "/workspace/.vmbridge";
@@ -362,16 +363,43 @@ fs.renameSync(temp, path);`;
  */
 const newerScript = `const at=(p)=>Date.parse(JSON.parse(require("fs").readFileSync(p,"utf8")).last_refresh);let newer=false;try{newer=at(process.argv[1])>at(process.argv[2])}catch{}process.exit(newer?0:1)`;
 
-let latest: { version: string; at: number } | undefined;
+/** How long a T3 release is out before VMs take it on their own. A hijacked or broken one is usually pulled sooner. */
+export const t3ReleaseAgeMs = 3 * 24 * 60 * 60_000;
 
-/** Resolves the npm `t3` version to install: the pinned one, or the latest release. `fresh` skips the cached answer. */
-export async function resolveT3Version(pinned: string | null, fresh = false) {
-  if (pinned) return pinned;
-  if (!fresh && latest && Date.now() - latest.at < 10 * 60_000) return latest.version;
-  const response = await fetch("https://registry.npmjs.org/t3/latest", { signal: AbortSignal.timeout(15_000) });
+/** What npm's registry says about a package, as far as `settledRelease` needs it. */
+export interface NpmPackage {
+  "dist-tags": { latest: string };
+  /** When each version was published. Versions since removed stay listed here, but not in `versions`. */
+  time: Record<string, string>;
+  versions: Record<string, { deprecated?: string }>;
+}
+
+/** The newest release that has been out for `t3ReleaseAgeMs`. One past the `latest` tag was withdrawn, or is not out yet. */
+export function settledRelease({ "dist-tags": tags, time, versions }: NpmPackage, now: number) {
+  let settled: string | undefined;
+  for (const [version, { deprecated }] of Object.entries(versions)) {
+    if (version.includes("-") || deprecated || isNewer(version, tags.latest)) continue;
+    // False too without a date.
+    if (!(now - Date.parse(time[version] ?? "") >= t3ReleaseAgeMs)) continue;
+    if (!settled || isNewer(version, settled)) settled = version;
+  }
+  if (!settled) throw new Error("npm lists no T3 release that is 3 days old.");
+  return settled;
+}
+
+let settled: { version: string; at: number } | undefined;
+
+/**
+ * Resolves the npm `t3` version to install: the chosen one, however new, or the newest that is 3 days old. `fresh`
+ * skips the answer kept from the last hour.
+ */
+export async function resolveT3Version(chosen: string | null, fresh = false) {
+  if (chosen) return chosen;
+  if (!fresh && settled && Date.now() - settled.at < 60 * 60_000) return settled.version;
+  const response = await fetch("https://registry.npmjs.org/t3", { signal: AbortSignal.timeout(15_000) });
   if (!response.ok) throw new Error(`npm registry answered ${response.status} for t3.`);
-  const { version } = (await response.json()) as { version: string };
-  latest = { version, at: Date.now() };
+  const version = settledRelease((await response.json()) as NpmPackage, Date.now());
+  settled = { version, at: Date.now() };
   return version;
 }
 

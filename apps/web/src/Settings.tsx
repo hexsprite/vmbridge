@@ -118,8 +118,8 @@ function VmSettings({ overview }: { overview: Overview }) {
           </Field>
           <Field>
             <FieldLabel htmlFor="t3-version">T3 version</FieldLabel>
-            <Input id="t3-version" className="h-9" value={form.t3Version ?? ""} placeholder="Latest" onChange={(event) => setForm({ ...form, t3Version: event.target.value || null })} />
-            <FieldDescription>Latest is checked every hour. Running VMs update once their threads stop.</FieldDescription>
+            <Input id="t3-version" className="h-9" value={form.t3Version ?? ""} placeholder="Automatic" onChange={(event) => setForm({ ...form, t3Version: event.target.value || null })} />
+            <FieldDescription>Left empty, VMs take a release once it is 3 days old. Enter a version to use it now. Running VMs update once their threads stop.</FieldDescription>
           </Field>
           <Field>
             <FieldLabel htmlFor="agent-feedback">Feedback cards</FieldLabel>
