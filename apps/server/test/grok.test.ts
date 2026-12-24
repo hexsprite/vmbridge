@@ -101,7 +101,7 @@ describe("starting Grok Build on a VM", () => {
     expect(read(`${root}/grok/AGENTS.md`)).toBe("Be brief.");
   });
 
-  test("trusts a checkout once when several launches prepare it together", async () => {
+  test("several launches at once all start, and trust the checkout once", async () => {
     const { at, box, read, write } = grokVm();
     // Long enough for all of them to look before the first one writes.
     write("/workspace/bin/date", "#!/bin/bash\nsleep 0.3\necho 7\n", 0o700);
