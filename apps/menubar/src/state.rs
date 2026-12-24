@@ -360,6 +360,10 @@ impl State {
             shown = shown.group(&server.origin);
         }
         rune_notify::post(&shown);
+        // They may have been turned off in System Settings since the panel last opened. VM Bridge then shows the next one.
+        if let Some(app) = &self.app {
+            read_permission(app);
+        }
     }
 
     pub fn set_permission(&mut self, permission: Permission) {
@@ -691,6 +695,12 @@ impl State {
         }
         done
     }
+}
+
+/// Reads whether notifications are allowed, which can change in System Settings at any time.
+pub fn read_permission(app: &AppHandle<State>) {
+    let app = app.clone();
+    rune_notify::permission(move |permission| app.update(move |state, _| state.set_permission(permission)));
 }
 
 /// Clears a field once its text is saved, unless something else was typed since.

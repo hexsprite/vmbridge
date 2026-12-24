@@ -21,7 +21,7 @@ use rune::{
 };
 
 use format::now_ms;
-use state::State;
+use state::{State, read_permission};
 
 /// The dashboard's fonts, unpacked from WOFF2, which Rune does not read.
 const FONTS: &[&[u8]] = &[include_bytes!("../assets/fonts/MonaSans.ttf"), include_bytes!("../assets/fonts/FragmentMono.ttf")];
@@ -130,12 +130,6 @@ fn start(app: &AppHandle<State>, tray: &SharedTray) {
         let on = rune::login_item::status().is_enabled();
         login.update(move |state, _| state.opens_at_login = on);
     });
-}
-
-/// Reads whether notifications are allowed, which can change in System Settings at any time.
-fn read_permission(app: &AppHandle<State>) {
-    let app = app.clone();
-    rune_notify::permission(move |permission| app.update(move |state, _| state.set_permission(permission)));
 }
 
 fn open(app: &AppHandle<State>, tray: &SharedTray) {
