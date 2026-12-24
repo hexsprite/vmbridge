@@ -5,7 +5,7 @@ import {
 } from "@vmbridge/server";
 import { localUrl, restartSignal, runningPid, stopProcess } from "./process.ts";
 import { service } from "./service.ts";
-import { clearStartError, previousPath, reasonOf, startError, undoUpdate } from "./undo.ts";
+import { clearStartError, previousPath, reasonOf, startError, startLimitMs, undoUpdate } from "./undo.ts";
 
 /** The release file for this machine, named as install.sh names it. */
 function releaseFile() {
@@ -44,7 +44,7 @@ type Manager = Pick<typeof service, "pid" | "start" | "stop" | "logLocation">;
  * time, the program and database from before the update go back and this throws with the reason. A VM Bridge in a
  * terminal does the same itself, when it is next started there (see `undoHere`).
  */
-export async function restart(latest: string, program: string, manager: Manager = service, { answerMs = 60_000, retryMs = 15_000 } = {}) {
+export async function restart(latest: string, program: string, manager: Manager = service, { answerMs = startLimitMs(), retryMs = 15_000 } = {}) {
   const pid = runningPid();
   if (!pid) return console.log("VM Bridge is not running. Start it with `vmbridge`.");
   if (pid !== (await manager.pid())) {

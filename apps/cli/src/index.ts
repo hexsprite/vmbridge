@@ -12,7 +12,7 @@ import { login, openCode, resumeOpenCode } from "./opencode.ts";
 import { placementMcp } from "./placement-mcp.ts";
 import { prepareLink } from "./peer-runs.ts";
 import { forwardPort } from "./port.ts";
-import { previousVersion, saveStartError, undoHere } from "./undo.ts";
+import { previousVersion, saveStartError, startLimitMs, undoHere } from "./undo.ts";
 import { update, updateFromDashboard } from "./update.ts";
 import { listVms, newVm, removeVm, sleepVm, wakeVm } from "./vms.ts";
 
@@ -164,7 +164,7 @@ async function run({ awsProvider, ...options }: ReturnType<typeof serverOptions>
   let server: Awaited<ReturnType<typeof start>>;
   try {
     await ensureKey({ ask: false });
-    server = await start({ ...options, ...(asService ? { installUpdate: updateFromDashboard } : {}), ...(previous ? { startWithinMs: 60_000 } : {}) });
+    server = await start({ ...options, ...(asService ? { installUpdate: updateFromDashboard } : {}), ...(previous ? { startWithinMs: startLimitMs() } : {}) });
   } catch (error) {
     if (asService) saveStartError(error);
     throw previous ? undoHere(previous, error) : error;

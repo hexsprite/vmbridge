@@ -14,6 +14,12 @@ export const saveStartError = (error: unknown) => writeFileSync(startErrorPath()
 export const clearStartError = () => rmSync(startErrorPath(), { force: true });
 export const startError = () => (existsSync(startErrorPath()) ? readFileSync(startErrorPath(), "utf8") : null);
 
+/**
+ * How long an update may take to start: a minute, and a second more for every 20 MB of database, which it may copy or
+ * rewrite first. A slow disk must not look like a version that does not work.
+ */
+export const startLimitMs = () => 60_000 + Math.ceil((statSync(databasePath(), { throwIfNoEntry: false })?.size ?? 0) / 20_000_000) * 1_000;
+
 /** An error as a sentence. */
 export function reasonOf(error: unknown) {
   const text = (error instanceof Error ? error.message : String(error)).trim();

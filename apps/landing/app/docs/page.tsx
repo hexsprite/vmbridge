@@ -168,7 +168,7 @@ export default function Docs() {
                 only installs programs that GitHub confirms were built by VM Bridge&apos;s own release workflow.
               </p>
               <p>
-                If the new version does not start within 60 seconds, the version before comes back with its data, and the update says why. The
+                If the new version does not start within about a minute, the version before comes back with its data, and the update says why. The
                 version before is kept as <Code>vmbridge.previous</Code>. Before a new version changes the database, it saves a copy in{" "}
                 <Code>~/.vmbridge/backups</Code>, and the last three stay there. Don&apos;t put one back yourself once the new version has worked:
                 VM Bridge deletes VMs it does not know, so it would delete the ones made since the copy.
