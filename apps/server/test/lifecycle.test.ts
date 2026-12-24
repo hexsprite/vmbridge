@@ -2238,9 +2238,11 @@ describe("sign-in changes", () => {
     }) as typeof box.run;
 
     const later = Date.now() + 24 * 60 * 60_000;
+    // Start the hung retry before the sweep so the sweep must avoid queueing behind the stuck VM's lock.
+    void fleet.shareCredentials(true);
+    await until(() => retries === 1);
     // The hung retry must not delay sleeping the other VM, and repeated sweeps must not pile up retries.
     await hub.sweep(later);
-    await until(() => retries === 1);
     expect(store.vm(other.id)?.state).toBe("sleeping");
     expect(store.vm(stuck.id)?.state).toBe("ready");
 
@@ -2255,6 +2257,39 @@ describe("sign-in changes", () => {
     // Once the retry settles, the next sweep can put the idle VM to sleep normally.
     await hub.sweep(later);
     expect(store.vm(stuck.id)?.state).toBe("sleeping");
+  });
+
+  test("an idle VM still sleeps when its credential retry keeps failing", async () => {
+    const { fleet, hub, t3, secrets, box, store } = idleFleet();
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    t3.state.shell = working;
+    secrets.set("github.owners", JSON.stringify([{ owner: "acme", account: { login: "octo" }, token: "work-secret" }]));
+    await hub.credentialsChanged();
+
+    const run = box.run;
+    let failures = 0;
+    box.run = ((command: string, options?: Parameters<typeof box.run>[1]) => {
+      if (command === "bash -s") {
+        failures++;
+        throw new Error("Provider unavailable");
+      }
+      return run(command, options);
+    }) as typeof box.run;
+    secrets.set("github.owners", null);
+    await hub.credentialsChanged();
+    expect(fleet.stale(vm.id)).toBe(false);
+    expect(fleet.behind(store.vm(vm.id)!)).toBe(true);
+
+    t3.state.shell = idle;
+    const now = Date.now();
+    // Repeated failing retries while not yet past the idle limit must not keep the VM awake once idle.
+    await hub.sweep(now);
+    await until(() => failures >= 2);
+    await hub.sweep(now);
+    await until(() => failures >= 3);
+    await hub.sweep(now + 24 * 60 * 60_000);
+    expect(store.vm(vm.id)?.state).toBe("sleeping");
   });
 
   test("a removed GitHub token leaves the VM at once, even mid-turn", async () => {

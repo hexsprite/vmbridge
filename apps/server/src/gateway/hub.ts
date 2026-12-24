@@ -1921,8 +1921,6 @@ export class Hub extends EventEmitter<HubEvents> {
    * in OpenCode. First, an idle VM still running with older sign-ins restarts T3 to take the new ones.
    */
   async sweep(now = Date.now()) {
-    // Retry failed file updates in the background so a stuck VM never delays idle checks or wakes for other VMs.
-    void this.fleet.shareCredentials(true).catch(() => {});
     const idleMs = this.settings.get("idleMinutes") * 60_000;
     for (const vm of this.store.vms()) {
       // Automations need their VM awake to run. One that came due since the VM slept, as while VM Bridge was stopped,
@@ -1993,6 +1991,8 @@ export class Hub extends EventEmitter<HubEvents> {
       this.traffic.record({ kind: "system", operation: `Idle ${this.settings.get("idleMinutes")} min, sleeping VM`, vmId });
       await this.sleepVm(vmId, shell);
     }
+    // Retry failed file updates last and in the background so a stuck VM never delays idle checks or wakes for other VMs.
+    void this.fleet.shareCredentials(true).catch(() => {});
   }
 
   /**

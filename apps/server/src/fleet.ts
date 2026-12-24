@@ -208,6 +208,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
   private readonly installed = new WeakMap<Box, string>();
   /** Live credential writes currently in flight per VM, so sweep retries do not pile up on a stuck VM. */
   private readonly sharingCredentials = new WeakMap<Box, number>();
+  /** VMs whose lock a credential write holds right now. */
+  private readonly writing = new WeakSet<Box>();
   /** VMs whose T3 server could not be restarted for these sign-ins, so the idle sweep stops trying. */
   private readonly unrestartable = new Map<string, string>();
   /** The T3 version VMs should run, as last looked up: the pinned one or npm's latest. */
@@ -953,11 +955,11 @@ export class Fleet extends EventEmitter<FleetEvents> {
   /** True while a live credential write is in flight on this VM, so the idle sweep does not queue behind it. */
   writingCredentials(vmId: string) {
     const box = this.boxes.get(vmId);
-    return Boolean(box && (this.sharingCredentials.get(box) ?? 0) > 0);
+    return Boolean(box && this.writing.has(box));
   }
 
   /** Writes the current sign-ins to every awake VM now. Git uses them at once; agents once T3 restarts. */
-  async shareCredentials(retryOnly = false) {
+  async shareCredentials(retryOnly = false): Promise<void> {
     const awake = this.connected().flatMap((vmId) => {
       const box = this.boxes.get(vmId);
       if (!box) return [];
@@ -979,10 +981,13 @@ export class Fleet extends EventEmitter<FleetEvents> {
     };
     try {
       // A VM's Codex may have refreshed its tokens since VM Bridge last saw them. Keep the newest before overwriting.
+      let adopted = false;
       for (const { vmId, box } of awake) {
         const current = await readCodexAuth(box);
-        if (current) await this.agents.adoptCodex(current, vmId);
+        if (current && (await this.agents.adoptCodex(current, vmId))) adopted = true;
       }
+      // Adopting one VM's tokens retires every other VM's, so a retry then has to reach them all.
+      if (retryOnly && adopted) return await this.shareCredentials();
       // One after another, as reading them can refresh the Codex sign-in.
       const byProvider = new Map<ProviderId, { credentials: VmCredentials; fingerprint: string }>();
       for (const provider of new Set(awake.flatMap(({ vmId }) => this.store.vm(vmId)?.provider ?? []))) {
@@ -997,8 +1002,13 @@ export class Fleet extends EventEmitter<FleetEvents> {
             if (!vm || !given || this.boxes.get(vmId) !== box || !this.backend(vmId) || given.fingerprint !== this.latest.get(vm.provider)) return;
             // A failed program may already have replaced some files, even if the next edit restores the old settings.
             this.installed.delete(box);
-            await writeCredentials(box, given.credentials, given.fingerprint);
-            this.installed.set(box, given.fingerprint);
+            this.writing.add(box);
+            try {
+              await writeCredentials(box, given.credentials, given.fingerprint);
+              this.installed.set(box, given.fingerprint);
+            } finally {
+              this.writing.delete(box);
+            }
           })
             .catch(() => this.traffic.record({ kind: "provider", operation: "write sign-ins", vmId, status: "error" }))
             .finally(() => {
