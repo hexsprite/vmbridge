@@ -73,6 +73,7 @@ Verified live:
 Still unverified:
 
 - ComputeSDK: Claude Code and Codex turns. Only OpenCode has run there.
+- Pick the VM for me: an agent asking for more memory by itself (the live run made the request for it), and picking among several providers' own accounts (only in unit tests, at published prices).
 - boxd and Instabox safety-net idle timers do not suspend a VM while an agent turn is running. This needs a turn of 30 to 60 minutes.
 - The Agent37, E2B, Freestyle, microsandbox and Superserve safety nets (60 minutes, or 12 hours on Superserve) have not been seen to fire. E2B accepted the timeout update VM Bridge sends on every wake.
 
@@ -83,6 +84,8 @@ Still unverified:
 A VM on Superserve with a longest run of 18 minutes, kept awake as by a program in a terminal, was moved 15 minutes before its end: saved in 13 s and ready on a new machine 25 s later, with its files in `/workspace` and the home folder, and T3 answering. A second one, whose saves were made to fail, was paused instead. After 18 minutes paused it woke in 26 s, and one on E2B in 34 s, both with their files and T3 answering. With **Pause it** and a pause of 5 s, E2B, Superserve, Orble, Promigence, Upstash, Sail, Archil, Daytona and Uno woke in 6 to 37 s, also with their files and the same T3 environment.
 
 OpenCode, with a free model, ran on E2B and Superserve through VM Bridge. It wrote a program, ran it and committed the result. After a sleep, a message woke the VM on a new machine and the agent still knew the conversation. Then the longest run ended in the middle of a turn of 12 commands: VM Bridge moved the VM (79 s on E2B, 51 s on Superserve), and T3 went on with the turn by itself. Each command had run exactly once; the prompt told the agent to check a file for the next one if interrupted. On E2B, a VM with 1 hour got more time while the agent worked, up to about 4 hours in all. Superserve allows no extension.
+
+With **Pick the VM for me** on and only ComputeSDK added, VM Bridge picked Orble out of 21 providers, with a VM ready in 26 s. A request for more memory moved it from 4 vCPU, 8 GB to 8 vCPU, 16 GB in 35 s, with its files, and it kept that size after a sleep. "Use 32 GB" in a first message gave the thread a 16 vCPU, 32 GB VM on Uno in 50 s. "Run this on Modal" could not be done with the test account's credit, so the thread ran on the Orble VM with a note.
 
 Then the driver ran VM Bridge's own setup, T3, sleep and wake on every provider that can run them. Each one below came back with the same T3 environment and an uncommitted file in a repository. On the 16 where T3's databases were also checked after the wake, SQLite found them intact. Times are in seconds, from one run each.
 
