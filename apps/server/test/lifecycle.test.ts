@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, setSystemTime, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, jest, setSystemTime, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -597,6 +597,95 @@ describe("cancelling project setup", () => {
     expect(store.project("p1")?.vms[0]?.checkoutPath).toBeTruthy();
     expect(clones.list()[0]?.phase).toBe("done");
     hub.close();
+  });
+
+  describe("what T3 is told about a clone that ended", () => {
+    afterEach(() => void jest.useRealTimers());
+
+    /** `gateway`, with a placement that only waits for `placing`, so timers can be faked. `reload` answers what a T3 window gets first. */
+    function ending() {
+      const context = gateway();
+      const { fleet, client, request } = context;
+      let placing: Promise<unknown> = Promise.resolve();
+      fleet.place = (() => placing) as never;
+      jest.useFakeTimers();
+      const chunks = new Map<string, Wire[][]>();
+      const send = client.send;
+      client.send = (frame) => (frame._tag === "Chunk" ? void chunks.get(String(frame.requestId))!.push((frame.values as Wire[][])[0]!) : send(frame));
+      let id = 100;
+      const reload = async () => {
+        const received: Wire[][] = [];
+        chunks.set(String(++id), received);
+        await request(id, "subscribeProjectClones", {});
+        return received;
+      };
+      return { ...context, reload, place: (next: Promise<unknown>) => void (placing = next) };
+    }
+
+    test("a finished one leaves open windows after 30 seconds, and neither a reload nor a restart brings it back", async () => {
+      const { request, clones, hub, reload } = ending();
+      const window = await reload();
+      await request(1, "projectClone.start", project);
+      await clones.settle();
+      expect(window.at(-1)).toMatchObject([{ projectId: "p1", phase: "done" }]);
+      expect(new Clones(hub).list()).toEqual([]);
+      jest.advanceTimersByTime(29_000);
+      expect(await reload()).toMatchObject([[{ phase: "done" }]]);
+      jest.advanceTimersByTime(1_000);
+      expect(window.at(-1)).toEqual([]);
+      expect(await reload()).toEqual([[]]);
+      hub.close();
+    });
+
+    test("one an earlier version saved as finished is dropped at startup", () => {
+      const { clones, store, hub } = ending();
+      clones.add(project.remoteUrl, { id: "p1" });
+      store.saveClone("p1", { projectId: "p1", phase: "done", sequence: 4 });
+      expect(new Clones(hub).list()).toEqual([]);
+      expect(store.clones()).toEqual([]);
+      hub.close();
+    });
+
+    test("one that finished as VM Bridge restarted is still announced, once", async () => {
+      const { clones, store, fleet, hub } = ending();
+      clones.add(project.remoteUrl, { id: "p1" });
+      const vm = await fleet.create();
+      store.addProjectVm("p1", vm.id);
+      store.setCheckout("p1", vm.id, "/workspace/app");
+      store.saveClone("p1", { projectId: "p1", phase: "running", sequence: 4 });
+      const restarted = new Clones(hub);
+      expect(restarted.list()).toMatchObject([{ phase: "done", sequence: 5 }]);
+      expect(new Clones(hub).list()).toEqual([]);
+      jest.advanceTimersByTime(30_000);
+      expect(restarted.list()).toEqual([]);
+      hub.close();
+    });
+
+    test("a failed one stays through a restart, for Retry", async () => {
+      const { request, clones, hub, place } = ending();
+      place(Promise.reject(new Error("no room")));
+      await request(1, "projectClone.start", project);
+      await clones.settle();
+      jest.advanceTimersByTime(30_000);
+      expect(clones.list()).toMatchObject([{ phase: "failed", error: "no room" }]);
+      expect(new Clones(hub).list()).toEqual(clones.list());
+      hub.close();
+    });
+
+    test("one started again within the 30 seconds keeps its progress", async () => {
+      const { request, clones, hub, place } = ending();
+      await request(1, "projectClone.start", project);
+      await clones.settle();
+      const again = gate();
+      place(again.promise);
+      await request(2, "projectClone.start", project);
+      jest.advanceTimersByTime(30_000);
+      expect(clones.list()).toMatchObject([{ phase: "running" }]);
+      again.release();
+      await clones.settle();
+      expect(clones.list()).toMatchObject([{ phase: "done" }]);
+      hub.close();
+    });
   });
 
   test("a launch or thread command cannot retry an unfinished clone", async () => {

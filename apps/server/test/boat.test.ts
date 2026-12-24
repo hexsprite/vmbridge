@@ -6,7 +6,7 @@ import { openDatabase } from "../src/bun/sqlite.ts";
 import { dashboardKey, databasePath, start } from "../src/index.ts";
 import { boat, boatCredentials, boatProvider } from "../src/providers/boat.ts";
 import { BoatSignIn, boatClientId } from "../src/providers/boat-sign-in.ts";
-import type { Credentials } from "../src/providers/types.ts";
+import type { CreateVm, Credentials, Driver, WakeVm } from "../src/providers/types.ts";
 import { GET as relay } from "../../landing/app/boat/callback/route.ts";
 
 /** Secrets kept in memory, as the database would keep them. */
@@ -320,6 +320,57 @@ describe("Boat delete", () => {
     } finally {
       globalThis.fetch = realFetch;
     }
+  });
+});
+
+// T3 started on the disk Boat was about to replace. It lost its database and never answered.
+describe("Boat's temporary disk", () => {
+  /** A fake Boat whose VM has its own disk after `checks` commands asked for it. The swap cuts off the last of those. */
+  async function withDriver<T>(checks: number, run: (driver: Driver, log: string[]) => Promise<T>) {
+    const realFetch = globalThis.fetch;
+    const log: string[] = [];
+    let vm = { id: "bx_1", state: "stopped", name: "", createdAt: "2026-12-24T00:00:00Z" };
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const path = new URL(String(input)).pathname.replace("/api/v1/sandboxes", "");
+      if (init?.method === "PATCH") vm = { ...vm, name: JSON.parse(String(init.body)).name ?? vm.name };
+      if (init?.method === "POST" && path.endsWith("/commands")) {
+        const { command } = JSON.parse(String(init.body)) as { command: string };
+        if (command.includes("fuse")) {
+          log.push("check");
+          return json({ stdout: ["own\n", "", "waiting\n"][Math.min(checks--, 2)], stderr: "", exitCode: 0 });
+        }
+        log.push("command");
+        return json({ stdout: "", stderr: "", exitCode: 0 });
+      }
+      if (init?.method === "POST") vm = { ...vm, state: "ready" };
+      return json({ sandbox: vm });
+    }) as typeof fetch;
+    try {
+      return await run(boatProvider.open({ values: { apiKey: "boat_key" } }), log);
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  }
+  const input = { key: "k", labels: {}, ports: [], size: boatProvider.sizes[0]! } satisfies CreateVm;
+
+  test("a VM from a snapshot, and one that wakes, is handed over only once it has its own disk", async () => {
+    await withDriver(2, async (driver, log) => {
+      await driver.create(input, "vmbridge-base-1");
+      expect(log).toEqual(["check", "check", "check"]);
+    });
+    await withDriver(1, async (driver, log) => {
+      await driver.create(input);
+      log.length = 0;
+      await driver.wake({ sandboxId: "bx_1" } as unknown as WakeVm);
+      expect(log[0]).toBe("check");
+    });
+  });
+
+  test("a new VM without a snapshot has its own disk from the start, so nothing is asked", async () => {
+    await withDriver(0, async (driver, log) => {
+      await driver.create(input);
+      expect(log).toEqual([]);
+    });
   });
 });
 
