@@ -297,6 +297,7 @@ export const cliScripts: string[][] = [
     "",
     "Open the dashboard to set up providers and pair devices. Press Ctrl+C to stop.",
   ],
+  ["$ vmbridge start", "VM Bridge now runs in the background (process 48213). Logs: /Users/you/.vmbridge/vmbridge.log"],
   [
     "$ vmbridge stop",
     "VM Bridge stopped.",

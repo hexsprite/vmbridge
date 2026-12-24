@@ -188,7 +188,8 @@ async function run({ enabled, ...options }: ReturnType<typeof serverOptions>) {
   }
   // The dashboard installs updates only for the background service, which the update starts again. A terminal's VM
   // Bridge would end with nothing to start it, so its dashboard shows `vmbridge update` instead.
-  const asService = compiled && (await service.pid()) === process.pid;
+  const inBackground = (await service.pid()) === process.pid;
+  const asService = compiled && inBackground;
   const [{ start }, { updateFromDashboard }, { previousVersion, saveStartError, startLimitMs, undoHere }] = await Promise.all([
     loadServer(),
     import("./update.ts"),
@@ -201,7 +202,7 @@ async function run({ enabled, ...options }: ReturnType<typeof serverOptions>) {
     await ensureKey({ ask: false });
     server = await start({ ...options, ...(asService ? { installUpdate: updateFromDashboard } : {}), ...(previous ? { startWithinMs: startLimitMs() } : {}) });
   } catch (error) {
-    if (asService) saveStartError(error);
+    if (inBackground) saveStartError(error);
     throw previous ? undoHere(previous, error) : error;
   }
   mkdirSync(dataDir(), { recursive: true, mode: 0o700 });
@@ -277,7 +278,7 @@ async function startService() {
   const deadline = Date.now() + startLimitMs();
   while (Date.now() < deadline) {
     const pid = runningPid();
-    if (pid) return console.log(`VM Bridge now runs in the background (process ${pid}). Logs: ${service.logLocation()}`);
+    if (pid && pid === (await service.pid())) return console.log(`VM Bridge now runs in the background (process ${pid}). Logs: ${service.logLocation()}`);
     const reason = startError();
     if (reason) throw new Error(`VM Bridge did not start: ${reason} It keeps trying until \`vmbridge stop\`. Logs: ${service.logLocation()}`);
     await Bun.sleep(200);
