@@ -306,6 +306,13 @@ function RepoRules({ overview }: { overview: Overview }) {
     );
     return queue.current;
   };
+  // Rules changed elsewhere, such as in another tab, or a save from here would undo them.
+  const live = JSON.stringify(overview.repoRules);
+  useEffect(() => {
+    if (action.busy) return;
+    saved.current = overview.repoRules;
+    setRules(overview.repoRules);
+  }, [live]);
   const same = (one: string, other: string) => one.toLowerCase() === other.toLowerCase();
   const listed = new Set(rules.map((rule) => rule.repo.toLowerCase()));
   // A repository with a vb-init.sh is listed too. Its first change here makes it a rule.
