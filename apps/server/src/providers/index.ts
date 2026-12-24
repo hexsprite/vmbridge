@@ -6,24 +6,26 @@ import { freestyle } from "@opencoredev/sandbox-sdk/freestyle";
 import { instabox } from "@opencoredev/sandbox-sdk/instabox";
 import { railway } from "@opencoredev/sandbox-sdk/railway";
 import { superserve } from "@opencoredev/sandbox-sdk/superserve";
-import type { ProviderId, VmShape, VmSize } from "@vmbridge/contracts";
+import { providerIds, type PastProviderId, type ProviderId, type VmShape, type VmSize } from "@vmbridge/contracts";
 import { Sandbox } from "railway";
 import { agent37Provider } from "./agent37.ts";
 import { awsProvider } from "./aws.ts";
 import { beadProvider } from "./bead.ts";
 import { boatProvider } from "./boat.ts";
-import { boxdWeb, useBoxdWeb } from "./boxd-web.ts";
+import { boxdWeb, boxdWebError, useBoxdWeb, type BoxdWebClient } from "./boxd-web.ts";
+import { computeSdkProvider } from "./computesdk.ts";
 import { cubicleProvider } from "./cubicle.ts";
 import { daytonaProvider } from "./daytona.ts";
+import { dockerProvider } from "./docker.ts";
 import { e2bProvider } from "./e2b.ts";
-import { kubiProvider } from "./kubi.ts";
 import { microsandboxProvider } from "./microsandbox.ts";
+import { sshProvider } from "./ssh-machine.ts";
 import { vastProvider } from "./vast.ts";
 import { sleep } from "../runtime.ts";
 import { notFound, retryNotFound, sdkDriver } from "./sdk.ts";
-import { bySize, required, shape, type Box, type ProviderDefinition } from "./types.ts";
+import { bySize, everywhere, regionField, required, shape, type Box, type Driver, type ProviderDefinition } from "./types.ts";
 
-export type { Box, Driver, ProviderDefinition, ProviderState, ScreenStream } from "./types.ts";
+export type { Box, Driver, ProviderDefinition, ProviderState } from "./types.ts";
 
 const minutes = (count: number) => count * 60_000;
 
@@ -45,7 +47,7 @@ interface BoxdProxies {
 
 /**
  * A route to `port` beside the machine's default one, which T3 holds: boxd's own preview would point the default route
- * at `port`. It is made once and stays with the machine, as pausing keeps it.
+ * at `port`. It is made once and stays with the machine, as sleeping keeps it.
  */
 async function boxdRoute(proxies: BoxdProxies, machine: string, port: number) {
   const name = `port-${port}`;
@@ -82,6 +84,52 @@ async function reachable(url: string) {
   }
 }
 
+/** Writing a machine's memory to disk takes longer the more it holds, so these calls get more than the usual 30 seconds. */
+const boxdSleepTimeoutMs = minutes(2);
+
+/**
+ * How both boxd drivers sleep and wake a machine. boxd's `pause` keeps memory in RAM and bills it, so VM Bridge
+ * hibernates instead, which writes memory to disk and bills only the disk. `wake` takes a hibernated machine and one an
+ * older VM Bridge paused, where `resume` refuses a hibernated one.
+ *
+ * A machine is awake before anything connects to it, and is deleted without connecting: connecting reads a file in it,
+ * and boxd only promises that web requests, SSH and commands wake a hibernated machine.
+ */
+export function boxdSleep(
+  driver: Driver,
+  provider: { destroy(id: string): Promise<void> },
+  apiKey: string,
+  call: <T>(request: (machines: Pick<BoxdWebClient["machines"], "get" | "hibernate" | "wake">) => Promise<T>) => Promise<T>,
+): Driver {
+  const ask = <T>(id: string, request: Parameters<typeof call<T>>[0]) =>
+    call(request).catch((error: unknown) => {
+      throw boxdWebError(error, apiKey, id);
+    });
+  return {
+    ...driver,
+    async sleep({ id }) {
+      await ask(id, (machines) => machines.hibernate(id));
+      return {};
+    },
+    async wake({ sandboxId: id }) {
+      const deadline = Date.now() + minutes(2);
+      while ((await ask(id, (machines) => machines.get(id))).status !== "running") {
+        try {
+          await ask(id, (machines) => machines.wake(id));
+          break;
+        } catch (error) {
+          // Refused while the machine is still going to sleep, or because a request woke it meanwhile.
+          const refused = error instanceof SandboxError && error.code === "invalid_argument";
+          if (!refused || Date.now() > deadline) throw error;
+        }
+        await sleep(1_000);
+      }
+      return driver.connect(id);
+    },
+    destroy: (id) => provider.destroy(id),
+  };
+}
+
 /** boxd over grpc-js, through the SDK's boxd adapter. The default on Bun. */
 function boxdGrpcDriver(apiKey: string) {
   const provider = boxd({ apiKey });
@@ -90,6 +138,16 @@ function boxdGrpcDriver(apiKey: string) {
     provider,
     sleep: "pause",
     create: { idleTimeoutMs: boxdIdleTimeoutMs },
+    // boxd takes an empty list as no limit.
+    async reachableHosts(id) {
+      const client = new Boxd({ apiKey });
+      try {
+        const { egressAllow } = await client.machines.get(id);
+        return egressAllow.length ? egressAllow : null;
+      } finally {
+        await client.close();
+      }
+    },
     // Listing would otherwise skip sleeping machines, and reading their labels wakes them.
     listSleeping: async () => (await provider.listSleeping()).map(({ id, state }) => ({ id, state })),
     // The SDK has no snapshot delete for boxd, so this uses boxd's own client.
@@ -105,7 +163,14 @@ function boxdGrpcDriver(apiKey: string) {
     },
   });
   return {
-    ...driver,
+    ...boxdSleep(driver, provider, apiKey, async (request) => {
+      const client = new Boxd({ apiKey, timeout: boxdSleepTimeoutMs });
+      try {
+        return await request(client.machines);
+      } finally {
+        await client.close();
+      }
+    }),
     async preview(box: Box, port: number) {
       const client = new Boxd({ apiKey });
       try {
@@ -120,6 +185,7 @@ function boxdGrpcDriver(apiKey: string) {
 /** boxd over gRPC-web, for Workers. Its provider deletes snapshots itself. */
 function boxdWebDriver(apiKey: string) {
   const client = new BoxdWeb({ apiKey, timeout: 30_000, maxRetries: 0 });
+  const sleeper = new BoxdWeb({ apiKey, timeout: boxdSleepTimeoutMs, maxRetries: 0 });
   const provider = boxdWeb(client, { apiKey });
   const driver = sdkDriver({
     id: "boxd",
@@ -128,7 +194,10 @@ function boxdWebDriver(apiKey: string) {
     create: { idleTimeoutMs: boxdIdleTimeoutMs },
     listSleeping: provider.listSleeping,
   });
-  return { ...driver, preview: (box: Box, port: number) => boxdRoute(client.machines.proxies, box.id, port) };
+  return {
+    ...boxdSleep(driver, provider, apiKey, (request) => request(sleeper.machines)),
+    preview: (box: Box, port: number) => boxdRoute(client.machines.proxies, box.id, port),
+  };
 }
 
 const boxdProvider: ProviderDefinition = {
@@ -140,6 +209,8 @@ const boxdProvider: ProviderDefinition = {
     sleep: "pause",
     keepsDisk: true,
     keepsMemory: true,
+    // The driver for Workers sets none.
+    limitsInternet: !useBoxdWeb(),
   },
   // Each with 100 GB of disk.
   sizes: [shape(1, 4), shape(2, 8), shape(4, 16), shape(8, 32)],
@@ -150,6 +221,12 @@ const boxdProvider: ProviderDefinition = {
     return { ...driver, create: (input, from) => retryNotFound(() => driver.create(input, from), { signal: input.signal }) };
   },
 };
+
+/**
+ * How long Instabox may take to save a snapshot. It copies the whole disk: about 4 minutes in a live run with 1 GB of a
+ * repository's tools, close to the SDK's 5 minute limit, past which the snapshot is still saved but nobody deletes it.
+ */
+const instaboxSnapshotMs = minutes(20);
 
 const instaboxProvider: ProviderDefinition = {
   id: "instabox",
@@ -166,9 +243,11 @@ const instaboxProvider: ProviderDefinition = {
   sizes: [shape(2, 4), shape(4, 8), shape(8, 16), shape(16, 32), shape(32, 64)],
   defaultSize: "4x8",
   open(config) {
+    const apiKey = required(config, "apiKey", "Instabox API key");
+    const patient = sdkDriver({ id: "instabox", provider: instabox({ apiKey, operationTimeoutMs: instaboxSnapshotMs }), sleep: "pause" });
     const driver = sdkDriver({
       id: "instabox",
-      provider: instabox({ apiKey: required(config, "apiKey", "Instabox API key") }),
+      provider: instabox({ apiKey }),
       sleep: "pause",
       // Instabox allows 5 to 30 minutes. Use the longest as a safety net behind VM Bridge's own sleep.
       create: { idleTimeoutMs: minutes(30) },
@@ -179,6 +258,7 @@ const instaboxProvider: ProviderDefinition = {
         driver.create(input, from).catch((error: unknown) => {
           throw instaboxError(error);
         }),
+      snapshot: async (box) => patient.snapshot!(await patient.connect(box.id)),
     };
   },
 };
@@ -211,6 +291,13 @@ const railwayProvider: ProviderDefinition = {
       required: true,
       help: "The Railway environment that holds the sandboxes.",
     },
+    regionField([
+      { value: "", label: "Your workspace's default" },
+      { value: "us-west2", label: "US West (California)" },
+      { value: "us-east4-eqdc4a", label: "US East (Virginia)" },
+      { value: "europe-west4-drams3a", label: "Europe (Amsterdam)" },
+      { value: "asia-southeast1-eqsg3a", label: "Southeast Asia (Singapore)" },
+    ]),
   ],
   features: {
     sleep: "checkpoint",
@@ -230,8 +317,10 @@ const railwayProvider: ProviderDefinition = {
     return sdkDriver({
       id: "railway",
       provider: railway(auth),
-      // Railway sets CPU and memory per client, not per create.
-      sized: (size) => railway({ ...auth, resources: { cpu: size.vcpus, memoryGB: size.memoryGb } }),
+      // Railway sets CPU, memory and region per client, not per create. A checkpoint starts in the region it was made
+      // in, and Railway refuses it any other, so a VM asleep since before the region changed wakes where it was.
+      sized: (size, from) =>
+        railway({ ...auth, resources: { cpu: size.vcpus, memoryGB: size.memoryGb }, region: from ? undefined : config.values.region }),
       sleep: "checkpoint",
       // Railway keeps checkpoints until deleted, and deletes them by ID, not by the key the SDK returns.
       async deleteCheckpoint(key) {
@@ -298,6 +387,7 @@ const superserveProvider: ProviderDefinition = {
     sleep: "pause",
     keepsDisk: true,
     keepsMemory: true,
+    limitsInternet: true,
   },
   // Superserve's own templates all have this machine. Others would need a template built for each size.
   sizes: [shape(2, 4)],
@@ -314,6 +404,10 @@ const superserveProvider: ProviderDefinition = {
       id: "superserve",
       provider,
       sleep: "pause",
+      async reachableHosts(sandboxId) {
+        const { network } = await provider.api.request<{ network?: { allow_out?: string[]; deny_out?: string[] } }>("GET", "/sandboxes/{sandboxId}", { params: { sandboxId } });
+        return network?.deny_out?.includes(everywhere) ? (network.allow_out ?? []) : null;
+      },
       // The SDK has no snapshot delete for Superserve.
       deleteCheckpoint: (snapshotId) => ignoreNotFound(provider.api.request("DELETE", `/snapshots/${encodeURIComponent(snapshotId)}`)),
     });
@@ -325,27 +419,36 @@ export const providers: Record<ProviderId, ProviderDefinition> = {
   aws: awsProvider,
   boat: boatProvider,
   boxd: boxdProvider,
+  computesdk: computeSdkProvider,
   cubicle: cubicleProvider,
   daytona: daytonaProvider,
+  docker: dockerProvider,
   e2b: e2bProvider,
   freestyle: freestyleProvider,
   instabox: instaboxProvider,
-  kubi: kubiProvider,
   microsandbox: microsandboxProvider,
   railway: railwayProvider,
+  ssh: sshProvider,
   superserve: superserveProvider,
   vast: vastProvider,
   bead: beadProvider,
 };
 
+/** Whether VM Bridge supports a provider. Usage history can name one it no longer does. */
+export const isProvider = (id: unknown): id is ProviderId => (providerIds as readonly unknown[]).includes(id);
+
 /**
  * Whether a provider can be added: always, unless it is experimental. Those need VM Bridge started with
- * `--enable-<id>-provider` (AWS: `--enable-aws-provider`), which sets this variable, or the variable set by hand.
+ * `--enable-<id>-provider` (such as `--enable-aws-provider`, see apps/cli/src/index.ts), which sets this variable, or
+ * the variable set by hand.
  */
 export const providerEnabled = (provider: ProviderId) => !providers[provider].experimental || process.env[`VMBRIDGE_ENABLE_${provider.toUpperCase()}_PROVIDER`] === "1";
 
 /** Whether a provider offers this size. */
 export const hasSize = (provider: ProviderId, size: VmSize) => providers[provider].sizes.some((entry) => entry.id === size);
+
+/** Minutes a provider's VMs sit idle before they sleep when Settings has no number for it. */
+export const defaultIdleMinutes = (provider: ProviderId) => providers[provider].idleMinutes ?? 5;
 
 /**
  * One of a provider's sizes. IDs come from the database, where a migration should have moved any the provider no
@@ -358,5 +461,13 @@ export function sizeOf(provider: ProviderId, size: VmSize): VmShape {
   return found;
 }
 
-/** Whether VMs on this provider have a screen to watch (see watch/). */
-export const hasScreen = (provider: ProviderId) => providers[provider].screen === true;
+/** A size's label in usage history, whose provider may be gone. */
+export const pastSizeLabel = (provider: PastProviderId, size: VmSize) =>
+  isProvider(provider) ? sizeOf(provider, size).label : size.replace(/^(\d+)x(\d+)$/, "$1 vCPU, $2 GB");
+
+/** What a VM runs on: its size, or its own machine where it has one. ComputeSDK's only names the provider behind it. */
+export function machineLabel({ provider, size, machine }: { provider: PastProviderId; size: VmSize; machine: string | null }) {
+  if (machine && provider !== "computesdk") return machine;
+  const label = pastSizeLabel(provider, size);
+  return machine ? `${machine}, ${label}` : label;
+}

@@ -69,7 +69,7 @@ describe("the waking notice", () => {
 
   test("estimates the wake from the median of the provider's latest wakes", () => {
     const { store, fleet, hub } = setup();
-    const vm = { id: "old", provider: "boxd", size: "2x8" } as const;
+    const vm = { id: "old", provider: "boxd", size: "2x8", machine: null } as const;
     // Older than the latest five, another provider's, a first start and an untimed one: none count.
     store.recordVmEvent(vm, "wake", 900_000, 1);
     store.recordVmEvent({ ...vm, provider: "daytona" }, "wake", 900_000, 10);
@@ -89,7 +89,7 @@ describe("the waking notice", () => {
 
   test("a reconnect to a VM that kept running says so, with no estimate", () => {
     const { store, fleet, hub } = setup();
-    store.recordVmEvent({ id: "vm1", provider: "boxd", size: "2x8" }, "wake", 20_000);
+    store.recordVmEvent({ id: "vm1", provider: "boxd", size: "2x8", machine: null }, "wake", 20_000);
     fleet.emit("waking", "vm1", false);
     expect(hub.sleepingProjection("t1", "vm1")?.turnItems?.at(-1)?.message).toBe("Reconnecting to the boxd VM...");
   });

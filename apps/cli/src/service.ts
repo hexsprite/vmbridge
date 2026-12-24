@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { childEnv, compiled, dataDir } from "@vmbridge/server";
+import { childEnv, compiled, dataDir } from "@vmbridge/server/local";
 
 const label = "dev.vmbridge";
 
@@ -30,7 +30,8 @@ export function serviceAddresses(log: string) {
 interface ServiceOptions {
   host?: string;
   port: number;
-  awsProvider: boolean;
+  /** Experimental providers to turn on. */
+  enabled: string[];
 }
 
 /** The command that runs VM Bridge: the compiled binary itself, or Bun with this script in development. */
@@ -42,7 +43,7 @@ function command(options: ServiceOptions) {
     ...(options.host ? ["--host", options.host] : []),
     "--port",
     String(options.port),
-    ...(options.awsProvider ? ["--enable-aws-provider"] : []),
+    ...options.enabled.map((id) => `--enable-${id}-provider`),
   ];
 }
 
@@ -105,6 +106,9 @@ ${strings(command(options))}
     <dict>
 ${env}
     </dict>
+    <!-- Terminals and apps wait on it. Without this macOS slows its CPU and disk use, many times over on a busy Mac. -->
+    <key>ProcessType</key>
+    <string>Interactive</string>
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>
@@ -120,14 +124,20 @@ ${env}
 </plist>
 `,
     );
-    await exec(["launchctl", "bootout", `${this.domain()}/${label}`]);
-    for (let i = 0; i < 20 && (await exec(["launchctl", "print", `${this.domain()}/${label}`])).ok; i++) await Bun.sleep(100);
+    await this.unload();
     await must(["launchctl", "bootstrap", this.domain(), this.plist()]);
+  },
+
+  /** launchd may still be ending the process when `bootout` returns, for up to 20 seconds, and can't load the service until then. */
+  async unload() {
+    const { ok } = await exec(["launchctl", "bootout", `${this.domain()}/${label}`]);
+    for (let i = 0; i < 250 && (await exec(["launchctl", "print", `${this.domain()}/${label}`])).ok; i++) await Bun.sleep(100);
+    return ok;
   },
 
   async stop() {
     if (!existsSync(this.plist())) return false;
-    return (await exec(["launchctl", "bootout", `${this.domain()}/${label}`])).ok;
+    return await this.unload();
   },
 
   /** The running service's process, or null when it is not loaded or not running. */
@@ -138,9 +148,10 @@ ${env}
     return result.ok && pid > 0 ? pid : null;
   },
 
-  /** Starts the loaded service again after it exited on its own, as it does for an update. */
+  /** Starts the service again after it exited on its own, as it does for an update, or after `stop`, which unloads it. */
   async start() {
-    await must(["launchctl", "kickstart", `${this.domain()}/${label}`]);
+    const loaded = (await exec(["launchctl", "print", `${this.domain()}/${label}`])).ok;
+    await must(loaded ? ["launchctl", "kickstart", `${this.domain()}/${label}`] : ["launchctl", "bootstrap", this.domain(), this.plist()]);
   },
 
   /**
@@ -205,7 +216,9 @@ WantedBy=default.target
 
   async stop() {
     if (!existsSync(this.unit())) return false;
-    if (!(await exec(["systemctl", "--user", "is-active", "--quiet", "vmbridge.service"])).ok) return false;
+    // "activating" too: a service that keeps failing is in that state between tries, and would start again.
+    const { stdout } = await exec(["systemctl", "--user", "is-active", "vmbridge.service"]);
+    if (!/^(activ|deactiv|reload)/.test(stdout)) return false;
     await must(["systemctl", "--user", "stop", "vmbridge.service"]);
     return true;
   },

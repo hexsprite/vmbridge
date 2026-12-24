@@ -33,6 +33,11 @@ export class DoSql implements Sql {
   transaction<T>(fn: () => T): T {
     return this.storage.transactionSync(fn);
   }
+
+  /** Nothing to do: a Durable Object stores its writes itself, and no write waits for that. */
+  unsynced<T>(fn: () => T): T {
+    return fn();
+  }
 }
 
 export function openDoDatabase(storage: SqlBackend): DoSql {

@@ -48,6 +48,7 @@ function setup() {
     backend: () => undefined,
     connected: () => [],
     lease: () => () => {},
+    join: () => undefined,
     ensure: (id: string) => {
       woken.push(id);
       return new Promise(() => {});

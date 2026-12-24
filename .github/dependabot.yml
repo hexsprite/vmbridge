@@ -1,7 +1,19 @@
-# Keeps the pinned action SHAs in .github/workflows up to date.
 version: 2
 updates:
+  # Keeps the pinned action SHAs in .github/workflows up to date.
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+  # Raises the agent CLIs new VMs get, in one pull request. A release waits 3 days, so a hijacked one is usually pulled first.
+  - package-ecosystem: npm
+    directory: /apps/server/src/vm/agents
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 3
+    groups:
+      agents:
+        patterns: ["*"]
+    commit-message:
+      prefix: chore

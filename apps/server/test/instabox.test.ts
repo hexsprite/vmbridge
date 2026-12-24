@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, setSystemTime, test } from "bun:test";
 import { SandboxError } from "@opencoredev/sandbox-sdk";
 import { providers, sizeOf } from "../src/providers/index.ts";
 import type { CreateVm } from "../src/providers/types.ts";
@@ -12,6 +12,8 @@ function fakeInstabox() {
   const machines = new Map<string, { id: string; name: string; state: string; metadata: Record<string, string>; createdAt: string }>();
   const snapshots = new Map<string, "pending" | "ready">();
   const requests: { method: string; path: string; body: Record<string, unknown> | null; confirm: string | null }[] = [];
+  /** How many more times a snapshot reads as still saving, with minutes passing each time. */
+  const saving = { reads: 0, minutes: 0 };
   let next = 0;
   const id = (prefix: string) => `${prefix}${(++next).toString().padStart(26, "a")}`;
   const error = (status: number, code: string) => Response.json({ error: { code, message: code } }, { status });
@@ -67,6 +69,11 @@ function fakeInstabox() {
         const [, snapshot = ""] = snapshotRoute;
         if (!snapshots.has(snapshot)) return error(404, "not_found");
         if (method === "GET") {
+          if (saving.reads > 0) {
+            saving.reads--;
+            setSystemTime(new Date(Date.now() + saving.minutes * 60_000));
+            return Response.json({ id: snapshot, status: "pending" });
+          }
           snapshots.set(snapshot, "ready");
           return Response.json({ id: snapshot, status: "ready" });
         }
@@ -79,7 +86,7 @@ function fakeInstabox() {
       return error(404, "not_found");
     },
   });
-  return { server, machines, snapshots, requests };
+  return { server, machines, snapshots, requests, saving };
 }
 
 describe("Instabox base snapshots", () => {
@@ -138,5 +145,16 @@ describe("Instabox base snapshots", () => {
     const woken = await driver.wake({ ...input("vm-1"), sandboxId: vm.id, checkpoint: null });
     expect(woken.id).toBe(vm.id);
     expect(fake.machines.get(vm.id)?.state).toBe("running");
+  });
+
+  test("a snapshot of a full disk may take longer to save than the SDK waits by default", async () => {
+    const driver = providers.instabox.open({ values: { apiKey: "test-key" } });
+    const box = await driver.create({ key: "base-3", size: sizeOf("instabox", providers.instabox.defaultSize), labels: {}, ports: [3773] });
+    Object.assign(fake.saving, { reads: 3, minutes: 4 });
+    try {
+      expect(fake.snapshots.get(await driver.snapshot!(box))).toBe("ready");
+    } finally {
+      setSystemTime();
+    }
   });
 });

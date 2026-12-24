@@ -5,7 +5,7 @@ import { openSocket } from "../src/bun/socket.ts";
 import type { Fleet } from "../src/fleet.ts";
 import { Store } from "../src/store.ts";
 import { OpenCodeServer, worktreePath } from "../src/vm/opencode.ts";
-import { OpenCodeSessions, describeOpenCodeSessions, readableName } from "../src/vm/opencode-sessions.ts";
+import { OpenCodeSessions, describeOpenCodeSessions } from "../src/vm/opencode-sessions.ts";
 import { testEncryption } from "./key.ts";
 
 const checkout = "/workspace/acme";
@@ -50,7 +50,7 @@ afterAll(() => vm.stop(true));
 
 function setup() {
   const store = new Store(openDatabase(":memory:"), testEncryption);
-  store.insertVm({ id: "vm1", provider: "kubi", name: "vm1", size: "4x8", state: "ready", createdAt: 0 });
+  store.insertVm({ id: "vm1", provider: "instabox", name: "vm1", size: "4x8", state: "ready", createdAt: 0 });
   store.insertProject({ id: "p1", url: "https://github.com/acme/acme.git", branch: null, title: "acme", createdAt: 0 });
   store.addProjectVm("p1", "vm1");
   store.setCheckout("p1", "vm1", checkout);
@@ -145,11 +145,5 @@ describe("OpenCode sessions of a VM", () => {
     await sessions.refresh("vm1");
     expect(sessions.get("vm1")).toHaveLength(5);
     bad.stop(true);
-  });
-
-  test("falls back to a cleaned-up id when the catalog has no name", () => {
-    expect(readableName("claude-opus-5-5")).toBe("Claude Opus 5.5");
-    expect(readableName("anthropic/claude-sonnet-4.5")).toBe("Claude Sonnet 4.5");
-    expect(readableName("gpt_5_codex")).toBe("Gpt 5 Codex");
   });
 });

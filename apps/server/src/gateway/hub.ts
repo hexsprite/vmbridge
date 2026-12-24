@@ -1,16 +1,20 @@
 import { createHash } from "node:crypto";
 import { EventEmitter, once } from "node:events";
-import type { AgentFeedbackMode } from "@vmbridge/contracts";
+import type { AgentFeedbackMode, VmStats } from "@vmbridge/contracts";
 import { median } from "../analytics.ts";
 import type { Budget } from "../budget.ts";
 import { providers, sizeOf } from "../providers/index.ts";
-import { mayBeAwake, message, type Fleet } from "../fleet.ts";
-import type { VmLoad } from "../placement.ts";
+import { mayBeAwake, message, NotTrusted, type Fleet } from "../fleet.ts";
+import { modelName } from "../model-name.ts";
+import { mayHold, type VmLoad } from "../placement.ts";
+import { isFree } from "../pricing.ts";
+import { unsavedWork } from "../vm/unsaved.ts";
 import type { Settings } from "../settings.ts";
 import { sleep } from "../runtime.ts";
 import { primaryVm, type ProjectRow, type Store, type VmRow } from "../store.ts";
-import type { Traffic } from "../traffic.ts";
+import { finishedCheck, type Traffic } from "../traffic.ts";
 import { T3Rejected, type Backend, type Frame } from "../vm/backend.ts";
+import { needMemoryPath } from "../vm/memory-skill.ts";
 import type { Stats } from "../vm/stats.ts";
 import { defaultAgents, pendingAgent, presentAgent, type AgentReport } from "./agents.ts";
 import { Attachments, maxUploadBytes } from "./attachments.ts";
@@ -28,9 +32,14 @@ import { supported as supportsInbound } from "./peer-target.ts";
 import { isPathKey, projectForPath, projectRoot, translate, vmForPath, within, type Environments } from "./paths.ts";
 import { repositoryIdentity } from "./repos.ts";
 import { threadStamp } from "./saved.ts";
+import { hookPrefix, Webhooks } from "./webhooks.ts";
+import { syncWorktrees } from "./worktree-sessions.ts";
 import {
   hasLiveWork,
+  inBackground,
+  mainThreads,
   isWorking,
+  pendingTasks,
   str,
   threadsOf,
   type Projection,
@@ -45,6 +54,8 @@ import {
 
 type HubEvents = {
   shell: [];
+  /** A VM reported a thread, with the row it last reported for it. Not for a VM's first report, which has only old news. */
+  thread: [vmId: string, thread: Row, before: Row | undefined];
   config: [];
   scheduledTasks: [];
   clones: [];
@@ -133,6 +144,8 @@ function launchBranch(strategy: unknown): string | undefined {
  * VM that owns it. Caches what every VM last reported so sleeping VMs keep their threads visible.
  */
 export class Hub extends EventEmitter<HubEvents> {
+  /** Whether an awake VM waits for a task on a linked machine that only it can follow (see `LinkedTasks`). */
+  awaitsLinked: (vmId: string, threads: Row[]) => boolean = () => false;
   inboundChannel?: (backend: Backend, environmentId: string) => Promise<import("../bun/peer-channel.ts").PeerFetch>;
   /** Each VM's shell as it last reported it. */
   private readonly reported: Map<string, Shell>;
@@ -145,10 +158,14 @@ export class Hub extends EventEmitter<HubEvents> {
   private readonly configs: Map<string, ServerConfig>;
   private readonly schedules: Map<string, ScheduledTasks>;
   private readonly scheduledStarts = new Map<string, { at: number; failures: number; running: boolean }>();
+  /** VMs being moved to a new machine (see `moveVm`). */
+  private readonly moving = new Set<string>();
+  /** Readings `recordMemory` already noted. */
+  private readonly countedStats = new WeakSet<VmStats>();
   private readonly setupProgress = new Map<string, Wire>();
   /** The agent feedback mode each connected VM's T3 last reported or was sent. */
   private readonly feedbackModes = new Map<string, unknown>();
-  /** Threads placed on a VM without room, with the notice their setup shows. */
+  /** Threads placed on a VM without room or on another provider than usual, with the notice their setup shows. */
   private readonly busyNotices = new Map<string, string>();
   /** Top-level threads placed on a VM, by thread ID, counted toward its load until T3 lists them. */
   private readonly launches = new Map<string, { vmId: string; at: number }>();
@@ -175,6 +192,15 @@ export class Hub extends EventEmitter<HubEvents> {
   private readonly wokenForUpdate = new Set<string>();
   /** The release `updateForModels` last installed or tried to, by VM and agent instance, so each is tried once. */
   private readonly triedReleases = new Map<string, string>();
+  /** Connected VMs that did not answer the last idle check. */
+  private readonly unanswered = new Set<string>();
+  /**
+   * For each VM made for one thread, whether it was looked at since its thread was archived (see `deleteFinished`), so
+   * none that has to stay is woken for it again.
+   */
+  private readonly looked = new Map<string, boolean>();
+  /** Models' names, by agent instance and model ID (see `learnModels`). */
+  private readonly modelNames = new Map<string, string>();
   /** Threads a VM reported that belong to another VM, logged once each. */
   private readonly refusedClaims = new Set<string>();
   /** The merged shell as last built, with what it was built from (see `shell`). */
@@ -194,6 +220,7 @@ export class Hub extends EventEmitter<HubEvents> {
   readonly icons: ProjectIcons;
   /** Images threads show, kept for while their VMs sleep. */
   readonly images: KeptImages;
+  readonly webhooks: Webhooks;
 
   constructor(
     readonly store: Store,
@@ -215,12 +242,16 @@ export class Hub extends EventEmitter<HubEvents> {
     this.configs = store.snapshots<ServerConfig>("config");
     const fallback = settings.get("fallbackConfig");
     if (fallback && !this.configs.size) this.configs.set(fallback.vmId, fallback.config);
-    this.schedules = store.snapshots<ScheduledTasks>("scheduled_tasks");
+    // Each agent's latest report last, whichever VM it is from, so its names win.
+    this.learnModels([...this.configs.values()].flatMap((config) => config.providers ?? []).sort((a, b) => checkedAt(a) - checkedAt(b)));
+    this.schedules = store.schedules();
+    this.webhooks = new Webhooks(this);
     this.sequence = settings.get("shellSequence");
     fleet.onConnect = (vmId, backend) => this.attach(vmId, backend);
     fleet.load = (vm) => this.load(vm);
     fleet.on("waking", (vmId, fromSleep) => this.showWake(vmId, fromSleep));
     fleet.on("wakeFailed", (vmId, reason) => this.showWakeFailed(vmId, reason));
+    fleet.on("distrusted", (vmId) => this.showWakeFailed(vmId, new NotTrusted(store.vm(vmId)?.name ?? "This VM").message));
     fleet.on("awake", (vmId) => {
       if (this.wakeNotices.delete(vmId)) this.emit("wake", vmId);
       this.emit("awake", vmId);
@@ -232,7 +263,9 @@ export class Hub extends EventEmitter<HubEvents> {
       void this.replayHeld(vmId);
     });
     fleet.on("reclaiming", (vmId) => void this.saveBeforeReclaim(vmId));
+    fleet.on("wantsMemory", (vmId) => void this.addMemory(vmId));
     fleet.on("offline", (vmId) => {
+      this.unanswered.delete(vmId);
       if (!store.vm(vmId)) this.forget(vmId);
       this.emit("offline", vmId);
       this.emit("config");
@@ -249,11 +282,17 @@ export class Hub extends EventEmitter<HubEvents> {
    * VM has reported a config.
    */
   homeVm(): string | undefined {
-    return this.workspaceHosts()[0]?.id;
+    return this.workspaceHosts().find((vm) => !vm.own)?.id;
+  }
+
+  /** Whether new work of a project, or of none, may go on a VM (see `mayHold` in placement.ts). */
+  mayHold(project: Pick<ProjectRow, "url"> | null | undefined, vmId: string) {
+    return mayHold(this.settings.get("repoRules"), project?.url, this.store.vmOwn(vmId));
   }
 
   private workspaceHosts() {
-    return this.store.vms().filter((vm) => vm.state !== "gone" && this.configs.has(vm.id));
+    const temporary = this.settings.get("temporaryVms");
+    return this.store.vms().filter((vm) => vm.state !== "gone" && vm.distrustedAt === null && this.configs.has(vm.id) && !(vm.id in temporary));
   }
 
   /** Only the home VM creates projects from scratch threads. Any VM can own a workspace being moved. */
@@ -302,6 +341,7 @@ export class Hub extends EventEmitter<HubEvents> {
       this.settings.set("fallbackConfig", null);
     }
     this.configs.set(vmId, config);
+    this.learnModels(config.providers);
     this.store.saveSnapshot(vmId, "config", config);
     this.feedbackModes.set(vmId, (config.settings?.agentFeedback as Wire | undefined)?.mode);
     // Before the VM counts as awake, so the turns that woke it already use the mode.
@@ -315,9 +355,13 @@ export class Hub extends EventEmitter<HubEvents> {
       (frame) => {
         for (const event of chunks(frame)) {
           const current = this.configs.get(vmId);
-          if (event.type === "snapshot") this.configs.set(vmId, event.config as ServerConfig);
-          else if (event.type === "providerStatuses" && current) {
+          if (event.type === "snapshot") {
+            const config = event.config as ServerConfig;
+            this.configs.set(vmId, config);
+            this.learnModels(config.providers);
+          } else if (event.type === "providerStatuses" && current) {
             current.providers = (event.payload as { providers: ProviderEntry[] }).providers;
+            this.learnModels(current.providers);
           } else if (event.type === "settingsUpdated" && current) {
             current.settings = (event.payload as { settings: Wire }).settings;
           }
@@ -334,7 +378,7 @@ export class Hub extends EventEmitter<HubEvents> {
       for (const snapshot of chunks(frame)) {
         if (!Array.isArray(snapshot.tasks)) continue;
         this.schedules.set(vmId, snapshot as ScheduledTasks);
-        this.store.saveSnapshot(vmId, "scheduled_tasks", snapshot);
+        this.store.saveSchedules(vmId, snapshot as ScheduledTasks);
       }
       this.emit("scheduledTasks");
     });
@@ -363,6 +407,9 @@ export class Hub extends EventEmitter<HubEvents> {
   private applyShell(vmId: string, item: ShellItem) {
     // T3 follows its snapshot with one that only fills in repositories: its threads are always empty.
     const enrichment = item.kind === "snapshot" && Array.isArray(item.resolvedRepositoryIdentityRoots);
+    const last = this.reported.get(vmId);
+    // Taken now: an update changes the shell in place.
+    const before = last && new Map(threadsOf(last).map((row) => [row.id, row]));
     if (item.kind === "snapshot" && item.snapshot && !enrichment) this.reported.set(vmId, item.snapshot);
     else {
       const shell = this.reported.get(vmId);
@@ -395,6 +442,8 @@ export class Hub extends EventEmitter<HubEvents> {
     const updated = item.kind === "thread.updated" && item.thread && this.store.threadVm(item.thread.id) === vmId ? item.thread : undefined;
     if (updated) this.recordTurn(vmId, updated);
     else if (item.kind === "snapshot" && !enrichment) for (const thread of threadsOf(shell)) this.recordTurn(vmId, thread);
+    const told = updated ? [updated] : item.kind === "snapshot" && !enrichment ? threadsOf(reported) : [];
+    if (before) for (const thread of told) this.emit("thread", vmId, thread, before.get(thread.id));
     if (updated) this.refreshProjectionSoon(vmId, updated.id);
     const backend = this.fleet.backend(vmId);
     if (item.kind === "snapshot" && !enrichment && backend) void this.saveThreads(vmId, backend, reported, connectSaveMs);
@@ -433,7 +482,8 @@ export class Hub extends EventEmitter<HubEvents> {
   private followPrimaries(vmId: string, only?: string) {
     for (const project of this.projects()) {
       if ((only && project.id !== only) || !project.vms.some((entry) => entry.vmId === vmId && entry.checkoutPath)) continue;
-      const primary = primaryVm(project)!.vmId;
+      const primary = primaryVm(project)?.vmId;
+      if (!primary) continue;
       const source = this.reported.get(primary)?.projects?.find((row) => row.id === project.id);
       if (!source) continue;
       if (vmId !== primary) {
@@ -564,6 +614,7 @@ export class Hub extends EventEmitter<HubEvents> {
     this.scheduledStarts.delete(vmId);
     this.feedbackModes.delete(vmId);
     this.wakeNotices.delete(vmId);
+    this.looked.delete(vmId);
     this.bump();
     this.emit("shell");
     this.emit("scheduledTasks");
@@ -590,8 +641,10 @@ export class Hub extends EventEmitter<HubEvents> {
     if (payload.type === "message.dispatch") {
       this.traffic.record({ kind: "system", operation: "Message held until the VM is back", vmId: vm.id });
       this.emit("wake", vm.id);
-      // An away VM comes back by itself. A failed wake shows in the thread, and the next message tries again.
-      if (!this.fleet.machineAway(vm.id)) void this.fleet.ensure(vm.id).catch(() => {});
+      // A VM waited for comes back by itself, now for this message too, whoever else leaves. One taken back that nothing
+      // tries to start any more needs a wake like any other. A failed wake shows in the thread, and the next message
+      // tries again.
+      if (!this.fleet.join(vm.id)) void this.fleet.ensure(vm.id).catch(() => {});
     }
     void this.replayHeld(vm.id);
     return this.sequence;
@@ -610,8 +663,10 @@ export class Hub extends EventEmitter<HubEvents> {
     const vmId = threadId ? this.store.threadVm(threadId) : null;
     if (payload.type !== "message.dispatch" || vmId === null || this.fleet.backend(vmId)) return false;
     if (this.fleet.machineAway(vmId)) return true;
-    const state = this.store.vm(vmId)?.state;
-    return (state === "sleeping" || state === "starting") && this.fleet.refusal() === null;
+    const vm = this.store.vm(vmId);
+    // Sent now instead, a message to a VM the user does not trust fails with the reason.
+    if (!vm || vm.distrustedAt !== null) return false;
+    return (vm.state === "sleeping" || vm.state === "starting") && this.fleet.refusal(vm.provider) === null;
   }
 
   /**
@@ -907,7 +962,7 @@ export class Hub extends EventEmitter<HubEvents> {
 
   managesLinks(clientId: string) {
     return this.store.db.one(
-      "SELECT 1 FROM clients WHERE id = ? AND revoked_at IS NULL AND expires_at > ? AND manage_links = 1",
+      "SELECT 1 FROM clients WHERE id = ? AND revoked_at IS NULL AND expires_at > ? AND manage_links = 1 AND access = 'full' AND projects IS NULL",
       clientId, Date.now(),
     ) !== undefined;
   }
@@ -1070,7 +1125,11 @@ export class Hub extends EventEmitter<HubEvents> {
    */
   agents(preferredVm?: string): AgentReport[] {
     const byId = new Map<string, { vmId: string | null; entry: ProviderEntry }>();
-    const rank = (vmId: string) => (vmId === preferredVm ? 2 : this.fleet.backend(vmId) ? 1 : 0);
+    // A VM kept separate comes last: it reports the agents whose sign-in it does not get as signed out.
+    const ranks = new Map(
+      [...this.configs.keys()].map((vmId) => [vmId, vmId === preferredVm ? 3 : this.store.vmOwn(vmId)?.separate ? 0 : this.fleet.backend(vmId) ? 2 : 1]),
+    );
+    const rank = (vmId: string) => ranks.get(vmId) ?? 0;
     const entries = [...this.configs].sort(([a], [b]) => rank(a) - rank(b));
     for (const [vmId, config] of entries) {
       for (const entry of config.providers ?? []) {
@@ -1098,11 +1157,33 @@ export class Hub extends EventEmitter<HubEvents> {
     });
   }
 
+  /** A model's name as its agent lists it, or one made from its ID when no VM's agent ever did. */
+  modelName(instanceId: string | null | undefined, model: string) {
+    return modelName(model, this.modelNames.get(`${instanceId}\n${model}`));
+  }
+
+  /**
+   * Keeps the names a VM's agents list their models by. A later report without one does not remove it: an agent lists no
+   * models while it starts, is signed out or is switched off, and drops the ones a new release replaced. Only for reports
+   * that just came: an older one, learned again, would bring back names another VM has replaced since.
+   */
+  private learnModels(reports: ProviderEntry[] = []) {
+    for (const { instanceId, models } of reports) {
+      if (!Array.isArray(models)) continue;
+      const learn = (id: unknown, name: unknown) => {
+        if (typeof id === "string" && typeof name === "string") this.modelNames.set(`${instanceId}\n${id}`, name);
+      };
+      // Threads also keep the short names T3 takes for a model, such as "opus". Another model's own ID wins over one.
+      for (const { aliases, name } of models as Wire[]) if (Array.isArray(aliases)) for (const alias of aliases) learn(alias, name);
+      for (const { slug, name } of models as Wire[]) learn(slug, name);
+    }
+  }
+
   /** VMs whose last report, from when they were awake, says this agent can update. */
   private outdated(instanceId: string) {
     return [...this.configs].flatMap(([vmId, config]) => {
       const vm = this.store.vm(vmId);
-      if (!vm || vm.state === "gone") return [];
+      if (!vm || vm.state === "gone" || vm.distrustedAt !== null) return [];
       const entry = config.providers?.find((provider) => provider.instanceId === instanceId);
       const advisory = entry?.versionAdvisory as Wire | undefined;
       return entry && advisory?.status === "behind_latest" && advisory.canUpdate === true && advisory.updateCommand ? [{ vmId, entry }] : [];
@@ -1155,6 +1236,7 @@ export class Hub extends EventEmitter<HubEvents> {
             const merged = new Map((config.providers ?? []).map((entry) => [entry.instanceId, entry]));
             for (const entry of result.providers) merged.set(entry.instanceId, entry);
             config.providers = [...merged.values()];
+            this.learnModels(result.providers);
             this.store.saveSnapshot(vmId, "config", config);
           }
           const outcome = result.providers?.find((entry) => entry.instanceId === instanceId)?.updateState as Wire | undefined;
@@ -1189,9 +1271,13 @@ export class Hub extends EventEmitter<HubEvents> {
     // A cwd naming only a project is also a new thread's composer. Its first message goes where placement puts the
     // thread, which need not be the primary, and waiting for that VM's wake makes T3 show the send as slow.
     const { vms, projects } = cwd ? this.targets({ cwd }) : { vms: new Set<string>(), projects: [] };
-    const next = !vms.size && projects.length === 1 ? this.fleet.nextThreadVm(projects[0]!.id) : null;
+    const project = !vms.size && projects.length === 1 ? projects[0] : undefined;
+    const next = project ? this.fleet.nextThreadVm(project.id) : null;
     if (next && next !== routed) this.prewake(next, "new thread");
-    const vmId = routed ?? this.fleet.connected()[0];
+    // Every VM is full. Like an early wake, this is only a guess that a message follows.
+    if (project && !next && (!this.budget || this.budget.allowsEarlyWake())) this.fleet.createEarly(project.id);
+    const awake = this.fleet.connected();
+    const vmId = routed ?? awake.find((id) => !this.store.vmOwn(id)) ?? awake[0];
     const backend = vmId ? this.fleet.backend(vmId) : undefined;
     if (vmId && backend) {
       const request = this.into({ ...input }, vmId);
@@ -1205,6 +1291,7 @@ export class Hub extends EventEmitter<HubEvents> {
         const merged = new Map((config.providers ?? []).map((entry) => [entry.instanceId, entry]));
         for (const entry of result.providers) merged.set(entry.instanceId, entry);
         config.providers = [...merged.values()];
+        this.learnModels(result.providers);
         this.store.saveSnapshot(vmId, "config", config);
       }
     }
@@ -1277,6 +1364,17 @@ export class Hub extends EventEmitter<HubEvents> {
     return { tasks: live.flatMap(([vmId, value]) => this.out(value.tasks, vmId) as Wire[]), ...(timeZone ? { timeZone } : {}) };
   }
 
+  /** Every VM's webhook automations, with the token in the address T3 gave each. */
+  webhooksOnVms() {
+    return [...this.schedules].flatMap(([vmId, { tasks }]) => {
+      const hooks = tasks.flatMap((task) => {
+        const [, token] = str((task.webhook as Wire | undefined)?.path)?.split(hookPrefix)[1]?.split("/") ?? [];
+        return token && (task.schedule as Wire | undefined)?.type === "webhook" ? [{ vmId, task, token }] : [];
+      });
+      return hooks.length && this.store.vmState(vmId) !== "gone" ? hooks : [];
+    });
+  }
+
   /** When the next enabled automation on a VM runs, from what T3 there last reported. Null when none is scheduled. */
   nextRun(vmId: string): number | null {
     const times = (this.schedules.get(vmId)?.tasks ?? []).flatMap((task) => {
@@ -1298,7 +1396,11 @@ export class Hub extends EventEmitter<HubEvents> {
     if (taskId) {
       const owners = [...this.schedules].filter(([, value]) => value.tasks.some((task) => task.id === taskId));
       if (owners.length !== 1) throw new Error("Could not find the VM that owns this automation.");
-      return owners[0]![0];
+      const [vmId, { tasks }] = owners[0]!;
+      const moved = str(payload.projectId);
+      const project = moved && tasks.find((task) => task.id === taskId)?.projectId !== moved ? this.store.project(moved) : null;
+      if (project && !this.mayHold(project, vmId)) throw new Error(`This automation's VM cannot run ${project.title}. Make a new automation for it.`);
+      return vmId;
     }
     if (tag !== "scheduledTasks.upsert") throw new Error("An automation ID is required.");
     const projectId = str(payload.projectId);
@@ -1389,7 +1491,7 @@ export class Hub extends EventEmitter<HubEvents> {
     if (project?.vms.some((entry) => entry.vmId === source && entry.checkoutPath)) return;
     const destination = this.routeOrNull({ projectId });
     if (!destination || destination === source || this.store.vmState(destination) === "gone") return;
-    if (project && !project.vms.some((entry) => entry.vmId === destination && entry.checkoutPath)) return;
+    if (project && (!project.vms.some((entry) => entry.vmId === destination && entry.checkoutPath) || !this.mayHold(project, destination))) return;
     if (!this.settings.get("peerRoutes").some((row) => row.source === source && row.target === destination && row.bearerHash)) return;
     return destination;
   }
@@ -1411,6 +1513,9 @@ export class Hub extends EventEmitter<HubEvents> {
       }
       throw new Error("VM Bridge cannot move a thread between VMs without a linked project for the same repository.");
     }
+    const from = this.vmThreads(vmId).find((row) => row.id === threadId)?.projectId;
+    const refused = projects.find((project) => project.id !== from && !this.mayHold(project, vmId));
+    if (refused) throw new Error(`Threads cannot move into ${refused.title} on this VM, which it no longer uses for new work.`);
   }
 
   /**
@@ -1436,12 +1541,16 @@ export class Hub extends EventEmitter<HubEvents> {
    * and `-` made `-`, at most 80 characters.
    */
   attachmentVm(attachmentId: string): string | null {
-    const segment = attachmentSegment.exec(attachmentId)?.[1]?.toLowerCase();
-    if (!segment) return null;
-    const direct = this.store.threadVm(segment);
-    if (direct) return direct;
-    const vms = new Set(this.store.threads().filter((thread) => attachmentThreadSegment(thread.id) === segment).map((thread) => thread.vmId));
+    const vms = new Set(this.attachmentThreads(attachmentId).map((threadId) => this.store.threadVm(threadId)));
     return vms.size === 1 ? [...vms][0]! : null;
+  }
+
+  /** The threads an attachment's ID can be named after. */
+  attachmentThreads(attachmentId: string): string[] {
+    const segment = attachmentSegment.exec(attachmentId)?.[1]?.toLowerCase();
+    if (!segment) return [];
+    if (this.store.threadVm(segment)) return [segment];
+    return this.store.threads().flatMap(({ id }) => (attachmentThreadSegment(id) === segment ? [id] : []));
   }
 
   /**
@@ -1491,7 +1600,9 @@ export class Hub extends EventEmitter<HubEvents> {
     const previous = commandId ? this.store.command(commandId) : null;
     if (previous && previous.fingerprint !== fingerprint) throw new Error("This commandId was already used for another request.");
     if (tag === "threads.moveWorkspace") this.checkMove(payload);
-    const { vms, projects } = this.targets(payload);
+    // An issue link names the project its issue is read through, which can be on another VM than the thread it goes to.
+    const target = payload.type === "thread.issue.link" ? { threadId: payload.threadId } : payload;
+    const { vms, projects } = this.targets(target);
     if (projects.length > 1 || vms.size > 1) throw new Error("This request mixes projects from different VMs.");
     const [project] = projects;
     const launching = tag === "orchestration.launchThread";
@@ -1510,7 +1621,13 @@ export class Hub extends EventEmitter<HubEvents> {
     // A thread asking for the checkout itself rather than a worktree of its own.
     const inCheckout = (payload.workspaceStrategy as Wire | undefined)?.type === "root";
     let vmId: string;
-    if (previous || vms.size) vmId = this.route(payload, previous?.vmId);
+    if (previous || vms.size) {
+      vmId = this.route(target, previous?.vmId);
+      // As when it asks for the worktree of an older thread.
+      if (launching && !previous && !this.mayHold(project, vmId)) {
+        throw new Error(`New threads${project ? ` of ${project.title}` : ""} cannot start on ${this.store.vm(vmId)?.name ?? "this VM"}. Start in a new worktree instead.`);
+      }
+    }
     else if (homeMethods.has(tag)) vmId = this.homeVm() ?? (await this.fleet.any());
     else if (project && allocate) {
       const listener = (projectId: string, detail: string) => projectId === project.id && progress?.(detail);
@@ -1522,13 +1639,16 @@ export class Hub extends EventEmitter<HubEvents> {
         if (threadId && inCheckout) {
           // Clients see one folder for the project, which requests without a thread take to its primary VM's checkout.
           // A thread working in the checkout goes there too, so they show the files it changes.
-          vmId = await this.fleet.place(project.id, report, { signal });
+          let moved: string | undefined;
+          vmId = await this.fleet.place(project.id, report, { signal, onMoved: (notice) => (moved = notice) });
           reserve(threadId, vmId);
+          if (moved) this.busyNotices.set(threadId, moved);
         } else if (threadId) {
           const only = await this.branchHolders(project.id, launchBranch(payload.workspaceStrategy));
           signal?.throwIfAborted();
           const placed = await this.fleet.placeThread(project.id, {
             only,
+            message: str((payload.initialMessage as Wire | undefined)?.text),
             signal,
             placed: (id) => reserve(threadId!, id),
             progress: report,
@@ -1608,7 +1728,7 @@ export class Hub extends EventEmitter<HubEvents> {
 
   /** Local branches only some of a project's VMs have: each name with the VMs that have it. */
   async sparseBranches(projectId: string): Promise<Map<string, Set<string>>> {
-    const vms = this.store.project(projectId)?.vms.filter((entry) => this.store.vm(entry.vmId)?.state !== "gone") ?? [];
+    const vms = this.store.project(projectId)?.vms.filter((entry) => !entry.distrusted && this.store.vm(entry.vmId)?.state !== "gone") ?? [];
     const holders = new Map<string, Set<string>>();
     if (vms.length < 2) return holders;
     const lists = await Promise.all(vms.map(({ vmId }) => this.localBranches(projectId, vmId)));
@@ -1617,6 +1737,16 @@ export class Hub extends EventEmitter<HubEvents> {
     });
     for (const [name, on] of holders) if (on.size === vms.length) holders.delete(name);
     return holders;
+  }
+
+  /** Fetches the branch, tag or commit a request starts from, when its VM's new checkout lacks it still (see `Fleet.fetchRef`). */
+  async fetchBase(vmId: string, tag: string, payload: Wire) {
+    const strategy = payload.workspaceStrategy as Wire | undefined;
+    const named = tag === "vcs.switchRef" || tag === "vcs.createWorktree" ? payload.refName : strategy?.type === "root" ? strategy.branch : strategy?.baseRef;
+    const ref = str(named);
+    const project = ref ? this.targets(payload).projects[0] : undefined;
+    const path = project?.vms.find((entry) => entry.vmId === vmId)?.checkoutPath;
+    if (ref && path) await this.fleet.fetchRef(vmId, path, ref);
   }
 
   /** The VMs a new thread starting from `branch` must go to, when only some of the project's VMs have it. */
@@ -1628,9 +1758,10 @@ export class Hub extends EventEmitter<HubEvents> {
    * The VM for a new OpenCode worktree, placed as a new top-level thread is. It counts toward that VM's load until
    * placement forgets new launches, as OpenCode's sessions are not T3's to report.
    */
-  placeOpenCode(projectId: string, progress: (step: string) => void, detail: (text: string) => void) {
+  placeOpenCode(projectId: string, progress: (step: string) => void, detail: (text: string) => void, leaving?: AbortSignal) {
     return this.fleet.placeThread(projectId, {
       detail,
+      leaving,
       placed: (vmId) => this.launches.set(`opencode:${crypto.randomUUID()}`, { vmId, at: Date.now() }),
       progress,
       forOpenCode: true,
@@ -1728,14 +1859,17 @@ export class Hub extends EventEmitter<HubEvents> {
    * Starts waking a sleeping VM in the background because a client looks about to use it: a thread opened, a key
    * typed in a composer, a file attached. The message that follows then finds it awake or shares the wake already
    * running (`Fleet.ensure`). It holds no lease: the wake marks the VM active, so the idle sweep puts it back to sleep
-   * after the usual idle minutes when no message comes. Never throws; a failed wake is logged by the fleet.
+   * after the usual idle minutes when no message comes. Never throws; a failed wake is logged by the fleet. `leaving`
+   * aborts once the client is gone, when that means nobody needs the VM any more.
    */
-  prewake(vmId: string, reason: string) {
-    // Only asleep: an awake VM needs nothing, a waking one is already on its way, and a failed one waits for a message.
-    if (this.store.vm(vmId)?.state !== "sleeping") return;
-    if (this.budget && !this.budget.allowsEarlyWake()) return;
+  prewake(vmId: string, reason: string, leaving?: AbortSignal) {
+    const vm = this.store.vm(vmId);
+    if (!vm || vm.distrustedAt !== null || this.fleet.join(vmId, leaving)) return;
+    // Only asleep, or about to be: an awake VM needs nothing, and a failed one waits for a message.
+    if (vm.state !== "sleeping" && !this.fleet.stoppingWake(vmId)) return;
+    if (this.budget && !isFree(vm.provider) && !this.budget.allowsEarlyWake()) return;
     this.traffic.record({ kind: "system", operation: `Waking VM early: ${reason}`, vmId });
-    void this.fleet.ensure(vmId).catch(() => {});
+    void this.fleet.ensure(vmId, leaving).catch(() => {});
   }
 
   /** `prewake` for the VM a thread is on. Not for a thread no VM holds yet, nor an archived one. */
@@ -1909,20 +2043,52 @@ export class Hub extends EventEmitter<HubEvents> {
   /** Before a sleep the idle sweep did not decide on, such as one asked for on the dashboard: saves what changed. */
   async saveBeforeSleep(vmId: string) {
     const backend = this.fleet.backend(vmId);
+    if (!backend) return;
     const shell = this.reported.get(vmId);
-    if (backend && shell) await this.saveThreads(vmId, backend, shell, this.sleepSaveMs);
+    await Promise.all([this.keepBranches(vmId, backend), shell && this.saveThreads(vmId, backend, shell, this.sleepSaveMs)]);
+  }
+
+  /** Keeps the local branches of each project on an awake VM, so the project's branch list still has them while it is away. */
+  private async keepBranches(vmId: string, live: Backend) {
+    const projects = this.store.projects().filter((project) => project.vms.some((entry) => entry.vmId === vmId));
+    await Promise.all(projects.map((project) => this.readBranches(live, project.id, vmId)));
+  }
+
+  /** Stops the commands `vmbridge exec` runs on a VM that is about to go. Set by them (see exec.ts). */
+  stopCommands: (vmId: string, why: string) => Promise<void> = async () => {};
+
+  /** Puts a VM to sleep because someone asked to, whatever runs on it. */
+  async sleepNow(vmId: string) {
+    this.fleet.checkMoving(vmId);
+    await this.stopCommands(vmId, "The VM was put to sleep");
+    await Promise.all([this.saveBeforeSleep(vmId), this.keepFiles(vmId)]);
+    await this.fleet.sleep(vmId);
+  }
+
+  async deleteVm(vmId: string) {
+    this.fleet.checkMoving(vmId);
+    await this.stopCommands(vmId, "The VM was deleted");
+    await this.fleet.destroy(vmId);
+    this.emit("shell");
   }
 
   // Idle sleep
 
   /**
-   * Sleeps VMs idle longer than the configured minutes. The VM's own shell decides: a running
+   * Sleeps VMs idle longer than their provider's minutes. The VM's own shell decides: a running
    * turn, queued work, a pending approval, or an automation about to run keeps it awake, and so does an agent running
-   * in OpenCode. First, an idle VM still running with older sign-ins restarts T3 to take the new ones.
+   * in OpenCode, or on a linked machine VM Bridge cannot ask. An idle VM still running with older sign-ins restarts T3 to take the new ones, and one about to sleep
+   * first moves to a newer T3, as nobody waits for it then.
+   * A VM the user asked to sleep when done does not wait out the minutes, but waits for its background tasks.
    */
   async sweep(now = Date.now()) {
-    const idleMs = this.settings.get("idleMinutes") * 60_000;
+    const sleeps: Promise<unknown>[] = [];
     for (const vm of this.store.vms()) {
+      if (vm.distrustedAt !== null) {
+        // Its provider did not stop it when asked, or VM Bridge itself stopped first. It must not keep running.
+        if (vm.state !== "sleeping" && vm.state !== "gone") sleeps.push(this.fleet.sleep(vm.id).catch(() => {}));
+        continue;
+      }
       // Automations need their VM awake to run. One that came due since the VM slept, as while VM Bridge was stopped,
       // also wakes it: T3 then runs it or moves it on.
       const due = (at: number | null) => at !== null && now >= at - scheduleLeadMs && (vm.lastSleptAt ?? 0) < at;
@@ -1933,9 +2099,10 @@ export class Hub extends EventEmitter<HubEvents> {
       if (attempt && attempt.at !== openCode) this.scheduledStarts.delete(vm.id);
       const needsOpenCode = openCode !== null && now >= openCode - scheduleLeadMs && (attempt?.at !== openCode || (!attempt.running && attempt.failures < 3));
       const wake = vm.state === "sleeping" && (needsOpenCode || due(this.nextRun(vm.id)));
+      if (vm.own?.thread && !this.fleet.reserved(vm.id)) this.wakeFinished(vm);
       const retry = vm.state === "error" && !this.fleet.waitingForMachine(vm.id);
       const start = needsOpenCode && (vm.state === "ready" || vm.state === "busy" || retry);
-      if ((wake || start) && !this.budget?.refusal()) {
+      if ((wake || start) && (isFree(vm.provider) || !this.budget?.refusal())) {
         if (vm.state === "sleeping") this.traffic.record({ kind: "system", operation: "Waking VM for an automation", vmId: vm.id });
         // machine starts T3 too, but a slow or failed T3 connection must not block OpenCode.
         if (needsOpenCode) {
@@ -1960,39 +2127,148 @@ export class Hub extends EventEmitter<HubEvents> {
         }
         void this.fleet.ensure(vm.id).catch(() => {});
       }
-      // Failed while it may still run, with no connection to tell whether anything does: it sleeps once idle as long. One
-      // waiting for its provider to have a machine for it is not running, and the fleet keeps trying to bring it back.
-      if (vm.state === "error" && mayBeAwake(vm) && !this.fleet.leased(vm.id) && !this.fleet.waitingForMachine(vm.id) && now - (vm.lastActivityAt ?? vm.createdAt) >= idleMs) {
-        this.traffic.record({ kind: "system", operation: `Failed and idle ${this.settings.get("idleMinutes")} min, sleeping VM`, vmId: vm.id });
-        await this.fleet.sleep(vm.id).catch(() => {});
+      // Failed while it may still run, with no connection to T3: it sleeps once idle as long, unless an agent it was kept
+      // up for still works. One waiting for its provider to have a machine for it is not running, and the fleet keeps
+      // trying to bring it back.
+      const minutes = this.fleet.idleMinutes(vm.provider);
+      if (vm.state === "error" && mayBeAwake(vm) && !this.fleet.leased(vm.id) && !this.fleet.waitingForMachine(vm.id) && now - (vm.lastActivityAt ?? vm.createdAt) >= minutes * 60_000) {
+        sleeps.push(this.sleepFailed(vm, minutes, now).catch(() => {}));
       }
     }
-    for (const vmId of this.fleet.connected()) {
-      const backend = this.fleet.backend(vmId);
-      const vm = this.store.vm(vmId);
-      if (!backend || !vm || this.fleet.leased(vmId) || this.fleet.writingCredentials(vmId)) continue;
-      const shell = await backend.json<Shell>("/api/orchestration/shell").catch(() => null);
-      if (!shell) continue;
-      // Only asked when the VM would otherwise restart or sleep, as asking runs a command on it. A busy OpenCode counts as
-      // activity, so the next sweeps leave it for another idle period.
-      const due = this.fleet.stale(vmId) || now - (vm.lastActivityAt ?? vm.createdAt) >= idleMs;
-      const openCode = due && !hasLiveWork(shell) && (await this.fleet.openCodeBusy(vmId));
-      if (!openCode && (await this.updateCredentials(vmId, shell))) continue;
-      if (hasLiveWork(shell) || openCode || this.runDue(vmId, now)) {
-        this.fleet.touch(vmId, now);
-        this.setBusy(vmId, hasLiveWork(shell));
-        await this.fleet.keepAlive(vmId).catch(() => {});
-        continue;
-      }
-      this.setBusy(vmId, false);
-      this.updateForModels(vmId);
-      // An update holds the VM awake until it is done.
-      if (this.fleet.leased(vmId) || now - (vm.lastActivityAt ?? vm.createdAt) < idleMs) continue;
-      this.traffic.record({ kind: "system", operation: `Idle ${this.settings.get("idleMinutes")} min, sleeping VM`, vmId });
-      await this.sleepVm(vmId, shell);
-    }
+    // Side by side, a few at a time: one that does not answer takes 30 seconds, and the others need not wait for it.
+    const connected = this.fleet.connected();
+    const next = async (): Promise<void> => {
+      const vmId = connected.shift();
+      if (vmId === undefined) return;
+      await this.sweepVm(vmId, now).catch((error: unknown) => {
+        this.traffic.record({ kind: "system", operation: "idle sweep", vmId, status: "error", reason: message(error) });
+      });
+      return next();
+    };
+    await Promise.all([...sleeps, next(), next(), next(), next()]);
     // Retry failed file updates last and in the background so a stuck VM never delays idle checks or wakes for other VMs.
     void this.fleet.shareCredentials(true).catch(() => {});
+  }
+
+  /** The idle sweep of one connected VM. */
+  private async sweepVm(vmId: string, now: number) {
+    if (this.moving.has(vmId)) return;
+    // Before anything that leaves a VM for a later sweep: deleted, it would lose what runs in its terminals all the same.
+    // Not waited for, as it can take minutes, in which the other VMs need their sweeps.
+    if (!this.fleet.reserved(vmId) && (await this.fleet.ending(vmId))) {
+      void this.moveVm(vmId);
+      return;
+    }
+    const backend = this.fleet.backend(vmId);
+    const vm = this.store.vm(vmId);
+    if (!backend || !vm || this.fleet.leased(vmId) || this.fleet.writingCredentials(vmId)) return;
+    const shell = await backend.json<Shell>("/api/orchestration/shell").catch((error: unknown) => {
+      // Once until it answers again: this runs every 15 seconds. A VM that disconnected meanwhile is logged as that.
+      if (this.fleet.backend(vmId) === backend && !this.unanswered.has(vmId)) {
+        this.unanswered.add(vmId);
+        this.traffic.record({ kind: "system", operation: "Idle check failed", vmId, status: "error", reason: message(error) });
+      }
+      return null;
+    });
+    if (!shell) return;
+    this.unanswered.delete(vmId);
+    const minutes = this.fleet.idleMinutes(vm.provider);
+    const idleMs = minutes * 60_000;
+    // Only asked when the VM would otherwise restart or sleep, as asking runs a command on it. A busy OpenCode counts as
+    // activity, so the next sweeps leave it for another idle period.
+    const idle = now - (vm.lastActivityAt ?? vm.createdAt) >= idleMs;
+    const done = vm.sleepWhenDone && !threadsOf(shell).some(inBackground);
+    const due = this.fleet.stale(vmId) || idle || done;
+    const openCode = due && !hasLiveWork(shell) && (await this.fleet.openCodeBusy(vmId));
+    if (!openCode && (await this.updateCredentials(vmId, shell))) return;
+    if (hasLiveWork(shell) || openCode || this.runDue(vmId, now) || (due && this.awaitsLinked(vmId, threadsOf(shell)))) {
+      this.fleet.touch(vmId, now);
+      this.setBusy(vmId, hasLiveWork(shell));
+      await this.fleet.keepAlive(vmId).catch(() => {});
+      return;
+    }
+    this.setBusy(vmId, false);
+    this.updateForModels(vmId);
+    // An update holds the VM awake until it is done. The user may have taken a sleep back while the VM was asked what runs.
+    const wanted = () => idle || (done && this.store.vm(vmId)?.sleepWhenDone);
+    // One that is moving neither sleeps nor updates here: its move takes it out of use, and gives it the newer T3.
+    if (this.fleet.leased(vmId) || this.fleet.moving(vmId) || !wanted()) return;
+    if (vm.own?.thread && (await this.deleteFinished(vmId, shell))) return;
+    let current: Shell | undefined = shell;
+    if (this.fleet.t3Update(vm)) {
+      await this.restartT3(vmId);
+      // Used meanwhile, so it stays awake another idle period. Failed or not, an update never keeps it from sleeping.
+      if (this.store.vm(vmId)?.lastActivityAt !== vm.lastActivityAt || !wanted()) return;
+      current = undefined;
+    }
+    this.traffic.record({ kind: "system", operation: idle ? `Idle ${minutes} min, sleeping VM` : "Work done, sleeping VM", vmId });
+    await this.sleepVm(vmId, current, vm.lastActivityAt);
+  }
+
+  /** Wakes a VM made for one thread that has none open anymore, once, so the sweep can look whether it may go. */
+  private wakeFinished({ id, state }: VmRow) {
+    const kept = () => this.traffic.problems().vms.get(id)?.startsWith("Not deleted") === true;
+    const shell = this.shells.get(id);
+    if (!shell || mainThreads(shell.threads).length || !this.store.threads().some((thread) => thread.vmId === id)) {
+      // In use again: why it stayed no longer matters.
+      if (this.looked.get(id) !== false && kept()) this.traffic.record({ kind: "provider", operation: finishedCheck, vmId: id, status: "ok" });
+      this.looked.set(id, false);
+      return;
+    }
+    if (state !== "sleeping" || this.looked.get(id) || this.budget?.refusal()) return;
+    this.looked.set(id, true);
+    // Looked at before VM Bridge restarted.
+    if (kept()) return;
+    this.traffic.record({ kind: "system", operation: "Waking VM to see whether it can be deleted", vmId: id });
+    void this.fleet.ensure(id).catch(() => {});
+  }
+
+  /**
+   * Deletes an idle VM made for one thread once that thread is archived and nothing on the VM would be lost, which the VM
+   * itself is asked right before. Whenever that is in doubt the VM stays, and its card says why. Returns whether it is gone.
+   */
+  private async deleteFinished(vmId: string, shell: Shell) {
+    const open = (latest: Shell) => mainThreads(latest.threads).length > 0 || hasLiveWork(latest) || this.store.heldCommands(vmId).length > 0;
+    if (open(shell)) return false;
+    this.looked.set(vmId, true);
+    const found: { reason: string | null; clear: boolean } = { reason: null, clear: false };
+    const deleted = await this.fleet
+      .destroy(vmId, async (live, box) => {
+        found.reason = this.tied(vmId) ?? (await this.unarchived(live)) ?? (await unsavedWork(box));
+        if (found.reason) return false;
+        // That took a while: the thread may be back, or a message for it on its way.
+        found.clear = !open(await live.json<Shell>("/api/orchestration/shell")) && !this.tied(vmId);
+        return found.clear;
+      })
+      .catch(async (error: unknown) => {
+        found.reason = `${found.clear ? "The provider could not delete it" : "It could not be checked"}. ${message(error)}`;
+        // Its connection was already gone when the provider refused, so nothing else would put it to sleep.
+        if (found.clear) await this.fleet.sleep(vmId).catch(() => {});
+        return false;
+      });
+    if (deleted) {
+      this.traffic.record({ kind: "system", operation: "Deleted a VM: its thread is archived and its work is pushed", vmId });
+      this.emit("shell");
+    } else if (found.reason) this.traffic.record({ kind: "provider", operation: finishedCheck, vmId, status: "error", reason: found.reason });
+    return deleted;
+  }
+
+  /** Why a VM without open threads does not count as finished. T3 lists archived threads apart from its shell, and deleted ones nowhere. */
+  private async unarchived(live: Backend) {
+    const { threads } = await live.call<{ threads: Row[] }>("orchestration.getArchivedShellSnapshot", {}, 30_000);
+    if (!mainThreads(threads).length) return "It has no archived thread.";
+    const waits = threads.some((thread) => pendingTasks(thread).length > 0);
+    return waits ? "Its thread still waits for a task." : null;
+  }
+
+  /** Why a VM is still needed although its thread is done, apart from its files. */
+  private tied(vmId: string) {
+    const schedule = this.schedules.get(vmId);
+    if (!schedule) return "T3 on it did not say whether it has automations.";
+    if (schedule.tasks.length) return "It has an automation.";
+    if (this.store.openCodeVm(vmId)?.opencodePassword) return "OpenCode was used on it, which does not say when it is done.";
+    if (this.settings.get("peerRoutes").some((route) => route.target === vmId)) return "Agents on another VM are linked to it.";
+    return null;
   }
 
   /**
@@ -2004,7 +2280,7 @@ export class Hub extends EventEmitter<HubEvents> {
       this.fleet.connected().map(async (vmId) => {
         if (this.fleet.leased(vmId) || this.runDue(vmId, now)) return;
         const shell = await this.fleet.backend(vmId)?.json<Shell>("/api/orchestration/shell").catch(() => null);
-        if (!shell || hasLiveWork(shell)) return;
+        if (!shell || hasLiveWork(shell) || this.awaitsLinked(vmId, threadsOf(shell))) return;
         this.traffic.record({ kind: "system", operation: "VM Bridge stopping, sleeping VM", vmId });
         await this.sleepVm(vmId, shell);
       }),
@@ -2029,34 +2305,42 @@ export class Hub extends EventEmitter<HubEvents> {
   /** Restarts T3 on an idle VM running with older sign-ins. Returns whether it tried. */
   private async updateCredentials(vmId: string, shell: Shell) {
     if (!this.fleet.stale(vmId) || hasLiveWork(shell) || this.fleet.leased(vmId)) return false;
-    await this.fleet
+    await this.restartT3(vmId);
+    return true;
+  }
+
+  /** Restarts T3 on a VM with the current sign-ins and T3 version (see `Fleet.restart`), unless an agent works there. */
+  private restartT3(vmId: string) {
+    return this.fleet
       .restart(vmId, async (live) => !hasLiveWork(await live.json<Shell>("/api/orchestration/shell")) && !(await this.fleet.openCodeBusy(vmId)))
       .catch(() => {});
-    return true;
   }
 
   /**
    * Keeps what a VM going away has, for while it is away: its changed threads, its branches, so the project's branch
-   * list and placement still know them, and its worktrees' files, for the "@" menu.
+   * list and placement still know them, its worktrees' files, for the "@" menu, and the sessions `vmbridge resume` lists.
    */
   private async keepForAway(vmId: string, live: Backend, shell: Shell) {
+    const projects = this.store.projects().filter((project) => project.vms.some((entry) => entry.vmId === vmId));
     const listing = this.keepFiles(vmId, shell);
+    const syncing = Promise.race([Promise.all(projects.map(({ id }) => syncWorktrees(this.store, this.fleet, id, { only: vmId }))), sleep(this.sleepSaveMs)]);
     await this.saveThreads(vmId, live, this.owned(vmId, shell), this.sleepSaveMs);
-    for (const project of this.store.projects()) {
-      if (project.vms.some((entry) => entry.vmId === vmId)) await this.readBranches(live, project.id, vmId);
-    }
-    await listing;
+    await this.keepBranches(vmId, live);
+    await Promise.all([listing, syncing]);
   }
 
   /**
-   * The provider takes an awake VM's machine back in a couple of minutes: keeps what a sleep would, so its threads stay
-   * readable while it is away. Its turns run on until the machine stops, and T3 goes on with them once it is back.
+   * The provider takes an awake VM's machine back in a couple of minutes. An idle VM goes to sleep, so nothing brings it
+   * back before someone needs it. One at work keeps what a sleep would, so its threads stay readable while it is away:
+   * its turns run on until the machine stops, and T3 goes on with them once it is back.
    */
   private async saveBeforeReclaim(vmId: string) {
     const started = performance.now();
     const backend = this.fleet.backend(vmId);
     const shell = await backend?.json<Shell>("/api/orchestration/shell").catch(() => null);
     if (!backend || !shell) return;
+    await this.sleepVm(vmId, shell);
+    if (this.fleet.backend(vmId) !== backend) return;
     const status = await this.keepForAway(vmId, backend, shell).then(
       () => "ok" as const,
       () => "error" as const,
@@ -2064,26 +2348,140 @@ export class Hub extends EventEmitter<HubEvents> {
     this.traffic.record({ kind: "system", operation: "Save threads before the VM is taken back", vmId, status, durationMs: Math.round(performance.now() - started) });
   }
 
-  /** Puts an idle VM to sleep, saving its changed threads first so they stay readable. */
-  private async sleepVm(vmId: string, known?: Shell) {
+  /** Notes the memory each awake VM uses, for how much its project needs (see picker.ts), when one project alone uses it. */
+  recordMemory() {
+    for (const vmId of this.fleet.connected()) {
+      const stats = this.stats.get(vmId);
+      // A VM that did not answer keeps its last reading, which may be of another project's work by now.
+      if (!stats || this.countedStats.has(stats)) continue;
+      this.countedStats.add(stats);
+      const { memory } = stats;
+      const vm = this.store.vm(vmId);
+      // Some containers show their host's memory, which says nothing about the project.
+      if (!memory || !vm || (!providers[vm.provider].existingMachines && memory.total > sizeOf(vm.provider, vm.size).memoryGb * 1.25 * 2 ** 30)) continue;
+      const [project, another] = this.workingProjects(vmId);
+      if (project && !another) this.store.recordMemory(project, memory.used);
+    }
+  }
+
+  /** The projects whose threads work on a VM now, or the only one it has. */
+  private workingProjects(vmId: string) {
+    const here = this.store.projects().flatMap((project) => (project.vms.some((entry) => entry.vmId === vmId) ? [project.id] : []));
+    const working = new Set(this.vmThreads(vmId).filter(isWorking).map((thread) => thread.projectId));
+    return here.length > 1 ? here.filter((id) => working.has(id)) : here;
+  }
+
+  /** An agent asked for more memory: its project needs more than all of the VM's, so the VM wakes with more. */
+  private async addMemory(vmId: string) {
+    const vm = this.store.vm(vmId);
+    const box = this.fleet.box(vmId);
+    const total = this.stats.get(vmId)?.memory?.total;
+    if (!vm || !box || !total || this.moving.has(vmId) || this.fleet.reserved(vmId) || !this.fleet.canGrow(vm)) return;
+    // Before the move, so that one request never moves the VM twice.
+    const removed = await box.run(`rm ${needMemoryPath}`).catch(() => null);
+    if (!removed?.ok) return;
+    const projects = this.workingProjects(vmId);
+    // The size a VM wakes at comes from its projects, so without one a restart would bring nothing.
+    if (!projects.length) return;
+    for (const projectId of projects) this.store.recordMemory(projectId, total);
+    await this.moveVm(vmId, "memory");
+  }
+
+  /**
+   * Puts a VM its provider soon deletes, or one that needs more memory, to sleep, busy or not, and wakes it on a new
+   * machine, where T3 goes on with the interrupted turns. One near its end that could only be paused stays asleep: awake
+   * again, it would be as close to it.
+   */
+  private async moveVm(vmId: string, why: "ending" | "memory" = "ending") {
+    const vm = this.store.vm(vmId);
+    if (!vm) return;
+    const { label } = providers[vm.provider];
+    this.moving.add(vmId);
+    this.traffic.record({ kind: "system", operation: why === "memory" ? "An agent asked for more memory, moving the VM to a bigger machine" : "Longest run reached, moving the VM to a new machine", vmId });
+    try {
+      await Promise.all([this.saveBeforeSleep(vmId), this.keepFiles(vmId)]);
+      // Put to sleep from the dashboard meanwhile, it stays asleep.
+      if (!(await this.fleet.sleep(vmId))) return;
+      if (why === "memory" || this.store.vm(vmId)?.checkpoint) {
+        // A failed wake is on record, and the files are safe: the next request tries again.
+        await this.fleet.ensure(vmId).catch(() => {});
+        return;
+      }
+      this.traffic.record({ kind: "system", operation: "Could not move the VM to a new machine, paused it", vmId, status: "error" });
+      this.fleet.emit("notice", { tag: vmId, title: `${vm.name} is paused`, body: `Its time at ${label} is nearly up, and it could not be moved to a new machine. Open it to try again.` });
+    } catch (error) {
+      this.traffic.record({ kind: "system", operation: `Could not move the VM: ${message(error)}`, vmId, status: "error" });
+      // It runs until its end, so its work goes on and can be pushed.
+      await this.fleet.ensure(vmId).catch(() => {});
+      // Still due to be moved: the next sweep tries again.
+      if (why === "memory" || (await this.fleet.ending(vmId))) return;
+      this.fleet.emit("notice", { tag: vmId, title: `${label} deletes ${vm.name} in a few minutes`, body: "Its files could not be saved. Push the work you want to keep." });
+    } finally {
+      this.moving.delete(vmId);
+    }
+  }
+
+  /** Puts a failed VM to sleep that was idle `minutes`, unless an agent still works on it. */
+  private async sleepFailed(vm: VmRow, minutes: number, now: number) {
+    if (await this.fleet.openCodeBusy(vm.id)) {
+      this.fleet.touch(vm.id, now);
+      await this.fleet.keepAlive(vm.id);
+      return;
+    }
+    // Someone may have used it while the agents were asked.
+    if (this.fleet.leased(vm.id) || this.store.vm(vm.id)?.lastActivityAt !== vm.lastActivityAt) return;
+    this.traffic.record({ kind: "system", operation: `Failed and idle ${minutes} min, sleeping VM`, vmId: vm.id });
+    await this.fleet.sleep(vm.id);
+  }
+
+  /**
+   * Keeps what an idle VM has for while it is away. Answers what its T3 lists now, or null when work started meanwhile.
+   * `usedAt` is when it was last used as whoever found it idle read it.
+   */
+  private async settle(vmId: string, live: Backend, shell: Shell, usedAt: number | null | undefined) {
+    await this.keepForAway(vmId, live, shell);
+    // Caching took a while: work may have started on the VM meanwhile.
+    const latest = await live.json<Shell>("/api/orchestration/shell");
+    if (hasLiveWork(latest) || (await this.fleet.openCodeBusy(vmId))) return null;
+    // A prompt or a key that came after an agent was asked is work it did not know of.
+    if (this.store.vm(vmId)?.lastActivityAt !== usedAt) return null;
+    const own = this.owned(vmId, latest);
+    this.reported.set(vmId, own);
+    this.store.saveSnapshot(vmId, "shell", own);
+    this.dropShown(vmId);
+    this.overlay(vmId);
+    return latest;
+  }
+
+  /**
+   * Puts an idle VM to sleep, saving its changed threads first so they stay readable. `usedAt` is when it was last used
+   * as whoever found it idle read it.
+   */
+  private async sleepVm(vmId: string, known?: Shell, usedAt = this.store.vm(vmId)?.lastActivityAt) {
     const shell = known ?? (await this.fleet.backend(vmId)?.json<Shell>("/api/orchestration/shell").catch(() => null));
     if (!shell || hasLiveWork(shell) || this.fleet.leased(vmId)) return;
-    await this.fleet
-      .sleep(vmId, async (live) => {
-        await this.keepForAway(vmId, live, shell);
-        // Caching took a while: work may have started on the VM meanwhile.
-        const latest = await live.json<Shell>("/api/orchestration/shell");
-        if (hasLiveWork(latest) || (await this.fleet.openCodeBusy(vmId))) return false;
-        const own = this.owned(vmId, latest);
-        this.reported.set(vmId, own);
-        this.store.saveSnapshot(vmId, "shell", own);
-        this.dropShown(vmId);
-        this.overlay(vmId);
-        return true;
-      })
-      .catch(() => {});
+    await this.fleet.sleep(vmId, async (live) => (await this.settle(vmId, live, shell, usedAt)) !== null).catch(() => {});
     this.bump();
     this.emit("shell");
+  }
+
+  /**
+   * Takes an awake VM out of use for its move to `label` (see moves.ts), as a sleep would, and says so in its threads.
+   * Answers its machine and what T3 listed there last, or null while something runs on it.
+   */
+  async detach(vmId: string, label: string, taken: () => void) {
+    const usedAt = this.store.vm(vmId)?.lastActivityAt;
+    const shell = await this.fleet.backend(vmId)?.json<Shell>("/api/orchestration/shell").catch(() => null);
+    if (!shell || hasLiveWork(shell) || this.fleet.leased(vmId)) return null;
+    let last: Shell | null = null;
+    const box = await this.fleet.detach(vmId, async (live) => (last = await this.settle(vmId, live, shell, usedAt)) !== null, taken);
+    if (!box || !last) return null;
+    const message = `Moving to ${label}. Messages sent now go out once the VM is there.`;
+    this.wakeNotices.set(vmId, { id: crypto.randomUUID(), startedAt: new Date().toISOString(), message, fromSleep: false, failedAt: null });
+    this.emit("wake", vmId);
+    this.bump();
+    this.emit("shell");
+    return { box, shell: last as Shell };
   }
 
   /** Keeps the files of each worktree on an awake VM for the "@" menu while it sleeps. Bounded, so it never holds a sleep up. */

@@ -7,13 +7,14 @@ import { openDatabase } from "../src/bun/sqlite.ts";
 import type { Fleet } from "../src/fleet.ts";
 import { T3Gateway, type SocketData } from "../src/gateway/http.ts";
 import { bridgeScopes, Hub } from "../src/gateway/hub.ts";
+import { tunnelRelay } from "../src/gateway/preview.ts";
 import { Rpc, type RpcClient } from "../src/gateway/rpc.ts";
 import type { Wire } from "../src/gateway/types.ts";
 import { Settings } from "../src/settings.ts";
 import { Store } from "../src/store.ts";
 import type { Traffic } from "../src/traffic.ts";
 import { Backend, type Frame } from "../src/vm/backend.ts";
-import type { Viewer } from "../src/watch/watch.ts";
+import type { Viewer } from "../src/gateway/relay.ts";
 import { testEncryption } from "./key.ts";
 
 const traffic = { record: () => {}, refused: () => {} } as unknown as Traffic;
@@ -22,7 +23,7 @@ const unmeasured = { get: () => null, lastDisk: () => null };
 /** Two VMs, each with a project and one thread, and whichever backends the test gives the fleet. */
 function setup(backends: Record<string, Backend | undefined>) {
   const store = new Store(openDatabase(":memory:"), testEncryption);
-  for (const id of ["vm1", "vm2"]) store.insertVm({ id, provider: "kubi", name: id, size: "4x8", state: "ready", createdAt: 0 });
+  for (const id of ["vm1", "vm2"]) store.insertVm({ id, provider: "instabox", name: id, size: "4x8", state: "ready", createdAt: 0 });
   store.setThreadVm("t1", "vm1");
   store.setThreadVm("t2", "vm2");
   const fleet = Object.assign(new EventEmitter(), {
@@ -263,6 +264,8 @@ function fakeT3Server(listening: number[] = [], upload?: (request: Request) => P
         return new Response(url.search, { headers: { "set-cookie": "private", "content-disposition": "attachment; filename=test.txt" } });
       }
       if (url.pathname === "/api/preview/tunnel" && url.searchParams.get("wsTicket") === "vm-media-ticket") {
+        // A pause does not hold compressed data back (see `Backend.media`).
+        expect(request.headers.get("sec-websocket-extensions")).toBeNull();
         if (!listening.includes(Number(url.searchParams.get("port")))) return new Response(null, { status: 404, headers: { "x-t3-tunnel-port-refused": "1" } });
         return bun.upgrade(request, { data: { url } }) ? undefined : new Response(null, { status: 400 });
       }
@@ -706,6 +709,47 @@ describe("loopback tunnel", () => {
         stop();
       }
     });
+  });
+
+  test("reads no more from the VM while a slow client has enough to take in", () => {
+    const calls: string[] = [];
+    const vm = Object.assign(new EventTarget(), {
+      isPaused: false,
+      pause: () => (calls.push("pause"), (vm.isPaused = true)),
+      resume: () => (calls.push("resume"), !(vm.isPaused = false)),
+      send: () => {},
+      close: () => void calls.push("close"),
+    });
+    let waiting = 0;
+    const { viewer, end } = tunnelRelay(vm as unknown as WebSocket, () => {});
+    viewer.opened({ send: () => 1, getBufferedAmount: () => waiting, close: () => {} });
+    const arrives = () => vm.dispatchEvent(new MessageEvent("message", { data: new Uint8Array([1]) }));
+    arrives();
+    expect(calls).toEqual([]);
+    waiting = 2 * 1024 * 1024;
+    arrives();
+    viewer.drained();
+    expect(calls).toEqual(["pause"]);
+    waiting = 1024;
+    viewer.drained();
+    viewer.drained();
+    expect(calls).toEqual(["pause", "resume"]);
+    // Paused, the VM's side would never see that it was closed.
+    end(1000, "");
+    expect(calls).toEqual(["pause", "resume", "resume", "close"]);
+  });
+
+  test("ends rather than leave out bytes a slow client has no room for", () => {
+    const vm = Object.assign(new EventTarget(), { send: () => {}, close: () => {} }) as unknown as WebSocket;
+    const closed: unknown[] = [];
+    let room = true;
+    const { viewer } = tunnelRelay(vm, () => {});
+    viewer.opened({ send: () => (room ? 1 : 0), close: (...how) => closed.push(how) });
+    vm.dispatchEvent(new MessageEvent("message", { data: new Uint8Array([1]) }));
+    expect(closed).toEqual([]);
+    room = false;
+    vm.dispatchEvent(new MessageEvent("message", { data: new Uint8Array([2]) }));
+    expect(closed).toEqual([[1011, "Too much waits for this connection"]]);
   });
 
   test("is refused without the scope, a media ticket, an upgrade or a server an awake VM lists", async () => {

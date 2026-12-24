@@ -64,9 +64,19 @@ A link manager can use these routes with its device bearer.
 - `POST /api/vmbridge/peer-links/pin` takes the link `id`, `vmId` and `projectId`. It can add a connected or sleeping VM with that checkout to the link at the existing access level. The next launch for the project uses it. Include both `senderEnvironmentId` and `senderThreadId` to limit the pin to one source thread. Retries with the same T3 request ID stay on the first VM. Existing threads stay with their owner.
 - `POST /api/auth/pairing-links/revoke` with the link `id` cancels a code or ends a link. Revocation takes effect at the bridge immediately. Each reachable VM also gets a revocation request.
 
+## Sleep while a linked task runs
+
+An agent on a VM can give a task to a linked machine, end its turn and continue when the task ends. T3 on the VM collects the result, so the VM has to be awake for that.
+
+- **Links VM Bridge carries** (this computer and managed VMs): the VM sleeps as usual. VM Bridge checks the task every 15 seconds and wakes the VM once it ended. If the other machine is offline, the VM stays asleep until it answers.
+- **Links the VM opened directly**, such as a Tailscale address: VM Bridge cannot check the task, so the VM stays awake until it ends. It also stays awake if that machine goes offline before the task ends.
+
+When AWS takes a spot instance back, VM Bridge connects to it again once AWS has capacity, and T3 then collects the result. A spent budget that refuses wakes also refuses these.
+
 ## Boundaries
 
 - The Bun service uses reverse SSH on AWS and Vast.ai. Other managed sources require T3 preview tunnels for a private loopback helper. Providers that reserve the Authorization header can also receive links over this helper. Signed Git bundle uploads allow 50 MiB through both direct and private routes. Other helper requests are limited to 16 MiB.
+- To take a whole VM to another provider, unpushed files and all, use **Move to another provider** in its menu on the dashboard. It needs no link.
 - A handoff creates a destination thread and can continue the turn there. Moving between managed workspaces needs an idle parent thread, a writable private link and a Git project with a commit on each side. A scratch or local repository without a remote can use an explicit destination project when T3 allows it. The destination gets a new worktree. Plain folders and exact directory destinations are unsupported. If a reply is lost, retry the same move. VM Bridge checks the recorded handoff and destination worktree before reporting success.
 - The source sees a loopback address. VM Bridge accepts only peer discovery, pairing, MCP, signed handoff uploads and linked-thread routes on that tunnel. The destination enforces T3 access, mode limits and revocation. A different device cannot reuse a source VM's loopback address as a direct connection.
 - A request from Settings without a thread uses the home VM. Use the request card to choose a different source. Lists combine awake sources and remembered names. When several VMs link to one destination, management shows a separate entry for each source. A thread URL with only the destination ID prefers a connected source, then sorts by VM ID. A denied read never retries under another grant.

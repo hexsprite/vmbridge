@@ -38,14 +38,15 @@ dashboard. The VMs themselves run at your providers, billed by them.
 
 - Run coding agents on cloud VMs from T3 Code on any computer, without keeping a machine of your own on.
 - Share VMs across repositories, with idle VMs asleep until you send the next message.
-- Open OpenCode on a VM in a new worktree with `vb opencode`.
+- Open OpenCode, Codex, Claude Code, Pi, Grok Build or Droid on a VM in a new worktree with `vb opencode`,
+  `vb codex`, `vb claude`, `vb pi`, `vb grok` or `vb droid`.
 - Keep a monthly spending budget across providers, with a warning at 80%.
 - Use Railway itself as a VM provider, next to Instabox, Daytona, E2B and others.
 
 ## Dependencies for VM Bridge Hosting
 
 - A VM provider account: Instabox (recommended), [Agent37](https://www.agent37.com/pricing?ref=vmbridge) (cheapest), boxd, Daytona, Boat,
-  Railway, E2B, Freestyle, Superserve, Kubi or Vast.ai
+  Railway, E2B, Freestyle, Superserve or Vast.ai
 - T3 Code or OpenCode on your computer
 - Optional: a GitHub account, for private repositories
 

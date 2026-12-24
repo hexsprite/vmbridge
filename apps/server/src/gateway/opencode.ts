@@ -3,26 +3,31 @@ import type { OpenCodeWorktreeStatus, PullRequestStatus } from "@vmbridge/contra
 import { BudgetReached } from "../budget.ts";
 import { message, NoProvider, type Fleet } from "../fleet.ts";
 import { providers } from "../providers/index.ts";
-import { primaryVm, type ProjectRow, type Store } from "../store.ts";
+import type { ProjectRow, Store } from "../store.ts";
 import type { Traffic } from "../traffic.ts";
 import { previewTarget } from "../vm/backend.ts";
 import { openCodeCliVersion } from "../vm/runtime.ts";
 import { OpenCodeUnreachable, worktreeName, worktreePath, type OpenCodeServer } from "../vm/opencode.ts";
-import type { WatchUpgrade } from "../watch/watch.ts";
+import type { RelayUpgrade } from "./relay.ts";
+import { droppedRequestHeaders, droppedResponseHeaders, fetchDevServer } from "./dev-servers.ts";
 import { previewRelay } from "./preview.ts";
 import {
   allowedOrigin,
   authenticate,
   cookieName,
   dedicatedHost,
+  browserSessionSeconds,
   issueSession,
   openCodeDomain,
   projectHost,
+  projectLabel,
+  projectOrigin,
   sessionCookie,
-  sessionSeconds,
+  renewedSession,
   type Worktree,
 } from "./opencode-auth.ts";
 import { EventFeed, splitFeed, type Subscriber } from "./opencode-events.ts";
+import { isolated, ownAddressPage, sidebarHeader } from "./opencode-pages.ts";
 import { githubName } from "./repos.ts";
 
 /**
@@ -87,7 +92,8 @@ const machineFile = "/api/experimental/machine/file/read";
 const ticketRoute = (path: string) => ticketed.some((pattern) => pattern.test(path)) || path === machineFile;
 const issuesTicket = /^\/api\/(?:pty\/[\w-]+\/connect-token|experimental\/(?:persistent-pty\/[\w-]+\/connect-token|client-mcp\/token|machine\/file\/ticket))$/;
 type Destination = { projectId: string; worktree: Worktree | null };
-type Identity = Destination & { expires: number };
+/** `clientId` is the paired device its session came from, or null when it came from the project password. */
+type Identity = Destination & { expires: number; clientId: string | null };
 type Ticket = Destination & {
   vmId: string;
   expires: number;
@@ -97,7 +103,7 @@ type Ticket = Destination & {
 };
 
 // A session can last longer than the largest delay supported by setTimeout.
-function closeAtExpiry(expires: number, close: () => void) {
+export function closeAtExpiry(expires: number, close: () => void) {
   if (!Number.isFinite(expires)) return;
   const delay = () => Math.min(Math.max(0, expires - Date.now()), 2_147_483_647);
   const check = () => {
@@ -137,29 +143,7 @@ const devPortPath = /^\/vmbridge\/port\/([1-9]\d{0,4})(?=\/|$)/;
 /** The WebSocket subprotocols a relayed dev server's client asked for, such as Vite's `vite-hmr`, sent on to the VM. */
 const protocolsHeader = "x-vmbridge-protocols";
 
-/**
- * Not sent on to the VM: credentials are VM Bridge's to check and the VM's to get, hop-by-hop headers belong to this
- * connection, and the VM answers uncompressed so nothing here has to tell a decoded body from its encoding.
- */
-const droppedRequestHeaders = [
-  "authorization",
-  "cookie",
-  "host",
-  "connection",
-  "keep-alive",
-  "proxy-authorization",
-  "proxy-connection",
-  "te",
-  "trailer",
-  "transfer-encoding",
-  "upgrade",
-  "content-length",
-  "accept-encoding",
-];
 const readHeaders = new Set(["accept", "accept-language", "accept-encoding", "authorization", "connection", "host", "user-agent", "x-forwarded-proto"]);
-/** A cookie from the VM's server would be its credential. The rest describe the VM's connection, not this one. */
-const droppedResponseHeaders = ["set-cookie", "content-encoding", "content-length", "transfer-encoding", "connection", "keep-alive"];
-
 /** The password a stock OpenCode client sends: in Basic auth, or in `auth_token` (base64 of user:password) where it cannot set headers. */
 export function givenPassword(request: Request, url: URL, scoped = false): string | null {
   const encoded = request.headers.get("authorization")?.match(/^Basic\s+(\S+)$/i)?.[1] ?? url.searchParams.get("auth_token");
@@ -178,8 +162,7 @@ export function givenPassword(request: Request, url: URL, scoped = false): strin
 
 const atRoot = (path: string) => path === "/openapi.json" || path.startsWith("/api/");
 
-// The first browser request after a pairing redirect and the app's root-relative assets carry a cookie.
-// Leave the dashboard and T3's bearer-authenticated routes on their existing listeners.
+// The web app's page and files, which only a project's own address serves.
 function webPath(path: string) {
   return path === "/" || /^\/(?:_assets|assets|icons|fonts|sounds|server)\//.test(path) || /^\/(?:favicon.ico|site.webmanifest|registerSW.js|manifest.webmanifest)$/.test(path);
 }
@@ -206,9 +189,7 @@ export function matchOpenCodeRequest(request: Request, domain?: string, url = ne
       return allowedOrigin(request, url) ? { url, explicit } : null;
     }
   }
-  // T3 discovers its session without a bearer, even in a browser that also used OpenCode.
-  if (path === "/api/auth/session") return null;
-  return (atRoot(path) || webPath(path)) && sessionCookie(request, url) ? { url, explicit: givenPassword(request, url) } : null;
+  return null;
 }
 
 const problem = (status: number, text: string, headers: Record<string, string> = {}) =>
@@ -298,6 +279,8 @@ interface PreparedRead {
   pathname: string;
   worktree: Worktree | null;
   address: string;
+  /** Asked at the project's own address, not the dashboard's. */
+  dedicated: boolean;
   probeKey?: string;
   get: (signal: AbortSignal) => Promise<Response>;
 }
@@ -374,6 +357,8 @@ interface Connections {
   relays: Set<Relay>;
   reads: Set<string>;
   peers: Set<string>;
+  /** The paired devices whose sessions were let in. */
+  clients: Set<string>;
 }
 
 interface Seen {
@@ -381,6 +366,10 @@ interface Seen {
   vmId?: string;
   refusal?: string;
   failure?: string;
+  /** Starts a browser's session again. */
+  cookie?: string;
+  /** Answered by a dev server on the VM, for the sidebar. */
+  devServer?: boolean;
 }
 
 /**
@@ -399,7 +388,7 @@ export class OpenCodeGateway {
   private readonly touched = new Map<string, number>();
   /** When each worktree's use was last noted, by `<project>/<name>`. */
   private readonly worktreeUses = new Map<string, number>();
-  private readonly pairings = new Map<string, Destination & { expires: number }>();
+  private readonly pairings = new Map<string, Identity>();
   // Browser sockets and media elements can drop the base path and send only the upstream ticket.
   private readonly tickets = new Map<string, Ticket>();
   private nextTicketExpiry = Infinity;
@@ -446,7 +435,7 @@ export class OpenCodeGateway {
   private connectionsFor(projectId: string) {
     let active = this.connections.get(projectId);
     if (!active) {
-      active = { end: new AbortController(), streams: new Set(), feeds: new Map(), relays: new Set(), reads: new Set(), peers: new Set() };
+      active = { end: new AbortController(), streams: new Set(), feeds: new Map(), relays: new Set(), reads: new Set(), peers: new Set(), clients: new Set() };
       this.connections.set(projectId, active);
     }
     return active;
@@ -475,6 +464,14 @@ export class OpenCodeGateway {
     return controller.signal;
   }
 
+  /**
+   * Ends a removed device's access: what it has open, and the tickets and pairing codes it made. Other clients of the
+   * projects it used are cut off too, but their sessions still work, so they connect again.
+   */
+  removeDevice(clientId: string) {
+    for (const [projectId, active] of this.connections) if (active.clients.has(clientId)) this.store.revokeOpenCode(projectId);
+  }
+
   /** Ends a project's open OpenCode connections, as after its password changed. */
   disconnect(projectId: string) {
     const active = this.connections.get(projectId);
@@ -490,20 +487,23 @@ export class OpenCodeGateway {
     for (const [code, pairing] of this.pairings) if (pairing.projectId === projectId) this.pairings.delete(code);
   }
 
-  pairingCode(projectId: string, worktree: Worktree | null = null) {
+  pairingCode(projectId: string, worktree: Worktree | null = null, clientId: string | null = null) {
     const now = Date.now();
     for (const [code, pairing] of this.pairings) if (pairing.expires <= now) this.pairings.delete(code);
     const code = randomBytes(16).toString("base64url");
-    this.pairings.set(code, { projectId, worktree, expires: now + pairingMs });
+    this.pairings.set(code, { projectId, worktree, clientId, expires: now + pairingMs });
     return { code, expiresInSeconds: pairingMs / 1000 };
   }
 
+  private cookie(url: URL, token: string) {
+    return `${cookieName(url)}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${browserSessionSeconds}${url.protocol === "https:" ? "; Secure" : ""}`;
+  }
+
   private browserSession(url: URL, token: string) {
-    const secure = url.protocol === "https:" ? "; Secure" : "";
     return new Response(null, {
       status: 302,
       headers: {
-        "set-cookie": `${cookieName(url)}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${sessionSeconds}${secure}`,
+        "set-cookie": this.cookie(url, token),
         "cache-control": "no-store",
         "referrer-policy": "no-referrer",
         location: "/",
@@ -521,9 +521,9 @@ export class OpenCodeGateway {
       return Response.json({ _tag: "UnauthorizedError", message: "Pairing link expired or already used" }, { status: 401, headers });
     }
     this.pairings.delete(code);
-    const token = issueSession(password, pairing.projectId, pairing.worktree);
-    if (request.headers.get("accept")?.includes("text/html")) return this.browserSession(url, token);
-    return Response.json({ token }, { headers });
+    const browser = request.headers.get("accept")?.includes("text/html");
+    const token = issueSession(password, pairing.projectId, pairing.worktree, pairing.clientId, browser ? browserSessionSeconds : undefined);
+    return browser ? this.browserSession(url, token) : Response.json({ token }, { headers });
   }
 
   /** Exact repeat GETs already have a prepared route. For different paths on one Bun connection,
@@ -565,7 +565,7 @@ export class OpenCodeGateway {
     const key = digest ?? this.store.encryption.fingerprint(credential);
     if (projectId === null && !credential.startsWith("vmb1.")) {
       const id = this.store.openCodeProjectByFingerprint(key);
-      return id ? { projectId: id, worktree: null, expires: Infinity } : null;
+      return id ? { projectId: id, worktree: null, expires: Infinity, clientId: null } : null;
     }
     const cached = this.credentials.get(key);
     if (cached && cached.grant === this.store.openCodeGrant(cached.identity.projectId) && cached.identity.expires > Date.now()) {
@@ -575,6 +575,7 @@ export class OpenCodeGateway {
     if (identity) {
       if (this.credentials.size >= 1024) this.credentials.delete(this.credentials.keys().next().value!);
       this.credentials.set(key, { identity, grant: this.store.openCodeGrant(identity.projectId) });
+      if (identity.clientId) this.connectionsFor(identity.projectId).clients.add(identity.clientId);
     }
     return identity;
   }
@@ -627,16 +628,18 @@ export class OpenCodeGateway {
       response = this.failure(error, seen);
     }
     if (!response.ok) this.record(request, seen, started, response);
-    return response;
+    return read.dedicated ? response : isolated(response);
   }
 
   /** `relay` accepts a WebSocket upgrade, such as a terminal's. */
-  async fetch(request: Request, relay: WatchUpgrade, matched?: OpenCodeRequest, listener?: Listener): Promise<Response | undefined> {
+  async fetch(request: Request, relay: RelayUpgrade, matched?: OpenCodeRequest, listener?: Listener): Promise<Response | undefined> {
     const started = performance.now();
     const seen: Seen = {};
     const response = await this.route(request, relay, seen, started, matched, listener).catch((error: unknown) => this.failure(error, seen));
     this.record(request, seen, started, response);
-    return response;
+    if (seen.cookie) response?.headers.append("set-cookie", seen.cookie);
+    if (!response || seen.devServer || dedicatedHost(matched?.url ?? new URL(request.url), this.domain)) return response;
+    return isolated(response);
   }
 
   private failure(error: unknown, seen: Seen) {
@@ -685,16 +688,15 @@ export class OpenCodeGateway {
         path = named[3] ?? "/";
       }
     }
-    const domain = this.domain;
-    if (domain && dedicatedHost(url, domain)) {
+    if (dedicatedHost(url, this.domain)) {
       // Store replaces the projects array when membership changes.
       const projects = this.store.projects();
       let hosts = this.hosts.get(projects);
       if (!hosts) {
-        hosts = new Map(projects.map(({ id }) => [projectHost(id, domain), id]));
+        hosts = new Map(projects.map(({ id }) => [projectLabel(id), id]));
         this.hosts.set(projects, hosts);
       }
-      const owner = hosts.get(url.hostname);
+      const owner = hosts.get(url.hostname.split(".")[0]!);
       if (!owner || (projectId && owner !== projectId)) return null;
       projectId = owner;
     }
@@ -720,7 +722,7 @@ export class OpenCodeGateway {
 
   private async route(
     request: Request,
-    relay: WatchUpgrade,
+    relay: RelayUpgrade,
     seen: Seen,
     started: number,
     matched?: OpenCodeRequest,
@@ -736,14 +738,28 @@ export class OpenCodeGateway {
     if (new URL(pathname, "http://vm").pathname !== pathname) return notFound();
     const code = request.method === "GET" ? connectPath.exec(pathname)?.[1] : undefined;
     const devPort = devPortPath.exec(target.path);
+    const dedicated = dedicatedHost(url, this.domain);
+    if (devPort && !dedicated && !request.headers.has(sidebarHeader)) {
+      return problem(403, "Dev servers open from the sidebar in vb opencode. If you came from there, run vb update on this computer and start it again.");
+    }
     const origin = request.headers.get("origin");
-    const cookie = request.headers.has("cookie") ? sessionCookie(request, url) : undefined;
+    const cookie = dedicated && request.headers.has("cookie") ? sessionCookie(request, url) : undefined;
     const explicit = matched ? matched.explicit : givenPassword(request, url, target.projectId !== null);
     const sameOrigin = (!origin || origin === url.origin) && !["cross-site", "same-site"].includes(request.headers.get("sec-fetch-site") ?? "");
     if (!devPort && !allowedOrigin(request, url) && !(origin === "null" && /^\/api\/experimental\/artifacts\/[^/]+\/view\//.test(pathname))) {
       return problem(403, "Origin not allowed");
     }
     if (request.method === "OPTIONS") return preflight(request);
+    if (!dedicated && !atRoot(pathname) && !pathname.startsWith("/vmbridge/")) {
+      // OpenCode's web app, or a pairing link opened in a browser. A code is left for the project's own address to use.
+      const projectId = code ? this.pairings.get(code)?.projectId : target.projectId;
+      const page = request.method === "GET" && request.headers.get("accept")?.includes("text/html");
+      if (page && projectId) {
+        const own = projectOrigin(projectId, url, this.domain);
+        return ownAddressPage(own && own + url.pathname);
+      }
+      if (!code) return notFound();
+    }
     if (code) return this.redeem(request, target.projectId, code, seen, url);
     if (blocked(pathname)) return notFound();
 
@@ -755,6 +771,11 @@ export class OpenCodeGateway {
       : listener && explicit && request.headers.has("authorization")
         ? this.identifyPeer(request, listener, target.projectId, password)
         : this.identify(target.projectId, password);
+    // Not with the app's files, which are cached.
+    if (identity && identity.expires !== Infinity && password === cookie && explicit === null && !upgrade && (navigation || pathname.startsWith("/api/"))) {
+      const renewed = renewedSession(this.store.openCodePassword(identity.projectId)!, cookie!);
+      if (renewed) seen.cookie = this.cookie(url, renewed);
+    }
     const ticket = url.search ? url.searchParams.get("ticket") : null;
     const read = pathname === machineFile && (request.method === "GET" || request.method === "HEAD");
     const ticketedRequest = !!ticket && url.searchParams.getAll("ticket").length === 1 && ticketRoute(pathname) && (read || upgrade);
@@ -785,11 +806,13 @@ export class OpenCodeGateway {
     if (
       !signedIn &&
       project &&
-      dedicatedHost(url, this.domain) &&
+      dedicated &&
+      // The app opens only at the root. A project's path asks for the password, then goes there.
+      !url.pathname.startsWith(openCodePrefix) &&
       (webPath(pathname) || pathname === "/sw.js") &&
       (request.method === "GET" || request.method === "HEAD")
     ) {
-      const vmId = primaryVm(project)?.vmId;
+      const vmId = this.fleet.home(project)?.vmId;
       const running = vmId && (await this.fleet.runningOpenCode(vmId));
       if (vmId && running) return this.forward(request, project.id, running, target.path, seen, { authenticateVm: false, activity: false });
     }
@@ -804,19 +827,18 @@ export class OpenCodeGateway {
     const sessionExpires = Math.min(identity?.expires ?? Infinity, issued?.sessionExpires ?? Infinity);
     if (target.worktree && !project.vms.some((entry) => entry.vmId === target.worktree!.vmId)) return notFound();
     if (pathname === "/api/pair") {
-      if (!signedIn || request.method !== "POST") return notFound();
-      const pairing = this.pairingCode(project.id, target.worktree);
+      if (!identity || request.method !== "POST") return notFound();
+      const pairing = this.pairingCode(project.id, target.worktree, identity.clientId);
       return Response.json({ code: pairing.code, expires_in: pairing.expiresInSeconds }, { headers: { "cache-control": "no-store" } });
     }
     if (
-      signedIn &&
+      identity &&
       pathname === "/" &&
       request.method === "GET" &&
-      explicit &&
       request.headers.get("accept")?.includes("text/html") &&
       (url.pathname !== "/" || !cookie)
     ) {
-      return this.browserSession(url, issueSession(this.store.openCodePassword(project.id)!, project.id, target.worktree));
+      return this.browserSession(url, issueSession(this.store.openCodePassword(project.id)!, project.id, target.worktree, identity.clientId, browserSessionSeconds));
     }
     if (signedIn && request.method === "GET" && pathname === statusPath) {
       if (!target.worktree) return notFound();
@@ -828,7 +850,7 @@ export class OpenCodeGateway {
       const port = Number(devPort[1]);
       const rest = target.path.slice(devPort[0].length);
       return target.worktree && port <= 65_535
-        ? await this.devServer(request, relay, project.id, target.worktree.vmId, port, rest.startsWith("/") ? rest : `/${rest}`, sessionExpires)
+        ? await this.devServer(request, relay, project.id, target.worktree.vmId, port, rest.startsWith("/") ? rest : `/${rest}`, sessionExpires, seen)
         : notFound();
     }
 
@@ -848,7 +870,8 @@ export class OpenCodeGateway {
       else void this.wakeVm(vmId).catch(() => {});
       return new Response(null, { status: 202, headers: { "cache-control": "no-store" } });
     }
-    const primary = primaryVm(project);
+    // None yet once its rule keeps it separate: the next request makes it one.
+    const primary = this.fleet.home(project);
     const known = target.worktree?.vmId ?? primary?.vmId;
     if (issued && known !== issued.vmId) return unauthorized(request);
     if (issued && ticket && upgrade) this.tickets.delete(ticket);
@@ -868,7 +891,8 @@ export class OpenCodeGateway {
     if (info) {
       const suffix = target.worktree ? `/w/${target.worktree.vmId}/${target.worktree.name}` : "";
       address = url.origin + openCodePrefix + project.id + suffix;
-      if (this.domain) address = dedicatedHost(url, this.domain) ? url.origin : "https://" + projectHost(project.id, this.domain);
+      if (dedicated) address = url.origin;
+      else if (this.domain) address = "https://" + projectHost(project.id, this.domain);
     }
     // Only a wake needs a timeout. A prepared checkout with a live preview can go straight to the VM.
     const placed = known && (target.worktree || primary?.checkoutPath) ? known : null;
@@ -979,7 +1003,7 @@ export class OpenCodeGateway {
       if (this.reads.has(key)) this.dropRead(key);
       else if (this.reads.size >= 1024) this.dropRead(this.reads.keys().next().value!);
       this.connectionsFor(project.id).reads.add(key);
-      const read = { project, grant, server, pathname, address, worktree: target.worktree, expires: identity.expires, get, probeKey };
+      const read = { project, grant, server, pathname, address, dedicated, worktree: target.worktree, expires: identity.expires, get, probeKey };
       this.reads.set(key, read);
       return this.prepared(request, read, seen);
     }
@@ -1256,73 +1280,39 @@ export class OpenCodeGateway {
   }
 
   /**
-   * Relays a request, or a WebSocket, to `port` on an awake VM through the provider's preview of it. Unlike OpenCode's,
-   * a dev server's cookies pass both ways, as its app may sign in with them, except the preview's own credentials.
+   * Relays a request, or a WebSocket, to `port` on an awake VM through the provider's preview of it (see dev-servers.ts).
    * It is not recorded as traffic: a dev server's page loads hundreds of files.
    */
-  private async devServer(request: Request, relay: WatchUpgrade, projectId: string, vmId: string, port: number, path: string, expires: number) {
+  private async devServer(request: Request, relay: RelayUpgrade, projectId: string, vmId: string, port: number, path: string, expires: number, seen: Seen) {
     const access = this.connectionsFor(projectId).end.signal;
     const preview = await this.fleet.portPreview(vmId, port);
     if (access.aborted || expires <= Date.now()) return unauthorized(request);
     if (!preview) return tryAgain("This worktree's VM is asleep. A prompt in OpenCode wakes it.");
-    const target = previewTarget(preview, path);
-    const own = Object.entries(preview.headers ?? {});
     if (request.headers.get("upgrade")?.toLowerCase() === "websocket") {
+      const target = previewTarget(preview, path);
       target.protocol = target.protocol === "https:" ? "wss:" : "ws:";
       const protocols = request.headers
         .get(protocolsHeader)
         ?.split(",")
         .map((protocol) => protocol.trim())
         .filter(Boolean);
-      return this.socket(request, relay, projectId, vmId, () => this.fleet.openSocket(target, Object.fromEntries(own), 15_000, protocols), {}, expires);
+      return this.socket(request, relay, projectId, vmId, () => this.fleet.openSocket(target, preview.headers ?? {}, 15_000, protocols), {}, expires);
     }
-    const headers = new Headers(request.headers);
-    // The app's own credentials pass. Basic auth is VM Bridge's password, which the sidebar sends as `auth_token`
-    // instead so an app's own `Authorization` reaches it.
-    const ownAuthorization = headers.get("authorization");
-    const cookies = headers
-      .get("cookie")
-      ?.split(";")
-      .filter((item) => !/^(?:vmb_opencode(?:_\d+)?|(?:__Host-)?vmbridge_session)=/.test(item.trim()));
-    if (cookies?.length) headers.set("cookie", cookies.join(";"));
-    else headers.delete("cookie");
-    for (const name of droppedRequestHeaders) if (name !== "cookie") headers.delete(name);
-    if (ownAuthorization && !/^Basic\s/i.test(ownAuthorization)) headers.set("authorization", ownAuthorization);
-    headers.delete(protocolsHeader);
-    headers.set("accept-encoding", "identity");
-    for (const [name, value] of own) {
-      const theirs = name.toLowerCase() === "cookie" ? headers.get("cookie") : null;
-      headers.set(name, theirs ? `${value}; ${theirs}` : value);
-    }
-    const hasBody = request.method !== "GET" && request.method !== "HEAD" && request.body !== null;
+    const passed = new Headers(request.headers);
+    passed.delete(protocolsHeader);
+    passed.delete(sidebarHeader);
     this.touch(vmId);
     const release = this.fleet.lease(vmId, { touch: false });
-    let upstream: Response;
+    let answer: Response;
     try {
-      upstream = await fetch(target, {
-        method: request.method,
-        headers,
-        ...(hasBody ? { body: request.body, duplex: "half" } : {}),
-        redirect: "manual",
-        signal: AbortSignal.any([request.signal, this.endSignal(vmId), access]),
-      });
+      answer = await fetchDevServer(new Request(request, { headers: passed }), preview, path, AbortSignal.any([request.signal, this.endSignal(vmId), access]));
     } catch {
-      // The error could name the preview's address.
       return problem(502, `Nothing answered on port ${port} of this worktree's VM.`);
     } finally {
       release();
     }
-    const answer = new Headers(upstream.headers);
-    for (const name of droppedResponseHeaders) answer.delete(name);
-    const previewCookies = new Set(
-      own.filter(([name]) => name.toLowerCase() === "cookie").flatMap(([, value]) => value.split(";").map((cookie) => cookie.split("=")[0]!.trim())),
-    );
-    for (const cookie of upstream.headers.getSetCookie()) if (!previewCookies.has(cookie.split("=")[0]!.trim())) answer.append("set-cookie", cookie);
-    // A redirect to the preview's own address stays here, at the same path.
-    const location = answer.get("location");
-    const to = location ? URL.parse(location, target.href) : null;
-    if (to?.origin === target.origin) answer.set("location", `${to.pathname}${to.search}${to.hash}`);
-    return new Response(upstream.body, { status: upstream.status, statusText: upstream.statusText, headers: answer });
+    seen.devServer = true;
+    return answer;
   }
 
   /**
@@ -1485,7 +1475,7 @@ export class OpenCodeGateway {
 
   private socket(
     request: Request,
-    relay: WatchUpgrade,
+    relay: RelayUpgrade,
     projectId: string,
     vmId: string,
     open: () => Promise<WebSocket>,

@@ -7,7 +7,7 @@ export type LegacySize = "small" | "medium" | "large";
  * What each size was on each provider when sizes were small, medium and large everywhere, before each provider listed
  * its own. The migration below and the settings (see settings.ts) move to these. Never change it.
  */
-export const legacySizes: Readonly<Partial<Record<ProviderId, Record<LegacySize, VmSize>>>> = {
+export const legacySizes: Readonly<Partial<Record<ProviderId | "kubi", Record<LegacySize, VmSize>>>> = {
   agent37: { small: "2x4", medium: "4x8", large: "4x16" },
   aws: { small: "instance", medium: "instance", large: "instance" },
   boat: { small: "2x4", medium: "4x8", large: "8x16" },
@@ -56,7 +56,7 @@ function moveLegacySizes() {
   `;
 }
 
-// Append only. Entry N (from 1) runs once, in its own transaction, and is then recorded in the migrations table.
+// Append only. Entry N (from 1) runs once and is then recorded in the migrations table.
 export const migrations = [
   `
   CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -476,11 +476,188 @@ export const migrations = [
   `,
   `ALTER TABLE vm_snapshots ADD COLUMN opencode_due TEXT;`,
   moveLegacySizes(),
+  // Kubi closed and is no longer supported. Its VMs go as if deleted in the dashboard: their projects stay and get a VM
+  // elsewhere when next used. Usage history stays, at Kubi's price ($20 a month, awake or asleep), now that no list has it.
+  // T3's config is kept when only Kubi VMs had one (see `Hub.forget`), or opening T3 would create a VM just to read it.
+  // Watch links and `workerOrigin` served only the live view of a Kubi VM's screen.
+  `
+  UPDATE vm_usage SET open = 0, hourly = COALESCE(hourly, 20.0 / 730) WHERE provider = 'kubi';
+  UPDATE snapshot_usage SET open = 0 WHERE provider = 'kubi';
+  INSERT INTO settings (key, value)
+    SELECT 'fallbackConfig', json_object('vmId', s.vm_id, 'config', json(s.config))
+      FROM vm_snapshots s JOIN vms v ON v.id = s.vm_id
+      WHERE v.provider = 'kubi' AND s.config IS NOT NULL
+        AND NOT EXISTS (SELECT 1 FROM vm_snapshots o JOIN vms w ON w.id = o.vm_id WHERE w.provider != 'kubi' AND o.config IS NOT NULL)
+      ORDER BY v.last_connected_at DESC LIMIT 1
+    ON CONFLICT (key) DO UPDATE SET value = excluded.value;
+  DELETE FROM vms WHERE provider = 'kubi';
+  DELETE FROM base_snapshots WHERE provider = 'kubi';
+  DELETE FROM retired_snapshots WHERE provider = 'kubi';
+  DELETE FROM secrets WHERE name LIKE 'provider.kubi.%';
+  UPDATE settings SET value = (SELECT json_group_array(p.value) FROM json_each(settings.value) p WHERE p.value != 'kubi') WHERE key = 'providers';
+  UPDATE settings SET value = COALESCE((SELECT json_quote(json_extract(p.value, '$[0]')) FROM settings p WHERE p.key = 'providers'), 'null')
+    WHERE key = 'defaultProvider' AND value = '"kubi"';
+  UPDATE settings SET value = json_remove(value, '$.kubi') WHERE key IN ('providerOptions', 'vmSizes');
+  UPDATE settings SET value = (
+      SELECT json_group_array(json(CASE WHEN json_extract(r.value, '$.provider') = 'kubi' THEN json_set(r.value, '$.provider', NULL, '$.size', NULL) ELSE r.value END))
+      FROM json_each(settings.value) r)
+    WHERE key = 'repoRules';
+  DROP TABLE IF EXISTS watch_links;
+  DELETE FROM settings WHERE key = 'workerOrigin';
+  `,
+  // How long each step of a create, first start or wake took, as JSON (see `StartStep`), and why a failed one failed.
+  `
+  ALTER TABLE vm_events ADD COLUMN steps TEXT;
+  ALTER TABLE vm_events ADD COLUMN error TEXT;
+  `,
+  // The name of each failure's VM, for once the VM is deleted. Usage history has the names of those deleted already.
+  `
+  ALTER TABLE errors ADD COLUMN vm_name TEXT;
+  UPDATE errors SET vm_name = COALESCE(
+    (SELECT vms.name FROM vms WHERE vms.id = errors.vm_id),
+    (SELECT vm_usage.name FROM vm_usage WHERE vm_usage.vm_id = errors.vm_id ORDER BY vm_usage.ended_at DESC LIMIT 1));
+  `,
+  // Requests to webhook automations that wait for their VM (see gateway/webhooks.ts). `request` is the method, query and
+  // headers, sealed with the context `webhook:<vm_id>:<task_id>`. `sent_at` is set just before one goes to the VM.
+  `
+  CREATE TABLE webhook_requests (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    vm_id TEXT NOT NULL REFERENCES vms(id) ON DELETE CASCADE,
+    task_id TEXT NOT NULL,
+    request TEXT NOT NULL,
+    body BLOB NOT NULL,
+    received_at INTEGER NOT NULL,
+    sent_at INTEGER
+  );
+  `,
+  // Each VM's highest memory and CPU reading of each day, for its highest over the last week (see vm/stats.ts). `day`
+  // counts days since the epoch.
+  `
+  CREATE TABLE IF NOT EXISTS vm_peaks (
+    vm_id TEXT NOT NULL REFERENCES vms(id) ON DELETE CASCADE,
+    day INTEGER NOT NULL,
+    memory_used INTEGER,
+    memory_total INTEGER,
+    cpu REAL,
+    PRIMARY KEY (vm_id, day)
+  );
+  `,
+  // Saved threads are encrypted now. These still have their old text, until `Store.sealProjections` gets to them.
+  `
+  CREATE TABLE IF NOT EXISTS unsealed_projections (thread_id TEXT PRIMARY KEY);
+  INSERT OR IGNORE INTO unsealed_projections (thread_id) SELECT thread_id FROM projections;
+  `,
+  // VMs asked to sleep once their work is done (see gateway/sleep.ts).
+  `ALTER TABLE vms ADD COLUMN sleep_when_done INTEGER NOT NULL DEFAULT 0;`,
+  // Whether the user gave a VM its name, which its repositories and AWS then leave alone.
+  `ALTER TABLE vms ADD COLUMN named INTEGER NOT NULL DEFAULT 0;`,
+  // The lasting record of sign-ins, devices and secrets (see auth/access-log.ts), and which browser each dashboard
+  // session is, so one can be ended by its ID. No secrets, and no foreign keys: it outlives what it names.
+  `
+  CREATE TABLE access_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at INTEGER NOT NULL,
+    action TEXT NOT NULL,
+    subject TEXT,
+    device TEXT,
+    address TEXT,
+    count INTEGER NOT NULL DEFAULT 1
+  );
+  CREATE INDEX access_log_at ON access_log (at);
+  ALTER TABLE admin_sessions ADD COLUMN id TEXT;
+  ALTER TABLE admin_sessions ADD COLUMN browser TEXT;
+  ALTER TABLE admin_sessions ADD COLUMN address TEXT;
+  ALTER TABLE admin_sessions ADD COLUMN last_used_at INTEGER;
+  UPDATE admin_sessions SET id = lower(hex(randomblob(16)));
+  `,
+  // What each device may do (see gateway/device-access.ts): its level, and the IDs of the projects it is limited to as
+  // JSON, or null for all. Devices and links from before this keep full access.
+  `
+  ALTER TABLE pairing_links ADD COLUMN access TEXT NOT NULL DEFAULT 'full';
+  ALTER TABLE pairing_links ADD COLUMN projects TEXT;
+  ALTER TABLE clients ADD COLUMN access TEXT NOT NULL DEFAULT 'full';
+  ALTER TABLE clients ADD COLUMN projects TEXT;
+  `,
+  // VMs moving to another provider (see moves.ts). `new_vm_id` is the VM being filled, until its machine becomes the moving
+  // VM's. `old_vms` has the VMs left with an old machine, which nothing may wake while the VM that has their work exists.
+  `
+  CREATE TABLE IF NOT EXISTS vm_moves (
+    vm_id TEXT PRIMARY KEY REFERENCES vms(id) ON DELETE CASCADE,
+    new_vm_id TEXT REFERENCES vms(id) ON DELETE SET NULL,
+    provider TEXT NOT NULL,
+    size TEXT NOT NULL,
+    step TEXT NOT NULL,
+    note TEXT,
+    started_at INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS old_vms (
+    vm_id TEXT PRIMARY KEY REFERENCES vms(id) ON DELETE CASCADE,
+    moved_to TEXT NOT NULL REFERENCES vms(id) ON DELETE CASCADE
+  );
+  `,
+  // VMs the user said they do not trust (see `Fleet.distrust`), kept once trusted again, as what was opened to them
+  // before must stay closed. And what each VM was given that works outside it.
+  // `fingerprint` is keyed, so it tells whether a value is still the saved one without holding it.
+  `
+  CREATE TABLE IF NOT EXISTS distrusted_vms (
+    vm_id TEXT PRIMARY KEY REFERENCES vms(id) ON DELETE CASCADE,
+    at INTEGER NOT NULL,
+    trusted_at INTEGER
+  );
+  CREATE TABLE IF NOT EXISTS vm_credentials (
+    vm_id TEXT NOT NULL REFERENCES vms(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    name TEXT NOT NULL,
+    method TEXT,
+    fingerprint TEXT NOT NULL,
+    PRIMARY KEY (vm_id, kind, name, fingerprint)
+  );
+  `,
+  // `vmbridge codex` and `vmbridge claude` make worktrees too. Those from before are all OpenCode's.
+  `ALTER TABLE opencode_worktrees ADD COLUMN agent TEXT NOT NULL DEFAULT 'opencode';`,
+  // Whether its VM last said that nobody prompted an agent in it and it holds no work, so `vmbridge resume` leaves it out.
+  `ALTER TABLE opencode_worktrees ADD COLUMN unused INTEGER NOT NULL DEFAULT 0;`,
+  // Base snapshots can also be one repository's, with its tools installed (see vm/init-script.ts). '' is any VM's.
+  // `repo_init_files` keeps each repository's vb-init.sh as last read from GitHub, null when it has none.
+  `
+  CREATE TABLE new_base_snapshots (
+    provider TEXT NOT NULL,
+    size TEXT NOT NULL,
+    repo TEXT NOT NULL DEFAULT '',
+    snapshot TEXT,
+    stamp TEXT,
+    created_at INTEGER,
+    builder TEXT,
+    PRIMARY KEY (provider, size, repo)
+  );
+  INSERT INTO new_base_snapshots (provider, size, snapshot, stamp, created_at, builder)
+    SELECT provider, size, snapshot, stamp, created_at, builder FROM base_snapshots;
+  DROP TABLE base_snapshots;
+  ALTER TABLE new_base_snapshots RENAME TO base_snapshots;
+  CREATE TABLE repo_init_files (repo TEXT PRIMARY KEY, script TEXT, checked_at INTEGER NOT NULL);
+  `,
+  // The one repository a VM was made for and may hold, as JSON (see `OwnVm`). Null: any may join it.
+  `ALTER TABLE vms ADD COLUMN own TEXT;`,
+  // Checkpoints a sleep has not finished, to delete when it is cut short.
+  `ALTER TABLE vm_snapshots ADD COLUMN unfinished_checkpoint TEXT;`,
+  // For picking VMs (see picker.ts): which provider behind ComputeSDK each event was at, why VM Bridge picked a VM,
+  // and the most memory each project was seen to use, by UTC day.
+  `
+  ALTER TABLE vm_events ADD COLUMN machine TEXT;
+  ALTER TABLE vms ADD COLUMN reason TEXT;
+  CREATE TABLE project_memory (
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    day TEXT NOT NULL,
+    peak_bytes INTEGER NOT NULL,
+    PRIMARY KEY (project_id, day)
+  );
+  `,
 ];
 
 /**
  * Brings the schema up to date. `legacyVersion` is the `PRAGMA user_version` older versions tracked migrations with:
- * on the first start with a migrations table, the ones it counts are recorded as done instead of run again.
+ * on the first start with a migrations table, the ones it counts are recorded as done instead of run again. All of them
+ * run in one transaction, so when one fails the database stays as the version before left it, which can still use it.
  */
 export function migrate(db: Sql, legacyVersion = 0) {
   db.exec("CREATE TABLE IF NOT EXISTS migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL)");
@@ -492,10 +669,12 @@ export function migrate(db: Sql, legacyVersion = 0) {
       }
     });
   }
-  for (let next = done(); next < migrations.length; next++) {
-    db.transaction(() => {
+  const first = done();
+  if (first >= migrations.length) return;
+  db.transaction(() => {
+    for (let next = first; next < migrations.length; next++) {
       db.exec(migrations[next]!);
       db.run("INSERT INTO migrations (version, applied_at) VALUES (?, ?)", next + 1, Date.now());
-    });
-  }
+    }
+  });
 }

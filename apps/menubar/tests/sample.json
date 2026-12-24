@@ -1,0 +1,72 @@
+{
+  "overview": {
+    "bridge": { "id": "b1", "version": "1.1.54", "startedAt": -86400000, "update": { "version": "1.1.55", "how": "dashboard", "installing": false, "error": null } },
+    "setup": { "provider": true, "github": true, "agents": true },
+    "providers": [
+      { "id": "instabox", "label": "Instabox", "secretsSet": ["apiKey"], "isDefault": true, "setup": { "state": "ready", "updatingSince": null }, "problem": null, "signIn": null },
+      { "id": "boat", "label": "Boat", "secretsSet": [], "isDefault": false, "setup": { "state": "ready", "updatingSince": null }, "problem": null, "signIn": { "connected": true, "account": "dev@example.com" } },
+      { "id": "aws", "label": "AWS", "secretsSet": ["accessKeyId", "secretAccessKey"], "isDefault": false, "setup": { "state": "building", "startedAt": -60000 }, "problem": null, "signIn": null }
+    ],
+    "defaultProvider": "instabox",
+    "github": { "login": "vkpdeveloper", "name": "Vaibhav Pathak" },
+    "agents": [
+      { "id": "a1", "agent": "claude", "method": "setup-token", "name": "Claude Max", "detail": null, "inUse": true, "error": null },
+      { "id": "a2", "agent": "codex", "method": "chatgpt", "name": "Codex", "detail": "dev@example.com", "inUse": true, "error": null },
+      { "id": "a3", "agent": "claude", "method": "auth-token", "name": "Claude, work", "detail": "https://gateway.example.com", "inUse": false, "error": null }
+    ],
+    "env": ["DATABASE_URL", "NPM_TOKEN", "OPENAI_API_KEY", "SENTRY_AUTH_TOKEN"],
+    "settings": { "machineName": "VM Bridge", "vmSizes": {}, "idleMinutes": 15, "t3Version": null, "agentFeedback": "off" },
+    "clients": [
+      { "id": "c1", "name": "MacBook Air", "createdAt": -2592000000, "lastConnectedAt": -60000, "connected": true },
+      { "id": "c2", "name": "Mac mini", "createdAt": -5184000000, "lastConnectedAt": -60000, "connected": true },
+      { "id": "c3", "name": "Nord", "createdAt": -864000000, "lastConnectedAt": -10800000, "connected": false }
+    ],
+    "vms": [
+      {
+        "id": "vm1", "name": "quiet-fern", "provider": "instabox", "providerLabel": "Instabox", "sandboxId": "sb1", "sizeLabel": "4 vCPU, 16 GB", "existingMachine": false,
+        "state": "busy", "error": null, "createdAt": -259200000, "lastActivityAt": -20000, "sleepsAt": null, "projects": ["p1", "p2"],
+        "sessions": [
+          { "threadId": "t1", "title": "Build the menu bar app for macOS", "projectId": "p1", "model": "Claude Opus 5.6", "agent": { "kind": "claude", "name": "Claude" }, "activity": { "state": "working", "since": -192000 }, "pullRequest": null },
+          { "threadId": "t2", "title": "Fix the login page redirect", "projectId": "p2", "model": "GPT-6.3 Astra", "agent": { "kind": "codex", "name": "Codex" }, "activity": { "state": "approval", "since": -45000 }, "pullRequest": { "number": 241, "url": "https://github.com/acme/atlas/pull/241", "state": "open" } }
+        ],
+        "openCodeSessions": [], "t3Version": "0.1.18", "problem": null, "spotRisk": null,
+        "stats": { "at": -5000, "memory": { "used": 9878424780, "total": 17179869184 }, "memoryPressure": 0.4, "cpu": { "usage": 0.62, "cores": 4 }, "disk": { "used": 41231686042, "total": 53687091200 }, "highMemory": false, "gpus": [] }
+      },
+      {
+        "id": "vm2", "name": "amber-lake", "provider": "boat", "providerLabel": "Boat", "sandboxId": "sb2", "sizeLabel": "2 vCPU, 8 GB", "existingMachine": false,
+        "state": "ready", "error": null, "createdAt": -604800000, "lastActivityAt": -240000, "sleepsAt": 660000, "projects": ["p3"], "sessions": [],
+        "openCodeSessions": [
+          { "id": "o1", "title": "Tidy up the billing tests", "projectId": "p3", "repository": "acme/billing", "branch": "opencode/tidy", "provider": { "id": "anthropic", "name": "Anthropic" }, "model": "Claude Sonnet 5.6", "activity": { "state": "done", "since": -240000 }, "updatedAt": -240000, "pullRequest": { "number": 88, "url": "https://github.com/acme/billing/pull/88", "state": "merged" } }
+        ],
+        "t3Version": "0.1.18", "problem": null, "spotRisk": null,
+        "stats": { "at": -5000, "memory": { "used": 2254857830, "total": 8589934592 }, "memoryPressure": 0, "cpu": { "usage": 0.04, "cores": 1.5 }, "disk": { "used": 12884901888, "total": 53687091200 }, "highMemory": false,
+          "gpus": [{ "name": "NVIDIA GeForce RTX 4090", "usage": 0.31, "memory": { "used": 6442450944, "total": 25769803776 }, "temperature": 61, "power": { "draw": 182, "limit": 450 } }] }
+      },
+      {
+        "id": "vm3", "name": "slow-comet", "provider": "instabox", "providerLabel": "Instabox", "sandboxId": "sb3", "sizeLabel": "2 vCPU, 8 GB", "existingMachine": false,
+        "state": "sleeping", "error": null, "createdAt": -1209600000, "lastActivityAt": -14400000, "sleepsAt": null, "projects": ["p2"],
+        "sessions": [
+          { "threadId": "t3", "title": "Move the docs to the new layout", "projectId": "p2", "model": "Claude Opus 5.6", "agent": { "kind": "claude", "name": "Claude" }, "activity": { "state": "done", "since": -14400000 }, "pullRequest": { "number": 239, "url": "https://github.com/acme/atlas/pull/239", "state": "draft" } }
+        ],
+        "openCodeSessions": [], "t3Version": "0.1.17", "t3Update": { "version": "0.1.18", "installing": false }, "problem": null, "spotRisk": null, "stats": null
+      },
+      {
+        "id": "vm4", "name": "build-box", "provider": "aws", "providerLabel": "AWS", "sandboxId": "i-0abc", "sizeLabel": "t3.large, spot", "existingMachine": true,
+        "state": "starting", "error": null, "createdAt": -172800000, "lastActivityAt": -7200000, "sleepsAt": null, "projects": [], "sessions": [], "openCodeSessions": [],
+        "t3Version": "0.1.18", "updatePending": true, "problem": null, "spotRisk": { "level": "medium", "reasons": ["AWS took it back once in the last week."] }, "stats": null
+      }
+    ],
+    "projects": [
+      { "id": "p1", "title": "vmbridge", "icon": { "kind": "monogram", "text": "VM", "color": "violet" }, "url": "https://github.com/vkpdeveloper/vmbridge", "branch": "main", "vmIds": ["vm1"], "createdAt": -2592000000 },
+      { "id": "p2", "title": "atlas", "icon": { "kind": "monogram", "text": "AT", "color": "sky" }, "url": "https://github.com/acme/atlas", "branch": "main", "vmIds": ["vm1", "vm3"], "createdAt": -2592000000 },
+      { "id": "p3", "title": "billing", "icon": { "kind": "monogram", "text": "BI", "color": "emerald" }, "url": "https://github.com/acme/billing", "branch": "develop", "vmIds": ["vm2"], "createdAt": -2592000000 }
+    ],
+    "passwordSource": null,
+    "budget": { "monthlyUsd": 50, "stopAtLimit": false, "spent": { "amount": 18.42, "partial": false }, "monthStart": 0, "level": "ok" }
+  },
+  "traffic": [
+    { "id": 1, "at": -259200000, "kind": "provider", "operation": "create VM", "vmId": "vm1", "provider": "instabox", "status": "ok", "durationMs": 2100 },
+    { "id": 2, "at": -1800000, "kind": "provider", "operation": "wake VM", "vmId": "vm1", "provider": "instabox", "status": "ok", "durationMs": 3400 },
+    { "id": 3, "at": -60000, "kind": "http", "operation": "GET /api/orchestration/shell", "clientId": "c1", "status": "ok", "durationMs": 4 }
+  ]
+}

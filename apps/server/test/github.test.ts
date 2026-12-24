@@ -2,7 +2,7 @@ import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
 import type { PullRequest } from "@vmbridge/contracts";
 import { Admin, type AdminDeps } from "../src/admin.ts";
 import { openDatabase } from "../src/bun/sqlite.ts";
-import { fetchGitHubAccount, fetchGitHubRepos, fetchPullRequest, githubOwners, githubTokenFor, GitHubRejected, PullRequests } from "../src/github.ts";
+import { fetchGitHubAccount, fetchGitHubRepos, fetchPullRequest, fetchRepoFile, githubOwners, githubTokenFor, GitHubRejected, PullRequests } from "../src/github.ts";
 import { Secrets, Settings } from "../src/settings.ts";
 import { testEncryption } from "./key.ts";
 
@@ -16,7 +16,7 @@ test("owner tokens stay encrypted, override only that owner and can be checked, 
   const admin = new Admin({
     secrets, settings: new Settings(db),
     network: { allows: () => true }, auth: { authenticated: () => true },
-    fleet: { emit() {} }, hub: { emit() {}, credentialsChanged: async () => {} },
+    store: { db }, fleet: { emit() {}, githubApps: { repositories: async () => [] } }, hub: { emit() {}, credentialsChanged: async () => {} },
   } as unknown as AdminDeps);
   const request = (method: string, path: string, token?: string) => admin.fetch(
     new Request(`https://bridge.test/admin/api/github${path}`, {
@@ -143,6 +143,45 @@ describe("GitHub token check", () => {
       scopes: null,
       expiresAt: Date.UTC(2026, 11, 21, 10),
     });
+  });
+
+  test("reads an expiry GitHub gives with an offset, rather than taking the token for one that never expires", async () => {
+    const user = { id: 1, login: "octocat", name: null, avatar_url: "", html_url: "" };
+    answer(Response.json(user, { headers: { "github-authentication-token-expiration": "2026-12-21 10:00:00 +0200" } }));
+    expect((await fetchGitHubAccount("github_pat_right")).expiresAt).toBe(Date.UTC(2026, 11, 21, 8));
+    answer(Response.json(user));
+    expect((await fetchGitHubAccount("ghp_right")).expiresAt).toBeNull();
+  });
+});
+
+describe("a file in a repository", () => {
+  test("is read from the default branch, and one that is not there is told apart from GitHub not answering", async () => {
+    const fetch = answer(new Response("apt-get install jq\n"));
+    expect(await fetchRepoFile("acme/app", "vb-init.sh", 100, "github_pat_right")).toBe("apt-get install jq\n");
+    const [url, options] = fetch.mock.calls[0]!;
+    // No ref: GitHub then reads the default branch, never a pull request's.
+    expect(String(url)).toBe("https://api.github.com/repos/acme/app/contents/vb-init.sh");
+    expect(new Headers(options!.headers).get("accept")).toBe("application/vnd.github.raw+json");
+    answer(new Response("{}", { status: 404 }));
+    expect(await fetchRepoFile("acme/app", "vb-init.sh", 100)).toBeNull();
+    answer(new Response("{}", { status: 403 }));
+    await expect(fetchRepoFile("acme/app", "vb-init.sh", 100)).rejects.toBeInstanceOf(GitHubRejected);
+  });
+
+  test("over the limit is refused without downloading the rest", async () => {
+    let sent = 0;
+    const endless = new ReadableStream<Uint8Array>({ pull: (controller) => (sent++, controller.enqueue(new Uint8Array(1024))) });
+    answer(new Response(endless));
+    await expect(fetchRepoFile("acme/app", "vb-init.sh", 2048)).rejects.toThrow("vb-init.sh in acme/app is over 2 KB.");
+    expect(sent).toBeLessThan(8);
+  });
+
+  test("that is gone is told apart from a repository the token no longer sees", async () => {
+    const statuses = { file: 404, repository: 200 };
+    spyOn(globalThis, "fetch").mockImplementation((async (url: string) => new Response("{}", { status: url.includes("/contents/") ? statuses.file : statuses.repository })) as unknown as typeof fetch);
+    expect(await fetchRepoFile("acme/app", "vb-init.sh", 100, "token", true)).toBeNull();
+    statuses.repository = 404;
+    await expect(fetchRepoFile("acme/app", "vb-init.sh", 100, "token", true)).rejects.toThrow("GitHub does not show acme/app to VM Bridge.");
   });
 });
 

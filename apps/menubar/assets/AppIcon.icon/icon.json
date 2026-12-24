@@ -1,0 +1,24 @@
+{
+  "fill-specializations": [
+    { "value": { "solid": "extended-gray:1.00000,1.00000" } },
+    { "appearance": "dark", "value": { "solid": "extended-gray:0.08000,1.00000" } }
+  ],
+  "groups": [
+    {
+      "layers": [
+        {
+          "fill-specializations": [
+            { "value": { "solid": "extended-gray:0.00000,1.00000" } },
+            { "appearance": "dark", "value": { "solid": "extended-gray:1.00000,1.00000" } }
+          ],
+          "glass": false,
+          "image-name": "bridge.svg",
+          "name": "bridge"
+        }
+      ],
+      "shadow": { "kind": "none", "opacity": 0.5 },
+      "translucency": { "enabled": false, "value": 0.5 }
+    }
+  ],
+  "supported-platforms": { "squares": ["macOS"] }
+}

@@ -1,5 +1,5 @@
 import type { Backend } from "../vm/backend.ts";
-import type { Viewer, ViewerSocket } from "../watch/watch.ts";
+import type { Viewer, ViewerSocket } from "./relay.ts";
 
 /** T3's file picker accepts up to 100 MiB of multipart data, including boundaries. */
 export const previewUploadPath = "/api/preview-stream/upload";
@@ -114,6 +114,14 @@ export function previewOutput(data: string | Uint8Array, popup: (id: string) => 
 const payload = (data: unknown) =>
   typeof data === "string" || data instanceof Uint8Array ? data : data instanceof ArrayBuffer ? new Uint8Array(data) : null;
 
+/** How much of a tunnel's data may wait for the client before no more is read from the VM, as T3 has it. */
+const mostWaiting = 1024 * 1024;
+/**
+ * How often VM Bridge says that it is there while it reads nothing from the VM. It cannot answer the other side's own
+ * question then, and whatever is in between, such as a provider's proxy, would take the connection for a dead one.
+ */
+const pausedPingMs = 30_000;
+
 /** A server may close with 1000 or a code from the application range. Others, such as 1006, end as 1011, which T3 clients retry. */
 const sendable = (code: number) => code === 1000 || (code >= 3000 && code <= 4999);
 
@@ -121,34 +129,47 @@ const sendable = (code: number) => code === 1000 || (code >= 3000 && code <= 499
  * Relays one T3 client's socket to a T3 server's on a VM, both ways and as it was sent, with the VM's close codes kept
  * so the client still tells a closed tab from a dropped link. What the client sends before `attach` gives the VM's side
  * is held. Nothing the VM sends can come before the client's socket opens: Bun and Workers open it during the upgrade.
+ * A client too slow for what the VM sends misses some of it, which is fine for frames. With `whole`, the VM waits for it.
  */
-function relay(ended: () => void, open?: () => Promise<WebSocket | null>, input?: () => void) {
+function relay(ended: () => void, open?: () => Promise<WebSocket | null>, input?: () => void, whole = false) {
   let client: ViewerSocket | undefined;
   let vm: WebSocket | undefined;
   /** What the client sent before the VM's side was attached. */
   const early: (string | Uint8Array)[] = [];
   let earlyBytes = 0;
   let done = false;
+  let ping: ReturnType<typeof setInterval> | undefined;
   const end = (code: number, reason: string) => {
     if (done) return;
     done = true;
+    clearInterval(ping);
     viewer.received = () => {};
     ended();
+    // While it is paused, it would not see the VM's side close.
+    vm?.resume?.();
     vm?.close();
     client?.close(code, reason);
     client = undefined;
   };
 
+  const waiting = () => client?.getBufferedAmount?.() ?? 0;
+
   const attach = (socket: WebSocket) => {
     if (done) return socket.close();
     vm = socket;
+    if (whole) ping = setInterval(() => socket.isPaused && socket.ping(), pausedPingMs);
     const receive = (event: MessageEvent<unknown>) => {
       if (typeof event.data === "string" && client?.sendText) {
         client.sendText(event.data);
         return;
       }
       const data = payload(event.data);
-      if (data !== null) client?.send(data);
+      if (data === null || !client) return;
+      const sent = client.send(data);
+      if (!whole) return;
+      // Bun answers 0 for a message it dropped, as the client has `backpressureLimit` still to receive.
+      if (sent === 0) end(1011, "Too much waits for this connection");
+      else if (waiting() > mostWaiting) socket.pause?.();
     };
     // Bun delivers messages directly to the handler. Worker sockets expose only event listeners.
     if (typeof Bun !== "undefined" && socket instanceof WebSocket) socket.onmessage = receive;
@@ -181,6 +202,9 @@ function relay(ended: () => void, open?: () => Promise<WebSocket | null>, input?
       if (earlyBytes > earlyLimit) return end(1008, "Too much before the stream opened");
       early.push(chunk);
     },
+    drained: () => {
+      if (vm?.isPaused && waiting() <= mostWaiting) vm.resume();
+    },
     closed: () => {
       client = undefined;
       end(1000, "");
@@ -203,7 +227,7 @@ export function previewRelay(open: () => Promise<WebSocket | null>, ended: () =>
  * already open so a port nothing listens on fails the client's handshake instead of an open socket.
  */
 export function tunnelRelay(vm: WebSocket, ended: () => void) {
-  const { viewer, end, attach } = relay(ended);
+  const { viewer, end, attach } = relay(ended, undefined, undefined, true);
   attach(vm);
   return { viewer, end };
 }

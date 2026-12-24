@@ -1,6 +1,6 @@
 import { legacySizes, type LegacySize } from "./db.ts";
 import type { Sql } from "./sql.ts";
-import { machineNameMaxLength, type AgentFeedbackMode, type AgentKind, type GitHubAccount, type ProviderId, type RepoRule, type VmSize } from "@vmbridge/contracts";
+import { machineNameMaxLength, providerIds, type AgentFeedbackMode, type AgentKind, type GitHubAccount, type ProviderId, type RepoRule, type VmSize } from "@vmbridge/contracts";
 import { Encryption } from "./encryption.ts";
 import type { Grant as InboundPeer, Pin } from "./gateway/inbound-peers.ts";
 import type { KeybindingRule } from "./gateway/keybindings.ts";
@@ -13,7 +13,7 @@ export interface ProviderPreference {
   displayName?: string;
 }
 
-interface SettingValues {
+export interface SettingValues {
   /** Stable T3 environment identity. Never changes once created. */
   bridgeId: string;
   /** Whether first-run onboarding was finished. Until then the dashboard sends you there. */
@@ -29,7 +29,10 @@ interface SettingValues {
   providerOptions: Partial<Record<ProviderId, Record<string, string>>>;
   /** The size new VMs on each provider get unless a repository rule picks one. Missing: `ProviderDefinition.defaultSize`. */
   vmSizes: Partial<Record<ProviderId, VmSize>>;
-  idleMinutes: number;
+  /** Minutes each provider's VMs sit idle before they sleep. Missing: `defaultIdleMinutes`. */
+  providerIdleMinutes: Partial<Record<ProviderId, number>>;
+  /** VM Bridge picks the provider and size of new VMs (see picker.ts). Off until the user turns it on. */
+  pickVms: boolean;
   /** Exact npm `t3` version for new VMs; null resolves the latest release when a VM is created. */
   t3Version: string | null;
   /** The GitHub account VM Bridge's token belongs to. The token itself is the `github.token` secret. */
@@ -60,16 +63,23 @@ interface SettingValues {
   cloudflareTunnel: { enabled: boolean; hostname: string | null; port: number | null };
   /** Listen on the local network too. Off by default, for existing installs as well: it is plain HTTP. */
   localNetwork: boolean;
-  /** On Workers, the origin requests last came in on: the address watch links use (see watch/watch.ts). */
-  workerOrigin: string | null;
   /** The monthly spending budget (see budget.ts). Refusing at the limit is off until the user turns it on. */
   budget: { monthlyUsd: number | null; stopAtLimit: boolean };
   /** The start of the month T3 last got a budget notice in, so it gets one a month. */
   budgetNoticeMonth: number | null;
   /** The latest VM Bridge release seen on GitHub, for the dashboard's update notice. Checked every few hours. */
   latestRelease: { version: string; checkedAt: number } | null;
+  /**
+   * The version that last took requests with this database, how many migrations the database had, and when it stopped:
+   * null while it runs, or when it was killed. An update that fails is undone by it (see apps/cli/src/undo.ts).
+   */
+  served: { version: string; schema: number; until: number | null } | null;
+  /** The update that did not start and was undone, and why, for the dashboard's update notice. */
+  failedUpdate: { version: string; reason: string } | null;
   /** When the database file was last checked for space to give back (see bun/sqlite.ts `compactDatabase`). */
   compactedAt: number | null;
+  /** The next start rewrites the database file, to clear the text of threads saved before they were encrypted. */
+  rewriteDue: boolean;
   /** The port T3 clients see for each server found listening on a VM (see gateway/local-servers.ts). */
   previewPorts: PortBinding[];
   terminalOwners: DraftOwner[];
@@ -79,10 +89,14 @@ interface SettingValues {
   incomingRuns: (Pin & { launchProjectId?: string; requestedGrant?: string; manager: string; expiresAt: number; environmentId: string })[];
   peerRoutes: { source: string; target: string; environmentId: string; port: number; bearerHash?: string }[];
   provisionedLinks: Record<string, string>;
+  /** VMs `vmbridge exec --rm` made, by ID, and when each is deleted unless its command still runs (see `Fleet.deleteAt`). */
+  temporaryVms: Record<string, number>;
 }
 
 /** The dashboard password's hash. Older versions kept it unencrypted, as the `dashboardKeyHash` setting. */
 export const passwordHashSecret = "dashboard.passwordHash";
+/** "long" or "short" for the internet, noted whenever the password is seen, as its hash does not say. Sealed: it helps guessing. */
+export const passwordLengthSecret = "dashboard.passwordLength";
 const legacyPasswordHash = "dashboardKeyHash";
 
 const defaultMachineName = "VM Bridge";
@@ -102,7 +116,8 @@ const defaults: { [K in keyof SettingValues]: () => SettingValues[K] } = {
   repoRules: () => [],
   providerOptions: () => ({}),
   vmSizes: () => ({}),
-  idleMinutes: () => 5,
+  providerIdleMinutes: () => ({}),
+  pickVms: () => false,
   t3Version: () => null,
   github: () => null,
   shellSequence: () => 0,
@@ -116,11 +131,13 @@ const defaults: { [K in keyof SettingValues]: () => SettingValues[K] } = {
   fallbackConfig: () => null,
   cloudflareTunnel: () => ({ enabled: false, hostname: null, port: null }),
   localNetwork: () => false,
-  workerOrigin: () => null,
   budget: () => ({ monthlyUsd: null, stopAtLimit: false }),
   budgetNoticeMonth: () => null,
   latestRelease: () => null,
+  served: () => null,
+  failedUpdate: () => null,
   compactedAt: () => null,
+  rewriteDue: () => false,
   previewPorts: () => [],
   terminalOwners: () => [],
   previewClears: () => [],
@@ -129,6 +146,7 @@ const defaults: { [K in keyof SettingValues]: () => SettingValues[K] } = {
   peerOwners: () => [],
   peerRoutes: () => [],
   provisionedLinks: () => ({}),
+  temporaryVms: () => ({}),
 };
 
 export class Settings {
@@ -142,6 +160,7 @@ export class Settings {
       this.set("onboarded", hasPassword && this.get("providers").length > 0);
     }
     this.moveLegacySizes();
+    this.moveLegacyIdleMinutes();
   }
 
   /**
@@ -171,13 +190,29 @@ export class Settings {
     }
   }
 
+  /**
+   * The idle time was one number for every provider. A saved one stays in force on all of them, also ones added later,
+   * until it is changed there.
+   */
+  private moveLegacyIdleMinutes() {
+    const setting = this.db.one<{ value: string }>("SELECT value FROM settings WHERE key = 'idleMinutes'");
+    if (!setting) return;
+    const minutes = JSON.parse(setting.value) as number;
+    this.set("providerIdleMinutes", Object.fromEntries(providerIds.map((id) => [id, minutes])));
+    this.db.run("DELETE FROM settings WHERE key = 'idleMinutes'");
+  }
+
   get<K extends keyof SettingValues>(key: K): SettingValues[K] {
     const row = this.db.one<{ value: string }>("SELECT value FROM settings WHERE key = ?", key);
     return row ? (JSON.parse(row.value) as SettingValues[K]) : defaults[key]();
   }
 
   set<K extends keyof SettingValues>(key: K, value: SettingValues[K]): void {
-    this.db.run("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", key, JSON.stringify(value));
+    const save = () =>
+      this.db.run("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", key, JSON.stringify(value));
+    // Moves on with every thread update. Clients take the thread list again after a restart, whatever its sequence.
+    if (key === "shellSequence") this.db.unsynced(save);
+    else save();
   }
 }
 
@@ -235,5 +270,19 @@ export class Secrets {
 
 /** Environment variables every VM gets, set in the dashboard. Kept as one secret, since the values are secrets too. */
 export const envVars = (secrets: Secrets): Record<string, string> => JSON.parse(secrets.get("env") ?? "{}");
+
+/** Those only one repository's VMs get (`owner/name`), kept the same way. */
+export const repoEnvVars = (secrets: Secrets, repo: string): Record<string, string> => JSON.parse(secrets.get(`env.${repo.toLowerCase()}`) ?? "{}");
+
+/** Saves them, with their names on the repository's rule, which says it needs VMs of its own. */
+export function saveRepoEnvVars(settings: Settings, secrets: Secrets, repo: string, vars: Record<string, string>) {
+  const names = Object.keys(vars);
+  const same = (rule: RepoRule) => rule.repo.toLowerCase() === repo.toLowerCase();
+  const rules = settings.get("repoRules");
+  const named = (rule: RepoRule): RepoRule => ({ ...rule, env: names.length ? names : undefined });
+  secrets.set(`env.${repo.toLowerCase()}`, names.length ? JSON.stringify(vars) : null);
+  const known = rules.some(same) || !names.length;
+  settings.set("repoRules", known ? rules.map((rule) => (same(rule) ? named(rule) : rule)) : [...rules, named({ repo, provider: null, size: null })]);
+}
 
 export const saveEnvVars = (secrets: Secrets, vars: Record<string, string>) => secrets.set("env", Object.keys(vars).length ? JSON.stringify(vars) : null);

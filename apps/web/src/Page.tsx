@@ -41,7 +41,10 @@ export function Page<T extends string>({
       <div className="min-h-0 flex-1 overflow-y-auto">
         <div className="flex flex-col gap-6 px-5 py-6 sm:px-10 sm:py-8 md:flex-row md:gap-12">
           {tabs && <Tabs tabs={tabs} tab={tab} onTab={onTab} />}
-          <div className={cn("flex min-w-0 flex-1 flex-col gap-10", !wide && "max-w-2xl")}>{children}</div>
+          {/* A new tab's sections come in one after the other. */}
+          <div key={tab} className={cn("stagger flex min-w-0 flex-1 flex-col gap-10", !wide && "max-w-2xl")}>
+            {children}
+          </div>
         </div>
       </div>
     </div>
@@ -68,7 +71,7 @@ function Tabs<T extends string>({ tabs, tab, onTab }: { tabs: Tab<T>[]; tab?: T;
             entry.id === tab && "text-foreground",
           )}
         >
-          <HugeiconsIcon icon={entry.icon} className={cn("size-5 max-md:hidden", entry.id === tab && "text-primary")} strokeWidth={1.75} />
+          <HugeiconsIcon icon={entry.icon} className={cn("size-5 transition-colors max-md:hidden", entry.id === tab && "text-primary")} strokeWidth={1.75} />
           {entry.label}
           {entry.attention && <span className="size-1.5 rounded-full bg-warning" />}
         </Button>

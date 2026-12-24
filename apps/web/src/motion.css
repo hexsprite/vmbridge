@@ -1,0 +1,318 @@
+/*
+ * The dashboard's motion. Everything here plays once, when something happens, and then costs nothing: no loops, so a
+ * dashboard left open stays still. It moves transform and opacity, except rows that open and close. With reduced motion,
+ * things fade instead of moving.
+ */
+@theme {
+  /* Arrives fast and settles slowly. The default for every transition. */
+  --ease-glide: cubic-bezier(0.22, 1, 0.36, 1);
+  /* Passes its goal by 5% and comes back, for things that land. */
+  --ease-spring: linear(0, 0.061, 0.201, 0.374, 0.547, 0.701, 0.826, 0.92, 0.985, 1.025, 1.046, 1.054, 1.052, 1.046, 1.037, 1.027, 1.018, 1.011, 1.006, 1.002, 0.999, 1);
+  --default-transition-duration: 180ms;
+  --default-transition-timing-function: var(--ease-glide);
+}
+
+/* What Radix opens (dialogs, menus, tooltips) uses the same curve. */
+[data-slot$="-content"],
+[data-slot$="-overlay"] {
+  --tw-ease: var(--ease-glide);
+}
+
+/* Set on the element that moves. Inherited, a panel's shift would also move what is in it. */
+@property --shift-x {
+  syntax: "*";
+  inherits: false;
+}
+@property --shift-y {
+  syntax: "*";
+  inherits: false;
+}
+@property --shift-scale {
+  syntax: "*";
+  inherits: false;
+}
+@property --delay {
+  syntax: "*";
+  inherits: false;
+}
+
+@keyframes arrive {
+  from {
+    opacity: 0;
+    transform: translate(var(--shift-x, 0), var(--shift-y, 0)) scale(var(--shift-scale, 1));
+  }
+}
+@keyframes depart {
+  to {
+    opacity: 0;
+    transform: translate(var(--shift-x, 0), var(--shift-y, 0)) scale(var(--shift-scale, 1));
+  }
+}
+@keyframes row-open {
+  from {
+    opacity: 0;
+    grid-template-rows: 0fr;
+  }
+}
+@keyframes row-close {
+  to {
+    opacity: 0;
+    grid-template-rows: 0fr;
+  }
+}
+
+/* A page, from the side of the menu it was picked on. */
+.arrive {
+  animation: arrive 360ms var(--ease-glide) backwards;
+}
+
+/* New words in the same place, such as "Asleep" becoming "Starting". */
+.swap {
+  --shift-y: 0.5em;
+  animation: arrive 260ms var(--ease-glide) backwards;
+}
+
+/* A panel from the edge it sits on, and small cards from the button that opened them. */
+.panel-in {
+  --shift-x: 28px;
+  animation: arrive 420ms var(--ease-glide) backwards;
+}
+.panel-out {
+  --shift-x: 28px;
+  animation: depart 200ms ease-in forwards;
+}
+@media (width < 40rem) {
+  .panel-in,
+  .panel-out {
+    --shift-x: 0;
+    --shift-y: 28px;
+  }
+}
+.pop-out,
+.pop-open {
+  --shift-y: -6px;
+  --shift-scale: 0.94;
+}
+.pop-open {
+  animation: arrive 340ms var(--ease-spring) backwards;
+}
+.pop-out {
+  animation: depart 140ms ease-in forwards;
+}
+
+/* A row that joins or leaves a list. Its only child is what it opens around. */
+.row {
+  display: grid;
+  grid-template-rows: 1fr;
+  /* Never wider than the list, so a long name is cut short instead of pushing the buttons out. */
+  grid-template-columns: minmax(0, 1fr);
+}
+.row > * {
+  min-height: 0;
+}
+.row-in {
+  animation: row-open 320ms var(--ease-glide) backwards;
+}
+.row-out {
+  animation: row-close 240ms var(--ease-glide) forwards;
+}
+.row-in > *,
+.row-out > * {
+  overflow: hidden;
+}
+
+/* A digit is a strip of 0 to 9 behind a one-line window. */
+.digit {
+  display: block;
+  height: 1lh;
+  overflow: hidden;
+  mask-image: linear-gradient(transparent, #000 16%, #000 84%, transparent);
+}
+.digit > span {
+  display: flex;
+  flex-direction: column;
+  transition: transform 700ms var(--ease-glide);
+}
+
+/* A bar's fill slides in from the left, so its round end keeps its shape. */
+.fill {
+  transition:
+    transform 700ms var(--ease-glide),
+    background-color 300ms;
+  animation: fill-in 800ms var(--ease-glide) backwards;
+}
+@keyframes fill-in {
+  from {
+    transform: translateX(-100%);
+  }
+}
+.grow-up {
+  transform-origin: bottom;
+  animation: grow-up 620ms var(--ease-glide) backwards;
+}
+@keyframes grow-up {
+  from {
+    transform: scaleY(0);
+  }
+}
+
+/* The tick of a finished copy draws itself. */
+.tick {
+  stroke-dasharray: 1;
+  stroke-dashoffset: 1;
+  transition: stroke-dashoffset 120ms;
+}
+[data-done="true"] > .tick {
+  stroke-dashoffset: 0;
+  transition: stroke-dashoffset 300ms 60ms var(--ease-glide);
+}
+
+/* The canvas. Cards land, wires draw themselves from the bridge outwards, and light runs along them. */
+.node-in {
+  --shift-y: 10px;
+  --shift-scale: 0.96;
+  animation: arrive 520ms var(--ease-spring) backwards;
+  animation-delay: var(--delay, 0ms);
+}
+.node-out {
+  --shift-scale: 0.9;
+  animation: depart 260ms ease-in forwards;
+}
+.wire-in {
+  animation: fade 500ms 260ms ease-out backwards;
+}
+.wire-draw {
+  stroke-dasharray: 1;
+  animation: wire-draw 620ms 220ms var(--ease-glide) backwards;
+}
+@keyframes wire-draw {
+  from {
+    stroke-dashoffset: 1;
+  }
+}
+/* Nothing slides until the canvas has found its first layout. Then cards make room, and their wires follow. */
+.canvas-settled .react-flow__node {
+  transition: transform 460ms var(--ease-glide);
+}
+.canvas-settled .wire {
+  transition:
+    d 460ms var(--ease-glide),
+    stroke 400ms,
+    stroke-width 400ms;
+}
+/* A wire that comes alive later draws at the pace of the light that runs along it. */
+.canvas-settled .wire-draw {
+  animation-duration: 640ms;
+  animation-delay: 0ms;
+  animation-timing-function: cubic-bezier(0.45, 0, 0.3, 1);
+}
+/* Light on a wire: a bright core in a soft glow. Its dash is a share of the wire, so it runs at one pace on any length. */
+.light {
+  fill: none;
+  stroke: var(--primary);
+  stroke-linecap: round;
+  stroke-dasharray: 0.1 1.2;
+  stroke-dashoffset: 0.1;
+  animation: light 1.5s linear infinite;
+}
+.light-once {
+  animation: light 720ms cubic-bezier(0.45, 0, 0.3, 1) both;
+}
+@keyframes light {
+  from {
+    stroke-dashoffset: 0.1;
+  }
+  to {
+    stroke-dashoffset: -1.2;
+  }
+}
+
+/* A VM that wakes: the light reaches its card, a ring spreads from it, and a sheen crosses it. */
+.wake-ring {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  border: 2px solid var(--primary);
+  box-shadow: 0 0 28px color-mix(in oklab, var(--primary) 55%, transparent);
+  pointer-events: none;
+  opacity: 0;
+  animation: wake-ring 1100ms 520ms cubic-bezier(0.2, 0.6, 0.35, 1);
+}
+@keyframes wake-ring {
+  from {
+    opacity: 1;
+    transform: scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: scale(1.09, 1.16);
+  }
+}
+.wake-sheen {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  border-radius: inherit;
+  pointer-events: none;
+}
+.wake-sheen::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(100deg, transparent 30%, color-mix(in oklab, var(--primary) 26%, transparent) 50%, transparent 70%);
+  transform: translateX(-100%);
+  animation: wake-sheen 1000ms 560ms cubic-bezier(0.3, 0.1, 0.3, 1);
+}
+@keyframes wake-sheen {
+  to {
+    transform: translateX(100%);
+  }
+}
+
+/* Signing in: the bridge flies from the middle of the page to its corner. */
+::view-transition-group(logo) {
+  animation-duration: 560ms;
+  animation-timing-function: var(--ease-glide);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .arrive,
+  .swap,
+  .panel-in,
+  .pop-open,
+  .node-in {
+    animation-name: fade;
+    animation-duration: 160ms;
+    animation-delay: 0ms;
+  }
+  .panel-out,
+  .pop-out,
+  .node-out {
+    --shift-x: 0;
+    --shift-y: 0;
+    --shift-scale: 1;
+  }
+  .row-in,
+  .row-out,
+  .fill,
+  .grow-up,
+  .wire-draw {
+    animation-duration: 1ms;
+    animation-delay: 0ms;
+  }
+  .digit > span,
+  .fill,
+  .tick,
+  .canvas-settled .react-flow__node,
+  .canvas-settled .wire {
+    transition: none;
+  }
+  .light,
+  .wake-ring,
+  .wake-sheen {
+    display: none;
+  }
+  ::view-transition-group(logo) {
+    animation: none;
+  }
+}

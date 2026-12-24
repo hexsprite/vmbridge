@@ -223,6 +223,22 @@ export class LocalServers {
     return backend && running ? { vmId: binding.vmId, vmPort: binding.vmPort, backend } : null;
   }
 
+  /** The servers awake VMs list now on their own port `vmPort`, on all of them or those named. */
+  async listening(vmPort: number, vmIds = this.hub.fleet.connected()): Promise<{ vmId: string; vmPort: number; backend: Backend }[]> {
+    await Promise.all(vmIds.filter((vmId) => !this.fresh(vmId)).map((vmId) => this.check(vmId)));
+    return vmIds.flatMap((vmId) => {
+      const backend = this.hub.fleet.backend(vmId);
+      const reserved = this.hub.settings.get("peerRoutes").some((route) => route.source === vmId && route.port === vmPort);
+      return backend && !reserved && this.fresh(vmId)?.some((server) => server.port === vmPort) ? [{ vmId, vmPort, backend }] : [];
+    });
+  }
+
+  /** The ports a VM's servers listen on now, as it numbers them. None while it is not awake. */
+  async portsOf(vmId: string): Promise<number[]> {
+    if (!this.fresh(vmId)) await this.check(vmId);
+    return [...new Set((this.fresh(vmId) ?? []).map((server) => server.port))].sort((a, b) => a - b);
+  }
+
   /** The saved bindings, without those `prune` drops. */
   private ports(): PortBinding[] {
     if (this.bindings) return this.bindings;

@@ -5,7 +5,9 @@ import { openDatabase } from "../src/bun/sqlite.ts";
 import { T3Gateway } from "../src/gateway/http.ts";
 import type { Hub } from "../src/gateway/hub.ts";
 import type { Rpc } from "../src/gateway/rpc.ts";
-import { keptErrors, problemMs, refusedWindowMs, Traffic } from "../src/traffic.ts";
+import { Store } from "../src/store.ts";
+import { keptErrors, problemMs, refusedWindowMs, sessionEveryMs, Traffic } from "../src/traffic.ts";
+import { testEncryption } from "./key.ts";
 
 let quiet: ReturnType<typeof spyOn>;
 beforeEach(() => (quiet = spyOn(console, "error").mockImplementation(() => {})));
@@ -38,7 +40,21 @@ describe("background failures", () => {
     const traffic = new Traffic(openDatabase(":memory:"));
     traffic.record({ kind: "provider", operation: "look for untracked VMs", provider: "boat", status: "error", reason: "HTTP 401" });
     traffic.record({ kind: "provider", operation: "build medium base snapshot", provider: "boat", status: "error", reason: "HTTP 401" });
+    traffic.record({ kind: "provider", operation: "build 2x4 snapshot for acme/app", provider: "boat", status: "error", reason: "exit 1" });
     expect(traffic.problems().providers).toEqual(new Map([["boat", "Look for untracked VMs failed: HTTP 401"]]));
+  });
+
+  test("keep their VM's name once it is deleted, also after a restart", () => {
+    const db = openDatabase(":memory:");
+    const store = new Store(db, testEncryption);
+    const traffic = new Traffic(db);
+    store.insertVm({ id: "vm1", provider: "boxd", name: "build box", size: "2x8", state: "ready", createdAt: 0 });
+    traffic.record({ kind: "provider", operation: "wake VM", vmId: "vm1", status: "error" });
+    // Requests come too often to look a name up for each.
+    traffic.record({ kind: "rpc", operation: "vcs.refreshStatus", vmId: "vm1", status: "ok" });
+    store.deleteVm("vm1");
+    expect(traffic.recent.map((event) => event.vmName)).toEqual(["build box", undefined]);
+    expect(new Traffic(db).recent.map((event) => event.vmName)).toEqual(["build box"]);
   });
 
   test("stop flagging after a day, and only the latest ones are kept", () => {
@@ -84,6 +100,29 @@ describe("request noise", () => {
     const operations = traffic.recent.map((event) => event.operation);
     expect(operations.slice(0, 3)).toEqual(["VM Bridge started", "Device paired", "call 1500"]);
     expect(operations).toHaveLength(502);
+  });
+
+  test("busy sessions do not push a device's failed request, which its warning comes from, out of the log", () => {
+    const traffic = new Traffic();
+    traffic.record({ kind: "http", operation: "GET /api/projects", clientId: "desk", status: "error" });
+    for (let i = 0; i < 2000; i++) traffic.session({ operation: "Codex session", clientId: "mac", vmId: "vm1" })();
+    expect(traffic.recent[0]).toMatchObject({ clientId: "desk", status: "error" });
+  });
+
+  test("a session in use is one entry each window, however much passes", () => {
+    const now = spyOn(Date, "now").mockReturnValue(1_000_000);
+    try {
+      const traffic = new Traffic();
+      const passed = traffic.session({ operation: "Codex session", vmId: "vm1" });
+      expect(traffic.recent).toEqual([]);
+      for (let i = 0; i < 100; i++) passed();
+      expect(traffic.recent).toHaveLength(1);
+      now.mockReturnValue(1_000_000 + sessionEveryMs);
+      for (let i = 0; i < 100; i++) passed();
+      expect(traffic.recent).toHaveLength(2);
+    } finally {
+      now.mockRestore();
+    }
   });
 
   test("long operation text is cut short", () => {

@@ -376,6 +376,23 @@ test("a local Git scratch folder can move into an explicit project, without bypa
   expect(t.store.threadVm("original")).toBe("source");
 });
 
+test("a thread does not move into a repository kept separate on a VM it shares", async () => {
+  const t = setup();
+  t.settings.set("repoRules", [{ repo: "example/repo", provider: null, size: null, separate: { github: false, agent: null } }]);
+  expect(await t.call("threads.moveWorkspace", move)).toMatchObject({ _tag: "Failure" });
+  t.store.addProjectVm("other", "source");
+  t.store.setCheckout("other", "source", "/workspace/repo");
+  expect(JSON.stringify(await t.call("threads.moveWorkspace", move))).toContain("no longer uses for new work");
+  expect(t.requests.filter(({ tag }) => tag === "threadHandoff.start" || tag === "threads.moveWorkspace")).toEqual([]);
+});
+
+test("a thread is not handed off to another repository's own VM", async () => {
+  const t = setup();
+  t.store.db.run("UPDATE vms SET own = ? WHERE id = 'dest'", JSON.stringify({ repo: "example/repo", separate: { github: false, agent: null } }));
+  expect(JSON.stringify(await t.call("threadHandoff.start", { threadId: "original", environmentId: "there", projectId: "other" }))).toContain("may not go on that VM");
+  expect(t.requests.some(({ tag }) => tag === "threadHandoff.start")).toBe(false);
+});
+
 test("a definitive native failure leaves the source in place and reports the reason without another start", async () => {
   const t = setup();
   const lastError = "Commit or stash changes in the tracked repository first.";

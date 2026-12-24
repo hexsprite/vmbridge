@@ -165,26 +165,47 @@ describe("Codex sign-in", () => {
     expect(saved).toMatchObject({ auth_mode: "chatgpt", OPENAI_API_KEY: null, tokens: { refresh_token: "refresh-1", account_id: "acct-1" } });
   });
 
-  test("refreshes once when close to expiry, and VMs get the new tokens", async () => {
-    const { auth } = setup();
+  test("refreshes once when close to expiry, and VMs get the new tokens without the refresh token", async () => {
+    const { db, auth } = setup();
     await signInCodex(auth, codexFile("acct-1", "refresh-1", day));
     expect(auth.codexDue()).toBe(true);
     const fresh = codexFile("acct-1", "refresh-2", 10 * day);
     const calls = fakeFetch(() => Response.json(fresh.tokens));
 
-    const [a, b] = await Promise.all([auth.refreshCodex(true), auth.refreshCodex(true)]);
+    const [a, b] = await Promise.all([auth.vmSecrets(), auth.vmSecrets()]);
     expect(calls).toHaveLength(1);
     expect(JSON.parse(String(calls[0]?.init?.body))).toMatchObject({ grant_type: "refresh_token", refresh_token: "refresh-1" });
-    expect(JSON.parse(a!).tokens.refresh_token).toBe("refresh-2");
-    expect(b).toBeUndefined();
-    expect(JSON.parse((await auth.vmSecrets()).codexAuthJson!).tokens.refresh_token).toBe("refresh-2");
+    expect(b).toEqual(a);
+    // Codex wants the field there, and takes it empty.
+    expect(JSON.parse(a.codexAuthJson!)).toMatchObject({ auth_mode: "chatgpt", tokens: { ...fresh.tokens, refresh_token: "" } });
+    expect(a.codexAuthJson).not.toContain("refresh-2");
+    expect(bridgeRefreshToken(db)).toBe("refresh-2");
+  });
+
+  test("a sign-in given to a VM lasts at least 5 days, in case VM Bridge is off after that", async () => {
+    const { auth } = setup();
+    await signInCodex(auth, codexFile("acct-1", "refresh-1", 5.1 * day));
+    expect(auth.codexDue()).toBe(false);
+    await signInCodex(auth, codexFile("acct-1", "refresh-1", 4.9 * day));
+    expect(auth.codexDue()).toBe(true);
+  });
+
+  test("VMs keep the tokens they have when a refresh fails, still without the refresh token", async () => {
+    const { db, auth } = setup();
+    await signInCodex(auth, codexFile("acct-1", "refresh-1", day));
+    fakeFetch(() => new Response("{}", { status: 503 }));
+    const { codexAuthJson } = await auth.vmSecrets();
+    expect(JSON.parse(codexAuthJson!).tokens.refresh_token).toBe("");
+    expect(codexAuthJson).not.toContain("refresh-1");
+    expect(bridgeRefreshToken(db)).toBe("refresh-1");
+    expect(auth.codexDue()).toBe(true);
   });
 
   test("a refresh token OpenAI retired marks the profile to sign in again", async () => {
     const { auth } = setup();
     await signInCodex(auth, codexFile("acct-1", "refresh-1", day));
     fakeFetch(() => Response.json({ error: { code: "refresh_token_reused" } }, { status: 401 }));
-    expect(await auth.refreshCodex(true)).toBeUndefined();
+    await auth.vmSecrets();
     expect(auth.list()[0]?.error).toContain("Sign in again");
     expect(auth.codexDue()).toBe(false);
   });
@@ -277,9 +298,9 @@ describe("Codex sign-in", () => {
     const { auth } = setup();
     await signInCodex(auth, codexFile("acct-1", "refresh-1", day));
     const first = (await auth.vmSecrets()).codexSignIn;
-    fakeFetch(() => Response.json(codexFile("acct-1", "refresh-2", 10 * day).tokens));
-    await auth.refreshCodex(true);
+    const calls = fakeFetch(() => Response.json(codexFile("acct-1", "refresh-2", 10 * day).tokens));
     expect((await auth.vmSecrets()).codexSignIn).toBe(first!);
+    expect(calls).toHaveLength(1);
 
     await Bun.sleep(2);
     await signInCodex(auth, codexFile("acct-1", "refresh-3", 10 * day));
@@ -318,5 +339,39 @@ describe("VM sign-ins", () => {
     expect(config).toContain('\temail = "1+octo-cat@users.noreply.github.com"');
     expect(config).toContain("\tinsteadOf = git@github.com:");
     expect(written["/workspace/.vmbridge/env"]).toContain("export GH_TOKEN='github_pat_abc'");
+  });
+});
+
+describe("replacing a sign-in", () => {
+  test("a new token takes the old one's place, name and use, and VMs get it", async () => {
+    const { auth } = setup();
+    fakeFetch(() => Response.json({}));
+    const work = await auth.addToken({ agent: "claude", method: "setup-token", name: "Work", token: "old" });
+    await auth.addToken({ agent: "claude", method: "setup-token", name: "Home", token: "other" });
+    await auth.addToken({ agent: "claude", method: "setup-token", name: "", token: "new" }, null, work.id);
+    // Listed by age, which two made in the same millisecond share.
+    expect(auth.list().map(({ id, name, inUse }) => `${id} ${name} ${inUse}`).sort()).toEqual(["claude-home Home false", `${work.id} Work true`]);
+    expect((await auth.vmSecrets()).claudeOAuthToken).toBe("new");
+    expect(auth.values().map((entry) => entry.value)).toEqual(expect.arrayContaining(["new", "other"]));
+  });
+
+  test("a token its service refuses leaves the old one, and another agent's sign-in is never replaced", async () => {
+    const { auth } = setup();
+    fakeFetch(() => Response.json({}));
+    const work = await auth.addToken({ agent: "claude", method: "setup-token", name: "Work", token: "old" });
+    await expect(auth.addToken({ agent: "opencode", method: "api-key", name: "", token: "key" }, null, work.id)).rejects.toBeInstanceOf(InvalidSignIn);
+    fakeFetch(() => new Response(null, { status: 401 }));
+    await expect(auth.addToken({ agent: "claude", method: "setup-token", name: "", token: "bad" }, null, work.id)).rejects.toBeInstanceOf(InvalidSignIn);
+    expect((await auth.vmSecrets()).claudeOAuthToken).toBe("old");
+  });
+
+  test("signing in to Codex again counts as a new sign-in, which its hourly refresh does not", async () => {
+    const { auth } = setup();
+    await signInCodex(auth, codexFile("acct", "first", 9 * day));
+    const [before] = auth.values();
+    await Bun.sleep(2);
+    await signInCodex(auth, codexFile("acct", "second", 9 * day));
+    expect(auth.values()).toHaveLength(1);
+    expect(auth.values()[0]!.value).not.toBe(before!.value);
   });
 });

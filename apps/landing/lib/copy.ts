@@ -76,7 +76,7 @@ export const copy = {
       "The sidebar shows the branch, its pull request with checks and review, and the VM it runs on.",
       "Dev servers the agent starts on the VM open on localhost.",
       "An idle VM sleeps, and your next prompt wakes it.",
-      "Close OpenCode and the worktree goes, unless it holds unpushed work. vb opencode resume opens it again.",
+      "Close OpenCode and the session stays. vb resume lists them all and opens one again.",
     ],
     /** 120 */
     alt: "OpenCode in a terminal, with the VM Bridge sidebar showing the repository, branch, VM and its state",
@@ -91,7 +91,7 @@ export const copy = {
     /** Each name 10, each body 110. */
     states: [
       { name: "Online", body: "The VM is running and connected to VM Bridge. Agents handle turns and stream replies back to T3 Code." },
-      { name: "Idle", body: "Nothing uses it: no turn, approval, automation or OpenCode agent. The 5-minute default timer starts." },
+      { name: "Idle", body: "Nothing uses it: no turn, approval, automation or OpenCode agent. The idle timer starts." },
       { name: "Asleep", body: "VM Bridge saves each thread and pauses, stops, or checkpoints the VM. Threads stay readable in T3 Code." },
       { name: "Waking", body: "Send a message or an OpenCode prompt and VM Bridge brings the VM back with your files, then delivers it." },
     ],
@@ -145,7 +145,7 @@ export const copy = {
     /** 40 */
     title: "Fourteen supported sandbox providers",
     /** 150 */
-    body: "Use your own accounts and API keys, and add several providers at once.",
+    body: "Your agents, on any cloud, and you can leave whenever you like. Use your own accounts and API keys, with several providers at once.",
   },
 
   /** Screenshots of the dashboard behind four tabs. */
@@ -166,7 +166,7 @@ export const copy = {
   /** The command reference: a static list beside one live terminal. */
   cli: {
     /** 40 */
-    title: "Nine commands",
+    title: "Ten commands",
     /** 150 */
     body: "Run VM Bridge in a terminal or as a login service. It answers on this machine and Tailscale, and on your local network once you turn it on.",
   },
@@ -206,8 +206,8 @@ export const copy = {
       "It needs OpenCode 2 on this computer: npm install -g @opencode/cli.",
       "Each run gets its own worktree on a new opencode/ branch, from your current branch if origin has it, else the default branch. --branch picks another.",
       "OpenCode's sidebar shows the repository, the branch and how far it is from the default branch, its pull request with checks and review, and the VM with its state. Dev servers the agent starts on the VM open on localhost here.",
-      "When you close OpenCode, VM Bridge removes the worktree in the background, unless it has uncommitted or untracked files, commits that are not pushed, or an OpenCode agent still working. A worktree on a sleeping VM stays too.",
-      "vb opencode resume lists the worktrees still on the VMs, last used first, with each one's branch, pull request and whether its VM is running, without waking any. Pick one and OpenCode opens on its VM, in the session you last prompted there.",
+      "When you close OpenCode without sending a prompt, VM Bridge removes the worktree in the background, unless it has uncommitted or untracked files or commits that are not pushed. A session with a prompt stays until nobody used it for 14 days, and longer while it holds such work.",
+      "vb opencode resume lists the sessions still on the VMs, last used first, with each one's last prompt, branch, pull request and what it does now, without waking any VM. Pick one and OpenCode opens on its VM, in the session you last prompted there.",
       "On the computer VM Bridge runs on, it signs itself in. On another, run vb login once with a pairing link from Devices.",
       "vb is a short name for vmbridge.",
     ],
@@ -270,6 +270,7 @@ export const copy = {
       ["vmbridge stop", "stop the bridge"],
       ["vmbridge service install", "run at login"],
       ["vmbridge service uninstall", "drop service"],
+      ["vmbridge menubar", "add to menu bar"],
       ["vmbridge password", "new dashboard password"],
       ["vmbridge update", "install latest release"],
       ["vmbridge opencode", "open OpenCode on a VM"],

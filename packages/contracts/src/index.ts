@@ -1,7 +1,15 @@
 // Types shared by the VM Bridge server and its web dashboard. The admin API returns these shapes.
+export { portableClaudeSettings } from "./claude-settings.ts";
+export { portableDroidSettings } from "./droid-settings.ts";
+export { portableGrokSettings } from "./grok-settings.ts";
+export { portablePiSettings, themesNamed } from "./pi-settings.ts";
+export { isCtrl, notTyped } from "./terminal-keys.ts";
 
-export const providerIds = ["agent37", "aws", "boat", "boxd", "cubicle", "daytona", "e2b", "freestyle", "instabox", "kubi", "microsandbox", "railway", "superserve", "vast", "bead"] as const;
+export const providerIds = ["agent37", "aws", "boat", "boxd", "computesdk", "cubicle", "daytona", "docker", "e2b", "freestyle", "instabox", "microsandbox", "railway", "ssh", "superserve", "vast", "bead"] as const;
 export type ProviderId = (typeof providerIds)[number];
+
+/** A provider's ID in usage history, which outlives support for it: it can be one no longer in `providerIds`. */
+export type PastProviderId = string;
 
 /** One of a provider's sizes (see `VmShape`), such as "4x16". Each provider lists its own. */
 export type VmSize = string;
@@ -19,6 +27,10 @@ export interface VmShape {
 }
 
 export const machineNameMaxLength = 40;
+export const vmNameMaxLength = 60;
+
+/** How long the dashboard offers to undo removing an environment variable. */
+export const envUndoMs = 10_000;
 
 /** T3's agent feedback modes: whether agents may show a card offering to send a report to the T3 team. */
 export const agentFeedbackModes = ["off", "on-request", "auto"] as const;
@@ -37,6 +49,22 @@ export interface ProviderField {
   multiple?: boolean;
   /** Used only without a sign-in: hidden and ignored while the provider's account is connected. */
   keyOnly?: boolean;
+  /** Fine without a look, so the dashboard keeps it behind a button. */
+  advanced?: boolean;
+  /** With `multiple`: the choice shown for picking none. */
+  noneLabel?: string;
+}
+
+/** What releasing a VM on a machine the user already has does to it. The dashboard and `vb rm` ask with these words. */
+export function releaseWarning(provider: ProviderId, several = false) {
+  if (provider === "ssh") {
+    return several
+      ? "VM Bridge removes /workspace/.vmbridge from the machines: T3, OpenCode, sign-ins and these VMs' threads, with any work in their worktrees that is not pushed. The machines stay on and keep everything else, such as the repositories in /workspace."
+      : "VM Bridge removes /workspace/.vmbridge from the machine: T3, OpenCode, sign-ins and this VM's threads, with any work in their worktrees that is not pushed. The machine stays on and keeps everything else, such as the repositories in /workspace.";
+  }
+  return several
+    ? "VM Bridge stops the instances and frees them for other VMs. Their disks are kept, but their T3 threads are cleared when a VM uses them again."
+    : "VM Bridge stops the instance and frees it for another VM. Its disk is kept, but its T3 threads are cleared when a VM uses it again.";
 }
 
 /** How a provider keeps a VM between bursts of work. */
@@ -44,10 +72,12 @@ export type SleepMode = "pause" | "stop" | "checkpoint";
 
 export interface ProviderFeatures {
   sleep: SleepMode;
-  /** VM disk and agent sessions survive sleep. */
+  /** The whole VM disk survives sleep, not only repositories, the home folder and agent sessions. */
   keepsDisk: boolean;
   /** Memory and running processes survive sleep. */
   keepsMemory: boolean;
+  /** It can limit which hosts a VM reaches, and says which it does, so VM Bridge can check. */
+  limitsInternet?: boolean;
 }
 
 export interface ProviderInfo {
@@ -57,9 +87,15 @@ export interface ProviderInfo {
   fields: ProviderField[];
   features: ProviderFeatures;
   /** Smallest first. */
-  sizes: VmShape[];
+  sizes: PricedSize[];
+  /** What `runningHourly` says: the price, the most it could be where only what is used is billed, or the cheapest offer (Vast.ai). */
+  priceIs: "exact" | "most" | "least";
+  /** A sleeping VM is billed for its disk alone, as `VmCost.diskOnly`. */
+  asleepDiskOnly: boolean;
   /** The size new VMs get when no setting or rule picks one. */
   defaultSize: VmSize;
+  /** Minutes its VMs sit idle before they sleep when Settings has no number for it. */
+  defaultIdleMinutes: number;
   /** Non-secret field values. Secret fields report only whether they are set. */
   values: Record<string, string>;
   secretsSet: string[];
@@ -69,12 +105,27 @@ export interface ProviderInfo {
   /** New VMs go here unless a repository rule picks another provider. */
   isDefault: boolean;
   setup: ProviderSetup;
-  /** Its VMs run on machines the user already has (AWS), so new VMs take no size. */
+  /** Its VMs run on machines the user already has (AWS, SSH), so new VMs take no size. */
   existingMachines: boolean;
   /** The latest background failure on this provider not since put right, such as a VM or snapshot it could not delete. */
   problem: string | null;
   /** Present for providers VM Bridge can connect to by signing in (Boat), instead of pasting a key. */
   signIn: ProviderSignIn | null;
+}
+
+/** A size with its published prices per hour in US dollars (see `SizePrice`). */
+export type PricedSize = VmShape & Omit<SizePrice, "size">;
+
+/** A provider as Accounts lists it, with how it has done lately. */
+export interface ProviderListing extends ProviderInfo {
+  /** How long a wake usually takes, until T3 answers. Null: never measured. */
+  wake: {
+    ms: number;
+    /** From this VM Bridge's own latest wakes, rather than VM Bridge's test runs. */
+    own: boolean;
+  } | null;
+  /** VMs it failed to create, wake or put to sleep in the last 7 days. */
+  failures: number;
 }
 
 /**
@@ -110,12 +161,79 @@ export type ProviderSetup =
   | { state: "ready"; updatingSince: number | null }
   | { state: "failed"; reason: string };
 
-/** Where new VMs for one GitHub repository go. Null fields fall back to the defaults. */
+/** Where new threads of one GitHub repository go. Null fields fall back to the defaults. */
 export interface RepoRule {
   /** `owner/name` */
   repo: string;
   provider: ProviderId | null;
   size: VmSize | null;
+  /** Installs the repository's tools on its VMs, instead of the `vb-init.sh` it may hold. Missing: that file, if any. */
+  setupScript?: string;
+  /** Its new threads get VMs of its own, which no other repository joins. Missing: it shares VMs. */
+  separate?: SeparateRepo;
+  /**
+   * Names of the variables only its VMs get, over those of every VM. It has VMs of its own while it has any, as everything
+   * on a VM starts with the same ones. Set through `/repo-env`: the values never leave VM Bridge's server.
+   */
+  env?: string[];
+  /**
+   * Each new thread gets a new VM, which VM Bridge deletes once the thread is archived and nothing on it would be lost.
+   * Missing: threads share VMs.
+   */
+  vmPerThread?: true;
+  /** Its VMs reach only `allowedHosts` and these, on providers that can limit it. Missing: every host. */
+  limitInternet?: { hosts: string[] };
+}
+
+/**
+ * What a VM with limited internet access always reaches: what VM Bridge's setup and T3 download, GitHub, npm, PyPI and
+ * system packages, and the agents' own services. `*.` stands for any subdomain.
+ */
+export const allowedHosts = [
+  "github.com",
+  "*.github.com",
+  "*.githubusercontent.com",
+  "registry.npmjs.org",
+  "registry.yarnpkg.com",
+  "nodejs.org",
+  "pypi.org",
+  "files.pythonhosted.org",
+  "deb.debian.org",
+  "security.debian.org",
+  "archive.ubuntu.com",
+  "security.ubuntu.com",
+  "ports.ubuntu.com",
+  "claude.ai",
+  "*.claude.ai",
+  "*.claude.com",
+  "*.anthropic.com",
+  "chatgpt.com",
+  "*.chatgpt.com",
+  "*.openai.com",
+  "opencode.ai",
+  "*.opencode.ai",
+  "models.dev",
+];
+
+/** A host name, or `*.` and one for its subdomains. */
+export const hostPattern = /^(?:\*\.)?(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+
+/** The sign-ins the VMs of a repository kept separate get. They never get the environment variables of every VM. */
+export interface SeparateRepo {
+  /** VM Bridge's GitHub token. */
+  github: boolean;
+  /** The one agent whose sign-in they get. Null: every agent's. */
+  agent: AgentKind | null;
+}
+
+/** A repository with a setup script, which gets VMs of its own. */
+export interface RepoSetup {
+  /** `owner/name` */
+  repo: string;
+  /** `file`: the `vb-init.sh` on the repository's default branch. */
+  source: "dashboard" | "file";
+  /** The snapshot its new VMs start from, with its tools installed. Without one the script runs on each new VM. */
+  snapshot: ProviderSetup;
 }
 
 export interface SelectOption {
@@ -253,8 +371,18 @@ export interface AddressTest {
   steps: { step: ConnectionStep; problems: string[] }[];
 }
 
+/**
+ * What a paired device may do: everything, only look, or only the `vb` commands on VMs. `projects` are the IDs of the
+ * ones it is limited to, or null for all.
+ */
+export interface DeviceAccess {
+  level: "full" | "view" | "vms";
+  projects: string[] | null;
+}
+
 export interface PairingLink {
   manageLinks: boolean;
+  access: DeviceAccess;
   id: string;
   name: string;
   createdAt: number;
@@ -265,6 +393,7 @@ export interface PairingLink {
 /** A device paired with VM Bridge through a pairing link. */
 export interface ClientInfo {
   manageLinks: boolean;
+  access: DeviceAccess;
   id: string;
   name: string;
   createdAt: number;
@@ -277,6 +406,22 @@ export interface ClientInfo {
 
 export type VmState = "provisioning" | "starting" | "ready" | "busy" | "sleeping" | "error" | "gone";
 
+/**
+ * How far moving a VM to another provider is. Up to `waiting` the VM is in use as before. From `switching` on it runs on
+ * its new machine. `failed` and `done` stay, with a note, until dismissed.
+ */
+export type MoveStep = "preparing" | "waiting" | "stopping" | "copying" | "checking" | "switching" | "failed" | "done";
+
+export interface VmMove {
+  provider: ProviderId;
+  providerLabel: string;
+  step: MoveStep;
+  /** Bytes read so far of those to copy, while copying. */
+  copied: { bytes: number; total: number } | null;
+  /** Why it failed, or what is left to do after it. */
+  note: string | null;
+}
+
 /** The agent running a session: the name T3 shows, and which logo it has, when VM Bridge knows it. */
 export interface SessionAgent {
   kind: AgentKind | null;
@@ -287,7 +432,7 @@ export interface VmSession {
   threadId: string;
   title: string;
   projectId: string | null;
-  /** The model's name as its agent lists it, such as "Claude Opus 5.5", or its ID when the agent does not list it. */
+  /** The model's name as its agent lists it, such as "Claude Opus 5.5", or one made from its ID when no agent does. */
   model: string | null;
   agent: SessionAgent | null;
   activity: SessionActivity;
@@ -304,7 +449,7 @@ export type SessionState = "working" | "starting" | "approval" | "input" | "wait
 
 export interface SessionActivity {
   state: SessionState;
-  /** Ms since the epoch: when the running turn started, or the last one finished. Null when unknown. */
+  /** Ms since the epoch: when the running turn started, it asked the user, or the last turn finished. Null when unknown. */
   since: number | null;
 }
 
@@ -331,6 +476,12 @@ export interface VmOpenCodeSession {
 export interface Usage {
   used: number;
   total: number;
+}
+
+/** A folder on a VM, with everything in it. */
+export interface VmFolder {
+  path: string;
+  bytes: number;
 }
 
 /** One reading of an awake VM's resources. A part the VM could not report is null. */
@@ -366,12 +517,21 @@ export interface GpuStats {
 export interface VmInfo {
   id: string;
   name: string;
+  /** The user gave it this name, so it goes by it instead of by its repositories. */
+  named: boolean;
   provider: ProviderId;
   providerLabel: string;
   sandboxId: string | null;
+  /** The VM's own page at its provider, where VM Bridge knows its address. */
+  providerPage: string | null;
   size: VmSize;
-  /** The size, or the VM's own machine where it has one, such as "t3.large, spot". */
+  /**
+   * The size, after the provider behind ComputeSDK where there is one, or the machine for the user's own, such as
+   * "t3.large, spot".
+   */
   sizeLabel: string;
+  /** Why VM Bridge picked its provider and size. Null when it did not. */
+  reason: string | null;
   /** It runs on a machine the user already has (AWS): it starts rather than being created, and is freed, not deleted. */
   existingMachine: boolean;
   state: VmState;
@@ -380,6 +540,10 @@ export interface VmInfo {
   lastActivityAt: number | null;
   lastConnectedAt: number | null;
   lastSleptAt: number | null;
+  /** Minutes it sits idle before it sleeps. */
+  idleMinutes: number;
+  /** The user asked for it to sleep as soon as nothing runs on it. */
+  sleepWhenDone: boolean;
   /** When the idle timer will put the VM to sleep, if it is awake and idle. */
   sleepsAt: number | null;
   projects: string[];
@@ -389,19 +553,129 @@ export interface VmInfo {
   t3Version: string | null;
   /** T3 on the VM has not started with the current sign-ins and environment variables yet. */
   updatePending: boolean;
-  /** The T3 version the VM moves to once nothing runs on it, or when it wakes. Null when it runs the current one. */
+  /** The T3 version the VM moves to just before it next sleeps. Null when it runs the current one. */
   t3Update: { version: string; installing: boolean } | null;
   /** The latest resource reading while the VM is awake. */
   stats: VmStats | null;
+  /** Its highest readings over the last 7 days. Null: none was taken. */
+  peak: VmPeak | null;
   /** The VM has not got the installed skills or synced instructions yet. A sleeping VM gets them when it wakes. */
   skillsPending: boolean;
   /** The latest background failure on this VM not since put right, such as a failed sleep that may leave it running. */
   problem: string | null;
-  /** The link to watch the VM's screen live. Null for VMs without a screen; `url` is null while the link is off. */
-  watchLink: { url: string | null } | null;
   /** For VMs on spot instances: how likely the provider is to take it back. */
   spotRisk: SpotRisk | null;
+  cost: VmCost;
+  progress: VmProgress | null;
+  /** The largest folders that can be deleted, when a full disk kept the VM from waking. */
+  fullDisk: VmFolder[] | null;
+  /** The move to another provider this VM is in, or its last one while there is something to say about it. */
+  move: VmMove | null;
+  /** This is the old VM a move left asleep: where its work is now, such as "vm-3f2a1c on Daytona". It only waits to be deleted. */
+  movedTo: string | null;
+  /** This VM is new and being filled by a move: the name of the VM moving here. */
+  movingFrom: string | null;
+  /** Set once the user said they do not trust the VM: nothing wakes it, and what it held that needs replacing. */
+  distrusted?: { at: number; held: HeldCredential[] };
 }
+
+/** Something a VM was given that works outside it too. Its value never leaves VM Bridge's server. */
+export interface HeldCredential {
+  kind: "github" | "github-owner" | "env" | AgentKind;
+  /** The GitHub login, the owner a GitHub token is for, the sign-in's name or the variable's name. Empty for a sign-in no longer saved. */
+  name: string;
+  method: "classic" | "fine-grained" | AgentAuthMethod | null;
+  /** VM Bridge still uses a value the VM had. False once that value was replaced or removed. */
+  inUse: boolean;
+  /** How many other values of it the VM had, from before a change. */
+  earlier: number;
+  /** The saved sign-in to replace, for an agent's. */
+  profileId: string | null;
+}
+
+/** What a VM costs, estimated in US dollars as the Usage page does. */
+export interface VmCost {
+  /** Per hour in its current state, without storage billed per GiB. Null: the price is not known. */
+  hourly: number | null;
+  /** It is billed for its disk alone. */
+  diskOnly: boolean;
+  /** Since the start of this month, in VM Bridge's time zone. */
+  month: Estimate;
+}
+
+/** A VM as paired devices get it from `/api/vmbridge/vms`, with its projects by name. What it held is for the dashboard alone. */
+export type DeviceVm = Omit<VmInfo, "projects" | "distrusted"> & { projects: Pick<ProjectInfo, "id" | "title" | "url">[] };
+
+/**
+ * One line of what `/api/vmbridge/vms` answers while it makes, wakes, sleeps or deletes a VM. The last one is the VM, as
+ * it was for a deleted one, or the error.
+ */
+export type VmActionEvent = { step: string } | { detail: string } | { error: string } | { vm: DeviceVm };
+
+/**
+ * One line of what `POST /api/vmbridge/exec` answers, for `vmbridge exec`: how the VM gets ready, the command's output as
+ * it comes, then its exit code. An error instead means VM Bridge could not run it, or not to its end.
+ */
+export type ExecEvent = { step: string } | { detail: string } | { notice: string } | { stdout: string } | { stderr: string } | { exit: number } | { error: string };
+
+/** What a step of a VM's start waits on: its provider, the setup on the VM, or T3. */
+export type StartPart = "provider" | "vm" | "t3";
+
+export interface StartStep {
+  /** In a few plain words, such as "Starting T3". */
+  name: string;
+  part: StartPart;
+  ms: number;
+}
+
+/** A VM being created, woken or connected to now. */
+export interface VmProgress {
+  /** Every step so far with when it began, the last one still running. Never empty. */
+  steps: { name: string; startedAt: number }[];
+  /** How long this usually takes on the VM's provider. Null when unknown, as for a reconnect. */
+  usualMs: number | null;
+}
+
+/** A create, first start or wake of a VM that ended. */
+export interface VmStart {
+  /** When it ended. */
+  at: number;
+  kind: "create" | "start" | "wake";
+  durationMs: number;
+  /** In order. Empty for one from before VM Bridge kept them. */
+  steps: StartStep[];
+  /** Why it failed, during its last step. Null when it worked. */
+  error: string | null;
+}
+
+/** The highest memory and CPU readings of a VM, each from its own moment. Null: not known. */
+export interface VmPeak {
+  memory: Usage | null;
+  /** Share of its vCPUs, 0 to 1. */
+  cpu: number | null;
+}
+
+/** Where `vb port` finds a server: the VM, and the port it has there. */
+export interface VmPort {
+  vmId: string;
+  name: string;
+  port: number;
+}
+
+/** How much of a file `vb cp` sends or asks for at once. VM Bridge takes no larger request body. */
+export const copyPartBytes = 2 * 1024 * 1024;
+
+/** One line of what VM Bridge answers `vb cp`. The last one is what was asked for, or the error. */
+export type CopyEvent =
+  | { step: string }
+  | { detail: string }
+  | { error: string }
+  | { file: { size: number; mode: number; sha256: string } }
+  | { to: { id: string; path: string } }
+  | { done: true };
+
+/** What the thread ID of a `vb shell` starts with. T3 ties every terminal to a thread, and these belong to none. */
+export const shellThreadPrefix = "vb-shell-";
 
 /** Where an installed skill comes from: skills.sh, a folder on the machine running VM Bridge, or the dashboard. */
 export type SkillSource = "skills.sh" | "local" | "upload";
@@ -532,6 +806,10 @@ export interface Setup {
 export const agentKinds = ["codex", "claude", "opencode"] as const;
 export type AgentKind = (typeof agentKinds)[number];
 
+/** The agents `vb` opens in a worktree on a VM, such as `vb codex`. The dashboard manages no sign-ins for Pi, Grok Build and Droid. */
+export const launchKinds = [...agentKinds, "pi", "grok", "droid"] as const;
+export type LaunchKind = (typeof launchKinds)[number];
+
 /**
  * How a profile signs its agent in. `chatgpt`: Codex device sign-in. `setup-token`: `claude setup-token`.
  * `auth-token`: ANTHROPIC_AUTH_TOKEN, optionally sent to an Anthropic-compatible base URL. `api-key`: OpenCode key.
@@ -584,12 +862,43 @@ export interface GitHubAccount {
   warning?: string | null;
 }
 
+/** A GitHub App the user made for VM Bridge on one account. It gives VMs tokens that last an hour. */
+export interface GitHubAppInfo {
+  id: number;
+  name: string;
+  /** The account or organization it is on, whose repositories it can reach. */
+  owner: string;
+  avatarUrl: string;
+  /** Installed on GitHub, so VMs get its tokens. */
+  installed: boolean;
+  error: string | null;
+  /** GitHub's page to install it, and to choose its repositories later. */
+  installUrl: string;
+  settingsUrl: string;
+}
+
+/** GitHub's form that makes an app, filled in. The browser posts `manifest` to `action`. */
+export interface GitHubAppForm {
+  action: string;
+  manifest: string;
+}
+
+/** What a VM holding the repository gets for it: an app's one-hour token, the saved token, or nothing. */
+export interface GitHubRepositoryAccess {
+  /** `owner/name` */
+  repo: string;
+  access: "app" | "token" | "none";
+}
+
 export interface BridgeSettings {
   /** The name T3 shows for this machine. */
   machineName: string;
   /** The size new VMs on each provider get unless a repository rule picks one. Missing: the provider's default size. */
   vmSizes: Partial<Record<ProviderId, VmSize>>;
-  idleMinutes: number;
+  /** Minutes each provider's VMs sit idle before they sleep. Missing: the provider's default. */
+  providerIdleMinutes: Partial<Record<ProviderId, number>>;
+  /** VM Bridge picks the provider and size of new VMs. Repository rules still win. */
+  pickVms: boolean;
   t3Version: string | null;
   /** Set in T3 on every VM. */
   agentFeedback: AgentFeedbackMode;
@@ -616,8 +925,12 @@ export interface Overview {
   providers: ProviderInfo[];
   defaultProvider: ProviderId | null;
   repoRules: RepoRule[];
+  repoSetups: RepoSetup[];
   github: GitHubAccount | null;
   githubOwners: { owner: string; account: GitHubAccount }[];
+  githubApps: GitHubAppInfo[];
+  /** The GitHub repositories VM Bridge holds, once an app is installed. */
+  githubAccess: GitHubRepositoryAccess[];
   agents: AgentProfile[];
   /** Names of the environment variables every VM gets. Their values never leave VM Bridge's server. */
   env: string[];
@@ -637,7 +950,19 @@ export interface Overview {
   machine: boolean;
   /** Where the password is changed instead of the dashboard, such as a Worker's secret. Null when the dashboard changes it. */
   passwordSource: string | null;
+  /** The fewest characters a new password can have, and whether the internet can try the one in use, a shorter one. */
+  password: { minLength: number; short: boolean };
   budget: BudgetStatus;
+  notifications: NotificationAddress | null;
+}
+
+export const notificationKinds = ["ntfy", "slack", "webhook"] as const;
+export type NotificationKind = (typeof notificationKinds)[number];
+
+/** Where VM Bridge tells the user about threads. The address is a secret: only its host leaves VM Bridge's server. */
+export interface NotificationAddress {
+  kind: NotificationKind;
+  host: string;
 }
 
 /** The monthly budget and this month's estimated spend against it. */
@@ -653,14 +978,10 @@ export interface BudgetStatus {
   level: "ok" | "warning" | "over";
 }
 
-export type Currency = "USD" | "EUR";
-
-/** A provider's published prices for the machines VM Bridge creates. Null: the provider does not publish it. */
+/** A provider's published prices, in US dollars, for the machines VM Bridge creates. Null: the provider does not publish it. */
 export interface ProviderPricing {
   provider: ProviderId;
   label: string;
-  /** The currency the provider publishes its prices in. Estimates convert them to US dollars. */
-  currency: Currency;
   /** The pricing page the numbers come from. */
   source: string;
   /** When they were read from it, YYYY-MM-DD. */
@@ -694,7 +1015,7 @@ export interface Estimate {
 export interface VmUsage {
   vmId: string;
   name: string;
-  provider: ProviderId;
+  provider: PastProviderId;
   size: VmSize;
   /** The machine it ran on, when its provider prices each VM on its own, such as "t3.large, spot". */
   machine: string | null;
@@ -708,23 +1029,45 @@ export interface VmUsage {
 }
 
 export interface ProviderUsage {
-  provider: ProviderId;
+  provider: PastProviderId;
   awakeMs: number;
   asleepMs: number;
   estimate: Estimate;
 }
 
-/** Awake time of the VMs holding a repository. A VM holding several counts for each. */
+/** A repository's share of its VMs' time and cost: by the turns each VM ran for it, or even when a VM ran none. */
 export interface RepoUsage {
-  /** `owner/name` for GitHub, else the URL. */
-  repo: string;
+  /** `owner/name` for GitHub, else the URL. Null: turns without a repository, and VMs that held none. */
+  repo: string | null;
   awakeMs: number;
   vms: number;
+  estimate: Estimate;
+}
+
+/** A thread's share of its VMs' cost, by its share of the turns they ran. */
+export interface ThreadUsage {
+  threadId: string;
+  /** Null: the thread or its VM was deleted since. */
+  title: string | null;
+  repo: string | null;
+  turns: number;
+  estimate: Estimate;
+}
+
+/** The report's hours at the prices of another provider the user added, where that is cheaper. */
+export interface HoursElsewhere {
+  provider: ProviderId;
+  /** VMs compared: those with a size `provider` has too, at the same vCPUs and memory. */
+  vms: number;
+  /** What their hours cost where they ran. */
+  current: Estimate;
+  /** What the same hours would cost there, in US dollars. */
+  there: number;
 }
 
 /** Base snapshots or sleep checkpoints kept on one provider. */
 export interface SnapshotUsage {
-  provider: ProviderId;
+  provider: PastProviderId;
   kind: "base" | "checkpoint";
   count: number;
   /** Total time they were kept. */
@@ -738,23 +1081,19 @@ export interface UsageReport {
   prices: ProviderPricing[];
   providers: ProviderUsage[];
   vms: VmUsage[];
+  /** Most expensive first. Together they cost `total`. */
   repos: RepoUsage[];
+  /** The ten most expensive. */
+  threads: ThreadUsage[];
+  /** Where the same hours would cost the least. Null: nowhere the user added is cheaper, or nothing compares. */
+  elsewhere: HoursElsewhere | null;
   snapshots: SnapshotUsage[];
   total: Estimate;
-  /** The fixed rate euro prices convert to US dollars at. */
-  eurUsd: ExchangeRate;
-}
-
-/** US dollars per euro, from `source` on `asOf` (YYYY-MM-DD). */
-export interface ExchangeRate {
-  rate: number;
-  source: string;
-  asOf: string;
 }
 
 /** One provider's time and estimated cost on one day. */
 export interface ProviderDay {
-  provider: ProviderId;
+  provider: PastProviderId;
   awakeMs: number;
   asleepMs: number;
   estimate: Estimate;
@@ -773,12 +1112,12 @@ export interface AnalyticsDay {
   threads: number;
   turns: number;
   /** Provider null: the error names no provider or VM. */
-  errors: { provider: ProviderId | null; count: number }[];
+  errors: { provider: PastProviderId | null; count: number }[];
 }
 
 /** VMs created, woken and put to sleep on one provider. Times are medians, null when none was timed. */
 export interface ProviderActivity {
-  provider: ProviderId;
+  provider: PastProviderId;
   created: number;
   deleted: number;
   wakes: number;
@@ -792,7 +1131,7 @@ export interface ProviderActivity {
 }
 
 export interface SizeActivity {
-  provider: ProviderId;
+  provider: PastProviderId;
   size: VmSize;
   /** Such as "4 vCPU, 16 GB". */
   label: string;
@@ -812,6 +1151,7 @@ export interface RepoActivity {
 export interface AgentActivity {
   /** Display name, such as Codex. */
   agent: string;
+  /** Its name, as `VmSession.model` has it. */
   model: string | null;
   threads: number;
   turns: number;
@@ -839,6 +1179,8 @@ export interface TrafficEvent {
   operation: string;
   clientId?: string;
   vmId?: string;
+  /** The VM's name then, for once it is deleted. Not on requests. */
+  vmName?: string;
   provider?: ProviderId;
   status?: "ok" | "error";
   /** Why it failed, or why a device's connection ended. */
@@ -874,7 +1216,7 @@ export interface OpenCodeConnection {
   pairing: { code: string; urls: string[]; expiresInSeconds: number } | null;
 }
 
-/** One line of `POST /api/vmbridge/opencode`'s answer, for `vmbridge opencode`: a step, a warning, then ready or an error. */
+/** One line of `POST /api/vmbridge/<agent>`'s answer, for `vmbridge opencode` and its like for other agents: a step, a warning, then ready or an error. */
 export type OpenCodeLaunchEvent =
   | { step: string }
   /** What the current step is doing now, such as which part of a wake. The next step replaces it. */
@@ -883,7 +1225,7 @@ export type OpenCodeLaunchEvent =
   | { error: string }
   | {
       ready: {
-        /** The OpenCode address, under the VM Bridge address the request went to. */
+        /** The agent's address, under the VM Bridge address the request went to. */
         path: string;
         password: string;
         projectId: string;
@@ -894,7 +1236,7 @@ export type OpenCodeLaunchEvent =
         vm: string;
         /** The VM's provider, as people know it, such as "Boat". */
         provider: string;
-        /** The worktree's name, which `DELETE /api/vmbridge/opencode` takes with the two ids to remove it. */
+        /** The worktree's name, which `DELETE /api/vmbridge/<agent>` takes with the two ids to remove it. */
         name: string;
         /** The worktree on the VM. */
         directory: string;
@@ -903,8 +1245,24 @@ export type OpenCodeLaunchEvent =
         base: string | null;
         /** The OpenCode session last prompted in it, when it was opened again and has one. */
         sessionId: string | null;
+        /** Where an agent without a server of its own runs, such as Claude Code. */
+        terminal?: AgentTerminal;
       };
     };
+
+/** A terminal on the VM an agent runs in, reached with T3's terminal requests at the ready event's `path`. */
+export interface AgentTerminal {
+  threadId: string;
+  terminalId: string;
+  /** The worktree, as clients name it. */
+  cwd: string;
+  /** Starts the agent from the terminal's shell, in the shell's place. */
+  command: string;
+  /** What the terminal prints just before the agent's own output. Everything up to it is the shell's. */
+  marker: string;
+  /** The agent's process when it already runs in the terminal. The shell that starts it has the same one. */
+  pid: number | null;
+}
 
 /** A pull request on GitHub, by the state it shows there. */
 export interface PullRequest {
@@ -931,15 +1289,19 @@ export interface OpenCodeWorktreeStatus {
   ports: number[];
 }
 
-/** A worktree `vmbridge opencode resume` can open again, as `GET /api/vmbridge/opencode?remote=` lists them. */
+/** A worktree `vmbridge resume` can open again, as `GET /api/vmbridge/worktrees?remote=` lists them. */
 export interface OpenCodeWorktree {
   name: string;
-  /** The branch it is on, as its VM last said. It starts as `opencode/<name>`, and an agent may switch it. */
+  /** The agent it was made for, which opens it again. */
+  agent: LaunchKind;
+  /** The branch it is on, as its VM last said. It starts as `<agent>/<name>`, and an agent may switch it. */
   branch: string;
   base: string | null;
   vm: string;
   /** Whether its VM sleeps, so opening it wakes the VM first. */
   asleep: boolean;
+  /** Whether the agent works on its own now or waits for the user. Null while the VM sleeps or has not said. */
+  state: "working" | "waiting" | null;
   /** The branch's pull request on GitHub, when it has one and VM Bridge could ask. */
   pullRequest: PullRequest | null;
   /** The start of the last prompt in it. */
@@ -949,7 +1311,7 @@ export interface OpenCodeWorktree {
   lastUsedAt: string;
 }
 
-/** `GET /api/vmbridge/opencode?remote=`: the repository's project and its worktrees, last used first. */
+/** `GET /api/vmbridge/worktrees?remote=`: the repository's project and its worktrees, last used first. `/api/vmbridge/opencode` and its like answer one agent's. */
 export interface OpenCodeWorktrees {
   project: string | null;
   worktrees: OpenCodeWorktree[];
@@ -957,4 +1319,55 @@ export interface OpenCodeWorktrees {
 
 export interface ApiError {
   error: string;
+}
+
+/** What the record of sign-ins, devices and secrets says happened. */
+export type AccessAction =
+  | "signed-in"
+  | "sign-in-failed"
+  | "signed-out"
+  | "browser-ended"
+  | "password-changed"
+  | "link-created"
+  | "link-removed"
+  | "device-paired"
+  | "token-created"
+  | "device-changed"
+  | "device-removed"
+  | "project-password-shown"
+  | "project-password-changed"
+  | "secret-changed"
+  | "secret-removed"
+  | "vm-distrusted"
+  | "vm-trusted";
+
+export interface AccessEvent {
+  id: number;
+  at: number;
+  action: AccessAction;
+  /** What it was about, by name: a device, a project or a secret. Never the secret itself. */
+  subject: string | null;
+  /** The browser or terminal it came from. */
+  device: string | null;
+  address: string | null;
+  /** Failed sign-ins close together from one address are one event, with how many there were. */
+  count: number;
+}
+
+/** A browser signed in to the dashboard. */
+export interface SignedInBrowser {
+  id: string;
+  /** Such as "Chrome on Mac". Null for one signed in before VM Bridge noted it. */
+  name: string | null;
+  address: string | null;
+  signedInAt: number;
+  lastUsedAt: number | null;
+  /** The browser asking. */
+  current: boolean;
+}
+
+export interface AccessReport {
+  browsers: SignedInBrowser[];
+  /** The newest first. */
+  events: AccessEvent[];
 }
