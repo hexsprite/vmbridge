@@ -294,7 +294,8 @@ export function Confirm({
 /** What deleting a VM loses. It names the repositories on it, as several can share one VM. */
 function deleteWarning(vm: VmInfo, projects: ProjectInfo[]) {
   if (vm.movedTo && !vm.existingMachine) return `Everything in /workspace moved to ${vm.movedTo}. Files elsewhere on this VM are lost.`;
-  if (vm.existingMachine) return releaseWarning(vm.provider);
+  // Its next VM would get the current sign-ins on the same machine.
+  if (vm.existingMachine) return `${releaseWarning(vm.provider)}${vm.distrusted ? " A new VM can then use this machine. If you do not trust it, take it off your list in Accounts first." : ""}`;
   const lost = "Its disk and any work that is not pushed are lost.";
   if (projects.length === 0) return lost;
   // Two repositories with the same name, from different owners, get their owner's name too.

@@ -9,7 +9,7 @@
 // the old one is used again. Each step is saved before it starts, so whatever ends a move before the exchange, a
 // failure, a cancel or a restart of VM Bridge, is put right the same way (`undo`), from what is saved.
 import type { ProviderId, VmMove, VmSize } from "@vmbridge/contracts";
-import { message, type Fleet } from "./fleet.ts";
+import { message, NotTrusted, type Fleet } from "./fleet.ts";
 import type { Commands } from "./gateway/exec.ts";
 import type { Hub } from "./gateway/hub.ts";
 import { isWorking, str, threadsOf, type Row, type Shell } from "./gateway/types.ts";
@@ -183,6 +183,7 @@ export class Moves {
     const vm = this.store.vm(vmId);
     if (!vm?.sandboxId || vm.state === "gone") throw new MoveRefused("This VM has nothing to move.");
     if (this.fleet.temporary(vmId)) throw new MoveRefused(`${vm.name} was made for one command and goes after it.`);
+    if (vm.distrustedAt !== null) throw new MoveRefused(new NotTrusted(vm.name).message);
     if (vm.movedTo) throw new MoveRefused(`${vm.name} already moved. Move the VM that has its work now.`);
     return vm;
   }
@@ -272,10 +273,11 @@ export class Moves {
     this.traffic.record({ kind: "system", operation, vmId, status: "error", reason: message(error) });
   }
 
-  /** A VM's machine, whether or not this VM Bridge made or woke it. */
+  /** A VM's machine, whether or not this VM Bridge made or woke it. Never one the user does not trust, not even to tidy up there. */
   private async machine(vmId: string): Promise<Box> {
     const vm = this.store.vm(vmId);
     if (!vm?.sandboxId) throw new Error("The VM has no machine.");
+    if (vm.distrustedAt !== null) throw new NotTrusted(vm.name);
     return this.fleet.driver(vm.provider).connect(vm.sandboxId);
   }
 
@@ -321,7 +323,7 @@ export class Moves {
       }
     }, keepAliveMs);
     try {
-      await this.fleet.install(target, vm, signal);
+      await this.fleet.install(made.id, target, vm, signal);
       const aside = `before-${made.id}`;
       const room = await this.makeRoom(target, providers[provider].existingMachines ? aside : null);
       if (room.files.length) throw new Error(`The machine on ${label} already has files in ${checkoutRoot}: ${some(room.files)}. Move or delete them there first.`);
@@ -333,7 +335,9 @@ export class Moves {
       }
 
       const { box: source, shell } = await this.detach(vmId, label, signal);
+      signal.throwIfAborted();
       await stopPrograms(source);
+      signal.throwIfAborted();
       this.step(vmId, "copying");
       const folders: { from: Folder; to: Folder }[] = [];
       const workspace = { path: checkoutRoot, skip: [...skip, `.vmbridge/${aside}`, ...packages] };

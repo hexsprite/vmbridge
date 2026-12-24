@@ -26,6 +26,7 @@ describe("a dev server on a VM", () => {
   const seen: { path: string; headers: Record<string, string>; body: string }[] = [];
   const touched: string[] = [];
   let preview: "up" | "asleep" | "down" = "up";
+  let distrustedAt = 0;
   const dev = Bun.serve<Record<string, string>>({
     hostname: "127.0.0.1",
     port: 0,
@@ -33,6 +34,7 @@ describe("a dev server on a VM", () => {
       const { pathname, search } = new URL(request.url);
       if (pathname === "/hmr") return server.upgrade(request, { data: Object.fromEntries(request.headers) }) ? undefined : new Response(null, { status: 400 });
       seen.push({ path: pathname + search, headers: Object.fromEntries(request.headers), body: await request.text() });
+      if (pathname === "/stream") return new Response(new ReadableStream({ start: (controller) => controller.enqueue("first") }));
       if (pathname === "/login") {
         const headers = new Headers({ location: "http://localhost:5173/home?a=1" });
         for (const cookie of ["app=1; Domain=oc.example.com; Path=/", "vmb_port=stolen"]) headers.append("set-cookie", cookie);
@@ -46,7 +48,7 @@ describe("a dev server on a VM", () => {
 
   const make = (domain?: string) =>
     new VmPorts(
-      { encryption: testEncryption },
+      { encryption: testEncryption, lastDistrusted: (id) => (id === vm ? distrustedAt : 0) },
       {
         portPreview: async () => (preview === "asleep" ? null : { url: preview === "up" ? `http://127.0.0.1:${dev.port}` : "http://127.0.0.1:1", headers: { "x-preview": "private" } }),
         openSocket,
@@ -131,6 +133,32 @@ describe("a dev server on a VM", () => {
     const accept = (_: Request, viewer: Viewer) => void viewer.opened({ send: (data) => got.resolve(String(data)), sendText: (data) => got.resolve(data), close() {} });
     await ports.fetch(request, portTarget(url)!, accept);
     expect(JSON.parse(await got.promise)).toMatchObject({ "sec-websocket-protocol": "vite-hmr", cookie: "app=1", "x-preview": "private" });
+  });
+
+  test("ends with every page, socket and link once the VM is not trusted, for good", async () => {
+    const { cookie } = await signIn();
+    const unused = new URL((await ports.link(vm, 5173, dashboard))!);
+    const stream = await ask("/stream", { cookie });
+    const reader = stream.body!.getReader();
+    expect(new TextDecoder().decode((await reader.read()).value)).toBe("first");
+    const [opened, closed] = [Promise.withResolvers<void>(), Promise.withResolvers<number>()];
+    const url = new URL(`http://${host()}/hmr`);
+    const request = new Request(url.href, { headers: { upgrade: "websocket", cookie, origin: `http://${host()}` } });
+    await ports.fetch(request, portTarget(url)!, (_, viewer) => void viewer.opened({ send: () => opened.resolve(), sendText: () => opened.resolve(), close: (code) => closed.resolve(code!) }));
+    await opened.promise;
+    try {
+      distrustedAt = Date.now();
+      ports.end(vm);
+      expect(await closed.promise).toBe(1001);
+      await expect(reader.read()).rejects.toThrow();
+      // The user trusts it again: what was opened before stays closed, and a new link works.
+      await Bun.sleep(2);
+      expect((await ask("/", { cookie })).status).toBe(403);
+      expect((await ask(unused.pathname + unused.search)).status).toBe(403);
+      expect((await ask("/", { cookie: (await signIn()).cookie })).status).toBe(200);
+    } finally {
+      distrustedAt = 0;
+    }
   });
 
   test("says when the VM sleeps or nothing answers, without the preview's address", async () => {

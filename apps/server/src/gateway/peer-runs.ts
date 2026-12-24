@@ -57,7 +57,7 @@ export async function preparePeerRun(
     if (!provider) throw new Error("Prepare a machine for this run first.");
     const temporary = settings.get("temporaryVms");
     const candidates = store.vms().filter((vm) => vm.id !== source && vm.provider === provider && (!run.vmId || vm.id === run.vmId) &&
-      (vm.state === "ready" || vm.state === "sleeping") && vm.sandboxId && !fleet.leased(vm.id) && !(vm.id in temporary));
+      (vm.state === "ready" || vm.state === "sleeping") && vm.distrustedAt === null && vm.sandboxId && !fleet.leased(vm.id) && !(vm.id in temporary));
     const ranked = (id: string) => Number(project?.vms.some((row) => row.vmId === id) ?? false) * 2 + Number(!!fleet.backend(id));
     candidates.sort((a, b) => ranked(b.id) - ranked(a.id) || a.id.localeCompare(b.id));
     target = candidates[0]?.id;
@@ -92,7 +92,7 @@ export async function prepareRunRequest(hub: Hub, clientId: string, request: Req
   const authorized = () => hub.managesLinks(clientId);
   if (!authorized()) return Response.json({ error: "This device cannot manage links." }, { status: 403 });
   if (request.method === "GET") {
-    const machines = hub.store.vms().filter((vm) => vm.state !== "gone" && !vm.movedTo)
+    const machines = hub.store.vms().filter((vm) => vm.state !== "gone" && !vm.movedTo && vm.distrustedAt === null)
       .map(({ id, name, provider, state }) => ({ id, name, provider, state }));
     return Response.json({ providers: hub.settings.get("providers"), machines });
   }

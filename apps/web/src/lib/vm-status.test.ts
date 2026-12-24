@@ -207,6 +207,7 @@ test("a VM that moves says how far it is, and the old one that it is only kept",
   const old = vm({ state: "sleeping", movedTo: "vm-a on Daytona", projects: [] });
   expect(status(old)).toEqual(["Old VM, asleep", "Moved to vm-a on Daytona"]);
   expect([canWake(old), canMove(old), nextAction(old)]).toEqual([false, false, "delete"]);
+  expect(canMove(vm({ state: "sleeping", distrusted: { at: 1, held: [] } }))).toBe(false);
   // It would not sleep: neither a wake nor another try at creating it is offered.
   const awake = vm({ ...old, state: "error", lastConnectedAt: 2, lastSleptAt: 1 });
   expect([startAction(awake), nextAction(awake)]).toEqual([null, "sleep"]);

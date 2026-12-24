@@ -821,6 +821,12 @@ bun run compile        # dist/vmbridge
                   "Requests to VMs refuse redirects, so a token can never be sent to another site.",
                 ]}
               />
+              <p>
+                If an agent ran something you don&apos;t trust, choose <strong>I don&apos;t trust this VM</strong> in the VM&apos;s menu. VM Bridge
+                stops the VM, never wakes it and sends it nothing more. It then lists every token, sign-in and variable the VM held, by name, with
+                where to revoke each one and a field for the new value. Nothing on the VM is deleted. On your own machine over SSH, it stops T3 and
+                OpenCode, and the machine stays on.
+              </p>
             </Section>
 
             <Section id="encryption" title="Encryption">

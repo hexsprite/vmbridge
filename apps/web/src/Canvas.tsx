@@ -46,6 +46,7 @@ import { ago, api, useTick } from "./api.ts";
 import { Logo, ProjectIcon, ProviderLogo } from "./brand.tsx";
 import { SizeOption } from "./price.tsx";
 import { CopyButton } from "./CopyButton.tsx";
+import { DistrustButton, DistrustItem } from "./Distrust.tsx";
 import { VmLogsLink } from "./Logs.tsx";
 import { LargestFolders } from "./LargestFolders.tsx";
 import { MoveStatus, openMove } from "./MoveVm.tsx";
@@ -593,6 +594,7 @@ function CanvasMenu({
               </ContextMenuItem>
             )}
             <ContextMenuSeparator />
+            <DistrustItem vm={target} />
             <ContextMenuItem variant="destructive" disabled={moving(target)} onSelect={() => onAct("delete", [target])}>
               <HugeiconsIcon icon={Delete02Icon} strokeWidth={1.75} />
               {removeLabel([target])}
@@ -927,11 +929,11 @@ export function VmDetails({
           </ItemGroup>
         </section>
         <RecentStarts vm={vm} />
-        {canSleep(vm) && <VmT3 vm={vm} busy={busy} onRestart={() => onAct("restart", [vm])} />}
+        {canSleep(vm) && !vm.distrusted && <VmT3 vm={vm} busy={busy} onRestart={() => onAct("restart", [vm])} />}
         <VmLogsLink vm={vm} />
       </div>
       <Separator />
-      <footer className="flex gap-2 p-4">
+      <footer className="flex flex-wrap gap-2 p-4">
         {start && (
           <Button variant={vm.state === "error" ? "default" : "outline"} size="lg" className="flex-1" disabled={busy} onClick={() => onAct(start, [vm])}>
             <HugeiconsIcon icon={PowerIcon} data-icon="inline-start" strokeWidth={1.75} />
@@ -948,6 +950,7 @@ export function VmDetails({
           <HugeiconsIcon icon={Delete02Icon} data-icon="inline-start" strokeWidth={1.75} />
           {removeLabel([vm])}
         </Button>
+        <DistrustButton vm={vm} />
       </footer>
     </aside>
   );

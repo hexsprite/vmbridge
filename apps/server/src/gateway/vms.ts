@@ -55,7 +55,7 @@ export function vmRoutes(deps: Deps) {
 
   const listed = (): DeviceVm[] => {
     const { vms, projects } = overview();
-    return vms.map((vm) => ({
+    return vms.map(({ distrusted: _held, ...vm }) => ({
       ...vm,
       projects: projects.filter(({ id }) => vm.projects.includes(id)).map(({ id, title, url }) => ({ id, title, url })),
     }));

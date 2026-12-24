@@ -105,6 +105,11 @@ export function openBridge(runtime: BridgeRuntime) {
     runtime.openCodeDomain,
   );
   const ports = new VmPorts(store, fleet, rpc.localServers, runtime.openCodeDomain);
+  fleet.on("distrusted", (vmId) => {
+    ports.end(vmId);
+    // Its move ends, which deletes the copy it was filling.
+    if (fleet.moving(vmId)) void moves.dismiss(vmId).catch(() => {});
+  });
   const auth = new DashboardAuth(db, secrets, runtime.passwords);
   return { settings, encryption, key, secrets, store, traffic, agents, skills, fleet, boat, stats, openCodeSessions, pullRequests, usage, budget, facts, hub, moves, notifications, gateway, commands, opencode, ports, clients, auth };
 }

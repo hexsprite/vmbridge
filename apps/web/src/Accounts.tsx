@@ -904,6 +904,8 @@ export function AgentSection({ agent, profiles, collapsed }: { agent: AgentKind;
 interface FormProps {
   onDone: () => void;
   onCancel?: () => void;
+  /** The saved sign-in the new one takes the place of, keeping its name and method. */
+  replaces?: string;
 }
 
 function NameField({ id, value, onChange }: { id: string; value: string; onChange: (value: string) => void }) {
@@ -930,7 +932,7 @@ function FormButtons({ busy, disabled, label, onCancel }: { busy: boolean; disab
   );
 }
 
-function CodexForm({ onDone, onCancel }: FormProps) {
+export function CodexForm({ onDone, onCancel, replaces }: FormProps) {
   const [name, setName] = useState("");
   const [login, setLogin] = useState<CodexLogin | null>(null);
   const action = useAction();
@@ -995,17 +997,17 @@ function CodexForm({ onDone, onCancel }: FormProps) {
       className="flex flex-col gap-6"
       onSubmit={(event) => {
         event.preventDefault();
-        void action.run(async () => setLogin(await api<CodexLogin>("/codex-login", { body: { name: name.trim() } })));
+        void action.run(async () => setLogin(await api<CodexLogin>("/codex-login", { body: { name: name.trim(), replaces } })));
       }}
     >
-      <NameField id="codex-name" value={name} onChange={setName} />
+      {!replaces && <NameField id="codex-name" value={name} onChange={setName} />}
       {action.error && <FieldError>{action.error}</FieldError>}
       <FormButtons busy={action.busy} label="Sign in with ChatGPT" onCancel={onCancel} />
     </form>
   );
 }
 
-function ClaudeForm({ onDone, onCancel }: FormProps) {
+export function ClaudeForm({ onDone, onCancel, replaces }: FormProps) {
   const [method, setMethod] = useState<"sign-in" | "auth-token">("sign-in");
   const [name, setName] = useState("");
   const [token, setToken] = useState("");
@@ -1032,7 +1034,7 @@ function ClaudeForm({ onDone, onCancel }: FormProps) {
           void action
             .run(async () => {
               try {
-                await api(`/claude-login/${login.id}`, { body: { code: code.trim(), name: name.trim() } });
+                await api(`/claude-login/${login.id}`, { body: { code: code.trim(), name: name.trim(), replaces } });
               } catch (error) {
                 // The server ends a sign-in once Claude sees its code, so the next try starts fresh.
                 setLogin(null);
@@ -1090,34 +1092,38 @@ function ClaudeForm({ onDone, onCancel }: FormProps) {
         void action.run(() => api("/agents", { body })).then(saved);
       }}
     >
-      <RadioGroup value={method} onValueChange={(value) => setMethod(value as typeof method)} className="grid gap-2 sm:grid-cols-2">
-        {methods.map((entry) => (
-          <FieldLabel key={entry.id} htmlFor={`claude-${entry.id}`}>
-            <Field orientation="horizontal">
-              <FieldContent>
-                <FieldTitle>{entry.title}</FieldTitle>
-                <FieldDescription>{entry.description}</FieldDescription>
-              </FieldContent>
-              <RadioGroupItem value={entry.id} id={`claude-${entry.id}`} />
-            </Field>
-          </FieldLabel>
-        ))}
-      </RadioGroup>
-      <FieldGroup>
-        <NameField id="claude-name" value={name} onChange={setName} />
-        {method === "auth-token" && (
-          <>
-            <Field data-invalid={Boolean(action.error)}>
-              <FieldLabel htmlFor="claude-token">ANTHROPIC_AUTH_TOKEN</FieldLabel>
-              <Input id="claude-token" className="h-9" type="password" autoComplete="off" value={token} onChange={(event) => setToken(event.target.value)} />
-            </Field>
-            <Field>
-              <FieldLabel htmlFor="claude-base-url">ANTHROPIC_BASE_URL</FieldLabel>
-              <Input id="claude-base-url" className="h-9" value={baseUrl} onChange={(event) => setBaseUrl(event.target.value)} placeholder="https://api.anthropic.com" autoComplete="off" />
-            </Field>
-          </>
-        )}
-      </FieldGroup>
+      {!replaces && (
+        <>
+          <RadioGroup value={method} onValueChange={(value) => setMethod(value as typeof method)} className="grid gap-2 sm:grid-cols-2">
+            {methods.map((entry) => (
+              <FieldLabel key={entry.id} htmlFor={`claude-${entry.id}`}>
+                <Field orientation="horizontal">
+                  <FieldContent>
+                    <FieldTitle>{entry.title}</FieldTitle>
+                    <FieldDescription>{entry.description}</FieldDescription>
+                  </FieldContent>
+                  <RadioGroupItem value={entry.id} id={`claude-${entry.id}`} />
+                </Field>
+              </FieldLabel>
+            ))}
+          </RadioGroup>
+          <FieldGroup>
+            <NameField id="claude-name" value={name} onChange={setName} />
+            {method === "auth-token" && (
+              <>
+                <Field data-invalid={Boolean(action.error)}>
+                  <FieldLabel htmlFor="claude-token">ANTHROPIC_AUTH_TOKEN</FieldLabel>
+                  <Input id="claude-token" className="h-9" type="password" autoComplete="off" value={token} onChange={(event) => setToken(event.target.value)} />
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor="claude-base-url">ANTHROPIC_BASE_URL</FieldLabel>
+                  <Input id="claude-base-url" className="h-9" value={baseUrl} onChange={(event) => setBaseUrl(event.target.value)} placeholder="https://api.anthropic.com" autoComplete="off" />
+                </Field>
+              </>
+            )}
+          </FieldGroup>
+        </>
+      )}
       {action.error && <FieldError>{action.error}</FieldError>}
       <FormButtons
         busy={action.busy}

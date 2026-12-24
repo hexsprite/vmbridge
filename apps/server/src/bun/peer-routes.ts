@@ -82,7 +82,7 @@ export class PrivatePeers implements PeerRoutes {
     for (const route of this.routes()) {
       if (route.source !== id && route.target !== id) continue;
       this.clearGrants(route.port);
-      if (!vm || vm.state === "gone" || !route.bearerHash) this.remove(route.source, route.environmentId);
+      if (!vm || vm.state === "gone" || vm.distrustedAt !== null || !route.bearerHash) this.remove(route.source, route.environmentId);
       else if (route.source === id) this.running.get(route.port)?.source.abort();
       else this.running.get(route.port)?.target?.lifetime.abort();
     }
@@ -122,7 +122,7 @@ export class PrivatePeers implements PeerRoutes {
 
   supported(source: string) {
     const vm = this.hub.store.vm(source);
-    return !this.closed && Boolean(vm?.sandboxId && vm.state !== "gone");
+    return !this.closed && Boolean(vm?.sandboxId && vm.state !== "gone" && vm.distrustedAt === null);
   }
 
   async local() {

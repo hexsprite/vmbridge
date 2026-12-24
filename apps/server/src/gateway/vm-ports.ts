@@ -44,9 +44,11 @@ const fromDashboard = () => htmlPage(403, "Open this from the dashboard", "<p>Op
 
 export class VmPorts {
   private readonly tickets = new Map<string, Target & { expires: number }>();
+  /** Aborted to end what is open to each VM's ports. */
+  private readonly ends = new Map<string, AbortController>();
 
   constructor(
-    private readonly store: Pick<Store, "encryption">,
+    private readonly store: Pick<Store, "encryption" | "lastDistrusted">,
     private readonly fleet: Pick<Fleet, "portPreview" | "openSocket" | "touch" | "lease">,
     private readonly servers: Pick<LocalServers, "portsOf">,
     private readonly domain?: string,
@@ -73,6 +75,18 @@ export class VmPorts {
     return `${origin}${openPath}?ticket=${ticket}`;
   }
 
+  /** Ends every page and socket open to a VM's ports, as once the user does not trust it. */
+  end(vmId: string) {
+    this.ends.get(vmId)?.abort();
+    this.ends.delete(vmId);
+  }
+
+  private endSignal(vmId: string) {
+    const end = this.ends.get(vmId) ?? new AbortController();
+    this.ends.set(vmId, end);
+    return end.signal;
+  }
+
   private sign({ vmId, port }: Target, expires: number) {
     return this.store.encryption.fingerprint(`vm port:${vmId}:${port}:${expires}`);
   }
@@ -81,13 +95,14 @@ export class VmPorts {
     const value = request.headers.get("cookie")?.match(new RegExp(`(?:^|;\\s*)${portCookie}=(\\d+)\\.([a-f0-9]{64})(?:;|$)`));
     if (!value) return false;
     const expires = Number(value[1]);
-    return expires > Date.now() && timingSafeEqual(Buffer.from(value[2]!), Buffer.from(this.sign(target, expires)));
+    // One from before the VM was marked as not trusted stays ended, also when it is trusted again.
+    return expires > Date.now() && expires - sessionMs > this.store.lastDistrusted(target.vmId) && timingSafeEqual(Buffer.from(value[2]!), Buffer.from(this.sign(target, expires)));
   }
 
   private signIn(url: URL, target: Target) {
     const key = url.searchParams.get("ticket") ?? "";
     const ticket = this.tickets.get(key);
-    if (!ticket || ticket.expires <= Date.now() || ticket.vmId !== target.vmId || ticket.port !== target.port) return fromDashboard();
+    if (!ticket || ticket.expires <= Date.now() || ticket.expires - ticketMs <= this.store.lastDistrusted(target.vmId) || ticket.vmId !== target.vmId || ticket.port !== target.port) return fromDashboard();
     this.tickets.delete(key);
     const expires = Date.now() + sessionMs;
     // Its domain is always HTTPS, also when a proxy in front of VM Bridge ends the TLS.
@@ -102,8 +117,10 @@ export class VmPorts {
     const { vmId, port } = target;
     if (url.pathname === openPath) return this.signIn(url, target);
     if (vmPorts.includes(port) || foreign(request, url) || !this.signedIn(request, target)) return fromDashboard();
+    const end = this.endSignal(vmId);
     const nothing = htmlPage(502, `Nothing answered on port ${port}`, "<p>The server may have stopped, or still be starting. Reload to try again.</p>");
     const preview = await this.fleet.portPreview(vmId, port).catch(() => undefined);
+    if (end.aborted) return fromDashboard();
     if (preview === null) return htmlPage(503, "This VM is asleep", "<p>Wake it in the VM Bridge dashboard, then start the server again if it has stopped.</p>");
     if (!preview) return nothing;
     const path = url.pathname + url.search;
@@ -114,11 +131,13 @@ export class VmPorts {
       const headers = { ...preview.headers };
       const cookies = appCookies(request);
       if (cookies && !Object.keys(headers).some((name) => name.toLowerCase() === "cookie")) headers.cookie = cookies;
-      const { viewer } = previewRelay(
+      const { viewer, end: close } = previewRelay(
         () => this.fleet.openSocket(socket, headers, 15_000, protocols),
-        () => {},
+        () => end.removeEventListener("abort", stop),
         () => this.fleet.touch(vmId),
       );
+      const stop = () => close(1001, "The VM was cut off");
+      end.addEventListener("abort", stop, { once: true });
       return relay(request, viewer) ?? undefined;
     }
     const local = `http://localhost:${port}`;
@@ -130,9 +149,9 @@ export class VmPorts {
     const release = this.fleet.lease(vmId, { touch: false });
     let response: Response;
     try {
-      response = await fetchDevServer(new Request(request, { headers }), preview, path, request.signal);
+      response = await fetchDevServer(new Request(request, { headers }), preview, path, AbortSignal.any([request.signal, end]));
     } catch {
-      return nothing;
+      return end.aborted ? fromDashboard() : nothing;
     } finally {
       release();
     }

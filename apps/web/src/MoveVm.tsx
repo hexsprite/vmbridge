@@ -6,7 +6,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Field, FieldLabel } from "@/components/ui/field";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { useAction } from "@/hooks/use-action";
-import { moving, vmTitle } from "@/lib/vm-status";
+import { canMove, moving, vmTitle } from "@/lib/vm-status";
 import { cn } from "@/lib/utils";
 import { api } from "./api.ts";
 import { ProviderLogo } from "./brand.tsx";
@@ -158,7 +158,7 @@ export function MoveStatus({ vm }: { vm: VmInfo }) {
       {move.copied && <Progress copied={move.copied} />}
       {step !== "switching" && (
         <div className="flex gap-2">
-          {step === "failed" && (
+          {step === "failed" && canMove(vm) && (
             <Button size="sm" variant="outline" onClick={() => openMove(vm.id)}>
               Try again
             </Button>

@@ -129,6 +129,22 @@ describe("vb shell", () => {
     await gone();
   }, 60_000);
 
+  test("ends with the reason once the VM is not trusted, and does not open again", async () => {
+    const shell = await open();
+    shell.type("sleep 1000\r");
+    expect((await bridge.dashboard(`/vms/${vm.id}/distrust`, {})).status).toBe(200);
+    expect(await shell.end()).toContain(`${vm.name} is marked as not trusted, so VM Bridge does not use it.`);
+    expect(await shell.end()).toEndWith("same settings, code 1");
+    const wakes = bridge.vms.events.filter((event) => event.startsWith("wake")).length;
+    shell.type("a");
+    expect((await bridge.dashboard(`/vms/${vm.id}/wake`, {})).ok).toBe(false);
+    expect(bridge.vms.events.filter((event) => event.startsWith("wake"))).toHaveLength(wakes);
+    // What ran in it goes when the VM is back.
+    await bridge.dashboard(`/vms/${vm.id}/trust`, {});
+    await bridge.vb(["wake", vm.name]);
+    await gone();
+  }, 60_000);
+
   test("needs a terminal", async () => {
     expect(await bridge.vb(["shell", vm.name])).toEqual({ out: "", err: "vb shell needs a terminal for its keys and its screen. For a single command there is vb exec.\n", code: 1 });
   });

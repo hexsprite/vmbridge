@@ -492,6 +492,22 @@ export interface VmInfo {
   movedTo: string | null;
   /** This VM is new and being filled by a move: the name of the VM moving here. */
   movingFrom: string | null;
+  /** Set once the user said they do not trust the VM: nothing wakes it, and what it held that needs replacing. */
+  distrusted?: { at: number; held: HeldCredential[] };
+}
+
+/** Something a VM was given that works outside it too. Its value never leaves VM Bridge's server. */
+export interface HeldCredential {
+  kind: "github" | "env" | AgentKind;
+  /** The GitHub login, the sign-in's name or the variable's name. Empty for a sign-in no longer saved. */
+  name: string;
+  method: "classic" | "fine-grained" | AgentAuthMethod | null;
+  /** VM Bridge still uses a value the VM had. False once that value was replaced or removed. */
+  inUse: boolean;
+  /** How many other values of it the VM had, from before a change. */
+  earlier: number;
+  /** The saved sign-in to replace, for an agent's. */
+  profileId: string | null;
 }
 
 /** What a VM costs, estimated in US dollars as the Usage page does. */
@@ -504,8 +520,8 @@ export interface VmCost {
   month: Estimate;
 }
 
-/** A VM as paired devices get it from `/api/vmbridge/vms`, with its projects by name. */
-export type DeviceVm = Omit<VmInfo, "projects"> & { projects: Pick<ProjectInfo, "id" | "title" | "url">[] };
+/** A VM as paired devices get it from `/api/vmbridge/vms`, with its projects by name. What it held is for the dashboard alone. */
+export type DeviceVm = Omit<VmInfo, "projects" | "distrusted"> & { projects: Pick<ProjectInfo, "id" | "title" | "url">[] };
 
 /**
  * One line of what `/api/vmbridge/vms` answers while it makes, wakes, sleeps or deletes a VM. The last one is the VM, as
@@ -1176,7 +1192,9 @@ export type AccessAction =
   | "project-password-shown"
   | "project-password-changed"
   | "secret-changed"
-  | "secret-removed";
+  | "secret-removed"
+  | "vm-distrusted"
+  | "vm-trusted";
 
 export interface AccessEvent {
   id: number;

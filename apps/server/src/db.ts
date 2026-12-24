@@ -595,6 +595,24 @@ export const migrations = [
     moved_to TEXT NOT NULL REFERENCES vms(id) ON DELETE CASCADE
   );
   `,
+  // VMs the user said they do not trust (see `Fleet.distrust`), kept once trusted again, as what was opened to them
+  // before must stay closed. And what each VM was given that works outside it.
+  // `fingerprint` is keyed, so it tells whether a value is still the saved one without holding it.
+  `
+  CREATE TABLE IF NOT EXISTS distrusted_vms (
+    vm_id TEXT PRIMARY KEY REFERENCES vms(id) ON DELETE CASCADE,
+    at INTEGER NOT NULL,
+    trusted_at INTEGER
+  );
+  CREATE TABLE IF NOT EXISTS vm_credentials (
+    vm_id TEXT NOT NULL REFERENCES vms(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    name TEXT NOT NULL,
+    method TEXT,
+    fingerprint TEXT NOT NULL,
+    PRIMARY KEY (vm_id, kind, name, fingerprint)
+  );
+  `,
 ];
 
 /**

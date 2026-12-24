@@ -15,6 +15,7 @@ import { api, loopback, onLoggedOut, useLive, useTick } from "./api.ts";
 import { Logo } from "./brand.tsx";
 import { Accounts } from "./Accounts.tsx";
 import { BudgetBanner } from "./Budget.tsx";
+import { Distrust } from "./Distrust.tsx";
 import { Logs } from "./Logs.tsx";
 import { MoveDialog } from "./MoveVm.tsx";
 import { boxStyle, NavIndicator, useSlidingNav } from "./nav.tsx";
@@ -202,6 +203,7 @@ function Dashboard({ onLoggedOut }: { onLoggedOut: () => void }) {
           </main>
         </div>
       </div>
+      {overview && <Distrust overview={overview} />}
     </div>
   );
 }

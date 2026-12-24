@@ -166,6 +166,35 @@ test("answers 125 for what VM Bridge could not run, and says why", async () => {
 }, 30_000);
 
 // Last: it signs the terminal out.
+test("a VM marked as not trusted ends its command, stays, and takes no command or wake again", async () => {
+  const { child, end } = await begin(["exec", "--rm", "--", ...forever]);
+  const { id, name, sandboxId } = (await listed()).find((vm) => vm.sandboxId === [...bridge.vms.running.values()].find(({ command }) => command.includes("sleep 300"))!.id)!;
+  expect((await bridge.dashboard(`/vms/${id}/distrust`, {})).status).toBe(200);
+  expect(await end()).toMatchObject({ code: 125 });
+  child.kill();
+  for (const command of [["exec", "--vm", name, "--", "true"], ["wake", name], ["cp", `${name}:README.md`, "."]]) {
+    const { out, err, code } = await bridge.vb(command);
+    expect({ out, err }).toEqual({ out: "", err: expect.stringContaining(`${name} is marked as not trusted`) });
+    expect(code).not.toBe(0);
+  }
+  expect(await bridge.vb(["port", "5173", name])).toMatchObject({ out: "", code: 1 });
+  // What it held is for the dashboard alone.
+  expect(JSON.stringify(await listed())).not.toContain('"held"');
+  // Made for that one command, it would have been deleted with it.
+  await Bun.sleep(300);
+  expect(bridge.vms.events).toContain(`sleep ${sandboxId}`);
+  expect(bridge.vms.events).not.toContain(`destroy ${sandboxId}`);
+  expect(bridge.vms.events).not.toContain(`wake ${sandboxId}`);
+
+  expect((await bridge.dashboard(`/vms/${id}/trust`, {})).status).toBe(200);
+  expect(bridge.db.all("SELECT action, subject FROM access_log WHERE action LIKE 'vm-%' ORDER BY id")).toEqual([
+    { action: "vm-distrusted", subject: name },
+    { action: "vm-trusted", subject: name },
+  ]);
+  expect(await bridge.vb(["exec", "--vm", name, "--", "echo", "back"])).toMatchObject({ out: "back\n", code: 0 });
+  await bridge.dashboard(`/vms/${id}`, {}, "DELETE");
+}, 30_000);
+
 test("a removed device loses its command", async () => {
   const { end } = await begin(["exec", "--vm", (await project()).name, "--", ...forever]);
   const { id } = bridge.db.one<{ id: string }>("SELECT id FROM clients")!;

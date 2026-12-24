@@ -21,6 +21,7 @@ import type { Skills } from "./skills.ts";
 import { Bases } from "./vm/bases.ts";
 import { deleteFolder, DiskFull, isDiskFull, largestFolders } from "./vm/disk.ts";
 import { newToken } from "./auth/tokens.ts";
+import { givenBy } from "./given.ts";
 import {
   findWorktreeProgram,
   fixWorktreeLinks,
@@ -52,6 +53,8 @@ type FleetEvents = {
   awake: [vmId: string];
   /** A VM went to sleep, disconnected, or was removed. */
   offline: [vmId: string];
+  /** The user does not trust a VM. What is open to it past its T3 has to end too. */
+  distrusted: [vmId: string];
   /** VM Bridge started waking a VM (`fromSleep`), or connecting again to one that kept running. `awake` or `wakeFailed` follows. */
   waking: [vmId: string, fromSleep: boolean];
   /** What a create, wake or reconnect is doing now, in a few plain words (see `step`). */
@@ -85,6 +88,12 @@ export class NoProvider extends Error {
 export class WorktreeGone extends Error {}
 
 export class FolderNotListed extends Error {}
+/** The user does not trust the VM (see `Fleet.distrust`), so nothing may wake it or be sent to it. */
+export class NotTrusted extends Error {
+  constructor(name: string) {
+    super(`${name} is marked as not trusted, so VM Bridge does not use it. New work goes to another VM.`);
+  }
+}
 
 export class SettingUp extends Error {
   constructor(provider: ProviderId) {
@@ -520,6 +529,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
   async createAgain(vmId: string): Promise<VmRow> {
     const vm = this.store.vm(vmId);
     if (!vm || vm.sandboxId || vm.state !== "error") throw new Error("Only a VM that was never created can be created again.");
+    this.refuseDistrusted(vmId);
     this.refuse(vm.provider);
     if (!this.settings.get("providers").includes(vm.provider)) throw new Error(`Add ${providers[vm.provider].label} in Accounts first.`);
     if (this.settingUp(vm.provider)) throw new SettingUp(vm.provider);
@@ -845,6 +855,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
   private wakeable(vmId: string) {
     const vm = this.store.vm(vmId);
     if (!vm) throw new Error(`VM ${vmId} does not exist.`);
+    if (vm.distrustedAt !== null) throw new NotTrusted(vm.name);
     if (vm.state === "gone") throw new Error("This VM was removed from the provider. Start a new thread to get a new VM.");
     if (!vm.sandboxId) throw new Error(`VM ${vmId} was never created at the provider.`);
     // Asleep (or never started) until now, so nothing runs there that restarting T3, or putting it back to sleep, could interrupt.
@@ -909,6 +920,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
         }
       }
       signal?.throwIfAborted();
+      this.refuseDistrusted(vmId);
       this.boxes.set(vmId, box);
       this.saveMachine(vmId, driver, box.id);
       if (wasAsleep && !providers[vm.provider].features.keepsMemory) this.restarted.add(box);
@@ -1018,6 +1030,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
     } catch (error) {
       // Connecting again could stop an OpenCode that already works there. Before the VM is prepared, none does.
       const usedByOpenCode = this.prepared.has(vmId) && this.opencodes.has(vmId);
+      this.refuseDistrusted(vmId);
       if (signal?.aborted || usedByOpenCode || !(await isDiskFull(box, error))) throw error;
     }
     this.step(vmId, "vm", "Disk full, clearing VM Bridge's caches");
@@ -1081,6 +1094,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
   ): Promise<Backend> {
     const signal = wake?.controller?.signal;
     signal?.throwIfAborted();
+    this.refuseDistrusted(vm.id);
     // Resolve the provider URL while reading credentials and preparing the checkout.
     if (this.openCodeWakes.has(vm.id)) {
       const preview = this.openCodePreview(vm.provider, box);
@@ -1101,12 +1115,15 @@ export class Fleet extends EventEmitter<FleetEvents> {
     signal?.throwIfAborted();
     // Woken for OpenCode on a VM it ran on before, so its files and sign-ins are there: it starts beside the preparing.
     const early = this.openCodeWakes.has(vm.id) && vm.opencodePassword && !this.opencodes.has(vm.id) ? this.openCodeFlight(vm.id, () => {}, box) : undefined;
+    // Before they are sent, as a write that fails can still have reached the VM.
+    this.noteGiven(vm.id, credentials);
     // A preview failure must not let cleanup race a command still writing to the VM.
     const preparing = prepareVm(box, version, credentials, fingerprint, signal);
     const previewing = box.preview(t3Port);
     previewing.catch(() => {});
     const setup = await preparing;
     signal?.throwIfAborted();
+    this.refuseDistrusted(vm.id);
     const preview = await previewing;
     signal?.throwIfAborted();
     watch.lap("prepare VM, preview URL");
@@ -1182,9 +1199,11 @@ export class Fleet extends EventEmitter<FleetEvents> {
       }
       watch.lap("open T3 socket");
       this.step(vm.id, "t3", "Reading T3's settings");
+      this.refuseDistrusted(vm.id);
       // The version the server runs, which stays the older one while a busy VM waits to restart.
       this.store.updateVm(vm.id, { t3Token: server.token, t3Version: server.version ?? version, t3Credentials: server.credentials, lastConnectedAt: Date.now() });
       await this.onConnect(vm.id, backend);
+      this.refuseDistrusted(vm.id);
       watch.lap("read T3 config");
     } catch (error) {
       await backend.close();
@@ -1233,6 +1252,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
         this.installingT3.add(vmId);
         this.emit("changed");
         try {
+          this.noteGiven(vmId, credentials);
           await prepareVm(box, update, credentials, fingerprint);
           version = update;
         } catch (error) {
@@ -1318,6 +1338,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       awake.map(({ vmId, box }) =>
         this.exclusive(vmId, async () => {
           if (!this.backend(vmId)) return;
+          this.noteGiven(vmId, credentials);
           await writeCredentials(box, credentials, fingerprint);
           if (credentials.codexAuthJson) this.codexGiven.set(box, credentials.codexAuthJson);
         }).catch(() => this.traffic.record({ kind: "provider", operation: "write sign-ins", vmId, status: "error" })),
@@ -1426,7 +1447,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
    */
   sleep(vmId: string, idle?: (backend: Backend) => Promise<boolean>) {
     return this.exclusive(vmId, async () => {
-      this.checkMoving(vmId);
+      // One the user does not trust stops all the same, as its move ends (see `Moves.dismiss`).
+      if (this.store.vm(vmId)?.distrustedAt === null) this.checkMoving(vmId);
       // Put to sleep, it no longer waits for a machine. The idle sweep leaves waiting VMs alone (see `waitingForMachine`).
       this.waiting.delete(vmId);
       this.reclaimed.delete(vmId);
@@ -1492,12 +1514,14 @@ export class Fleet extends EventEmitter<FleetEvents> {
   }
 
   /**
-   * Installs on a machine what `vm` needs to go on there, and gives it the current sign-ins, without starting T3. It gets
-   * the T3 the VM would move to before its next sleep, as nobody uses it during a move either.
+   * Installs on the machine of a new VM what `vm` needs to go on there, and gives it the current sign-ins, without
+   * starting T3. It gets the T3 the VM would move to before its next sleep, as nobody uses it during a move either.
    */
-  async install(box: Box, vm: VmRow, signal?: AbortSignal) {
+  async install(newVmId: string, box: Box, vm: VmRow, signal?: AbortSignal) {
     const version = this.t3Update(vm)?.version ?? vm.t3Version ?? (await this.t3Version());
     const credentials = await this.credentials();
+    signal?.throwIfAborted();
+    this.noteGiven(newVmId, credentials);
     await prepareVm(box, version, credentials, credentialsFingerprint(credentials, this.store.encryption), signal);
   }
 
@@ -1544,6 +1568,62 @@ export class Fleet extends EventEmitter<FleetEvents> {
     this.emit("changed");
   }
 
+  private refuseDistrusted(vmId: string) {
+    const vm = this.store.vm(vmId);
+    if (vm && vm.distrustedAt !== null) throw new NotTrusted(vm.name);
+  }
+
+  private noteGiven(vmId: string, credentials: VmCredentials) {
+    this.store.recordGiven(vmId, givenBy(credentials, this.store.encryption));
+  }
+
+  /**
+   * Cuts a VM off because the user does not trust it: from here nothing is sent to it and nothing wakes it (see
+   * `wakeable`), and it is stopped, also when something else starts it again (see `stopAgain`). Its files stay. The
+   * secrets VM Bridge made for it go, so copies of them open nothing, and all that is open to it ends. The same goes for
+   * the VMs a move left with its files, which could be used again once this one is deleted.
+   */
+  async distrust(vmId: string) {
+    const vm = this.store.vm(vmId);
+    if (!vm || vm.distrustedAt !== null) return;
+    // It got its sign-ins before VM Bridge noted them, so it counts as having what every VM gets now.
+    if (vm.t3Credentials !== null && this.store.given(vmId).length === 0) this.noteGiven(vmId, await this.credentials());
+    this.store.setDistrusted(vmId, Date.now());
+    this.store.updateVm(vmId, { t3Token: null, opencodePassword: null });
+    // One made for a single command stays too, until the user deletes it.
+    const { [vmId]: _temporary, ...temporary } = this.settings.get("temporaryVms");
+    this.settings.set("temporaryVms", temporary);
+    this.traffic.record({ kind: "system", operation: "VM marked as not trusted", vmId, status: "ok" });
+    // Now, rather than once a wake or update running on it lets go of its lock below.
+    const backend = this.backends.get(vmId);
+    this.backends.delete(vmId);
+    this.prepared.delete(vmId);
+    this.boxes.delete(vmId);
+    this.fullDisks.delete(vmId);
+    this.connecting.get(vmId)?.failed.abort(new NotTrusted(vm.name));
+    this.emit("distrusted", vmId);
+    await backend?.close();
+    this.emit("offline", vmId);
+    this.emit("changed");
+    for (const copy of this.store.copies(vmId)) void this.distrust(copy.id).catch(() => {});
+    await this.sleep(vmId);
+  }
+
+  /** Stops a VM the user does not trust that something else started. It is never connected to for this, nor deleted. */
+  private stopAgain({ id, provider }: VmRow) {
+    this.traffic.record({ kind: "system", operation: "VM that is not trusted was started again, stopping it", vmId: id, provider });
+    // One that may run, as `sleep` skips those asleep. The idle sweep tries again should this fail.
+    this.setState(id, "error", "Something started it again.");
+    void this.sleep(id).catch(() => {});
+  }
+
+  /** Takes `distrust` back. The VM stays asleep until something needs it, and gets the current sign-ins as it wakes. */
+  trust(vmId: string) {
+    for (const { id } of this.store.copies(vmId)) this.store.setDistrusted(id, null);
+    this.store.setDistrusted(vmId, null);
+    this.emit("changed");
+  }
+
   /** Whether the VM waits for its provider to have a machine for it, which `watchMachines` keeps trying. */
   waitingForMachine(vmId: string) {
     return this.waiting.has(vmId);
@@ -1569,11 +1649,11 @@ export class Fleet extends EventEmitter<FleetEvents> {
    * Brings VMs back once their machine runs. A VM waiting for a machine is tried again at once. A sleeping VM whose
    * machine started without VM Bridge, as when the user starts an AWS instance or AWS starts again a spot instance it took
    * back, is connected to, so it shows as awake and the work interrupted on it goes on. The idle sweep puts it back to
-   * sleep once idle.
+   * sleep once idle. One the user does not trust is stopped instead.
    */
   async watchMachines(now = Date.now()) {
     // Only providers whose machines VM Bridge does not own can start without it.
-    const watched = this.store.vms().filter((vm) => providers[vm.provider].existingMachines && !providers[vm.provider].staysOn && !vm.movedTo && (this.waiting.has(vm.id) || vm.state === "sleeping"));
+    const watched = this.store.vms().filter((vm) => providers[vm.provider].existingMachines && !providers[vm.provider].staysOn && (!vm.movedTo || vm.distrustedAt !== null) && (this.waiting.has(vm.id) || vm.state === "sleeping"));
     const running = new Set<string>();
     for (const provider of new Set(watched.map((vm) => vm.provider))) {
       const states = await this.driver(provider)
@@ -1591,6 +1671,10 @@ export class Fleet extends EventEmitter<FleetEvents> {
       if (!waiting && vm.state !== "sleeping") continue;
       // Put to sleep after the states were read: the machine seen running was still stopping.
       if ((vm.lastSleptAt ?? 0) >= now) continue;
+      if (vm.distrustedAt !== null) {
+        this.stopAgain(vm);
+        continue;
+      }
       if (!waiting) this.traffic.record({ kind: "system", operation: "VM started outside VM Bridge, connecting", vmId: id, provider: vm.provider });
       this.retry(id, now, waiting?.tries ?? 0);
     }
@@ -1600,7 +1684,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
    * Connects to VMs that run, and cost money, while VM Bridge thinks they do not or lost them: a wake timed out after the
    * machine started, a sleep or delete failed, or VM Bridge restarted during a sleep. Connected, the idle sweep puts them
    * to sleep once idle. Only a VM its provider says is running counts: one left out of the answer, or no answer at all,
-   * says nothing. Each provider is asked once, and only while it has a VM VM Bridge is not connected to.
+   * says nothing. Each provider is asked once, and only while it has a VM VM Bridge is not connected to. One the user
+   * does not trust is stopped instead.
    */
   async watchRunning(now = Date.now()) {
     const unconnected = () => this.store.vms().filter((vm) => this.mayRunUnseen(vm, now));
@@ -1609,6 +1694,10 @@ export class Fleet extends EventEmitter<FleetEvents> {
       // Read again: a wake, sleep or delete may have started or finished meanwhile.
       for (const vm of unconnected()) {
         if (vm.provider !== provider || !vm.sandboxId || states.get(vm.sandboxId) !== "running") continue;
+        if (vm.distrustedAt !== null) {
+          this.stopAgain(vm);
+          continue;
+        }
         if (vm.movedTo) {
           // Left behind by a move, so nothing may use it. Its provider woke it, or never put it to sleep.
           this.traffic.record({ kind: "system", operation: "Old VM runs, putting it back to sleep", vmId: vm.id, provider });
@@ -1639,7 +1728,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
     // A checkpoint means its sandbox is gone.
     if (this.closed || !vm.sandboxId || vm.checkpoint || vm.state === "gone") return false;
     // Its move looks after it.
-    if (!vm.movedTo && this.reserved(vm.id)) return false;
+    if (!vm.movedTo && vm.distrustedAt === null && this.reserved(vm.id)) return false;
     if (this.backend(vm.id) || this.locks.has(vm.id) || this.connecting.has(vm.id) || this.reconnecting.has(vm.id)) return false;
     // `retryWaiting` and `watchMachines` look after these.
     if (this.waiting.has(vm.id) || (vm.state === "sleeping" && providers[vm.provider].existingMachines)) return false;
@@ -1904,7 +1993,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
   /** A VM to read T3's configuration from when none is cached: any existing VM, or a new one. Concurrent callers share one. */
   any(): Promise<string> {
     const added = this.settings.get("providers");
-    const vms = this.store.vms().filter((vm) => added.includes(vm.provider) && vm.state !== "gone" && vm.sandboxId && !this.temporary(vm.id) && !this.reserved(vm.id));
+    const vms = this.store.vms().filter((vm) => added.includes(vm.provider) && vm.state !== "gone" && vm.distrustedAt === null && vm.sandboxId && !this.temporary(vm.id) && !this.reserved(vm.id));
     const awake = vms.find((vm) => this.backend(vm.id));
     if (awake) return Promise.resolve(awake.id);
     this.bootstrapping ??= (async () => {
@@ -2004,7 +2093,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
   private threadChoice(project: ProjectRow, primary: string, failed: ReadonlySet<string>, only?: ReadonlySet<string>) {
     const vms = project.vms.flatMap(({ vmId }) => {
       const vm = this.store.vm(vmId);
-      return vm && vm.state !== "gone" && !failed.has(vmId) ? [vm] : [];
+      return vm && vm.state !== "gone" && vm.distrustedAt === null && !failed.has(vmId) ? [vm] : [];
     });
     const holders = only ? vms.filter((vm) => only.has(vm.id)) : [];
     const loads = (holders.length ? holders : vms).map(this.load);
@@ -2132,6 +2221,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
         (providers[target.provider].existingMachines || vm.size === target.size) &&
         vm.state !== "gone" &&
         vm.state !== "error" &&
+        vm.distrustedAt === null &&
         vm.sandboxId &&
         !this.temporary(vm.id) &&
         !this.reserved(vm.id) &&
@@ -2348,7 +2438,7 @@ printf '%s' "$base"`,
     const project = this.project(projectId);
     const entries = project.vms.filter((entry) => {
       const state = this.store.vm(entry.vmId)?.state;
-      return entry.checkoutPath && state !== "gone" && state !== "error" && (!vmId || entry.vmId === vmId);
+      return entry.checkoutPath && !entry.distrusted && state !== "gone" && state !== "error" && (!vmId || entry.vmId === vmId);
     });
     const awake = entries.filter((entry) => this.machineReady(entry.vmId));
     const asleep = entries.filter((entry) => !this.machineReady(entry.vmId));
@@ -2662,6 +2752,7 @@ printf '%s' "$base"`,
       void this.bases.sweep(provider).catch(() => {});
     }
     for (const vm of this.store.vms()) {
+      if (vm.distrustedAt !== null) continue;
       // A VM that failed while awake may still run. Connected, the idle sweep can put it to sleep.
       const awake = ["ready", "busy", "starting"].includes(vm.state) || (vm.state === "error" && mayBeAwake(vm));
       if (awake) void this.ensure(vm.id).catch(() => {});

@@ -188,3 +188,17 @@ test("asks which VM when two have the port, and says why nothing answers", async
   expect(await port.stop()).toContain(`${other.name} is not awake. Wake it with \`vb wake ${other.name}\`.\n`);
   await bridge.vb(["rm", other.name, "--yes"]);
 }, 60_000);
+
+test("ends once the VM is not trusted", async () => {
+  const local = await freePort();
+  const port = await forward(`${local}:5173`, vm.name);
+  const socket = new WebSocket(`ws://localhost:${local}/live`);
+  await new Promise((resolve) => (socket.onopen = resolve));
+  const closed = new Promise((resolve) => (socket.onclose = resolve));
+  expect((await bridge.dashboard(`/vms/${vm.id}/distrust`, {})).status).toBe(200);
+  await closed;
+  await expect(fetch(`http://localhost:${local}/1`)).rejects.toThrow();
+  expect((await bridge.vb(["port", `${await freePort()}:5173`, vm.name])).code).toBe(1);
+  await port.stop();
+  await bridge.dashboard(`/vms/${vm.id}/trust`, {});
+}, 30_000);

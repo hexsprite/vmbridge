@@ -9,7 +9,8 @@ import { BudgetReached } from "../src/budget.ts";
 import { bunMachine } from "../src/bun/machine.ts";
 import { openSocket } from "../src/bun/socket.ts";
 import { openDatabase } from "../src/bun/sqlite.ts";
-import { Fleet, FolderNotListed, watchRunningMs } from "../src/fleet.ts";
+import { Fleet, FolderNotListed, NotTrusted, watchRunningMs } from "../src/fleet.ts";
+import { heldBy } from "../src/given.ts";
 import { Clones } from "../src/gateway/clones.ts";
 import { FileTrees } from "../src/gateway/files.ts";
 import { Hub } from "../src/gateway/hub.ts";
@@ -23,7 +24,7 @@ import type { SandboxInfo } from "@opencoredev/sandbox-sdk/provider";
 import type { BudgetStatus } from "@vmbridge/contracts";
 import { providers, sizeOf, type Box, type Driver } from "../src/providers/index.ts";
 import { failureText, noCapacity } from "../src/providers/types.ts";
-import { saveEnvVars, Secrets, Settings } from "../src/settings.ts";
+import { envVars, saveEnvVars, Secrets, Settings } from "../src/settings.ts";
 import { skillDescription, Skills } from "../src/skills.ts";
 import type { VmLoad } from "../src/placement.ts";
 import { devRelayHeaders } from "../src/vm/opencode.ts";
@@ -3670,6 +3671,230 @@ describe("sign-in changes", () => {
       expect(files[envPath]).not.toContain(old);
       expect(server.env).not.toContain(old);
     }
+  });
+});
+
+describe("a VM the user does not trust", () => {
+  const github = { login: "octocat", name: null, avatarUrl: "", profileUrl: "", email: "1+octocat@users.noreply.github.com", scopes: null, expiresAt: null, checkedAt: 1 };
+  const saved = ({ secrets }: ReturnType<typeof setup>) => ({ github: secrets.get("github.token"), env: envVars(secrets), agents: [] });
+
+  test("is stopped and never woken or sent anything again, while its repository's new work goes to another VM", async () => {
+    const context = idleFleet();
+    const { fleet, hub, store, secrets, settings, events, calls, driver, box } = context;
+    secrets.set("github.token", "github_pat_one");
+    settings.set("github", github);
+    store.insertProject({ id: "p1", url: "https://github.com/acme/app.git", branch: null, title: "app", createdAt: 0 });
+    const bad = await fleet.place("p1");
+    store.setThreadVm("t1", bad);
+    expect(store.vm(bad)?.t3Token).toBe("token");
+
+    await fleet.distrust(bad);
+    expect(events).toEqual(["create", "wake", "sleep"]);
+    // The T3 session and OpenCode password VM Bridge made for it are gone, so a copy of them opens nothing.
+    expect(store.vm(bad)).toMatchObject({ state: "sleeping", t3Token: null, opencodePassword: null });
+
+    const before = calls.length;
+    await expect(fleet.ensure(bad)).rejects.toBeInstanceOf(NotTrusted);
+    // A message there fails with the reason rather than waiting for a wake that never comes.
+    expect(hub.holdsMessage({ type: "message.dispatch", threadId: "t1" })).toBe(false);
+    hub.prewake(bad, "thread opened");
+    store.saveSnapshot(bad, "opencode_due", Date.now());
+    await hub.sweep();
+    secrets.set("github.token", "github_pat_two");
+    await fleet.shareCredentials();
+    await fleet.resume();
+    expect(calls).toHaveLength(before);
+    expect(store.vm(bad)?.state).toBe("sleeping");
+
+    driver.create = async () => (events.push("create"), { ...box, id: "sb2" });
+    const next = await fleet.place("p1");
+    expect(next).not.toBe(bad);
+    expect(store.project("p1")?.vms).toEqual([{ vmId: bad, checkoutPath: "/workspace/app", distrusted: true }, { vmId: next, checkoutPath: "/workspace/app" }]);
+    expect(events).not.toContain("destroy sb1");
+
+    fleet.trust(bad);
+    await fleet.ensure(bad);
+    expect(store.vm(bad)).toMatchObject({ state: "ready", distrustedAt: null });
+    hub.close();
+  });
+
+  test("gets no sign-ins when it is marked while it wakes", async () => {
+    const { fleet, store, secrets, driver, box, events, files } = idleFleet();
+    const waking = gate();
+    driver.wake = async () => (events.push("wake"), await waking.promise, box);
+    saveEnvVars(secrets, { API_KEY: "secret" });
+    const vm = await fleet.create();
+    const wake = fleet.ensure(vm.id);
+    wake.catch(() => {});
+    await until(() => events.includes("wake"));
+    const cut = fleet.distrust(vm.id);
+    waking.release();
+    await expect(wake).rejects.toBeInstanceOf(NotTrusted);
+    await cut;
+    expect(files[envPath]).toBeUndefined();
+    expect(store.given(vm.id)).toEqual([]);
+    expect(events.at(-1)).toBe("sleep");
+    expect(store.vm(vm.id)?.state).toBe("sleeping");
+  });
+
+  test("is stopped by a later sweep when the provider does not stop it at once", async () => {
+    const { fleet, hub, store, driver, events } = idleFleet();
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    const stop = driver.sleep;
+    driver.sleep = async () => {
+      throw new Error("The provider is down.");
+    };
+    await expect(fleet.distrust(vm.id)).rejects.toThrow("The provider is down.");
+    expect(store.vm(vm.id)).toMatchObject({ state: "error", error: "The provider is down." });
+    await hub.sweep();
+    expect(store.vm(vm.id)?.state).toBe("error");
+    driver.sleep = stop;
+    await hub.sweep();
+    await until(() => store.vm(vm.id)?.state === "sleeping");
+    expect(events.at(-1)).toBe("sleep");
+    hub.close();
+  });
+
+  test("is stopped after a restart that came before its provider was asked", async () => {
+    const { newFleet, store, settings, traffic, events, fleet, calls } = idleFleet();
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    fleet.close();
+    store.setDistrusted(vm.id, Date.now());
+    const before = calls.length;
+    const restarted = newFleet();
+    const hub = new Hub(store, settings, restarted, traffic, unmeasured);
+    await restarted.resume();
+    expect(events).toEqual(["create", "wake"]);
+    await hub.sweep();
+    expect(events).toEqual(["create", "wake", "sleep"]);
+    expect(store.vm(vm.id)?.state).toBe("sleeping");
+    expect(calls).toHaveLength(before);
+    hub.close();
+  });
+
+  for (const [provider, look] of [["boxd", "watchRunning"], ["aws", "watchMachines"]] as const) {
+    test(`is stopped again when something else starts it, and never connected to or deleted (${provider})`, async () => {
+      const { db, fleet, store, driver, events, calls, recorded } = idleFleet();
+      const vm = await fleet.create();
+      await fleet.ensure(vm.id);
+      await fleet.distrust(vm.id);
+      db.run("UPDATE vms SET provider = ? WHERE id = ?", provider, vm.id);
+      const before = calls.length;
+      let machine = "paused";
+      Object.assign(driver, { states: async () => new Map([["sb1", machine]]) });
+      const later = Date.now() + 2 * watchRunningMs;
+      await fleet[look](later);
+      expect(events).toEqual(["create", "wake", "sleep"]);
+      machine = "running";
+      await fleet[look](later);
+      await until(() => events.length === 4);
+      expect(events).toEqual(["create", "wake", "sleep", "sleep"]);
+      await until(() => store.vm(vm.id)?.state === "sleeping");
+      expect(calls).toHaveLength(before);
+      expect(recorded.some((event) => event.operation.includes("started again, stopping it"))).toBe(true);
+    });
+  }
+
+  test("is out of reach of all that acts on one VM", async () => {
+    const { fleet, store, driver, events, calls } = idleFleet();
+    store.insertProject({ id: "p1", url: "https://github.com/acme/app.git", branch: null, title: "app", createdAt: 0 });
+    const id = await fleet.place("p1");
+    // Still running, as its provider is slow to stop it.
+    const stopping = gate();
+    driver.sleep = async () => (events.push("sleep"), await stopping.promise, {});
+    const cut = fleet.distrust(id);
+    await until(() => events.at(-1) === "sleep");
+    const before = calls.length;
+    expect(await fleet.t3Log(id)).toBeNull();
+    expect(await fleet.portPreview(id, 5173)).toBeNull();
+    expect(await fleet.runningOpenCode(id)).toBeNull();
+    await fleet.fetchRef(id, "/workspace/app", "origin/next");
+    await fleet.shareSkills();
+    const restart = fleet.restartNow(id);
+    stopping.release();
+    await cut;
+    await expect(restart).rejects.toThrow("not awake");
+    await expect(fleet.machine(id)).rejects.toBeInstanceOf(NotTrusted);
+    expect(() => fleet.checkWake(id)).toThrow(NotTrusted);
+    expect(() => fleet.deleteFolder(id, "/workspace/app")).toThrow(FolderNotListed);
+    expect(calls).toHaveLength(before);
+    expect(events).toEqual(["create", "wake", "sleep"]);
+
+    store.insertVm({ id: "refused", provider: "boxd", name: "refused", size: "2x8", state: "error", createdAt: 0 });
+    store.setDistrusted("refused", Date.now());
+    await expect(fleet.createAgain("refused")).rejects.toBeInstanceOf(NotTrusted);
+  });
+
+  test("ends a clone that runs beside its first wake at once, however long T3 takes to start", async () => {
+    const { fleet, store, box, events } = idleFleet();
+    const starting = gate();
+    const start = box.start.bind(box);
+    box.start = (async (...args: Parameters<typeof start>) => (await starting.promise, start(...args))) as typeof box.start;
+    store.insertProject({ id: "p1", url: "https://github.com/acme/app.git", branch: null, title: "app", createdAt: 0 });
+    const run = box.run.bind(box);
+    const cloning = Promise.withResolvers<AbortSignal | undefined>();
+    box.run = ((command: string, options?: { signal?: AbortSignal }) => {
+      if (!command.includes("git clone")) return run(command, options);
+      cloning.resolve(options?.signal);
+      return new Promise((_, reject) => options?.signal?.addEventListener("abort", () => reject(new Error("stopped"))));
+    }) as typeof box.run;
+    const placing = fleet.place("p1");
+    placing.catch(() => {});
+    const signal = await cloning.promise;
+    const [vm] = store.vms();
+    const cut = fleet.distrust(vm!.id);
+    await expect(placing).rejects.toBeInstanceOf(NotTrusted);
+    expect(signal?.aborted).toBe(true);
+    starting.release();
+    await cut;
+    expect(events.at(-1)).toBe("sleep");
+    expect(store.vm(vm!.id)?.state).toBe("sleeping");
+    expect(fleet.leased(vm!.id)).toBe(false);
+  });
+
+  test("lists every value it had, telling those VM Bridge still uses from those replaced while it was awake or asleep", async () => {
+    const context = setup();
+    const { fleet, store, secrets, settings, signIns } = context;
+    fleet.onConnect = async () => {};
+    const held = () => heldBy(store.given(vm.id), saved(context), testEncryption);
+    secrets.set("github.token", "ghp_one");
+    settings.set("github", { ...github, scopes: ["repo"] });
+    saveEnvVars(secrets, { API_KEY: "one", REGION: "eu" });
+    signIns.opencodeApiKey = "key";
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    // Replaced while it runs, so it has both. Then again while it sleeps, so it never gets the third.
+    saveEnvVars(secrets, { API_KEY: "two", REGION: "eu" });
+    await fleet.shareCredentials();
+    await fleet.sleep(vm.id);
+    expect(held().find((entry) => entry.name === "API_KEY")).toMatchObject({ inUse: true, earlier: 1 });
+    saveEnvVars(secrets, { API_KEY: "three", REGION: "eu" });
+    await fleet.distrust(vm.id);
+    expect(held()).toEqual([
+      { kind: "github", name: "octocat", method: "classic", inUse: true, earlier: 0, profileId: null },
+      { kind: "opencode", name: "", method: "api-key", inUse: false, earlier: 0, profileId: null },
+      { kind: "env", name: "API_KEY", method: null, inUse: false, earlier: 1, profileId: null },
+      { kind: "env", name: "REGION", method: null, inUse: true, earlier: 0, profileId: null },
+    ]);
+    expect(JSON.stringify([held(), store.given(vm.id)])).not.toMatch(/ghp_one|"one"|"two"|"key"/);
+    // A new token on GitHub's side leaves the old one to revoke, and nothing more to enter.
+    secrets.set("github.token", "github_pat_new");
+    expect(held()[0]).toMatchObject({ kind: "github", inUse: false });
+  });
+
+  test("that last ran before VM Bridge noted what it gives counts as having what every VM gets now", async () => {
+    const context = setup();
+    const { db, fleet, store, secrets, settings } = context;
+    fleet.onConnect = async () => {};
+    secrets.set("github.token", "github_pat_one");
+    settings.set("github", github);
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    db.run("DELETE FROM vm_credentials");
+    await fleet.distrust(vm.id);
+    expect(heldBy(store.given(vm.id), saved(context), testEncryption)).toMatchObject([{ kind: "github", name: "octocat", method: "fine-grained", inUse: true }]);
   });
 });
 

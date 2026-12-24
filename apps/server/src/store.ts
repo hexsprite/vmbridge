@@ -1,6 +1,6 @@
 import { EventEmitter } from "node:events";
 import type { Sql, SqlValue } from "./sql.ts";
-import type { MoveStep, PastProviderId, ProviderId, SpotCapacity, StartStep, Usage, VmPeak, VmSize, VmStart, VmState } from "@vmbridge/contracts";
+import type { AgentKind, MoveStep, PastProviderId, ProviderId, SpotCapacity, StartStep, Usage, VmPeak, VmSize, VmStart, VmState } from "@vmbridge/contracts";
 import { Encryption, EncryptionKeyError } from "./encryption.ts";
 import type { ScheduledTasks } from "./gateway/types.ts";
 import type { Plaintext } from "./settings.ts";
@@ -42,6 +42,8 @@ export interface VmRow {
   spotCapacity: SpotCapacity | null;
   /** Left behind by a move to another provider (see moves.ts): the VM that has its work now. */
   movedTo: string | null;
+  /** When the user said they do not trust it. Nothing is sent to it and nothing wakes it (see `Fleet.distrust`). */
+  distrustedAt: number | null;
 }
 
 /** A move of a VM to another provider (see moves.ts), kept so a restart of VM Bridge can put things right. */
@@ -56,6 +58,15 @@ export interface MoveRow {
   startedAt: number;
 }
 
+/** Something a VM was given that works outside it too. Only a keyed fingerprint of the value is kept. */
+export interface GivenCredential {
+  kind: "github" | "env" | AgentKind;
+  /** The GitHub login or the variable's name. Empty for an agent's sign-in, which its fingerprint finds. */
+  name: string;
+  method: string | null;
+  fingerprint: string;
+}
+
 /** A VM as its row holds it: the spot capacity as JSON, and a yes or no as 1 or 0. */
 type StoredVm = Omit<VmRow, "spotCapacity" | "sleepWhenDone" | "named"> & { spotCapacity: string | null; sleepWhenDone: number; named: number };
 
@@ -64,6 +75,8 @@ export interface ProjectVm {
   vmId: string;
   /** Absolute checkout path on the VM, once cloned. */
   checkoutPath: string | null;
+  /** The user does not trust the VM, so nothing new goes there. */
+  distrusted?: boolean;
 }
 
 export interface ProjectRow {
@@ -92,12 +105,13 @@ export interface OpenCodeWorktreeRow {
 }
 
 /** The VM a project's root path and new automations go to. */
-export const primaryVm = (project: ProjectRow): ProjectVm | undefined => project.vms[0];
+export const primaryVm = (project: ProjectRow): ProjectVm | undefined => project.vms.find((vm) => !vm.distrusted);
 
 const vmColumns = `id, provider, sandbox_id AS sandboxId, name, named, size, state, error, t3_token AS t3Token, opencode_password AS opencodePassword,
   t3_version AS t3Version, t3_credentials AS t3Credentials, skills, checkpoint, created_at AS createdAt, last_activity_at AS lastActivityAt,
   last_connected_at AS lastConnectedAt, last_slept_at AS lastSleptAt, sleep_when_done AS sleepWhenDone, machine, running_hourly AS runningHourly, asleep_hourly AS asleepHourly,
-  spot_capacity AS spotCapacity, (SELECT moved_to FROM old_vms WHERE vm_id = vms.id) AS movedTo`;
+  spot_capacity AS spotCapacity, (SELECT moved_to FROM old_vms WHERE vm_id = vms.id) AS movedTo,
+  (SELECT at FROM distrusted_vms WHERE vm_id = vms.id AND trusted_at IS NULL) AS distrustedAt`;
 
 const moveColumns = "vm_id AS vmId, new_vm_id AS newVmId, provider, size, step, note, started_at AS startedAt";
 const moveFields = { newVmId: "new_vm_id", step: "step", note: "note" } as const;
@@ -309,6 +323,32 @@ export class Store extends EventEmitter<{ openCodeRevoked: [projectId: string] }
     this.db.unsynced(() => this.updateVm(id, { lastActivityAt: at }));
   }
 
+  /** Marks a VM as not trusted since `at`, or as trusted again with null. */
+  setDistrusted(id: string, at: number | null) {
+    if (at === null) this.db.run("UPDATE distrusted_vms SET trusted_at = ? WHERE vm_id = ?", Date.now(), id);
+    else this.db.run("INSERT INTO distrusted_vms (vm_id, at) VALUES (?, ?) ON CONFLICT (vm_id) DO UPDATE SET at = excluded.at, trusted_at = NULL", id, at);
+    this.projectCache = null;
+  }
+
+  /** When a VM was last marked as not trusted, trusted again since or not. Nothing opened to it before that may still work. */
+  lastDistrusted(id: string): number {
+    return this.db.one<{ at: number }>("SELECT at FROM distrusted_vms WHERE vm_id = ?", id)?.at ?? 0;
+  }
+
+  /** Notes what a VM is given, beside what it was given before. */
+  recordGiven(vmId: string, given: GivenCredential[]) {
+    this.db.transaction(() => {
+      for (const { kind, name, method, fingerprint } of given) {
+        this.db.run("INSERT OR IGNORE INTO vm_credentials (vm_id, kind, name, method, fingerprint) VALUES (?, ?, ?, ?, ?)", vmId, kind, name, method, fingerprint);
+      }
+    });
+  }
+
+  /** Everything a VM was ever given, oldest first. */
+  given(vmId: string): GivenCredential[] {
+    return this.db.all<GivenCredential>("SELECT kind, name, method, fingerprint FROM vm_credentials WHERE vm_id = ? ORDER BY rowid", vmId);
+  }
+
   base(provider: ProviderId, size: VmSize): BaseSnapshot | null {
     return this.db.one<BaseSnapshot>(
       "SELECT snapshot, stamp, created_at AS createdAt, builder FROM base_snapshots WHERE provider = ? AND size = ?",
@@ -389,6 +429,12 @@ export class Store extends EventEmitter<{ openCodeRevoked: [projectId: string] }
     this.db.run(`UPDATE vm_moves SET ${sql} WHERE vm_id = ?`, ...values, vmId);
   }
 
+  /** The VMs a move left with a VM's files: those it moved away from, and one it was filling. */
+  copies(vmId: string): VmRow[] {
+    const move = this.move(vmId);
+    return this.vms().filter((vm) => vm.movedTo === vmId || vm.id === move?.newVmId);
+  }
+
   /** Marks a VM as left behind: its work is on `movedTo`. Once that VM is deleted, this is the only copy, and usable again. */
   leaveVm(id: string, movedTo: string) {
     this.db.run("INSERT OR REPLACE INTO old_vms (vm_id, moved_to) VALUES (?, ?)", id, movedTo);
@@ -409,6 +455,10 @@ export class Store extends EventEmitter<{ openCodeRevoked: [projectId: string] }
       const assigned = machineColumns.split(", ").map((column) => `${column} = ?`).join(", ");
       this.db.run(`UPDATE vms SET ${assigned} WHERE id = ?`, ...ofB, a);
       this.db.run(`UPDATE vms SET ${assigned} WHERE id = ?`, ...ofA, b);
+      // The files were copied, so either may hold what the other was given.
+      for (const [from, to] of [[a, b], [b, a]] as const) {
+        this.db.run("INSERT OR IGNORE INTO vm_credentials (vm_id, kind, name, method, fingerprint) SELECT ?, kind, name, method, fingerprint FROM vm_credentials WHERE vm_id = ?", to, from);
+      }
       for (const table of machineHistory) this.db.run(`UPDATE ${table} SET vm_id = CASE vm_id WHEN ?1 THEN ?2 ELSE ?1 END WHERE vm_id IN (?1, ?2)`, a, b);
       record();
     });
@@ -419,10 +469,13 @@ export class Store extends EventEmitter<{ openCodeRevoked: [projectId: string] }
       const rows = this.db.all<Omit<ProjectRow, "vms">>(`SELECT ${projectColumns} FROM projects ORDER BY created_at`)
         .map<ProjectRow>((project) => ({ ...project, vms: [] }));
       const byId = new Map(rows.map((project) => [project.id, project]));
-      const links = this.db.all<ProjectVm & { projectId: string }>(
-        "SELECT project_id AS projectId, vm_id AS vmId, checkout_path AS checkoutPath FROM project_vms ORDER BY added_at, rowid",
+      const links = this.db.all<Omit<ProjectVm, "distrusted"> & { projectId: string; distrustedAt: number | null }>(
+        `SELECT project_id AS projectId, project_vms.vm_id AS vmId, checkout_path AS checkoutPath, at AS distrustedAt
+        FROM project_vms LEFT JOIN distrusted_vms ON distrusted_vms.vm_id = project_vms.vm_id AND trusted_at IS NULL ORDER BY added_at, project_vms.rowid`,
       );
-      for (const { projectId, vmId, checkoutPath } of links) byId.get(projectId)?.vms.push({ vmId, checkoutPath });
+      for (const { projectId, vmId, checkoutPath, distrustedAt } of links) {
+        byId.get(projectId)?.vms.push({ vmId, checkoutPath, ...(distrustedAt !== null && { distrusted: true }) });
+      }
       this.projectCache = { rows, byId };
     }
     return this.projectCache;

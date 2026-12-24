@@ -153,7 +153,7 @@ export class Commands {
     // The sweep leaves a held VM alone, so nothing else tells its provider that it is in use.
     const hold = setInterval(() => {
       void fleet.keepAlive(vmId).catch(() => {});
-      if (temporary) fleet.deleteAt(vmId, Date.now() + temporaryMs);
+      if (fleet.temporary(vmId)) fleet.deleteAt(vmId, Date.now() + temporaryMs);
     }, holdEveryMs);
     const over = Promise.withResolvers<void>();
     const entry: Running = { vmId, command: asked.command.join(" "), stop: new AbortController(), lost: Promise.withResolvers(), ended: over.promise };
@@ -178,7 +178,8 @@ export class Commands {
       this.running.delete(entry);
       fleet.touch(vmId);
       release();
-      if (temporary) this.delete(vmId);
+      // Marked as not trusted meanwhile, it stays (see `Fleet.distrust`).
+      if (fleet.temporary(vmId)) this.delete(vmId);
       over.resolve();
     }
   }

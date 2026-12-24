@@ -104,6 +104,7 @@ export class Webhooks {
     if (!this.takeSlot(hook)) return refuse(429, "rate_limited", `more than ${requestsPerMinute} requests a minute`, { "retry-after": "60" });
     if (task.blockedByPolicy) return refuse(403, "blocked_by_policy", "webhooks are blocked by policy");
     if (!task.enabled) return refuse(409, "hook_disabled", "the automation is off");
+    if (this.distrusted(vmId)) return refuse(409, "hook_disabled", "its VM is marked as not trusted");
 
     const body = await readBody(request);
     if (!body) return refuse(413, "body_too_large", "larger than 1 MB");
@@ -170,9 +171,15 @@ export class Webhooks {
     return delivery;
   }
 
+  private distrusted(vmId: string) {
+    return this.hub.store.vm(vmId)?.distrustedAt != null;
+  }
+
   private async send(vmId: string) {
     const { fleet, store, traffic } = this.hub;
     const provider = store.vm(vmId)?.provider;
+    // Those that wait stay, and go out if the user trusts the VM again in time.
+    if (this.distrusted(vmId)) return;
     for (let row = this.next(vmId); row; row = this.next(vmId)) {
       if (!this.current(vmId, row)) continue;
       const awake = Boolean(fleet.backend(vmId));

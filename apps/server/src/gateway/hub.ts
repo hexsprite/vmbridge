@@ -4,7 +4,7 @@ import type { AgentFeedbackMode } from "@vmbridge/contracts";
 import { median } from "../analytics.ts";
 import type { Budget } from "../budget.ts";
 import { providers, sizeOf } from "../providers/index.ts";
-import { mayBeAwake, message, type Fleet } from "../fleet.ts";
+import { mayBeAwake, message, NotTrusted, type Fleet } from "../fleet.ts";
 import type { VmLoad } from "../placement.ts";
 import { isFree } from "../pricing.ts";
 import type { Settings } from "../settings.ts";
@@ -230,6 +230,7 @@ export class Hub extends EventEmitter<HubEvents> {
     fleet.load = (vm) => this.load(vm);
     fleet.on("waking", (vmId, fromSleep) => this.showWake(vmId, fromSleep));
     fleet.on("wakeFailed", (vmId, reason) => this.showWakeFailed(vmId, reason));
+    fleet.on("distrusted", (vmId) => this.showWakeFailed(vmId, new NotTrusted(store.vm(vmId)?.name ?? "This VM").message));
     fleet.on("awake", (vmId) => {
       if (this.wakeNotices.delete(vmId)) this.emit("wake", vmId);
       this.emit("awake", vmId);
@@ -264,7 +265,7 @@ export class Hub extends EventEmitter<HubEvents> {
 
   private workspaceHosts() {
     const temporary = this.settings.get("temporaryVms");
-    return this.store.vms().filter((vm) => vm.state !== "gone" && this.configs.has(vm.id) && !(vm.id in temporary));
+    return this.store.vms().filter((vm) => vm.state !== "gone" && vm.distrustedAt === null && this.configs.has(vm.id) && !(vm.id in temporary));
   }
 
   /** Only the home VM creates projects from scratch threads. Any VM can own a workspace being moved. */
@@ -449,7 +450,8 @@ export class Hub extends EventEmitter<HubEvents> {
   private followPrimaries(vmId: string, only?: string) {
     for (const project of this.projects()) {
       if ((only && project.id !== only) || !project.vms.some((entry) => entry.vmId === vmId && entry.checkoutPath)) continue;
-      const primary = primaryVm(project)!.vmId;
+      const primary = primaryVm(project)?.vmId;
+      if (!primary) continue;
       const source = this.reported.get(primary)?.projects?.find((row) => row.id === project.id);
       if (!source) continue;
       if (vmId !== primary) {
@@ -627,7 +629,9 @@ export class Hub extends EventEmitter<HubEvents> {
     if (payload.type !== "message.dispatch" || vmId === null || this.fleet.backend(vmId)) return false;
     if (this.fleet.machineAway(vmId)) return true;
     const vm = this.store.vm(vmId);
-    return (vm?.state === "sleeping" || vm?.state === "starting") && this.fleet.refusal(vm.provider) === null;
+    // Sent now instead, a message to a VM the user does not trust fails with the reason.
+    if (!vm || vm.distrustedAt !== null) return false;
+    return (vm.state === "sleeping" || vm.state === "starting") && this.fleet.refusal(vm.provider) === null;
   }
 
   /**
@@ -1118,7 +1122,7 @@ export class Hub extends EventEmitter<HubEvents> {
   private outdated(instanceId: string) {
     return [...this.configs].flatMap(([vmId, config]) => {
       const vm = this.store.vm(vmId);
-      if (!vm || vm.state === "gone") return [];
+      if (!vm || vm.state === "gone" || vm.distrustedAt !== null) return [];
       const entry = config.providers?.find((provider) => provider.instanceId === instanceId);
       const advisory = entry?.versionAdvisory as Wire | undefined;
       return entry && advisory?.status === "behind_latest" && advisory.canUpdate === true && advisory.updateCommand ? [{ vmId, entry }] : [];
@@ -1646,7 +1650,7 @@ export class Hub extends EventEmitter<HubEvents> {
 
   /** Local branches only some of a project's VMs have: each name with the VMs that have it. */
   async sparseBranches(projectId: string): Promise<Map<string, Set<string>>> {
-    const vms = this.store.project(projectId)?.vms.filter((entry) => this.store.vm(entry.vmId)?.state !== "gone") ?? [];
+    const vms = this.store.project(projectId)?.vms.filter((entry) => !entry.distrusted && this.store.vm(entry.vmId)?.state !== "gone") ?? [];
     const holders = new Map<string, Set<string>>();
     if (vms.length < 2) return holders;
     const lists = await Promise.all(vms.map(({ vmId }) => this.localBranches(projectId, vmId)));
@@ -1781,7 +1785,7 @@ export class Hub extends EventEmitter<HubEvents> {
   prewake(vmId: string, reason: string) {
     // Only asleep: an awake VM needs nothing, a waking one is already on its way, and a failed one waits for a message.
     const vm = this.store.vm(vmId);
-    if (vm?.state !== "sleeping") return;
+    if (vm?.state !== "sleeping" || vm.distrustedAt !== null) return;
     if (this.budget && !isFree(vm.provider) && !this.budget.allowsEarlyWake()) return;
     this.traffic.record({ kind: "system", operation: `Waking VM early: ${reason}`, vmId });
     void this.fleet.ensure(vmId).catch(() => {});
@@ -1992,6 +1996,11 @@ export class Hub extends EventEmitter<HubEvents> {
   async sweep(now = Date.now()) {
     const sleeps: Promise<unknown>[] = [];
     for (const vm of this.store.vms()) {
+      if (vm.distrustedAt !== null) {
+        // Its provider did not stop it when asked, or VM Bridge itself stopped first. It must not keep running.
+        if (vm.state !== "sleeping" && vm.state !== "gone") sleeps.push(this.fleet.sleep(vm.id).catch(() => {}));
+        continue;
+      }
       // Automations need their VM awake to run. One that came due since the VM slept, as while VM Bridge was stopped,
       // also wakes it: T3 then runs it or moves it on.
       const due = (at: number | null) => at !== null && now >= at - scheduleLeadMs && (vm.lastSleptAt ?? 0) < at;

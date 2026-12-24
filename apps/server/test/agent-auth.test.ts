@@ -340,3 +340,37 @@ describe("VM sign-ins", () => {
     expect(written["/workspace/.vmbridge/env"]).toContain("export GH_TOKEN='github_pat_abc'");
   });
 });
+
+describe("replacing a sign-in", () => {
+  test("a new token takes the old one's place, name and use, and VMs get it", async () => {
+    const { auth } = setup();
+    fakeFetch(() => Response.json({}));
+    const work = await auth.addToken({ agent: "claude", method: "setup-token", name: "Work", token: "old" });
+    await auth.addToken({ agent: "claude", method: "setup-token", name: "Home", token: "other" });
+    await auth.addToken({ agent: "claude", method: "setup-token", name: "", token: "new" }, null, work.id);
+    // Listed by age, which two made in the same millisecond share.
+    expect(auth.list().map(({ id, name, inUse }) => `${id} ${name} ${inUse}`).sort()).toEqual(["claude-home Home false", `${work.id} Work true`]);
+    expect((await auth.vmSecrets()).claudeOAuthToken).toBe("new");
+    expect(auth.values().map((entry) => entry.value)).toEqual(expect.arrayContaining(["new", "other"]));
+  });
+
+  test("a token its service refuses leaves the old one, and another agent's sign-in is never replaced", async () => {
+    const { auth } = setup();
+    fakeFetch(() => Response.json({}));
+    const work = await auth.addToken({ agent: "claude", method: "setup-token", name: "Work", token: "old" });
+    await expect(auth.addToken({ agent: "opencode", method: "api-key", name: "", token: "key" }, null, work.id)).rejects.toBeInstanceOf(InvalidSignIn);
+    fakeFetch(() => new Response(null, { status: 401 }));
+    await expect(auth.addToken({ agent: "claude", method: "setup-token", name: "", token: "bad" }, null, work.id)).rejects.toBeInstanceOf(InvalidSignIn);
+    expect((await auth.vmSecrets()).claudeOAuthToken).toBe("old");
+  });
+
+  test("signing in to Codex again counts as a new sign-in, which its hourly refresh does not", async () => {
+    const { auth } = setup();
+    await signInCodex(auth, codexFile("acct", "first", 9 * day));
+    const [before] = auth.values();
+    await Bun.sleep(2);
+    await signInCodex(auth, codexFile("acct", "second", 9 * day));
+    expect(auth.values()).toHaveLength(1);
+    expect(auth.values()[0]!.value).not.toBe(before!.value);
+  });
+});

@@ -227,6 +227,23 @@ describe("requests to a webhook automation", () => {
     expect((await awake.send()).status).toBe(202);
     await until(() => awake.t3.requests.length === 1);
   });
+
+  test("never wake a VM the user does not trust, and those already waiting go out only once it is trusted again", async () => {
+    const { store, control, hub, send, waiting, refused, t3 } = setup();
+    control.wakeFails = true;
+    expect((await send()).status).toBe(202);
+    await until(() => control.wakes === 1);
+    control.wakeFails = false;
+    store.setDistrusted("vm1", Date.now());
+    expect((await send()).status).toBe(409);
+    expect(refused.at(-1)?.reason).toContain("not trusted");
+    await hub.webhooks.deliverWaiting();
+    expect([control.wakes, waiting(), t3.requests]).toEqual([1, [{ sent_at: null }], []]);
+
+    store.setDistrusted("vm1", null);
+    hub.emit("awake", "vm1");
+    await until(() => t3.requests.length === 1);
+  });
 });
 
 describe("delivery", () => {

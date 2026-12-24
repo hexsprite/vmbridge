@@ -59,6 +59,7 @@ import { asleepDiskOnly, priceIs, pricedSizes } from "./pricing.ts";
 import { usualWake } from "./wake-times.ts";
 import { spotRisk, spotRiskWindowMs } from "./spot-risk.ts";
 import type { Budget } from "./budget.ts";
+import { heldBy } from "./given.ts";
 import { envNameProblem, envValueProblem } from "./vm/runtime.ts";
 import type { SkillsState } from "./vm/skills.ts";
 import { vmSkill } from "./vm/vm-skill.ts";
@@ -604,6 +605,7 @@ export class Admin {
       const name = input.name === undefined ? "" : text(input.name, "The name");
       const token = text(input.token, "The token");
       if (!token) throw new BadRequest("Paste the token.");
+      const replaces = input.replaces === undefined ? undefined : text(input.replaces, "The sign-in to replace");
       let profile: TokenInput;
       if (input.agent === "claude" && input.method === "setup-token") profile = { agent: "claude", method: "setup-token", name, token };
       else if (input.agent === "claude" && input.method === "auth-token") {
@@ -611,7 +613,7 @@ export class Admin {
         profile = { agent: "claude", method: "auth-token", name, token, baseUrl: baseUrl || null };
       } else if (input.agent === "opencode" && input.method === "api-key") profile = { agent: "opencode", method: "api-key", name, token };
       else throw new BadRequest("Unknown sign-in method.");
-      const added = await agents.addToken(profile);
+      const added = await agents.addToken(profile, null, replaces);
       note("secret-changed", signInName(added));
       return json(added);
     }
@@ -629,13 +631,15 @@ export class Admin {
     if (section === "claude-login" && id && method === "POST") {
       const input = await body(request);
       const name = input.name === undefined ? "" : text(input.name, "The name");
-      const added = await agents.finishClaudeLogin(id, text(input.code, "The code"), name);
+      const replaces = input.replaces === undefined ? undefined : text(input.replaces, "The sign-in to replace");
+      const added = await agents.finishClaudeLogin(id, text(input.code, "The code"), name, replaces);
       note("secret-changed", signInName(added));
       return json(added);
     }
     if (path === "/codex-login" && method === "POST") {
-      const { name } = await body(request);
-      return json(await agents.startCodexLogin(name === undefined ? "" : text(name, "The name"), () => note("secret-changed", "Codex sign-in")));
+      const { name, replaces } = await body(request);
+      const old = replaces === undefined ? undefined : text(replaces, "The sign-in to replace");
+      return json(await agents.startCodexLogin(name === undefined ? "" : text(name, "The name"), () => note("secret-changed", "Codex sign-in"), old));
     }
     if (section === "codex-login" && id) {
       if (method === "GET") {
@@ -809,6 +813,20 @@ export class Admin {
     if (section === "vms" && id) {
       const vm = store.vm(id);
       if (!vm) return json({ error: "No such VM." }, 404);
+      if (action === "distrust" && method === "POST") {
+        // An old or unfinished copy from a move goes with the VM that has the work, as both hold the same files.
+        const original = vm.movedTo ?? store.moveWith(id)?.vmId ?? id;
+        if (original !== id) throw new BadRequest(`Mark ${store.vmLabel(original)?.name} instead. ${vm.name} is marked with it.`);
+        await Promise.all([hub.saveBeforeSleep(id), hub.keepFiles(id)]);
+        for (const { name } of [vm, ...store.copies(id)]) note("vm-distrusted", name);
+        await fleet.distrust(id);
+        return json({ ok: true });
+      }
+      if (action === "trust" && method === "POST") {
+        for (const { name, distrustedAt } of [vm, ...store.copies(id)]) if (distrustedAt !== null) note("vm-trusted", name);
+        fleet.trust(id);
+        return json({ ok: true });
+      }
       if (action === "wake" && method === "POST") {
         fleet.checkWake(id);
         void fleet.ensure(id).catch(() => {});
@@ -1131,6 +1149,18 @@ export class Admin {
           move: this.deps.moves.status(vm.id),
           movedTo: this.deps.moves.leftFor(vm),
           movingFrom: this.deps.moves.filledFrom(vm.id),
+          // It gets no updates any more, so it waits for none.
+          ...(vm.distrustedAt !== null && {
+            fullDisk: null,
+            updatePending: false,
+            t3Update: null,
+            skillsPending: false,
+            problem: "Marked as not trusted. VM Bridge does not wake it or send it anything.",
+            distrusted: {
+              at: vm.distrustedAt,
+              held: heldBy(store.given(vm.id), { github: secrets.get("github.token"), env: envVars(secrets), agents: this.deps.agents.values() }, store.encryption),
+            },
+          }),
         };
       });
     return {

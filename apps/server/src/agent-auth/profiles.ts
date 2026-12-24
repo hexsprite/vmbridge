@@ -62,6 +62,9 @@ const clockSkewMs = 5 * 60_000;
 /** Each VM's auth.json is checked with ChatGPT at most this often. */
 const codexAdoptIntervalMs = 10 * 60_000;
 
+/** Which Codex sign-in VMs have. It changes when the person signs in again, not when the tokens refresh. */
+const codexSignIn = (profile: StoredProfile) => `${profile.id}@${profile.signedInAt ?? profile.createdAt}`;
+
 const slug = (text: string) =>
   text
     .toLowerCase()
@@ -122,8 +125,17 @@ export class AgentAuth {
       .sort((a, b) => a.createdAt - b.createdAt);
   }
 
-  /** Checks a Claude or OpenCode token with its service, then saves it. */
-  async addToken(input: TokenInput, detail: string | null = null): Promise<AgentProfile> {
+  /** Every saved sign-in with what VMs get of it, to tell which of the values a VM had are still used (see given.ts). */
+  values() {
+    return this.stored().flatMap((profile) => {
+      const value = profile.agent === "codex" ? codexSignIn(profile) : profile.token;
+      return value ? [{ id: profile.id, agent: profile.agent, method: profile.method, name: profile.name, value }] : [];
+    });
+  }
+
+  /** Checks a Claude or OpenCode token with its service, then saves it, in place of the sign-in `replaces` when given. */
+  async addToken(input: TokenInput, detail: string | null = null, replaces?: string): Promise<AgentProfile> {
+    this.replaced(input.agent, replaces);
     let baseUrl: string | undefined;
     if (input.method === "setup-token") {
       await checkToken("https://api.anthropic.com/v1/models", anthropicHeaders(input.token), "Anthropic");
@@ -133,14 +145,16 @@ export class AgentAuth {
     } else {
       await checkToken("https://opencode.ai/inference/v1/models", { authorization: `Bearer ${input.token}` }, "OpenCode");
     }
+    // Read after the check, which takes a moment: it may be gone by now.
+    const old = this.replaced(input.agent, replaces);
     const fallback = { "setup-token": "Claude subscription", "auth-token": "Anthropic token", "api-key": "OpenCode" }[input.method];
     return this.save({
-      id: this.newId(input.agent, input.name || fallback),
+      id: old?.id ?? this.newId(input.agent, input.name || fallback),
       agent: input.agent,
       method: input.method,
-      name: input.name || fallback,
+      name: input.name || old?.name || fallback,
       detail: baseUrl ?? detail,
-      createdAt: Date.now(),
+      createdAt: old?.createdAt ?? Date.now(),
       error: null,
       token: input.token,
       ...(baseUrl ? { baseUrl } : {}),
@@ -148,7 +162,8 @@ export class AgentAuth {
   }
 
   /** Starts a Codex device sign-in. The person enters the code at OpenAI; the sign-in saves itself once approved, then calls `saved`. */
-  async startCodexLogin(name: string, saved?: () => void): Promise<CodexLogin> {
+  async startCodexLogin(name: string, saved?: () => void, replaces?: string): Promise<CodexLogin> {
+    this.replaced("codex", replaces);
     const code = await requestDeviceCode();
     const login = {
       id: crypto.randomUUID(),
@@ -162,7 +177,7 @@ export class AgentAuth {
     this.logins.set(login.id, login);
     void completeDeviceCode(code, login.abort.signal)
       .then((file) => {
-        this.saveCodex(file, name);
+        this.saveCodex(file, name, replaces);
         login.status = "done";
         saved?.();
       })
@@ -197,7 +212,7 @@ export class AgentAuth {
     return { id, url: signIn.url };
   }
 
-  async finishClaudeLogin(id: string, pasted: string, name: string): Promise<AgentProfile> {
+  async finishClaudeLogin(id: string, pasted: string, name: string, replaces?: string): Promise<AgentProfile> {
     const signIn = this.claudeLogins.get(id);
     if (!signIn) throw new InvalidSignIn("That sign-in expired. Start again.");
     const { code, state } = parsePastedCode(pasted);
@@ -207,7 +222,7 @@ export class AgentAuth {
     this.claudeLogins.delete(id);
     try {
       const { token, email } = await exchangeSetupToken(signIn, code);
-      return await this.addToken({ agent: "claude", method: "setup-token", name, token }, email);
+      return await this.addToken({ agent: "claude", method: "setup-token", name, token }, email, replaces);
     } catch (error) {
       throw error instanceof ClaudeCodeRejected ? new InvalidSignIn(error.message) : error;
     }
@@ -249,7 +264,7 @@ export class AgentAuth {
     const signedIn = this.codexInUse()?.profile;
     if (codex && signedIn) {
       secrets.codexAuthJson = codex;
-      secrets.codexSignIn = `${signedIn.id}@${signedIn.signedInAt ?? signedIn.createdAt}`;
+      secrets.codexSignIn = codexSignIn(signedIn);
     }
     return secrets;
   }
@@ -339,17 +354,17 @@ export class AgentAuth {
     return file ? { profile, file } : undefined;
   }
 
-  private saveCodex(file: CodexAuthFile, name: string) {
+  private saveCodex(file: CodexAuthFile, name: string, replaces?: string) {
     const { email, accountId } = codexAccount(file);
     // Signing in to the same ChatGPT account again replaces that profile's tokens.
-    const existing = this.stored().find((profile) => {
+    const existing = (replaces ? this.find(replaces) : undefined) ?? this.stored().find((profile) => {
       const saved = profile.agent === "codex" ? this.codexAuth(profile.id) : null;
       return saved !== null && codexAccount(saved).accountId === accountId;
     });
     // Never named after the email: names show unblurred in the dashboard.
     const label = name || "ChatGPT account";
     const profile = existing
-      ? { ...existing, error: null, name: name || existing.name, signedInAt: Date.now() }
+      ? { ...existing, error: null, name: name || existing.name, detail: email, signedInAt: Date.now() }
       : { id: this.newId("codex", label), agent: "codex" as const, method: "chatgpt" as const, name: label, detail: email, createdAt: Date.now(), error: null };
     this.save(profile, file);
   }
@@ -400,6 +415,14 @@ export class AgentAuth {
   private read(id: string): StoredProfile {
     const profile = this.find(id);
     if (!profile) throw new InvalidSignIn("No such sign-in.");
+    return profile;
+  }
+
+  /** The sign-in a new one takes the place of, or undefined when it is to be another one. */
+  private replaced(agent: AgentKind, id?: string) {
+    if (id === undefined) return undefined;
+    const profile = this.read(id);
+    if (profile.agent !== agent) throw new InvalidSignIn("That sign-in is for another agent.");
     return profile;
   }
 

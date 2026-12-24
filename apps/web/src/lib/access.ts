@@ -16,6 +16,8 @@ const texts: Record<AccessAction, (subject: string) => string> = {
   "project-password-changed": (project) => `Changed the OpenCode password of ${project}`,
   "secret-changed": (secret) => `Saved ${secret}`,
   "secret-removed": (secret) => `Removed ${secret}`,
+  "vm-distrusted": (vm) => `Stopped trusting ${vm}`,
+  "vm-trusted": (vm) => `Trusted ${vm} again`,
 };
 
 /** An entry of the record of sign-ins, devices and secrets, in words. */

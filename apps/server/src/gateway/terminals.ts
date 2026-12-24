@@ -1,5 +1,5 @@
 import { shellThreadPrefix } from "@vmbridge/contracts";
-import { message } from "../fleet.ts";
+import { message, NotTrusted } from "../fleet.ts";
 import type { Backend, Frame } from "../vm/backend.ts";
 import type { Hub } from "./hub.ts";
 import type { RpcClient } from "./rpc.ts";
@@ -459,6 +459,11 @@ export class Terminals {
     const onOffline = (offline: string) => {
       if (offline !== vmId || closed) return;
       const vm = this.hub.store.vm(vmId);
+      if (vm && vm.distrustedAt !== null) {
+        cancel();
+        client.send({ ...failureFrame(new NotTrusted(vm.name)), requestId: call.id });
+        return;
+      }
       if (vm && vm.state !== "gone") {
         upstream?.stop?.();
         upstream = undefined;
@@ -472,8 +477,8 @@ export class Terminals {
     this.hub.on("awake", onAwake);
     this.hub.on("offline", onOffline);
     client.cancels.set(id, cancel);
-    const state = this.hub.store.vmState(vmId);
-    if (!state || state === "gone") return onOffline(vmId);
+    const vm = this.hub.store.vm(vmId);
+    if (!vm || vm.state === "gone" || vm.distrustedAt !== null) return onOffline(vmId);
     if (this.hub.fleet.backend(vmId)) return attach();
     // Re-attaching and observing wait for the VM. A first attach means someone opened the terminal, so it wakes the VM.
     if (!firstAttach) return;
