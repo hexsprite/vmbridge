@@ -1668,9 +1668,8 @@ describe("idle sleep", () => {
     await hub.sweep(due - 180_000);
     expect(events).toHaveLength(3);
     await hub.sweep(due - 90_000);
-    await until(() => store.snapshot(vm.id, "opencode_due") === null);
+    await until(() => store.snapshot(vm.id, "opencode_due") === null && store.vm(vm.id)?.state === "ready" && opencode.starts > 0);
     expect(events).toContain("wake");
-    expect(store.vm(vm.id)?.state).toBe("ready");
     expect(opencode.starts).toBe(1);
   });
 
