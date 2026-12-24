@@ -32,16 +32,16 @@ export async function localBridge(options: { github?: (dir: string) => Record<st
   const origin = () => `http://127.0.0.1:${bridge.port}`;
 
   /** Starts the real CLI, with no terminal. */
-  const spawn = (args: string[], cwd = dir) =>
+  const spawn = (args: string[], cwd = dir, env: Record<string, string> = {}) =>
     Bun.spawn(["bun", cli, ...args], {
       cwd,
-      env: { PATH: process.env.PATH ?? "", HOME: join(dir, "home"), VMBRIDGE_HOME: join(dir, "cli") },
+      env: { PATH: process.env.PATH ?? "", HOME: join(dir, "home"), VMBRIDGE_HOME: join(dir, "cli"), ...env },
       stdin: "ignore",
       stdout: "pipe",
       stderr: "pipe",
     });
-  const vb = async (args: string[], cwd?: string) => {
-    const child = spawn(args, cwd);
+  const vb = async (args: string[], cwd?: string, env?: Record<string, string>) => {
+    const child = spawn(args, cwd, env);
     const [out, err, code] = await Promise.all([child.stdout.text(), child.stderr.text(), child.exited]);
     return { out, err, code };
   };

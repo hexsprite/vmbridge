@@ -88,7 +88,7 @@ vmbridge login <pairing link>                     Sign this terminal in to anoth
 
 `ls`, `new`, `wake`, `sleep` and `rm` take `--json` for scripts. They wait until the VM is ready, asleep or gone,
 and exit with 1 when that failed, with the reason on stderr. `sleep` and `rm` refuse while an agent works on the VM,
-unless you add `--force`. Every paired device can use them.
+unless you add `--force`. Every device paired with full access to all projects can use them.
 
 `vb exec -- bun test` runs `bun test` on this repository's VM, in a new checkout of your current branch as `origin` has
 it, so push first. Its output and exit code are the command's. `--vm` runs it on a VM you name, in `/workspace`, and `--rm`
@@ -107,6 +107,10 @@ and never replaces a file unless you add `--force`. It copies single files: use 
 `vb shell vm-3f2a1c` opens a shell on a VM in `/workspace`, waking it first, and exits with the shell's exit code. The VM
 stays awake while a command runs in it. At an idle prompt it goes to sleep as usual, and the next key wakes it. When the
 connection drops or you close the window, the shell ends with what runs in it, as with SSH.
+
+A CI job signs in with two variables: `VMBRIDGE_URL`, VM Bridge's address, and `VMBRIDGE_TOKEN`. `vb token ci` prints a token
+for these commands only, which you can remove under **Devices**. The routes behind them are on the
+[API page](https://vmbridge.ordinity.com/docs/api).
 
 Data lives in `~/.vmbridge` (set `VMBRIDGE_HOME` to move it).
 

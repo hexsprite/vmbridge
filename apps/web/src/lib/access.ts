@@ -9,6 +9,7 @@ const texts: Record<AccessAction, (subject: string) => string> = {
   "link-created": (device) => `Made a pairing link for ${device}`,
   "link-removed": (device) => `Cancelled the pairing link for ${device}`,
   "device-paired": (device) => `Paired ${device}`,
+  "token-created": (token) => `Made the token ${token}`,
   "device-changed": (device) => `Changed what ${device} can do`,
   "device-removed": (device) => `Removed ${device}`,
   "project-password-shown": (project) => `Showed the OpenCode password of ${project}`,

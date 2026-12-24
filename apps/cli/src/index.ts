@@ -9,7 +9,7 @@ import { protectLog, service, serviceAddresses } from "./service.ts";
 import { exec, failedExit } from "./exec.ts";
 import { openShell } from "./shell.ts";
 import { copyFile } from "./cp.ts";
-import { login, openCode, resumeOpenCode } from "./opencode.ts";
+import { login, makeToken, openCode, resumeOpenCode } from "./opencode.ts";
 import { placementMcp } from "./placement-mcp.ts";
 import { prepareLink } from "./peer-runs.ts";
 import { forwardPort } from "./port.ts";
@@ -45,6 +45,7 @@ Usage:
                                                        VM start at /workspace. --force replaces a file.
   vmbridge shell <vm>                                  Open a shell on a VM, and exit with its exit code
   vmbridge login <pairing link>                        Sign this terminal in to VM Bridge on another machine
+  vmbridge token <name>                                Print a token for a CI job, for the VM commands only
 
 exec runs in a new checkout of this repository, on its VM. The checkout is of the current branch as origin has it, so
 push first. With --vm it runs on that VM instead, in /workspace, and with --rm on a new VM that is deleted afterwards.
@@ -52,6 +53,8 @@ The command gets no input, and its output has to be text. Ctrl+C stops it. Exit 
 run it. For pipes and other shell syntax, run a shell: vb exec -- sh -c 'bun test | tail'
 
 ls, new, wake, sleep and rm take --json to print JSON. They exit with 1 when they fail, and say why on stderr.
+
+A CI job signs in with VMBRIDGE_URL, the address of VM Bridge, and VMBRIDGE_TOKEN, from vb token ci.
 
 \`vb\` is a short name for \`vmbridge\`.
 
@@ -313,6 +316,8 @@ async function main() {
       return openShell(positionals.slice(1));
     case "login":
       return login(subcommand);
+    case "token":
+      return makeToken(subcommand);
     case "service":
       if (subcommand === "install") {
         await ensureKey();

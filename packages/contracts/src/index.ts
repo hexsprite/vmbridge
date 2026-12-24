@@ -1134,6 +1134,7 @@ export type AccessAction =
   | "link-created"
   | "link-removed"
   | "device-paired"
+  | "token-created"
   | "device-changed"
   | "device-removed"
   | "project-password-shown"

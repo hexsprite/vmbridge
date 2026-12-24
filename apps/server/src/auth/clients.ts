@@ -65,6 +65,11 @@ export class Clients {
     return { link, token };
   }
 
+  /** A new token for the `vb` commands on VMs alone, for a script to keep. It is listed, renewed and removed as a device's. */
+  createToken(name: string): string {
+    return this.exchange(this.createLink(name, false, { level: "vms", projects: null }).token)!;
+  }
+
   links(): PairingLink[] {
     return this.db.all<AccessRow & { id: string; name: string; created_at: number; expires_at: number; redeemed_at: number | null; manage_links: number }>(
       "SELECT id, name, created_at, expires_at, redeemed_at, manage_links, access, projects FROM pairing_links ORDER BY created_at DESC LIMIT 50",

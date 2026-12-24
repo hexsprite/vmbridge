@@ -14,6 +14,8 @@ interface SignIn {
   token: string;
   /** Paired from this machine's own data folder, so it can pair again on its own. */
   local: boolean;
+  /** From VMBRIDGE_URL and VMBRIDGE_TOKEN, so nothing is saved here. */
+  given?: boolean;
 }
 
 const signInPath = () => join(dataDir(), "cli.json");
@@ -36,9 +38,22 @@ function save({ url, token, local }: SignIn) {
   writeFileSync(signInPath(), JSON.stringify(local ? { token, local } : { url, token, local }), { mode: 0o600 });
 }
 
-/** The saved sign-in. On the machine VM Bridge runs on, the CLI pairs itself the first time; elsewhere it needs `login`. */
+/** The sign-in in the environment, for a CI job, whose disk starts empty. */
+function givenSignIn(): SignIn | null {
+  const { VMBRIDGE_URL: address, VMBRIDGE_TOKEN: token } = process.env;
+  if (!address && !token) return null;
+  if (!address || !token) throw new Error(`${address ? "VMBRIDGE_URL" : "VMBRIDGE_TOKEN"} is set without ${address ? "VMBRIDGE_TOKEN" : "VMBRIDGE_URL"}. Set both, or neither.`);
+  const url = URL.parse(address);
+  if (!url || !/^https?:$/.test(url.protocol)) throw new Error("VMBRIDGE_URL must be VM Bridge's address, such as https://bridge.example.com.");
+  return { url: url.origin, token: token.trim(), local: false, given: true };
+}
+
+/**
+ * The sign-in in the environment, or else the saved one. On the machine VM Bridge runs on, the CLI pairs itself the first
+ * time; elsewhere it needs `login`.
+ */
 export function signIn(): SignIn {
-  const existing = savedSignIn();
+  const existing = givenSignIn() ?? savedSignIn();
   if (existing) return existing;
   if (!existsSync(databasePath())) {
     throw new Error("Sign in to VM Bridge first with `vmbridge login <pairing link>`. Make the link in the dashboard, under Devices.");
@@ -73,6 +88,16 @@ export async function login(link: string | undefined) {
   const { access_token } = (await response.json()) as { access_token: string };
   save({ url: url.origin, token: access_token, local: false });
   console.log(`Signed in to VM Bridge at ${url.origin}.`);
+}
+
+/** Prints a token for the `vb` commands on VMs alone, for a CI job to have in VMBRIDGE_TOKEN. `name` is its name under Devices. */
+export async function makeToken(name: string | undefined) {
+  if (!name) throw new Error("Name the token, such as `vb token ci`.");
+  const { session, response } = await ask("/api/vmbridge/tokens", { method: "POST", body: JSON.stringify({ name }) });
+  const { token } = (await response.json()) as { token: string };
+  // Alone on stdout, so it can be piped into a CI service's own command for saving secrets.
+  console.log(token);
+  console.error(`It works for vb ls, new, wake, sleep, rm and exec, with VMBRIDGE_URL set to an address that reaches ${session.url}.\nIt is shown only now. Remove it under Settings > Devices.`);
 }
 
 export function git(args: string[], cwd?: string) {
@@ -120,6 +145,9 @@ export async function ask(path: string, init: RequestInit) {
     });
   let session = signIn();
   let response = await send(session);
+  if (response.status === 401 && session.given) {
+    throw new Error("VM Bridge did not accept VMBRIDGE_TOKEN. It was removed under Devices, or went unused for 30 days. Make a new one with `vb token ci`.");
+  }
   if (response.status === 401) {
     rmSync(signInPath(), { force: true });
     if (!session.local) throw new Error("VM Bridge signed this terminal out. Sign in again with `vmbridge login <pairing link>`.");

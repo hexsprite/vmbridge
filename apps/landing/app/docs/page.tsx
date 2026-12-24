@@ -374,6 +374,13 @@ bun run compile        # dist/vmbridge
                   </>,
                   "A command in vb shell keeps the VM awake. An idle prompt does not, and the next key wakes the VM again. When the connection drops, the shell ends with what runs in it, as with SSH.",
                   "A VM goes by its name or its ID. When two have the same name, use the ID.",
+                  <>
+                    A CI job signs in with <Code>VMBRIDGE_URL</Code> and <Code>VMBRIDGE_TOKEN</Code>. <Code>vb token ci</Code> prints a token for these commands only.{" "}
+                    <Link href="/docs/api" className="text-foreground underline underline-offset-4">
+                      See the page on CI and the HTTP API
+                    </Link>
+                    .
+                  </>,
                   "Every device paired with full access to all projects can do this, so remove the ones you no longer use under Devices.",
                 ]}
               />

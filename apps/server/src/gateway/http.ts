@@ -359,6 +359,7 @@ export class T3Gateway {
     if (path === "/api/vmbridge/links/prepare" && (request.method === "POST" || request.method === "GET")) return prepareRunRequest(this.hub, client.id, request);
     if (path === "/api/vmbridge/opencode" && this.openCodeWorktrees) return this.openCodeWorktrees(request);
     if (/^\/api\/vmbridge\/vms(\/|$)/.test(path) && this.vms) return this.vms(request);
+    if (path === "/api/vmbridge/tokens" && request.method === "POST") return this.createToken(request, client.name, from.address);
     if (path === "/api/vmbridge/exec" && request.method === "POST" && this.commands) return this.command(this.commands, request, client.id);
     if (path.startsWith(copiesPath)) return copyRequest(this.hub, request, url);
     if (/^\/api\/vmbridge\/ports\/\d+$/.test(path) && request.method === "GET") return portRequest(this.hub, this.rpc.localServers, url);
@@ -390,6 +391,16 @@ export class T3Gateway {
     }
     seen.failure = "not a route VM Bridge serves";
     return json({ error: "unsupported_bridge_route" }, 404);
+  }
+
+  /** `vb token`. Only a device with full access gets here, so a token never makes another. */
+  private async createToken(request: Request, device: string, address?: string) {
+    const { name } = ((await request.json().catch(() => null)) ?? {}) as Wire;
+    if (typeof name !== "string" || !name.trim() || name.trim().length > 60) return json({ error: "Name the token in 1 to 60 characters." }, 400);
+    const token = this.clients.createToken(name);
+    recordAccess(this.hub.store.db, "token-created", { device, address }, name.trim());
+    this.hub.fleet.emit("changed");
+    return json({ token });
   }
 
   /** A command ends with its device's access, as the device's streams do. */

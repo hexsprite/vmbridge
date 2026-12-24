@@ -430,6 +430,7 @@ describe("HTTP routes", () => {
       ["POST", "/api/vmbridge/copies/vm1/upload", ["full", "ci"], {}],
       ["GET", "/api/vmbridge/copies/vm1/part?path=/workspace/x", ["full", "ci"]],
       ["GET", "/api/vmbridge/ports/3000", ["full"]],
+      ["POST", "/api/vmbridge/tokens", ["full"], { name: "" }],
       ["GET", "/api/vmbridge/vms/vm1/something-new", ["full"]],
       ["GET", "/api/vmbridge/something-new", ["full"]],
       ["GET", "/api/something-new", ["full"]],
