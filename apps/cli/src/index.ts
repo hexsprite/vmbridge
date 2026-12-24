@@ -3,6 +3,7 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { compiled, linkManager, dashboardKey, dataDir, defaultPort, start, version } from "@vmbridge/server";
+import { backup } from "./backup.ts";
 import { pidFile, restartSignal, runningPid, saveAddress, stopProcess } from "./process.ts";
 import { protectLog, service, serviceAddresses } from "./service.ts";
 import { exec, failedExit } from "./exec.ts";
@@ -22,6 +23,7 @@ Usage:
   vmbridge [run] [--host <address>] [--port ${defaultPort}]   Start VM Bridge in this terminal
   vmbridge stop                                        Stop VM Bridge, including the background service
   vmbridge update [--check]                            Install the latest release and restart VM Bridge
+  vmbridge backup [<file>]                             Save the database and its encryption key in one private file
   vmbridge service install [--host] [--port]           Run VM Bridge in the background at login
   vmbridge service uninstall                           Remove the background service
   vmbridge mcp                                         Serve the VM preparation tool over stdio
@@ -271,6 +273,8 @@ async function main() {
       return stop();
     case "update":
       return update({ check: values.check === true });
+    case "backup":
+      return backup(subcommand);
     case "mcp":
       return placementMcp();
     case "links":

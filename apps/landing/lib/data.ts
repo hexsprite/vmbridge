@@ -239,6 +239,7 @@ export const commands = [
   { command: "vmbridge service uninstall", args: "", does: "Remove the background service" },
   { command: "vmbridge password", args: "", does: "Set a new dashboard password" },
   { command: "vmbridge update", args: "[--check]", does: "Install the latest release and restart the background service" },
+  { command: "vmbridge backup", args: "[<file>]", does: "Save the database and its encryption key in one private file" },
   { command: "vmbridge opencode", args: "[--branch <name>]", does: "Open OpenCode here, working in a new worktree on a VM" },
   { command: "vmbridge opencode resume", args: "[<id>]", does: "Open a worktree again, in its last session" },
   { command: "vmbridge login", args: "<pairing link>", does: "Sign in to VM Bridge on another computer" },
@@ -293,6 +294,12 @@ export const cliScripts: string[][] = [
     "Password saved.",
   ],
   ["$ vmbridge update", "VM Bridge 1.1.54 is up to date."],
+  [
+    "$ vmbridge backup",
+    "Saved to /Users/you/vmbridge-backup-20261224-0830.tar.gz (12 MB): VM Bridge's database, and the encryption key that opens it.",
+    "Anyone with this file can use your provider keys and sign-ins, so keep it somewhere private.",
+    "Don't start VM Bridge from it while you have newer VMs: VM Bridge deletes VMs it does not know.",
+  ],
   [
     "$ vmbridge opencode",
     "  ✓ Ready in 1.5s   opencode/18eb61dc from main on vm-df9bca",

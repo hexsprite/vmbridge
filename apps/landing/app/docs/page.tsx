@@ -794,6 +794,12 @@ bun run compile        # dist/vmbridge
                 <Code>encryption.key</Code>, or the value you set. To restore it, put the file back or set the variable again.
               </p>
               <p>
+                <Code>vmbridge backup</Code> saves the database and this key together in one file only you can read, also while VM Bridge runs. It
+                leaves out the SSH keys for Vast.ai and AWS VMs, which stay in <Code>~/.vmbridge/vast</Code> and{" "}
+                <Code>~/.vmbridge/aws</Code>. Anyone with the file can open everything in it. There is no restore command yet: VM Bridge deletes
+                VMs it does not know, so one started from an old backup would delete the VMs made since.
+              </p>
+              <p>
                 VM Bridge will not start with the wrong key or without its key, so it never overwrites what you saved. If the key is lost, no one
                 can read those values again, you included: start with a new data folder and add your provider keys, agent sign-ins, environment
                 variables and GitHub token again.

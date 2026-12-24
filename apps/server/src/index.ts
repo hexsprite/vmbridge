@@ -1,5 +1,6 @@
 // VM Bridge on Bun: the server, timers and files on this machine. Bun-only pieces live here and in bun/, so the rest
 // can run elsewhere too.
+import { Database } from "bun:sqlite";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { ServerWebSocket, WebSocketHandler } from "bun";
@@ -8,6 +9,7 @@ import { Admin } from "./admin.ts";
 import { Clients } from "./auth/clients.ts";
 import { DashboardAuth } from "./auth/dashboard.ts";
 import { importAuthFiles } from "./bun/auth-files.ts";
+import { copyDatabase } from "./bun/backups.ts";
 import { PrivatePeers } from "./bun/peer-routes.ts";
 import { bunMachine } from "./bun/machine.ts";
 import { openDashboard } from "./bun/dashboard.ts";
@@ -15,7 +17,7 @@ import { withSecurityHeaders } from "./security-headers.ts";
 import { runJobs } from "./bun/jobs.ts";
 import { bunPasswords } from "./bun/password.ts";
 import { openSocket } from "./bun/socket.ts";
-import { type BunSql, compactDatabase, openDatabase } from "./bun/sqlite.ts";
+import { BunSql, compactDatabase, openDatabase } from "./bun/sqlite.ts";
 import { migrations } from "./db.ts";
 import { openEncryption } from "./encryption.ts";
 import { openBridge } from "./bridge.ts";
@@ -109,6 +111,30 @@ export function linkManager(action?: string, name?: string) {
     return [...clients, ...machines.map(({ name, id }) => name + "\thttps://" + id + ".vmbridge.invalid")].join("\n");
   } finally {
     db.close();
+  }
+}
+
+/**
+ * Copies the database into `folder` for a backup, safe while VM Bridge runs, and returns the key that opens it as text
+ * for an `encryption.key` file. Throws when the key at hand is not the database's, since such a backup would be useless.
+ */
+export function backupInto(folder: string, dir = dataDir()) {
+  const copy = databasePath(folder);
+  const live = new Database(databasePath(dir), { readonly: true });
+  try {
+    copyDatabase(live, copy);
+  } finally {
+    live.close();
+  }
+  const database = new Database(copy, { strict: true });
+  try {
+    const { key } = openEncryption(new BunSql(database), (create) => {
+      if (create) throw new Error("VM Bridge has not started with this data yet, so there is nothing to back up.");
+      return localKey(dir, false);
+    });
+    return `${Buffer.from(key.key).toString("base64")}\n`;
+  } finally {
+    database.close();
   }
 }
 

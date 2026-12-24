@@ -67,6 +67,7 @@ Pair more devices under **Settings**, **Devices**.
 vmbridge [run] [--host <address>] [--port 3774]   Start in this terminal
 vmbridge stop                                     Stop, including the background service
 vmbridge update [--check]                         Install the latest release and restart
+vmbridge backup [<file>]                          Save the database and its key in one private file
 vmbridge service install [--host] [--port]        Run in the background at login
 vmbridge service uninstall                        Remove the background service
 vmbridge password                                 Set a new dashboard password
@@ -107,6 +108,10 @@ stays awake while a command runs in it. At an idle prompt it goes to sleep as us
 connection drops or you close the window, the shell ends with what runs in it, as with SSH.
 
 Data lives in `~/.vmbridge` (set `VMBRIDGE_HOME` to move it).
+
+`vmbridge backup` works while VM Bridge runs. The file holds your saved keys and sign-ins together with the
+encryption key that opens them, so keep it private. There is no restore command yet: VM Bridge deletes VMs
+it does not know, so one started from an old backup would delete the VMs made since.
 
 AWS, which uses EC2 instances you already have, is experimental: it shows under **Accounts** only when
 VM Bridge starts with `--enable-aws-provider` (on `run` or `service install`) or with
