@@ -1,11 +1,23 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { expect } from "bun:test";
+import type { runConformance } from "@opencoredev/sandbox-sdk/testing";
 
 /**
- * The sandbox SDK's own checks for a provider, `runConformance`, are written for Vitest. Bun runs them with these
- * stand-ins for the few parts of Vitest they use, so the repository needs no second test runner.
+ * The sandbox SDK's own checks for a provider, `runConformance`, are written for Vitest. This collects them instead,
+ * with stand-ins for the few parts of Vitest they use, so `bun test` and `scripts/live.ts --checks` can both run them.
  */
 
-type Check = (context: { skip(reason?: string): void }) => Promise<void>;
+export interface Check {
+  name: string;
+  timeoutMs: number;
+  /** Rejects when the check fails or runs out of time. Its VMs are deleted either way. Resolves with why it was skipped, if it was. */
+  run(): Promise<string | undefined>;
+}
+
+type Body = (context: { skip(reason?: string): void }) => Promise<void>;
+
+let collected: Check[] = [];
+let suiteTimeoutMs = 0;
+let cleanUp = async () => {};
 
 /** Tries an expectation again until it holds or the time is up. */
 function poll(read: () => unknown, { timeout = 1_000, interval = 50 }: { timeout?: number; interval?: number } = {}) {
@@ -28,23 +40,62 @@ function poll(read: () => unknown, { timeout = 1_000, interval = 50 }: { timeout
   };
 }
 
-let suiteTimeout: number | undefined;
-const vitest = {
-  afterEach,
-  expect: new Proxy(expect, { get: (target, name) => (name === "poll" ? poll : Reflect.get(target, name)) }),
-  describe(name: string, options: { timeout?: number }, checks: () => void) {
-    suiteTimeout = options.timeout;
-    describe(name, checks);
+/**
+ * `expect(promise).rejects`, awaited like any promise. Bun's own blocks instead: it runs the event loop inside the current
+ * one until the promise settles, and what the outer one still had to handle is lost. The output of a command another
+ * driver runs meanwhile then never ends, so its check hangs.
+ */
+const rejects = (work: Promise<unknown>) => ({
+  async toMatchObject(expected: object) {
+    const succeeded = () => {
+      throw new Error("It worked, but should have failed.");
+    };
+    expect(await work.then(succeeded, (error: unknown) => error)).toMatchObject(expected);
   },
-  test(name: string, ...rest: [Check] | [{ timeout?: number }, Check]) {
-    const [options, check] = rest.length === 1 ? [{}, rest[0]] : rest;
-    // The checks return right after they skip.
-    const skip = (reason = "not something this provider does") => console.log(`Skipped "${name}": ${reason}`);
-    test(name, () => check({ skip }), options.timeout ?? suiteTimeout);
+});
+
+export const vitestExpect = new Proxy(expect, {
+  apply: (target, _this, [value]) => Object.defineProperty(target(value), "rejects", { value: rejects(value) }),
+  get: (target, name) => (name === "poll" ? poll : Reflect.get(target, name)),
+});
+
+async function inTime(work: Promise<void>, timeoutMs: number) {
+  let timer: Timer | undefined;
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`Not done after ${Math.round(timeoutMs / 1000)} seconds.`)), timeoutMs);
+  });
+  await Promise.race([work, late]).finally(() => clearTimeout(timer));
+}
+
+const vitest = {
+  expect: vitestExpect,
+  afterEach: (hook: () => Promise<void>) => void (cleanUp = hook),
+  describe(_name: string, options: { timeout: number }, define: () => void) {
+    suiteTimeoutMs = options.timeout;
+    define();
+  },
+  test(name: string, ...rest: [Body] | [{ timeout: number }, Body]) {
+    const [{ timeout }, body] = rest.length === 1 ? [{ timeout: suiteTimeoutMs }, rest[0]] : rest;
+    const after = cleanUp;
+    collected.push({
+      name,
+      timeoutMs: timeout,
+      async run() {
+        let skipped: string | undefined;
+        // The checks return right after they skip.
+        const skip = (reason = "the provider does not do this") => void (skipped = reason);
+        try {
+          await inTime(body({ skip }), timeout);
+        } finally {
+          await inTime(after(), timeout);
+        }
+        return skipped;
+      },
+    });
   },
 };
 
-// Bun already runs a module's `vitest` import as its own `bun:test`, which a module mock cannot change.
+// `bun test` already runs a module's `vitest` import as its own `bun:test`, which a module mock cannot change.
 await Bun.plugin({
   name: "vitest stand-ins",
   setup(build) {
@@ -57,5 +108,11 @@ await Bun.plugin({
     });
   },
 });
+const sdk = await import("@opencoredev/sandbox-sdk/testing");
 
-export const { runConformance } = await import("@opencoredev/sandbox-sdk/testing");
+/** The SDK's checks for one provider. Run them in order, one at a time: each deletes the VMs open at its end. */
+export function conformanceChecks(...options: Parameters<typeof runConformance>): Check[] {
+  collected = [];
+  sdk.runConformance(...options);
+  return collected;
+}

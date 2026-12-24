@@ -1,4 +1,4 @@
-import { afterAll, describe } from "bun:test";
+import { afterAll, describe, expect, test } from "bun:test";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -8,7 +8,7 @@ import type { CreateInput, Provider, SandboxInfo } from "@opencoredev/sandbox-sd
 import { beadNative } from "../src/providers/bead-native.ts";
 import { boxdWeb, type BoxdWebClient } from "../src/providers/boxd-web.ts";
 import { sshSandbox, type RunOptions, type Transport } from "../src/providers/ssh.ts";
-import { runConformance } from "./conformance.ts";
+import { conformanceChecks, vitestExpect } from "./conformance.ts";
 import { connectFrame, fakeProvider, restoreProviders, type Call } from "./provider-fakes.ts";
 
 const root = mkdtempSync(join(tmpdir(), "vmbridge-conformance-"));
@@ -236,10 +236,37 @@ function beadProvider() {
 // The drivers need what every VM has: a Linux with GNU timeout, git and Python.
 const canRun = process.platform === "linux" && ["timeout", "pgrep", "setsid", "git", "python3"].every((tool) => Bun.which(tool));
 const drivers = { "SSH, as AWS and Vast.ai use it": sshProvider(), "boxd over gRPC-web": boxdProvider(), bead: beadProvider() };
+const suites = Object.entries(drivers).map(([name, provider]) => ({
+  name,
+  // `live` only means that this is not one of the SDK's two built-in fakes.
+  checks: conformanceChecks(() => provider, { live: true, timeoutMs: 30_000, unsupported: { httpProbe: "the port may be in use on this computer" } }),
+}));
 
-for (const [name, provider] of Object.entries(drivers)) {
-  describe.skipIf(!canRun)(name, () => {
-    // `live` only means that this is not one of the SDK's two built-in fakes.
-    runConformance(() => provider, { live: true, timeoutMs: 30_000, unsupported: { httpProbe: "the port may be in use on this computer" } });
+test("a check that waits for a failure does not hold up the drivers beside it", async () => {
+  const order: string[] = [];
+  const failing = Bun.sleep(5).then(() => {
+    order.push("failed");
+    throw new SandboxError("Gone.", { code: "not_found" });
   });
-}
+  const check = vitestExpect(failing).rejects.toMatchObject({ code: "not_found" });
+  order.push("waiting");
+  await check;
+  expect(order).toEqual(["waiting", "failed"]);
+
+  const worked = async () => await vitestExpect(Promise.resolve()).rejects.toMatchObject({});
+  expect(await worked().catch((error: Error) => error.message)).toBe("It worked, but should have failed.");
+});
+
+describe.skipIf(!canRun)(`the sandbox SDK's checks on ${Object.keys(drivers).join("; ")}`, () => {
+  // One check at a time for each driver, and the drivers side by side, as the checks mostly wait.
+  for (const [index, { name, timeoutMs }] of suites[0]!.checks.entries()) {
+    const run = async (suite: (typeof suites)[number]) => {
+      try {
+        await suite.checks[index]!.run();
+      } catch (error) {
+        throw new Error(`${suite.name}: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+      }
+    };
+    test(name, async () => void (await Promise.all(suites.map(run))), 2 * timeoutMs);
+  }
+});
