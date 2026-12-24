@@ -9,6 +9,7 @@ import { migrate, migrations } from "../src/db.ts";
 import { analyticsReport } from "../src/analytics.ts";
 import { Secrets, Settings } from "../src/settings.ts";
 import { Store } from "../src/store.ts";
+import { Traffic } from "../src/traffic.ts";
 import { Usage } from "../src/usage.ts";
 import { testEncryption } from "./key.ts";
 
@@ -131,7 +132,7 @@ test("the upgrade enables existing devices and pending links once, then preserve
   // Roll back the device permissions and every column added since before replaying their migrations.
   db.exec(
     `ALTER TABLE vm_snapshots DROP COLUMN opencode_due; ALTER TABLE clients DROP COLUMN manage_links; ALTER TABLE pairing_links DROP COLUMN manage_links;
-     ALTER TABLE vm_events DROP COLUMN steps; ALTER TABLE vm_events DROP COLUMN error;`,
+     ALTER TABLE vm_events DROP COLUMN steps; ALTER TABLE vm_events DROP COLUMN error; ALTER TABLE errors DROP COLUMN vm_name;`,
   );
   db.run(
     "DELETE FROM migrations WHERE version > ?",
@@ -187,6 +188,19 @@ test("starts from before their steps were kept still show, without steps", () =>
   ]);
   // A failed wake does not count towards how long wakes usually take.
   expect(store.recentWakeMs("boxd")).toEqual([5000]);
+  db.close();
+});
+
+test("failures from before names were kept get their VM's, also when it is deleted", () => {
+  const db = openBefore("ALTER TABLE errors ADD COLUMN vm_name");
+  const store = new Store(db, testEncryption);
+  store.insertVm({ id: "a", provider: "boxd", name: "here", size: "2x8", state: "sleeping", createdAt: 0 });
+  const usage = "INSERT INTO vm_usage (vm_id, name, provider, size, state, repos, started_at, ended_at, open) VALUES ('b', ?, 'boat', '4x8', 'awake', '[]', ?, ?, 0)";
+  db.run(usage, "old name", 0, 1);
+  db.run(usage, "deleted", 1, 2);
+  for (const vmId of ["a", "b", "c", null]) db.run("INSERT INTO errors (at, kind, operation, vm_id) VALUES (0, 'provider', 'wake VM', ?)", vmId);
+  migrate(db);
+  expect(new Traffic(db).recent.map((event) => event.vmName)).toEqual(["here", "deleted", undefined, undefined]);
   db.close();
 });
 

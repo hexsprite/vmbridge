@@ -24,6 +24,7 @@ interface ErrorRow {
   operation: string;
   reason: string | null;
   vmId: string | null;
+  vmName: string | null;
   provider: ProviderId | null;
 }
 
@@ -47,7 +48,7 @@ export class Traffic {
 
   constructor(private readonly db?: Sql) {
     if (!db) return;
-    const rows = db.all<ErrorRow>("SELECT at, kind, operation, reason, vm_id AS vmId, provider FROM errors ORDER BY id");
+    const rows = db.all<ErrorRow>("SELECT at, kind, operation, reason, vm_id AS vmId, vm_name AS vmName, provider FROM errors ORDER BY id");
     for (const row of rows) {
       this.events.push({
         id: this.nextId++,
@@ -57,6 +58,7 @@ export class Traffic {
         status: "error",
         ...(row.reason ? { reason: row.reason } : {}),
         ...(row.vmId ? { vmId: row.vmId } : {}),
+        ...(row.vmName ? { vmName: row.vmName } : {}),
         ...(row.provider ? { provider: row.provider } : {}),
       });
     }
@@ -71,6 +73,7 @@ export class Traffic {
     const entry: TrafficEvent = { ...event, id: this.nextId++, at: Date.now(), operation: event.operation.slice(0, operationLength) };
     if (entry.reason) entry.reason = shortReason(entry.reason);
     const request = entry.kind === "rpc" || entry.kind === "http";
+    if (!request && entry.vmId) entry.vmName ??= this.db?.one<{ name: string }>("SELECT name FROM vms WHERE id = ?", entry.vmId)?.name;
     const list = request ? this.requests : this.events;
     list.push(entry);
     if (list.length > (request ? keptRequests : keptEvents)) list.shift();
@@ -126,7 +129,7 @@ export class Traffic {
     const vms = new Map<string, string>();
     const providers = new Map<ProviderId, string>();
     if (!this.db) return { vms, providers };
-    const rows = this.db.all<ErrorRow>(
+    const rows = this.db.all<Omit<ErrorRow, "vmName">>(
       "SELECT at, kind, operation, reason, vm_id AS vmId, provider FROM errors WHERE resolved = 0 AND kind = 'provider' AND at >= ? ORDER BY id",
       now - problemMs,
     );
@@ -145,8 +148,8 @@ export class Traffic {
       console.error(`[error] ${entry.operation}${entry.reason ? `: ${entry.reason}` : ""}${subject}`);
       if (!this.db) return;
       this.db.run(
-        "INSERT INTO errors (at, kind, operation, reason, vm_id, provider) VALUES (?, ?, ?, ?, ?, ?)",
-        entry.at, entry.kind, entry.operation, entry.reason ?? null, entry.vmId ?? null, entry.provider ?? null,
+        "INSERT INTO errors (at, kind, operation, reason, vm_id, vm_name, provider) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        entry.at, entry.kind, entry.operation, entry.reason ?? null, entry.vmId ?? null, entry.vmName ?? null, entry.provider ?? null,
       );
       this.db.run("DELETE FROM errors WHERE id <= (SELECT MAX(id) FROM errors) - ?", keptErrors);
       return;

@@ -45,6 +45,7 @@ import { canSleep, canWake, costNow, isAwake, removeLabel, vmStatus, vmTitle, wa
 import { ago, api, useTick } from "./api.ts";
 import { Logo, ProjectIcon, ProviderLogo } from "./brand.tsx";
 import { CopyButton } from "./CopyButton.tsx";
+import { VmLogsLink } from "./Logs.tsx";
 import { ConnectOpenCode } from "./OpenCode.tsx";
 import { AgentAvatar, OpenCodeSessionItem, T3SessionItem } from "./SessionRow.tsx";
 import { RecentStarts, StartLine, StartSteps } from "./VmStarts.tsx";
@@ -888,6 +889,7 @@ export function VmDetails({
           </ItemGroup>
         </section>
         <RecentStarts vm={vm} />
+        <VmLogsLink vm={vm} />
       </div>
       <Separator />
       <footer className="flex gap-2 p-4">

@@ -677,7 +677,7 @@ describe("cancelling project setup", () => {
 
 describe("creating and deleting VMs", () => {
   test("deleting a VM still being created waits for it, then deletes it at the provider", async () => {
-    const { fleet, store, driver, box, events } = setup();
+    const { fleet, store, driver, box, events, recorded } = setup();
     const created = gate();
     driver.create = async () => (events.push("create"), await created.promise, box);
 
@@ -693,6 +693,8 @@ describe("creating and deleting VMs", () => {
     await deleting;
     expect(events).toEqual(["create", "destroy sb1"]);
     expect(store.vm(vm!.id)).toBeNull();
+    // Its name goes with it, as nothing else has it any more.
+    expect(recorded.at(-1)).toMatchObject({ operation: "delete VM", vmId: vm!.id, vmName: vm!.name });
   });
 
   test("two requests for T3's configuration at once start one VM", async () => {
@@ -728,7 +730,7 @@ describe("creating and deleting VMs", () => {
   });
 
   test("keeps how long each step of a create and wake took, and where and why one failed", async () => {
-    const { fleet, store, driver, box } = setup();
+    const { fleet, store, driver, box, recorded } = setup();
     const vm = await fleet.create();
     await fleet.ensure(vm.id);
     await fleet.sleep(vm.id);
@@ -767,6 +769,7 @@ describe("creating and deleting VMs", () => {
     };
     await expect(fleet.create()).rejects.toThrow("Your plan");
     const refused = store.vms().find((entry) => entry.id !== vm.id)!;
+    expect(recorded.at(-1)).toMatchObject({ operation: "create VM", vmId: refused.id, status: "error", reason: "Your plan allows 5 VMs." });
     expect(store.starts(refused.id)).toMatchObject([{ kind: "create", error: "Your plan allows 5 VMs.", steps: [{}, { name: "Waiting for boxd" }] }]);
   });
 });

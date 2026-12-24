@@ -440,7 +440,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       } catch (error) {
         const steps = this.endSteps(id);
         if (!choice.signal?.aborted) this.store.recordStart({ id, provider, size }, "create", Math.round(performance.now() - started), steps, shortReason(message(error)));
-        this.traffic.record({ kind: "provider", operation: "create VM", vmId: id, status: "error" });
+        this.failed("create VM", error, { vmId: id, provider });
         // A refused create leaves nothing at the provider, so a caller with its own error report drops the row.
         if (choice.discardOnError || choice.signal?.aborted) {
           this.store.deleteVm(id);
@@ -505,7 +505,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
         created = { box: await driver.create(input, choice.from), based: true };
       } catch (error) {
         signal?.throwIfAborted();
-        this.traffic.record({ kind: "provider", operation: `create VM from base snapshot: ${message(error)}`, vmId: input.key, status: "error" });
+        this.failed("create VM from base snapshot", error, { vmId, provider });
         // A full plan would refuse a plain create too. Only a snapshot the provider no longer has is replaced: other
         // errors leave a working one alone and fall back to a plain create.
         if (error instanceof SandboxError && error.code === "quota") throw error;
@@ -1409,7 +1409,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       if (vm.checkpoint) await this.driver(vm.provider).deleteCheckpoint(vm.checkpoint);
       this.store.deleteVm(vmId);
       this.store.recordVmEvent(vm, "delete");
-      this.traffic.record({ kind: "provider", operation: "delete VM", vmId, status: "ok" });
+      this.traffic.record({ kind: "provider", operation: "delete VM", vmId, vmName: vm.name, provider: vm.provider, status: "ok" });
       // A replaced base snapshot this VM was made from may only now be deletable.
       void this.bases.sweep(vm.provider).catch(() => {});
       this.emit("offline", vmId);

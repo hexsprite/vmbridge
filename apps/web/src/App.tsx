@@ -47,8 +47,9 @@ type Place = { [V in View]: { view: V; tab?: V extends keyof ViewTabs ? ViewTabs
  * Links from before pages were merged are rewritten in main.tsx.
  */
 function useView() {
-  const [{ view, tab }, setUrl] = useQueryStates({ view: parseAsStringLiteral(views.map((entry) => entry.id)), tab: parseAsString });
-  return [view, tab, (next: Place) => void setUrl({ view: next.view, tab: next.tab ?? null })] as const;
+  // `q` is the search in Logs, which a link can fill in (see VmLogsLink). It does not outlast the visit.
+  const [{ view, tab }, setUrl] = useQueryStates({ view: parseAsStringLiteral(views.map((entry) => entry.id)), tab: parseAsString, q: parseAsString });
+  return [view, tab, (next: Place) => void setUrl({ view: next.view, tab: next.tab ?? null, q: null })] as const;
 }
 
 interface AuthState {

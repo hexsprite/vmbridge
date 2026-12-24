@@ -904,6 +904,8 @@ export interface TrafficEvent {
   operation: string;
   clientId?: string;
   vmId?: string;
+  /** The VM's name then, for once it is deleted. Not on requests. */
+  vmName?: string;
   provider?: ProviderId;
   status?: "ok" | "error";
   /** Why it failed, or why a device's connection ended. */

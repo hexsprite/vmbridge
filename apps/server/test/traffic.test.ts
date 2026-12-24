@@ -5,7 +5,9 @@ import { openDatabase } from "../src/bun/sqlite.ts";
 import { T3Gateway } from "../src/gateway/http.ts";
 import type { Hub } from "../src/gateway/hub.ts";
 import type { Rpc } from "../src/gateway/rpc.ts";
+import { Store } from "../src/store.ts";
 import { keptErrors, problemMs, refusedWindowMs, Traffic } from "../src/traffic.ts";
+import { testEncryption } from "./key.ts";
 
 let quiet: ReturnType<typeof spyOn>;
 beforeEach(() => (quiet = spyOn(console, "error").mockImplementation(() => {})));
@@ -39,6 +41,19 @@ describe("background failures", () => {
     traffic.record({ kind: "provider", operation: "look for untracked VMs", provider: "boat", status: "error", reason: "HTTP 401" });
     traffic.record({ kind: "provider", operation: "build medium base snapshot", provider: "boat", status: "error", reason: "HTTP 401" });
     expect(traffic.problems().providers).toEqual(new Map([["boat", "Look for untracked VMs failed: HTTP 401"]]));
+  });
+
+  test("keep their VM's name once it is deleted, also after a restart", () => {
+    const db = openDatabase(":memory:");
+    const store = new Store(db, testEncryption);
+    const traffic = new Traffic(db);
+    store.insertVm({ id: "vm1", provider: "boxd", name: "build box", size: "2x8", state: "ready", createdAt: 0 });
+    traffic.record({ kind: "provider", operation: "wake VM", vmId: "vm1", status: "error" });
+    // Requests come too often to look a name up for each.
+    traffic.record({ kind: "rpc", operation: "vcs.refreshStatus", vmId: "vm1", status: "ok" });
+    store.deleteVm("vm1");
+    expect(traffic.recent.map((event) => event.vmName)).toEqual(["build box", undefined]);
+    expect(new Traffic(db).recent.map((event) => event.vmName)).toEqual(["build box"]);
   });
 
   test("stop flagging after a day, and only the latest ones are kept", () => {

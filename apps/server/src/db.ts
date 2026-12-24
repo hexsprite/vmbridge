@@ -510,6 +510,13 @@ export const migrations = [
   ALTER TABLE vm_events ADD COLUMN steps TEXT;
   ALTER TABLE vm_events ADD COLUMN error TEXT;
   `,
+  // The name of each failure's VM, for once the VM is deleted. Usage history has the names of those deleted already.
+  `
+  ALTER TABLE errors ADD COLUMN vm_name TEXT;
+  UPDATE errors SET vm_name = COALESCE(
+    (SELECT vms.name FROM vms WHERE vms.id = errors.vm_id),
+    (SELECT vm_usage.name FROM vm_usage WHERE vm_usage.vm_id = errors.vm_id ORDER BY vm_usage.ended_at DESC LIMIT 1));
+  `,
 ];
 
 /**
