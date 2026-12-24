@@ -31,9 +31,9 @@ export async function fetchGitHubAccount(token: string): Promise<GitHubAccount> 
   const user = (await response.json()) as { id: number; login: string; name: string | null; avatar_url: string; html_url: string };
   // Classic tokens list their scopes in this header. Fine-grained tokens send none.
   const scopes = response.headers.get("x-oauth-scopes");
-  // For example "2026-12-21 10:00:00 UTC". Missing when the token never expires.
+  // "2026-12-21 10:00:00 UTC", or with an offset such as "+0200" instead. Missing when the token never expires.
   const expiration = response.headers.get("github-authentication-token-expiration");
-  const expiresAt = expiration ? Date.parse(expiration.replace(" UTC", "Z").replace(" ", "T")) : NaN;
+  const expiresAt = expiration ? Date.parse(expiration.replace(" ", "T").replace(" UTC", "Z").replace(/ ([+-]\d\d):?(\d\d)$/, "$1:$2")) : NaN;
   return {
     login: user.login,
     name: user.name || null,

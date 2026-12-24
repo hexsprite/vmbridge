@@ -38,6 +38,14 @@ describe("GitHub token check", () => {
       expiresAt: Date.UTC(2026, 11, 21, 10),
     });
   });
+
+  test("reads an expiry GitHub gives with an offset, rather than taking the token for one that never expires", async () => {
+    const user = { id: 1, login: "octocat", name: null, avatar_url: "", html_url: "" };
+    answer(Response.json(user, { headers: { "github-authentication-token-expiration": "2026-12-21 10:00:00 +0200" } }));
+    expect((await fetchGitHubAccount("github_pat_right")).expiresAt).toBe(Date.UTC(2026, 11, 21, 8));
+    answer(Response.json(user));
+    expect((await fetchGitHubAccount("ghp_right")).expiresAt).toBeNull();
+  });
 });
 
 describe("a branch's pull request", () => {

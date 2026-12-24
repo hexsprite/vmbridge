@@ -260,7 +260,7 @@ bun run compile        # dist/vmbridge
                     <strong>Providers.</strong> Add one or more providers and paste their keys. VM Bridge checks each key before saving it. The first one you add is the default.
                   </>,
                   <>
-                    <strong>GitHub.</strong> A personal access token so agents can clone, push and open pull requests.
+                    <strong>GitHub.</strong> A personal access token so agents can clone, push and open pull requests. Every VM gets it, so give it an expiry date and only the repositories your VMs work on.
                   </>,
                   <>
                     <strong>Agent sign-in.</strong> Sign in to Codex with ChatGPT and to Claude with your Claude account, or add a token or an OpenCode key.

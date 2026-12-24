@@ -11,7 +11,7 @@ import { useAction } from "@/hooks/use-action";
 import { cn } from "@/lib/utils";
 import { api, loopback, useLive, useTick } from "./api.ts";
 import { AgentLogo, Logo, ProviderLogo } from "./brand.tsx";
-import { agentNames, AgentSection, githubTokenHint, githubTokenUrl, Providers, ProviderStatus } from "./Accounts.tsx";
+import { agentNames, AgentSection, githubTokenHint, GitHubTokenRisks, githubTokenUrl, Providers, ProviderStatus } from "./Accounts.tsx";
 import { CopyButton } from "./CopyButton.tsx";
 import { PairingLinks } from "./Devices.tsx";
 
@@ -425,14 +425,17 @@ function GitHubStep({ account, back, onNext }: { account: GitHubAccount | null; 
       }
     >
       {connected ? (
-        <div key="account" className="pop-in flex items-center gap-4 rounded-xl border p-4 sm:p-5">
-          <img src={connected.avatarUrl} alt="" referrerPolicy="no-referrer" className="size-10 shrink-0 rounded-full bg-accent" />
-          <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-            <span className="truncate font-medium">{connected.name ?? connected.login}</span>
-            <span className="truncate text-muted-foreground">@{connected.login}</span>
-          </span>
-          <HugeiconsIcon icon={Tick02Icon} className="size-5 shrink-0 text-success" strokeWidth={2.25} aria-label="Connected" />
-        </div>
+        <>
+          <div key="account" className="pop-in flex items-center gap-4 rounded-xl border p-4 sm:p-5">
+            <img src={connected.avatarUrl} alt="" referrerPolicy="no-referrer" className="size-10 shrink-0 rounded-full bg-accent" />
+            <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+              <span className="truncate font-medium">{connected.name ?? connected.login}</span>
+              <span className="truncate text-muted-foreground">@{connected.login}</span>
+            </span>
+            <HugeiconsIcon icon={Tick02Icon} className="size-5 shrink-0 text-success" strokeWidth={2.25} aria-label="Connected" />
+          </div>
+          <GitHubTokenRisks account={connected} />
+        </>
       ) : (
         <>
           <Field ref={field} data-invalid={Boolean(action.error)}>

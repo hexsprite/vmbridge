@@ -23,6 +23,7 @@ import { Item, ItemActions, ItemContent, ItemDescription, ItemMedia, ItemTitle }
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { useAction } from "@/hooks/use-action";
+import { githubTokenRisks } from "@/lib/github-token";
 import { cn } from "@/lib/utils";
 import { interrupts } from "@/lib/vm-status";
 import { ago, api, elapsed, useTick } from "./api.ts";
@@ -55,7 +56,7 @@ const listRank = (id: ProviderId) => {
 export function Accounts({ overview }: { overview: Overview }) {
   const tabs: Tab<AccountsTab>[] = [
     { id: "provider", label: "Providers", icon: Plug01Icon, attention: !overview.setup.provider },
-    { id: "github", label: "GitHub", icon: GithubIcon, attention: !overview.setup.github },
+    { id: "github", label: "GitHub", icon: GithubIcon, attention: !overview.setup.github || (overview.github !== null && githubTokenRisks(overview.github).length > 0) },
     { id: "agents", label: "Agent sign-in", icon: Robot01Icon, attention: !overview.setup.agents },
   ];
   const [tab, setTab] = useQueryState("tab", parseAsStringLiteral(tabs.map((entry) => entry.id)).withDefault(overview.setup.provider ? "agents" : "provider"));
@@ -753,6 +754,7 @@ function GitHub({ account }: { account: GitHubAccount | null }) {
             <dt className="text-muted-foreground">Checked</dt>
             <dd>{ago(account.checkedAt, now)}</dd>
           </dl>
+          <GitHubTokenRisks account={account} />
         </>
       )}
       <form
@@ -788,12 +790,29 @@ function GitHub({ account }: { account: GitHubAccount | null }) {
   );
 }
 
+/** Why the saved token is worth replacing. Nothing when it is not. */
+export function GitHubTokenRisks({ account }: { account: GitHubAccount }) {
+  const risks = githubTokenRisks(account);
+  if (risks.length === 0) return null;
+  return (
+    <div className="flex flex-col gap-2 rounded-lg border border-warning/40 bg-warning/10 p-3 text-sm">
+      <p className="font-medium">Every VM gets this token</p>
+      <ul className="flex list-disc flex-col gap-1 pl-4.5">
+        {risks.map((risk) => (
+          <li key={risk}>{risk}</li>
+        ))}
+      </ul>
+      <p>Replace it with one that expires and covers only the repositories you select.</p>
+    </div>
+  );
+}
+
 /**
  * GitHub's fine-grained token form, with what VMs need already chosen: contents to clone and push, pull requests for
  * `gh pr create`. GitHub cannot preselect repository access, so the hint asks for it.
  */
 export const githubTokenUrl = `https://github.com/settings/personal-access-tokens/new?${new URLSearchParams({ name: "VM Bridge", contents: "write", pull_requests: "write" })}`;
-export const githubTokenHint = "Choose All repositories. Contents and pull requests come set to read and write.";
+export const githubTokenHint = "Choose Only select repositories, then the ones your VMs work on. Contents and pull requests come set to read and write.";
 
 const dateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "medium" });
 
