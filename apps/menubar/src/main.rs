@@ -25,6 +25,8 @@ use state::{State, read_permission};
 
 /// The dashboard's fonts, unpacked from WOFF2, which Rune does not read.
 const FONTS: &[&[u8]] = &[include_bytes!("../assets/fonts/MonaSans.ttf"), include_bytes!("../assets/fonts/FragmentMono.ttf")];
+/// The families as the files name themselves. Under any other name macOS draws its own font instead, without a word.
+const FAMILIES: (&str, &str) = ("Mona Sans ExtraLight", "Fragment Mono");
 
 /// Space between the menu bar and the panel, and between the panel and the screen's edge.
 const GAP: f32 = 6.0;
@@ -38,7 +40,7 @@ fn main() {
     rune::set_app_id(saved::APP_ID);
     let spec = AppSpec::<State> {
         fonts: FONTS,
-        families: ("Mona Sans", "Fragment Mono"),
+        families: FAMILIES,
         setup: Some(|state, waker| state.load_logos(waker)),
         poll: Some(|state, _, tx| {
             let gone = state.expire(now_ms());
@@ -195,4 +197,28 @@ fn tray_icon() -> TrayIcon {
 
 fn lock(tray: &SharedTray) -> std::sync::MutexGuard<'_, Option<Tray>> {
     tray.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The family in a font file's `name` table: record 16, or 1 where there is none.
+    fn family(font: &[u8]) -> String {
+        let short = |at: usize| usize::from(u16::from_be_bytes([font[at], font[at + 1]]));
+        let table = (0..short(4)).map(|index| 12 + 16 * index).find(|at| font[*at..].starts_with(b"name")).unwrap();
+        let names = short(table + 8) << 16 | short(table + 10);
+        let records = (0..short(names + 2)).map(|index| names + 6 + 12 * index);
+        let unicode: Vec<usize> = records.filter(|at| short(*at) == 3).collect();
+        let named = |id: usize| unicode.iter().copied().find(|at| short(at + 6) == id);
+        let record = named(16).or_else(|| named(1)).unwrap();
+        let start = names + short(names + 4) + short(record + 10);
+        let letters: Vec<u16> = (0..short(record + 8) / 2).map(|index| short(start + 2 * index) as u16).collect();
+        String::from_utf16(&letters).unwrap()
+    }
+
+    #[test]
+    fn the_fonts_are_asked_for_by_their_own_names() {
+        assert_eq!([family(FONTS[0]), family(FONTS[1])], [FAMILIES.0, FAMILIES.1]);
+    }
 }
