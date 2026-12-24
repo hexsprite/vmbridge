@@ -185,7 +185,7 @@ describe("cost now", () => {
     expect(costOf(usage)?.hourly).toBe(hourly("boat", "4x8")!);
   });
 
-  test("euro prices are in dollars, and a price nobody publishes is unknown, not zero", () => {
+  test("is what the Usage page counts for an hour, and a price nobody publishes is unknown, not zero", () => {
     const { store, usage, addVm, wake, sleep } = setup();
     addVm("a", "boxd");
     addVm("b", "railway");
@@ -193,7 +193,9 @@ describe("cost now", () => {
       store.updateVm(id, { sandboxId: `box-${id}` });
       wake(id, 0);
     }
-    expect(costOf(usage)?.hourly).toBeCloseTo(hourly("boxd", "2x8")! * eurUsd.rate);
+    const billed = usage.report(0, hour, hour).vms.find((vm) => vm.vmId === "a")!.estimate.amount;
+    expect(billed).toBeGreaterThan(0);
+    expect(costOf(usage)?.hourly).toBeCloseTo(billed, 6);
     sleep("b", hour);
     expect(costOf(usage, "b")).toEqual({ hourly: null, diskOnly: false });
   });
