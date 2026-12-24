@@ -192,6 +192,8 @@ pub struct State {
     pub vm: Option<String>,
     /// Where the page shown came from, for how it moves in.
     pub came: Came,
+    /// How far the list of VMs is scrolled, to come back to from a VM opened there. Nothing for one opened elsewhere.
+    pub list_at: Option<f32>,
     /// The VM of a clicked notification, to open once the server's next overview has it.
     awaited: Option<String>,
     /// The form that adds a server is open.
@@ -233,6 +235,7 @@ impl State {
             tab: Tab::default(),
             vm: None,
             came: Came::default(),
+            list_at: None,
             awaited: None,
             adding: false,
             address_error: None,
@@ -451,6 +454,7 @@ impl State {
         };
         self.tab = tab;
         self.vm = None;
+        self.list_at = None;
         self.awaited = None;
         self.menu = None;
         self.env_form = None;
@@ -466,9 +470,14 @@ impl State {
         self.came = Came::Into;
     }
 
-    pub fn close_vm(&mut self) {
-        self.vm = None;
+    /// Back to the list, with the VM's card in sight for its logo to land on.
+    pub fn close_vm(&mut self, tx: &mut Tx) {
+        let Some(vm) = self.vm.take() else { return };
         self.came = Came::Back;
+        match self.list_at {
+            Some(at) => tx.scroll_to_instant("vms-page", 0.0, at),
+            None => tx.scroll_key_to(format!("vm-{vm}"), 120.0),
+        }
     }
 
     pub fn follow(&mut self, highlight: &Highlight) {

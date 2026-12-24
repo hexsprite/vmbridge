@@ -1,4 +1,4 @@
-use rune::{Cursor, El, col, row, spacer};
+use rune::{Cursor, El, Tx, col, row, spacer};
 use serde_json::json;
 use ureq::http::Method;
 
@@ -160,7 +160,7 @@ fn card(state: &State, overview: &Overview, vm: &Vm, now: i64) -> El {
 /// What the user may want to know next about a VM. The dashboard's words, then when it sleeps or last did something.
 fn note(vm: &Vm, now: i64) -> El {
     let alert = |words: &str, color| row().gap(6.0).items_center().child(glyph(&icons::ALERT, 14.0, color)).child(say(words, BODY, color));
-    let quiet = |words: String| say(words, BODY, kit::muted_text());
+    let quiet = |words: String| moves::ends(say(words, BODY, kit::muted_text()));
     if vm.stats.as_ref().is_some_and(|stats| stats.high_memory) {
         alert("High memory", kit::destructive())
     } else if vm.spot_risk.as_ref().is_some_and(|risk| risk.level == "high") {
@@ -189,7 +189,7 @@ pub fn details(state: &State, overview: &Overview, vm: &Vm, now: i64) -> El {
         .gap(10.0)
         .items_center()
         .border_sides([1.0, 0.0, 0.0, 0.0], kit::line())
-        .child(icon_button("vm-back", &icons::BACK, "Back", |state: &mut State| state.close_vm()))
+        .child(icon_button("vm-back", &icons::BACK, "Back", |state: &mut State, tx: &mut Tx| state.close_vm(tx)))
         .child(logo(state, vm, 32.0))
         .child(col().grow(1.0).min_w(0.0).gap(1.0).child(name(vm, TITLE)).child(moves::after(status(vm))));
 
@@ -255,7 +255,7 @@ fn facts(vm: &Vm, now: i64) -> El {
             .justify_between()
             .items_center()
             .child(say(label, BODY, kit::muted_text()))
-            .child(say(value, MONO, kit::foreground()).shrink().truncate())
+            .child(moves::ends(say(value, MONO, kit::foreground()).shrink().truncate()))
     }))
 }
 
@@ -275,7 +275,7 @@ fn resources(stats: Option<&Stats>, now: i64) -> El {
         let label = if stats.gpus.len() > 1 { format!("GPU {}", index + 1) } else { "GPU".into() };
         gpu(one, &label, whole)
     });
-    let updated = say(format!("Updated {}", ago(stats.at, now)), SMALL, kit::faint());
+    let updated = moves::ends(say(format!("Updated {}", ago(stats.at, now)), SMALL, kit::faint()));
     let content = col().gap(12.0).children(memory).children(pressure).children(cpu).children(disk).children(gpus);
     kit::section("Resources", Some(updated), content)
 }
@@ -283,7 +283,7 @@ fn resources(stats: Option<&Stats>, now: i64) -> El {
 /// One number of a VM that has no limit to fill.
 fn reading(label: &str, value: String, high: bool) -> El {
     let color = if high { kit::destructive() } else { kit::foreground() };
-    row().justify_between().items_center().child(say(label, BODY, kit::muted_text())).child(say(value, MONO, color))
+    row().justify_between().items_center().child(say(label, BODY, kit::muted_text())).child(moves::ends(say(value, MONO, color)))
 }
 
 fn gpu(gpu: &Gpu, label: &str, whole: impl Fn(f32) -> String) -> Vec<El> {

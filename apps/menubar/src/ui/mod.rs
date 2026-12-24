@@ -87,7 +87,7 @@ fn back(state: &mut State, tx: &mut Tx) {
     } else if state.adding {
         state.adding = false;
     } else if state.vm.is_some() {
-        state.close_vm();
+        state.close_vm(tx);
     } else {
         tx.close_window();
     }
@@ -181,7 +181,13 @@ fn tabs(state: &State) -> El {
                 .focus_ring(2.0, 0.0, kit::primary().alpha(0.5))
                 .cursor(Cursor::Pointer)
                 .press_scale(0.95)
-                .on_press(move |state: &mut State| state.show_tab(tab))
+                .on_press(move |state: &mut State, tx: &mut Tx| {
+                    if state.vm.is_some() && tab == state.tab {
+                        state.close_vm(tx);
+                    } else {
+                        state.show_tab(tab);
+                    }
+                })
                 .child(say(label, STRONG, if on { kit::foreground() } else { kit::muted_text() })),
         );
     }
@@ -201,7 +207,14 @@ fn page(state: &State, now: i64) -> El {
     };
     // Highlights stay on the first page: elsewhere they would push down what someone came for.
     let highlights = (state.tab == Tab::Vms).then(|| highlights(state, now)).flatten();
-    moves::page(scroller(key, col().gap(20.0).children(highlights).child(content)), state.came)
+    let mut page = scroller(key, col().gap(20.0).children(highlights).child(content));
+    if state.tab == Tab::Vms {
+        page = page.on_scroll_offset_state(|state: &mut State, at, tx| {
+            tx.live_only();
+            state.list_at = Some(at.offset[1]);
+        });
+    }
+    moves::page(page, state.came)
 }
 
 /// The scrolling body of a page, under the tabs.
@@ -481,6 +494,67 @@ mod tests {
             let pressed = parts.iter().filter(|part| matches!(part.role, "button" | "link" | "switch" | "tab") && !part.disabled);
             let missed: Vec<_> = pressed.filter(|part| !part.focusable).map(|part| (&part.key, &part.label)).collect();
             assert!(missed.is_empty(), "{tab:?} {vm:?}: {missed:?}");
+        }
+    }
+
+    #[test]
+    fn a_vm_closes_to_where_its_card_was() {
+        let sample: serde_json::Value = serde_json::from_str(include_str!("../../tests/sample.json")).unwrap();
+        let mut state = State::new(None);
+        state.servers[0].overview = serde_json::from_value(sample["overview"].clone()).unwrap();
+        let mut panel = Runtime::new(state, view, SIZE, Env::new(true, 2.0));
+        let vm = panel.state.overview().unwrap().vms.last().unwrap().id.clone();
+        let top = |panel: &mut Runtime<State>| {
+            for _ in 0..90 {
+                panel.frame(1.0 / 60.0);
+            }
+            panel.elements().into_iter().find(|part| part.key.as_deref() == Some(&format!("vm-{vm}"))).map(|part| part.rect[1])
+        };
+        let resting = top(&mut panel).unwrap();
+        panel.update(|_, tx| tx.scroll_to_instant("vms-page", 0.0, 200.0));
+        let scrolled = top(&mut panel).unwrap();
+        assert!(scrolled < resting);
+        panel.update(|state, _| state.show_vm(vm.clone()));
+        assert_eq!(top(&mut panel), None);
+        panel.update(|state, tx| state.close_vm(tx));
+        assert_eq!(top(&mut panel), Some(scrolled));
+        // Opened from another tab, where the list was not shown.
+        panel.update(|state, _| state.show_tab(Tab::Sessions));
+        assert_eq!(top(&mut panel), None);
+        panel.update(|state, _| {
+            state.show_tab(Tab::Vms);
+            state.show_vm(vm.clone());
+        });
+        assert_eq!(top(&mut panel), None);
+        panel.update(|state, tx| state.close_vm(tx));
+        assert!(top(&mut panel).unwrap() < resting);
+    }
+
+    #[test]
+    fn a_value_that_gets_longer_stays_inside_the_panel() {
+        let sample: serde_json::Value = serde_json::from_str(include_str!("../../tests/sample.json")).unwrap();
+        let mut state = State::new(None);
+        state.servers[0].overview = serde_json::from_value(sample["overview"].clone()).unwrap();
+        state.vm = Some("vm1".into());
+        let pressure = |state: &mut State, share| {
+            let vm = state.servers[0].overview.as_mut().unwrap().vms.iter_mut().find(|vm| vm.id == "vm1").unwrap();
+            vm.stats.as_mut().unwrap().memory_pressure = Some(share);
+        };
+        let end = |panel: &Runtime<State>, words: &str| {
+            let value = panel.elements().into_iter().find(|part| part.text.as_deref() == Some(words)).unwrap();
+            value.rect[0] + value.text_size.unwrap()[0]
+        };
+        pressure(&mut state, 0.4);
+        let mut panel = Runtime::new(state, view, SIZE, Env::new(true, 2.0));
+        panel.frame(0.0);
+        let edge = end(&panel, "0.4%");
+        panel.update(|state, tx| {
+            tx.animated();
+            pressure(state, 12.5);
+        });
+        for _ in 0..20 {
+            panel.frame(1.0 / 60.0);
+            assert!((end(&panel, "12.5%") - edge).abs() < 0.5);
         }
     }
 

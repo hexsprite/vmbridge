@@ -2,7 +2,7 @@
 //! Rune turns all of it into short fades while the Mac reduces motion.
 
 use rune::tok::{TextStyle, motion};
-use rune::{AnimExt, Color, Curve, Easing, Edge, El, LoopSpec, Spring, SpringPair, Transition, Vec2, el, row};
+use rune::{Anim, AnimExt, Color, Curve, Easing, Edge, El, LoopSpec, Spring, SpringPair, Transition, Vec2, el, row};
 
 use super::kit::{self, say};
 
@@ -32,7 +32,13 @@ pub fn page(page: El, came: Came) -> El {
 
 /// Something beside a flight, such as a VM's state below its name: it waits for the flight to land.
 pub fn after(part: El) -> El {
-    part.transition(Transition::opacity()).enter_delay(0.16)
+    part.transition(Transition::opacity()).enter_delay(0.3)
+}
+
+/// Words that end at the right edge: when they get longer they start further left at once, or they would stick out over the
+/// edge while they slide there.
+pub fn ends(words: El) -> El {
+    words.frame_motion(Anim::INSTANT)
 }
 
 /// One of a page's rows: each a moment after the one above, when its tab is opened. Coming back from a VM they are just
@@ -77,9 +83,10 @@ pub fn swap(key: &str, words: &str, style: TextStyle, color: Color) -> El {
 /// A number whose digits roll to their new values like a meter. The rest of it stays put.
 pub fn rolling(key: &str, words: &str, style: TextStyle, color: Color) -> El {
     let length = words.chars().count();
+    let first = words.chars().position(|letter| letter.is_ascii_digit()).unwrap_or(length);
     let parts = words.chars().enumerate().map(|(index, letter)| {
-        // Counted from the end, so the cents stay the cents when the number gets longer.
-        let place = length - index;
+        // Counted from the end, so the cents stay the cents when the number gets longer. What comes before it stays too.
+        let place = if index < first { format!("start-{index}") } else { (length - index).to_string() };
         let glyph = say(letter.to_string(), style, color);
         if !letter.is_ascii_digit() {
             return glyph.key(format!("{key}-{place}"));
