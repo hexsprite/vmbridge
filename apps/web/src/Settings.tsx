@@ -384,7 +384,7 @@ function RepoRules({ overview }: { overview: Overview }) {
                 </div>
                 {(setup || notes.length > 0) && (
                   <div className="flex flex-col gap-1 sm:pl-12">
-                    {notes.length > 0 && <p className="text-[13px] text-muted-foreground">{notes.join(", ")}</p>}
+                    {notes.length > 0 && <p className="text-[13px] text-muted-foreground first-letter:uppercase">{notes.join(", ")}</p>}
                     {setup && <SetupStatus setup={setup} />}
                   </div>
                 )}

@@ -13,9 +13,9 @@ import { RepoVariables } from "./Environment.tsx";
 
 /** What a repository's row says about its options, in a few words each. */
 export const optionNotes = ({ separate, env, vmPerThread, limitInternet }: RepoRule) => [
-  ...(vmPerThread ? ["New VM for each thread"] : []),
-  ...(separate ? ["Kept separate"] : []),
-  ...(limitInternet ? ["Limited internet"] : []),
+  ...(vmPerThread ? ["new VM for each thread"] : []),
+  ...(separate ? ["kept separate"] : []),
+  ...(limitInternet ? ["limited internet"] : []),
   ...(env?.length ? [`${env.length} ${env.length === 1 ? "variable" : "variables"} of its own`] : []),
 ];
 
