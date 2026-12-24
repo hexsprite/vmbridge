@@ -293,7 +293,6 @@ impl State {
                     self.signing_in = false;
                     self.fields.password.clear();
                 }
-                self.want_permission();
             }
             Event::Overview(overview) => {
                 let now = now_ms();
@@ -347,12 +346,9 @@ impl State {
     pub fn set_permission(&mut self, permission: Permission) {
         self.permission = permission;
         self.tell_notifies();
-        if self.servers.iter().any(|server| server.status == Status::Online) {
-            self.want_permission();
-        }
     }
 
-    /// Has macOS ask the user, once there is something to notify about: a server the app is signed in to. At most once a
+    /// Has macOS ask the user, when the panel first opens or notifications are turned on here. Opening it asks at most once a
     /// launch, as a dismissed question stays undetermined.
     fn want_permission(&mut self) {
         if self.asked || !self.saved.notifications() || self.permission != Permission::NotDetermined {
@@ -445,6 +441,7 @@ impl State {
     /// The panel opened: shows what is true now rather than when the stream last spoke.
     pub fn opened(&mut self) {
         self.open = true;
+        self.want_permission();
         for link in self.servers.iter().filter_map(|server| server.link.as_ref()) {
             link.refresh();
         }
