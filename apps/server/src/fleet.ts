@@ -38,7 +38,7 @@ import {
   worktreeStateProgram,
   type WorktreeState,
 } from "./vm/opencode.ts";
-import { takeCheckout } from "./vm/saved-checkout.ts";
+import { outdatedNote, takeCheckout } from "./vm/saved-checkout.ts";
 import { syncSkills } from "./vm/skills.ts";
 import { checkoutRoot, cloneProgram, credentialsFingerprint, prepareVm, quote, readCodexAuth, root, runProgram, resolveT3Version, startT3, t3Port, writeCodexAuth, writeCredentials, type VmCredentials } from "./vm/runtime.ts";
 
@@ -2056,7 +2056,10 @@ printf '%s' "$base"`,
     try {
       const result = await box.run(command, { timeoutMs: 10 * 60_000, signal });
       signal?.throwIfAborted();
-      if (result.ok) return;
+      if (result.ok) {
+        if (result.stdout.includes(outdatedNote)) this.renewSnapshot(vmId, project);
+        return;
+      }
       const output = result.stderr.slice(-400);
       if (/not found|could not read|authentication|403|404/i.test(output)) {
         throw new Error("The VM could not read this repository. Check GitHub access in the VM Bridge dashboard.");
@@ -2066,6 +2069,17 @@ printf '%s' "$base"`,
       // A provider kill can bypass the shell's EXIT trap. Never remove a published checkout.
       if (signal?.aborted) await box.run(`rm -rf -- ${quote(staging)}`, { timeoutMs: 30_000 }).catch(() => {});
     }
+  }
+
+  /**
+   * Builds a repository's snapshot again, once a VM made from it found its packages or caches outdated. Only then, so a
+   * repository nobody uses costs nothing. A snapshot newer than the VM is not the one it was made from, so it stays.
+   */
+  private renewSnapshot(vmId: string, project: ProjectRow) {
+    const vm = this.store.vm(vmId);
+    const init = this.initScript(project.url);
+    if (!vm || !init || (this.store.base(vm.provider, vm.size, init.repo)?.createdAt ?? Infinity) > vm.createdAt) return;
+    this.bases.rebuild(vm.provider, vm.size, this.t3Version(), false, init, true);
   }
 
   private async register(backend: Backend, project: ProjectRow, checkoutPath: string, { signal, onCommit }: PlacementOptions) {

@@ -5,7 +5,7 @@ import type { BaseSnapshot, Store } from "../store.ts";
 import type { Traffic } from "../traffic.ts";
 import { initHash, InitScriptFailed, runInitScript, type InitScript } from "./init-script.ts";
 import { prepareBase, setupStamp, t3Port } from "./runtime.ts";
-import { saveCheckout } from "./saved-checkout.ts";
+import { saveCheckout, warmCheckout, warmFileName } from "./saved-checkout.ts";
 
 /** A base snapshot this old is rebuilt, so new VMs get recent agent CLIs, which setup installs at their latest. */
 export const baseMaxAgeMs = 7 * 24 * 60 * 60_000;
@@ -18,9 +18,9 @@ export const baseRetryMs = 10 * 60_000;
 export const baseSetupLimitMs = 15 * 60_000;
 /**
  * The same for a repository's snapshot, whose build can first wait for the plain one, then runs a script (`initLimitMs`),
- * clones the repository and installs its packages.
+ * clones the repository, installs its packages and runs its `vb-warm.sh`.
  */
-export const repoSetupLimitMs = 80 * 60_000;
+export const repoSetupLimitMs = 95 * 60_000;
 
 /**
  * Identifies what a snapshot holds: what setup installs and, in a repository's own, what its script does. Not the
@@ -66,8 +66,9 @@ interface Build {
  * created without a current one.
  *
  * A repository with a setup script has its own, made from the plain one by running the script (see init-script.ts), then
- * cloning the repository and installing its packages (see saved-checkout.ts). It can hold private code: only the
- * account or organization that made it can use it (see docs/PROVIDERS.md), and only this repository's VMs start from it.
+ * cloning the repository, installing its packages and running its `vb-warm.sh` (see saved-checkout.ts). It can hold
+ * private code: only the account or organization that made it can use it (see docs/PROVIDERS.md), and only this
+ * repository's VMs start from it.
  */
 export class Bases {
   private readonly building = new Map<string, Build>();
@@ -94,6 +95,7 @@ export class Bases {
   /**
    * A rebuild of a snapshot on record runs in the background, so the provider stays ready meanwhile. A repository's
    * snapshot says when its script failed even so: its new VMs start from the older one and lack what the script installs.
+   * A build that failed otherwise, such as with no VM to spare, leaves them as they were.
    */
   status(provider: ProviderId, size: VmSize, init?: InitScript, now = Date.now()): ProviderSetup {
     const key = baseKey(provider, size, init?.repo);
@@ -101,7 +103,7 @@ export class Bases {
     const inTime = build && now - build.startedAt < build.limitMs;
     const failure = this.failures.get(key);
     const failed = failure && failure.script === init?.script ? failure : undefined;
-    if (this.store.base(provider, size, init?.repo)?.snapshot && !(init && failed && !build)) {
+    if (this.store.base(provider, size, init?.repo)?.snapshot && !(init && failed?.broken && !build)) {
       return { state: "ready", updatingSince: inTime ? build.startedAt : null };
     }
     if (inTime) return { state: "building", startedAt: build.startedAt };
@@ -242,16 +244,17 @@ export class Bases {
    * failure only `retry` builds again while there is no snapshot, so a build that keeps failing (such as on a plan with
    * no VM to spare) does not keep holding its provider back. With an older snapshot on record it is tried again later,
    * except when a repository's script failed, which it would again. A changed script always gets a try, and stops a
-   * build of the one it replaces.
+   * build of the one it replaces. `renew` replaces a snapshot only for its outdated checkout, so one without a checkout
+   * counts as failed.
    */
-  rebuild(provider: ProviderId, size: VmSize, t3Version: string | Promise<string>, retry = false, init?: InitScript) {
+  rebuild(provider: ProviderId, size: VmSize, t3Version: string | Promise<string>, retry = false, init?: InitScript, renew = false) {
     // A lookup that fails after this returns early must not count as unhandled. A build awaits it itself.
     if (typeof t3Version !== "string") t3Version.catch(() => {});
     const key = baseKey(provider, size, init?.repo);
     const running = this.building.get(key);
     if (running) {
       if (running.script !== init?.script) {
-        running.next = () => this.rebuild(provider, size, t3Version, retry, init);
+        running.next = () => this.rebuild(provider, size, t3Version, retry, init, renew);
         running.abort.abort();
       }
       return;
@@ -268,7 +271,7 @@ export class Bases {
     const abort = new AbortController();
     const limitMs = init ? repoSetupLimitMs : baseSetupLimitMs;
     const limit = setTimeout(() => this.giveUp(provider, size, abort, limitMs, init), limitMs);
-    const done = this.build(provider, size, t3Version, abort.signal, init)
+    const done = this.build(provider, size, t3Version, abort.signal, init, renew)
       .then(
         (built) => {
           this.failures.delete(key);
@@ -323,7 +326,7 @@ export class Bases {
   }
 
   /** False when the provider was removed before the build began. Stops at its next step once `signal` aborts. */
-  private async build(provider: ProviderId, size: VmSize, pending: string | Promise<string>, signal: AbortSignal, init?: InitScript) {
+  private async build(provider: ProviderId, size: VmSize, pending: string | Promise<string>, signal: AbortSignal, init?: InitScript, renew = false) {
     const driver = this.driver(provider);
     const repo = init?.repo ?? "";
     const started = performance.now();
@@ -359,6 +362,12 @@ export class Bases {
           // Without it the snapshot still has the tools, and new VMs clone the repository themselves.
           const problem = await saveCheckout(box, init, this.githubToken(), signal);
           if (problem) this.record(provider, `clone ${init.name} into its snapshot`, "error", undefined, problem);
+          if (problem && renew) throw new Error(problem);
+          if (problem) return;
+          // Some providers stop a VM an hour after it was made or last kept awake.
+          await driver.keepAlive(box).catch(() => {});
+          const cold = await warmCheckout(box, init, signal);
+          if (cold) this.record(provider, `run ${warmFileName} of ${init.name}`, "error", undefined, cold);
         });
         signal.throwIfAborted();
         if (!driver.snapshot) throw new Error(`${provider} cannot snapshot a VM.`);

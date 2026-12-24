@@ -10,6 +10,12 @@ const notePath = `${root}/saved-checkout`;
 
 const cloneLimitMs = 10 * 60_000;
 export const installLimitMs = 10 * 60_000;
+export const warmLimitMs = 15 * 60_000;
+
+/** The script a repository can hold in its root to build its caches in the snapshot, once its packages are installed. */
+export const warmFileName = "vb-warm.sh";
+/** What `takeCheckout` prints when a snapshot made now would hold other packages or caches. */
+export const outdatedNote = "vmbridge: saved checkout outdated";
 
 /** The install for each lockfile in a repository's root. The first one found counts. */
 const installs = [
@@ -70,16 +76,39 @@ export async function saveCheckout(box: Box, { repo, name }: InitScript, token: 
 }
 
 /**
+ * Runs the `vb-warm.sh` of the checkout `saveCheckout` made, if it has one, as the install ran: without sign-ins. Returns
+ * why it failed. The checkout and its packages are saved by then, so they stay either way.
+ */
+export async function warmCheckout(box: Box, { repo, name }: InitScript, signal?: AbortSignal): Promise<string | null> {
+  const script = [
+    `cd ${quote(`${checkoutRoot}/${name.split("/")[1]}`)}`,
+    `[ -f ${warmFileName} ] || exit 0`,
+    // A new VM has to be able to delete what it made, such as with sudo.
+    `trap '{ sudo chown -Rh "$(id -u):$(id -g)" . && chmod -R u+rwX .; } >/dev/null 2>&1 || true' EXIT`,
+    `bash -e ${warmFileName}`,
+  ];
+  try {
+    await runInitScript(box, { repo: `${repo} warm-up`, script: script.join("\n"), what: "warm-up script" }, undefined, signal, warmLimitMs);
+    return null;
+  } catch (error) {
+    signal?.throwIfAborted();
+    return error instanceof Error ? error.message : String(error);
+  }
+}
+
+/**
  * Shell lines for a VM about to get `repo` at `path`, before `cloneProgram`: brings the checkout its snapshot came with
  * to the newest commit of `branch`, or of the default branch, as a clone made now would have it. Then `cloneProgram`
  * finds it there. When that fails, or the checkout is another repository's, it is deleted and `cloneProgram` clones.
  *
  * Packages stay only while the lockfile is the one they were installed from, so nobody works with outdated ones.
- * Installing them again mostly reads the package manager's cache.
+ * Installing them again mostly reads the package manager's cache. When the default branch has another lockfile or
+ * `vb-warm.sh` than the snapshot, it prints `outdatedNote`. A lockfile only `branch` changed does not count, as a new
+ * snapshot would not have it either.
  */
 export function takeCheckout(repo: string, url: string, path: string, branch: string | null) {
   const wanted = branch
-    ? `branch=${quote(branch)}`
+    ? `branch=${quote(branch)} && { git remote set-head origin --auto >/dev/null 2>&1 || true; }`
     : `git remote set-head origin --auto >/dev/null && branch="$(git symbolic-ref --short refs/remotes/origin/HEAD)" && branch="\${branch#origin/}"`;
   return `if [ -f ${notePath} ]; then (
   # Another repository's clone on this VM waits here instead of deleting a checkout being brought up to date.
@@ -90,6 +119,7 @@ export function takeCheckout(repo: string, url: string, path: string, branch: st
     cd "$saved" && old="$(git rev-parse HEAD)" && git remote set-url origin ${quote(url)} &&
       git fetch --quiet --prune --tags --force origin && ${wanted} &&
       git -c core.hooksPath=/dev/null checkout --quiet --force -B "$branch" --track "origin/$branch" &&
+      { git diff --quiet "$old" refs/remotes/origin/HEAD -- ${lockfiles} ${warmFileName}; [ $? != 1 ] || echo ${quote(outdatedNote)}; } &&
       if git diff --quiet "$old" HEAD -- ${lockfiles}; then git clean -ffdq; else git clean -ffdxq; fi
   }
   if [ "$repo $saved" != ${quote(`${repo} ${path}`)} ] || ! update; then cd / && rm -rf -- "$saved"; fi

@@ -26,7 +26,7 @@ import type { VmLoad } from "../src/placement.ts";
 import { Store } from "../src/store.ts";
 import type { Traffic } from "../src/traffic.ts";
 import { T3Rejected } from "../src/vm/backend.ts";
-import { takeCheckout } from "../src/vm/saved-checkout.ts";
+import { outdatedNote, takeCheckout } from "../src/vm/saved-checkout.ts";
 import { programFiles } from "./vm-program.ts";
 import { testEncryption } from "./key.ts";
 
@@ -1357,6 +1357,27 @@ describe("placing new threads", () => {
     const take = clone.indexOf(takeCheckout("acme/meteor", "https://github.com/acme/meteor.git", "/workspace/meteor", null));
     expect(take).toBeGreaterThan(0);
     expect(take).toBeLessThan(clone.indexOf("git clone"));
+  });
+
+  test("a snapshot whose packages a new VM finds outdated is built again, unless a newer one replaced it meanwhile", async () => {
+    for (const [createdAt, builds] of [[1, ["boxd acme/meteor true"]], [Date.now() + 60_000, []]] as const) {
+      const { fleet, store, settings, box } = await withScript();
+      const built: string[] = [];
+      fleet.bases.rebuild = (provider, _size, _version, _retry, init, renew) => void built.push(`${provider} ${init?.repo} ${renew}`);
+      const run = box.run.bind(box);
+      box.run = (async (command: string, options?: { stdin?: string }) => {
+        const result = await run(command, options);
+        return command.includes("git clone") ? { ...result, stdout: `${outdatedNote}\n` } : result;
+      }) as typeof box.run;
+      store.saveBase("boxd", fleet["defaultSize"]("boxd"), { snapshot: "snap1", stamp: "s", createdAt }, "acme/meteor");
+      await fleet.place("p2");
+      expect(built).toEqual([...builds]);
+      // A repository without a setup script has no snapshot of its own to build.
+      settings.set("repoRules", []);
+      store.insertProject({ id: "p3", url: "https://github.com/acme/web.git", branch: null, title: "web", createdAt: 0 });
+      await fleet.place("p3");
+      expect(built).toEqual([...builds]);
+    }
   });
 
   test("no repository joins a VM while the setup script it was made for still runs there", async () => {

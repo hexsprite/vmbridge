@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Box } from "../src/providers/index.ts";
 import { cloneProgram } from "../src/vm/runtime.ts";
-import { saveCheckout, takeCheckout } from "../src/vm/saved-checkout.ts";
+import { outdatedNote, saveCheckout, takeCheckout, warmCheckout } from "../src/vm/saved-checkout.ts";
 
 /** Installing packages uses the setup script's runner, which needs Linux's own tools. */
 const onLinux = test.skipIf(!["setsid", "flock", "pkill"].every((tool) => Bun.which(tool, { PATH: "/usr/bin:/bin" })));
@@ -112,7 +112,7 @@ async function push(files: Record<string, string>, { repo = "acme/app", branch =
 /** What `Fleet.clone` runs, on a VM signed in to GitHub. */
 const place = async (repo = "acme/app", from = url, branch: string | null = null) => {
   writeFileSync(join(dir, "signed-in"), `https://me:${token}@github.com\n`);
-  await sh(local(`set -eu\n${takeCheckout(repo, from, "/workspace/app", branch)}\n${cloneProgram(from, "/workspace/app", branch, "/workspace/.vmbridge/staging")}`));
+  return sh(local(`set -eu\n${takeCheckout(repo, from, "/workspace/app", branch)}\n${cloneProgram(from, "/workspace/app", branch, "/workspace/.vmbridge/staging")}`));
 };
 
 beforeEach(async () => {
@@ -184,6 +184,52 @@ onLinux("packages go when the lockfile changed since, so none are outdated", asy
   expect(existsSync(app("node_modules"))).toBe(false);
   expect(existsSync(join(dir, "vm/home/.bun/cache/pkg"))).toBe(true);
   expect(await git("status --porcelain")).toBe("");
+});
+
+onLinux("vb-warm.sh runs in the checkout with its packages and without the token, and new VMs get what it made", async () => {
+  await push({ ".gitignore": "node_modules\ncache\n", "vb-warm.sh": "test -f node_modules/pkg/index.js\nenv > ~/warm-env\ntouch made\necho warm > cache\nmkdir locked && touch locked/file && chmod 500 locked\n" });
+  expect(await saveCheckout(box, init, token)).toBeNull();
+  expect(await warmCheckout(box, init)).toBeNull();
+  expect(readFileSync(join(dir, "vm/home/warm-env"), "utf8")).not.toContain("TOKEN");
+  await push({ "README.md": "two\n" });
+  expect(await place()).not.toContain(outdatedNote);
+  expect(readFileSync(app("cache"), "utf8")).toBe("warm\n");
+  expect(existsSync(app("made"))).toBe(false);
+  expect(await git("status --porcelain")).toBe("");
+});
+
+onLinux("a vb-warm.sh that fails says why, and the code and packages are still saved", async () => {
+  await push({ "vb-warm.sh": "echo 'no database' >&2\nfalse\ntouch ~/went-on\n" });
+  expect(await saveCheckout(box, init, token)).toBeNull();
+  expect(await warmCheckout(box, init)).toBe("The warm-up script failed (exit 1): no database");
+  expect(existsSync(join(dir, "vm/home/went-on"))).toBe(false);
+  await place();
+  expect(existsSync(app("node_modules/pkg/index.js"))).toBe(true);
+  expect(await git("status --porcelain --branch")).toBe("## main...origin/main");
+});
+
+onLinux("a new VM says its snapshot is outdated once the default branch has another lockfile or vb-warm.sh, not for its own branch", async () => {
+  await push({ "bun.lock": "2\n" }, { branch: "feature" });
+  await sh(`git -C ${dir}/work/acme/app checkout -q main`);
+  await saveCheckout(box, init, token);
+  const fresh = () => sh(`rm -rf ${dir}/vm && cp -a ${dir}/copy ${dir}/vm`);
+  await sh(`cp -a ${dir}/vm ${dir}/copy`);
+  expect(await place("acme/app", url, "feature")).not.toContain(outdatedNote);
+  await fresh();
+  await push({ "README.md": "two\n" });
+  expect(await place()).not.toContain(outdatedNote);
+  await fresh();
+  await push({ "bun.lock": "3\n" });
+  expect(await place("acme/app", url, "feature")).toContain(outdatedNote);
+  await fresh();
+  await push({ "bun.lock": "1\n", "vb-warm.sh": "true\n" });
+  expect(await place()).toContain(outdatedNote);
+  expect(existsSync(app("node_modules/pkg/index.js"))).toBe(true);
+  await fresh();
+  // The default branch is another one by now.
+  await push({ "bun.lock": "1\n" , "other.txt": "o" }, { branch: "next" });
+  await sh(`cd ${dir}/work/acme/app && git rm -q vb-warm.sh && git -c user.name=t -c user.email=t@t commit -q -m plain && git push -q origin next && git -C ${dir}/github/acme/app.git symbolic-ref HEAD refs/heads/next`);
+  expect(await place("acme/app", url, "feature")).not.toContain(outdatedNote);
 });
 
 onLinux("a project on another branch gets that one, and a new default branch is followed", async () => {
