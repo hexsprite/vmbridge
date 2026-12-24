@@ -1543,6 +1543,8 @@ describe("idle sleep", () => {
     };
     await hub.sweep(due - 90_000);
     await until(() => store.vm(vm.id)?.state === "error");
+    // The attempt is noted as failed just after the VM is.
+    await Bun.sleep(1);
     expect(store.snapshot(vm.id, "opencode_due")).toBe(due);
     driver.wake = wake;
     const t3 = gate();
