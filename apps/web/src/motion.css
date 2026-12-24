@@ -104,6 +104,8 @@
 .row {
   display: grid;
   grid-template-rows: 1fr;
+  /* Never wider than the list, so a long name is cut short instead of pushing the buttons out. */
+  grid-template-columns: minmax(0, 1fr);
 }
 .row > * {
   min-height: 0;
