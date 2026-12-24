@@ -12,6 +12,8 @@ version="$(sed -n 's/.*"version": "\([^"]*\)".*/\1/p' ../../package.json | head 
 # What the app is made of, for the CLI to tell whether a release changed it. Only commits count, not edits.
 trees="$(git rev-parse HEAD:./ HEAD:../web/src/assets)"
 source="$(printf '%s' "$trees" | git hash-object --stdin)"
+# The oldest macOS it runs on. With Rust's own default, the app for Intel would not start.
+export MACOSX_DEPLOYMENT_TARGET=13.0
 
 if [ "${1:-}" = --release ]; then
   identity=-
@@ -43,7 +45,7 @@ cat > "$app/Contents/Info.plist" <<EOF
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$version</string>
   <key>CFBundleVersion</key><string>$version</string>
-  <key>LSMinimumSystemVersion</key><string>13.0</string>
+  <key>LSMinimumSystemVersion</key><string>$MACOSX_DEPLOYMENT_TARGET</string>
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>
   <key>VMBridgeSource</key><string>$source</string>
