@@ -154,14 +154,9 @@ fn under(icon: [i32; 4]) -> Option<OverlayPlacement> {
     })
 }
 
-/// Escape goes back a step, and closes the panel from its first page.
-fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+fn on_key(_: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     match event.key {
-        Key::Escape if state.menu.take().is_some() => {}
-        Key::Escape if state.env_form.is_some() => state.close_env_form(),
-        Key::Escape if state.adding => state.adding = false,
-        Key::Escape if state.vm.take().is_some() => {}
-        Key::Escape | Key::Command('w') => tx.close_window(),
+        Key::Command('w') => tx.close_window(),
         Key::Command('q') => tx.quit(),
         _ => return false,
     }

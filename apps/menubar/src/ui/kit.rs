@@ -124,7 +124,7 @@ pub fn switch(key: &'static str, label: &str, on: bool, flip: impl Fn(&mut State
         .child(knob)
 }
 
-/// A one-line text field. `edit` says which of the state's fields it is.
+/// A one-line text field. `edit` says which of the state's fields it is, and `submit` is what Enter does.
 pub fn field(
     key: &'static str,
     label: &str,
@@ -132,6 +132,7 @@ pub fn field(
     hint: &str,
     bad: bool,
     edit: impl for<'a> Fn(&'a mut State) -> &'a mut TextEdit + 'static,
+    submit: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
     let ring = if bad { destructive().alpha(0.5) } else { input_line() };
     let input = text_input(value, BODY)
@@ -142,7 +143,9 @@ pub fn field(
         .caret(foreground(), primary().alpha(0.4))
         .single_line()
         .w_full()
-        .on_edit(edit);
+        .on_edit(edit)
+        // On the input itself: Rune ignores it on the box around one.
+        .on_submit(submit);
     row()
         .h(34.0)
         .px(10.0)

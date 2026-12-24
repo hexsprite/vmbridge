@@ -39,6 +39,8 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         wake = wake.min(toast.until);
     }
     cx.wake_at_unix(wake);
+    // When a page goes, its focus would move to whatever comes next, such as Quit, where a second Enter would press it.
+    cx.no_focus_rescue();
 
     let mut panel = col()
         .key("panel")
@@ -48,6 +50,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         .clip_rounded(RADIUS)
         .fill(kit::background())
         .border(1.0, kit::input_line())
+        .on_escape(back)
         .child(header(state));
     if ready {
         panel = panel.child(tabs(state)).child(page(state, now));
@@ -64,6 +67,18 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         panel = panel.child(toast_card(&toast.text, toast.bad));
     }
     panel
+}
+
+/// Escape goes back a step, and closes the panel from its first page. Not in the window's `on_key`, which a focused field
+/// keeps the first Escape from. An open menu or question takes it before this.
+fn back(state: &mut State, tx: &mut Tx) {
+    if state.env_form.is_some() {
+        state.close_env_form();
+    } else if state.adding {
+        state.adding = false;
+    } else if state.vm.take().is_none() {
+        tx.close_window();
+    }
 }
 
 fn working(state: &State) -> usize {
@@ -338,4 +353,45 @@ fn toast_card(words: &str, bad: bool) -> El {
         .child(glyph(image, 15.0, color))
         .child(say(words, SMALL_STRONG, kit::foreground()).shrink().max_lines(3));
     row().key("toast-place").pin(Some(0.0), None, Some(0.0), Some(14.0)).justify_center().child(card)
+}
+
+#[cfg(test)]
+mod tests {
+    use rune::{Env, Key, KeyEvent, Runtime};
+
+    use super::*;
+
+    /// The form that adds a server, with the caret in its address and `key` pressed.
+    fn adding(key: Key) -> Runtime<State> {
+        let mut state = State::new(None);
+        state.start_adding();
+        state.fields.address.focused = true;
+        let mut panel = Runtime::new(state, view, SIZE, Env::new(true, 2.0));
+        panel.frame(0.0);
+        panel.key(KeyEvent { key, mods: Default::default() });
+        panel.frame(0.0);
+        panel
+    }
+
+    #[test]
+    fn enter_in_a_field_submits_it() {
+        assert!(adding(Key::Enter).state.address_error.is_some());
+    }
+
+    #[test]
+    fn one_escape_goes_back_from_a_focused_field() {
+        assert!(!adding(Key::Escape).state.adding);
+    }
+
+    #[test]
+    fn nothing_takes_the_focus_of_a_page_that_goes() {
+        let mut panel = adding(Key::Enter);
+        assert!(panel.has_focus());
+        panel.update(|state, tx| {
+            tx.instant();
+            state.adding = false;
+        });
+        panel.frame(0.0);
+        assert!(!panel.has_focus());
+    }
 }

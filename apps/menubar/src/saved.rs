@@ -32,7 +32,7 @@ pub struct Saved(Prefs);
 
 impl Saved {
     pub fn open() -> Self {
-        Self(if rune::is_headless() { Prefs::memory() } else { Prefs::open(APP_ID) })
+        Self(if cfg!(test) || rune::is_headless() { Prefs::memory() } else { Prefs::open(APP_ID) })
     }
 
     /// The servers added by address, in the order they were added.

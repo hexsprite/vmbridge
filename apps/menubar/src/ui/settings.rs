@@ -87,10 +87,17 @@ fn budget(state: &State, budget: &Budget) -> El {
         .gap(8.0)
         .items_center()
         .child(
-            field("budget", "Monthly budget", &state.fields.budget, hint, false, |state: &mut State| &mut state.fields.budget)
-                .grow(1.0)
-                .min_w(0.0)
-                .on_submit(|state: &mut State, _: &mut Tx| state.save_budget()),
+            field(
+                "budget",
+                "Monthly budget",
+                &state.fields.budget,
+                hint,
+                false,
+                |state| &mut state.fields.budget,
+                |state, _| state.save_budget(),
+            )
+            .grow(1.0)
+            .min_w(0.0),
         )
         .child(button("budget-save", "Save", None, Look::Outline, !state.busy, |state: &mut State| state.save_budget()).h(34.0));
     let top = col().padding(12.0).gap(10.0).child(head).children(bar).child(form);

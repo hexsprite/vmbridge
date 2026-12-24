@@ -54,20 +54,25 @@ fn line(device: &Device, failing: Option<&str>, now: i64) -> El {
 }
 
 fn pair(state: &State) -> El {
-    let content = match &state.pairing {
-        Some(link) => paired(link),
-        None => {
-            let named = !state.fields.device.text.trim().is_empty();
-            let name = field("device-name", "Device name", &state.fields.device, "Work laptop", false, |state: &mut State| {
-                &mut state.fields.device
-            });
-            row()
-                .gap(8.0)
-                .items_center()
-                .child(name.grow(1.0).min_w(0.0).on_submit(|state: &mut State, _: &mut Tx| state.pair()))
-                .child(button("pair", "Create link", None, Look::Primary, named && !state.busy, |state: &mut State| state.pair()).h(34.0))
-        }
-    };
+    let content =
+        match &state.pairing {
+            Some(link) => paired(link),
+            None => {
+                let named = !state.fields.device.text.trim().is_empty();
+                let name = field(
+                    "device-name",
+                    "Device name",
+                    &state.fields.device,
+                    "Work laptop",
+                    false,
+                    |state| &mut state.fields.device,
+                    |state, _| state.pair(),
+                );
+                row().gap(8.0).items_center().child(name.grow(1.0).min_w(0.0)).child(
+                    button("pair", "Create link", None, Look::Primary, named && !state.busy, |state: &mut State| state.pair()).h(34.0),
+                )
+            }
+        };
     kit::section("Pair a device", None, content)
 }
 

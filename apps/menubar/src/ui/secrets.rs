@@ -1,4 +1,4 @@
-use rune::{El, TextEdit, Tx, col, row};
+use rune::{El, Tx, col, row};
 use serde_json::json;
 
 use super::icons;
@@ -62,19 +62,25 @@ fn form(state: &State, changing: Option<&str>) -> El {
     let named = changing.is_some() || !fields.env_name.text.trim().is_empty();
     let name = match changing {
         Some(name) => say(name, MONO, kit::foreground()),
-        None => field("env-name", "Name", &fields.env_name, "NAME", false, |state: &mut State| &mut state.fields.env_name),
+        None => field(
+            "env-name",
+            "Name",
+            &fields.env_name,
+            "NAME",
+            false,
+            |state| &mut state.fields.env_name,
+            |_, tx| tx.focus("env-value", false),
+        ),
     };
-    let value = field("env-value", "Value", &fields.env_value, if changing.is_some() { "New value" } else { "Value" }, false, value_of);
+    let hint = if changing.is_some() { "New value" } else { "Value" };
+    let value =
+        field("env-value", "Value", &fields.env_value, hint, false, |state| &mut state.fields.env_value, |state, _| state.save_env());
     let buttons = row()
         .gap(8.0)
         .justify_end()
         .child(button("env-cancel", "Cancel", None, Look::Ghost, true, |state: &mut State| state.close_env_form()))
         .child(button("env-save", "Save", None, Look::Primary, named && !state.busy, |state: &mut State| state.save_env()));
     col().padding(12.0).gap(8.0).fill(kit::muted().alpha(0.5)).child(name).child(value).child(buttons)
-}
-
-fn value_of(state: &mut State) -> &mut TextEdit {
-    &mut state.fields.env_value
 }
 
 /// The sign-ins agents use on every VM. Each agent uses one at a time.

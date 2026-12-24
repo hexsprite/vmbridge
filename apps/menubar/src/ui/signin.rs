@@ -43,10 +43,15 @@ fn screen(title: &str, words: Option<&str>) -> El {
 fn password(state: &State, reason: Option<&str>) -> El {
     let server = state.server();
     let typed = !state.fields.password.text.is_empty();
-    let input = field("password", "Password", &state.fields.password, "Dashboard password", reason.is_some(), |state: &mut State| {
-        &mut state.fields.password
-    })
-    .on_submit(|state: &mut State, _: &mut Tx| state.sign_in());
+    let input = field(
+        "password",
+        "Password",
+        &state.fields.password,
+        "Dashboard password",
+        reason.is_some(),
+        |state| &mut state.fields.password,
+        |state, _| state.sign_in(),
+    );
     let label = if state.signing_in { "Signing in" } else { "Sign in" };
     let mut form = col()
         .gap(10.0)
@@ -64,10 +69,15 @@ fn password(state: &State, reason: Option<&str>) -> El {
 
 fn address(state: &State, title: &str, words: &str) -> El {
     let error = state.address_error.as_deref();
-    let input = field("address", "Address", &state.fields.address, "vmbridge.example.workers.dev", error.is_some(), |state: &mut State| {
-        &mut state.fields.address
-    })
-    .on_submit(|state: &mut State, _: &mut Tx| state.add_server());
+    let input = field(
+        "address",
+        "Address",
+        &state.fields.address,
+        "vmbridge.example.workers.dev",
+        error.is_some(),
+        |state| &mut state.fields.address,
+        |state, _| state.add_server(),
+    );
     let typed = !state.fields.address.text.trim().is_empty();
     let mut form = col()
         .gap(10.0)

@@ -576,7 +576,7 @@ impl State {
     pub fn save_env(&mut self) {
         let Some(changing) = &self.env_form else { return };
         let name = changing.clone().unwrap_or_else(|| self.fields.env_name.text.trim().to_owned());
-        if name.is_empty() {
+        if name.is_empty() || self.busy {
             return;
         }
         let value = self.fields.env_value.text.clone();
@@ -599,7 +599,8 @@ impl State {
 
     pub fn pair(&mut self) {
         let name = self.fields.device.text.trim().to_owned();
-        if name.is_empty() {
+        // Enter pressed twice must not make two links.
+        if name.is_empty() || self.busy {
             return;
         }
         self.request(Call::post("/pairing", json!({ "name": name, "manageLinks": true })), |state, value| {
@@ -609,6 +610,9 @@ impl State {
     }
 
     pub fn save_budget(&mut self) {
+        if self.busy {
+            return;
+        }
         let typed = self.fields.budget.text.trim().trim_start_matches('$').to_owned();
         let monthly = if typed.is_empty() {
             Value::Null
