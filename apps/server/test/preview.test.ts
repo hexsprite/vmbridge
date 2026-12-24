@@ -7,6 +7,7 @@ import { openDatabase } from "../src/bun/sqlite.ts";
 import type { Fleet } from "../src/fleet.ts";
 import { T3Gateway, type SocketData } from "../src/gateway/http.ts";
 import { bridgeScopes, Hub } from "../src/gateway/hub.ts";
+import { tunnelRelay } from "../src/gateway/preview.ts";
 import { Rpc, type RpcClient } from "../src/gateway/rpc.ts";
 import type { Wire } from "../src/gateway/types.ts";
 import { Settings } from "../src/settings.ts";
@@ -706,6 +707,19 @@ describe("loopback tunnel", () => {
         stop();
       }
     });
+  });
+
+  test("ends rather than leave out bytes a slow client has no room for", () => {
+    const vm = Object.assign(new EventTarget(), { send: () => {}, close: () => {} }) as unknown as WebSocket;
+    const closed: unknown[] = [];
+    let room = true;
+    const { viewer } = tunnelRelay(vm, () => {});
+    viewer.opened({ send: () => (room ? 1 : 0), close: (...how) => closed.push(how) });
+    vm.dispatchEvent(new MessageEvent("message", { data: new Uint8Array([1]) }));
+    expect(closed).toEqual([]);
+    room = false;
+    vm.dispatchEvent(new MessageEvent("message", { data: new Uint8Array([2]) }));
+    expect(closed).toEqual([[1011, "Too much waits for this connection"]]);
   });
 
   test("is refused without the scope, a media ticket, an upgrade or a server an awake VM lists", async () => {

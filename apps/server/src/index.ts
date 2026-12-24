@@ -191,6 +191,8 @@ export async function start(options: StartOptions = {}) {
   // A relayed stream's socket carries its viewer; any other is a T3 client's RPC socket, so the casts only drop the viewer case.
   const websocket: WebSocketHandler<Socket> = {
     maxPayloadLength: 16 * 1024 * 1024,
+    // What may wait for a slow device, such as a large file through a port tunnel, before Bun drops messages.
+    backpressureLimit: 64 * 1024 * 1024,
     // Threads are JSON, which compresses to a fraction: devices reach VM Bridge over the internet or Tailscale.
     perMessageDeflate: true,
     open(socket) {
