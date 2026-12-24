@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { chmodSync, existsSync, mkdirSync, readdirSync, renameSync, rmSync, statfsSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, renameSync, rmSync, statfsSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { version } from "../../../../package.json" with { type: "json" };
 
@@ -29,13 +29,16 @@ export function noRoomForCopy(database: string, free = freeBytes(dirname(databas
 
 /** Writes a complete copy of an open database to `to`, readable only by its owner. Safe while VM Bridge writes to it. */
 export function copyDatabase(database: Database, to: string) {
-  // SQLite takes an empty file, so the copy is private from its first byte.
-  writeFileSync(to, "", { mode: 0o600, flag: "wx" });
+  if (existsSync(to)) throw new Error(`${to} already exists`);
+  // Private from its first byte. The SQLite of macOS refuses a file made for it before, even an empty one.
+  const umask = process.umask(0o077);
   try {
     database.query("VACUUM INTO ?").run(to);
   } catch (error) {
     rmSync(to, { force: true });
     throw error;
+  } finally {
+    process.umask(umask);
   }
 }
 
