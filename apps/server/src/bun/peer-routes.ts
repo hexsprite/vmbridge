@@ -144,8 +144,10 @@ export class PrivatePeers implements PeerRoutes {
     const routes = this.routes();
     let route = routes.find((row) => row.source === source && row.target === target && row.environmentId === environmentId);
     if (!route) {
+      // Below 32768, where Linux starts giving ports to outgoing connections. The VM cannot listen on one of those while
+      // a connection inside it uses the port, or for a minute after. The link keeps its port, so this holds at every wake.
       let port: number;
-      do port = 40000 + (crypto.getRandomValues(new Uint16Array(1))[0]! % 20000);
+      do port = 22_000 + (crypto.getRandomValues(new Uint16Array(1))[0]! % 8_000);
       while (routes.some((entry) => entry.port === port));
       route = { source, target, environmentId, port };
       this.hub.settings.set("peerRoutes", [...routes, route]);
