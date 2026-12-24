@@ -10,11 +10,13 @@ import { inTerminal } from "./vm-agent.ts";
 
 /** One of Droid's settings files on this machine, which may have comments in it. Its folder has secrets too, so nothing else there is read. */
 function read(name: "settings.json" | "settings.local.json") {
+  const path = join(process.env.FACTORY_HOME_OVERRIDE || homedir(), ".factory", name);
   try {
-    return portableDroidSettings(Bun.JSONC.parse(readFileSync(join(process.env.FACTORY_HOME_OVERRIDE || homedir(), ".factory", name), "utf8")));
-  } catch {
-    // Not there, or not one Droid could read either.
-    return {};
+    return portableDroidSettings(Bun.JSONC.parse(readFileSync(path, "utf8")));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
+    // Without its settings, the VM would take back what they turned off, such as the copies Factory gets of each session.
+    throw new Error(`Droid's settings in ${path} cannot be read. Fix the file and try again.`, { cause: error });
   }
 }
 
