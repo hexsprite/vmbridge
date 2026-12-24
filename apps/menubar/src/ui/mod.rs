@@ -32,8 +32,14 @@ const TABS: [(Tab, &str, &str); 5] = [
 pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let now = now_ms();
     let ready = state.overview().is_some() && !state.adding;
-    // Times on screen count up: every second beside a running turn, else twice a minute.
-    let ticking = ready && matches!(state.tab, Tab::Vms | Tab::Sessions) && working(state) > 0;
+    // Times on screen count up: every second beside a running turn or on a VM's page, else twice a minute.
+    let ticking = ready
+        && match state.tab {
+            Tab::Vms => state.vm.is_some() || working(state) > 0,
+            Tab::Sessions => working(state) > 0,
+            Tab::Secrets => state.overview().is_some_and(|overview| overview.providers.iter().any(|one| one.setup.state == "building")),
+            Tab::Devices | Tab::Settings => false,
+        };
     let mut wake = now + if ticking { 1_000 } else { 30_000 };
     if let Some(toast) = &state.toast {
         wake = wake.min(toast.until);
@@ -178,7 +184,7 @@ fn page(state: &State, now: i64) -> El {
         (Tab::Vms, Some(vm)) => return vms::details(state, overview, vm, now),
         (Tab::Vms, None) => ("vms", vms::list(state, overview, now)),
         (Tab::Sessions, _) => ("sessions", sessions::list(state, overview, now)),
-        (Tab::Secrets, _) => ("secrets", secrets::view(state, overview)),
+        (Tab::Secrets, _) => ("secrets", secrets::view(state, overview, now)),
         (Tab::Devices, _) => ("devices", devices::view(state, overview, now)),
         (Tab::Settings, _) => ("settings", settings::view(state, overview)),
     };

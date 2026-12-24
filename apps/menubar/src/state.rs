@@ -1,6 +1,6 @@
 //! What the panel shows, and what its controls do.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rune::{AppHandle, Image, ImageCache, TextEdit, Tx, Waker, login_item};
@@ -188,6 +188,8 @@ pub struct State {
     pub menu: Option<Menu>,
     pub confirm: Option<Confirm>,
     pub toast: Option<Toast>,
+    /// Private values the user pressed to see.
+    pub revealed: HashSet<String>,
     pub pairing: Option<PairingUrl>,
     pub permission: Permission,
     asked: bool,
@@ -222,6 +224,7 @@ impl State {
             menu: None,
             confirm: None,
             toast: None,
+            revealed: HashSet::new(),
             pairing: None,
             permission: Permission::NotDetermined,
             asked: false,
@@ -615,7 +618,8 @@ impl State {
         }
         let value = self.fields.env_value.text.clone();
         // One request for any name, so the name never has to be part of an address.
-        let call = Call::put("/env", json!({ "vars": { &name: value } })).done(format!("{name} saved"));
+        let said = format!("{name} saved. VMs get it as soon as nothing is running on them");
+        let call = Call::put("/env", json!({ "vars": { &name: value } })).done(said);
         let sent = self.env_draft();
         self.request(call, move |state, _| {
             if state.env_draft() == sent {

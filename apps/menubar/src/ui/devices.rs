@@ -3,29 +3,31 @@ use rune::{El, Tx, col, el, row};
 use super::icons;
 use super::kit::{self, BODY, Look, MONO, SMALL, STRONG, button, field, glyph, icon_button, say};
 use crate::alerts::failing;
-use crate::format::ago;
+use crate::format::{ago, clock};
 use crate::model::{Device, Overview, PairingUrl};
 use crate::state::{Call, Confirm, State};
 
 pub fn view(state: &State, overview: &Overview, now: i64) -> El {
-    let mut devices: Vec<&Device> = overview.clients.iter().collect();
-    devices.sort_by_key(|device| (!device.connected, std::cmp::Reverse(device.last_connected_at)));
-    let connected = devices.iter().filter(|device| device.connected).count();
+    let devices = &overview.clients;
     let list = if devices.is_empty() {
         kit::empty("No devices yet")
     } else {
-        kit::rows(devices.into_iter().map(|device| line(device, failing(&device.id, &state.server().log, now), now)))
+        kit::rows(devices.iter().map(|device| line(device, failing(&device.id, &state.server().log, now), now)))
     };
-    let trailing = say(format!("{connected} connected"), SMALL, kit::muted_text());
-    col().gap(20.0).child(kit::section("Paired devices", Some(trailing), list)).child(pair(state))
+    let trailing = (!devices.is_empty()).then(|| say(devices.len().to_string(), SMALL, kit::muted_text()));
+    col().gap(20.0).child(kit::section("Paired devices", trailing, list)).child(pair(state))
 }
 
 fn line(device: &Device, failing: Option<&str>, now: i64) -> El {
+    let paired = ago(device.created_at, now);
     let seen = match (device.connected, device.last_connected_at) {
-        (true, _) => say("Connected", SMALL, kit::success()),
-        (false, Some(at)) => say(format!("Last seen {}", ago(at, now)), SMALL, kit::muted_text()),
-        (false, None) => say(format!("Never connected, paired {}", ago(device.created_at, now)), SMALL, kit::muted_text()),
+        (true, _) => format!("Paired {paired}"),
+        (false, Some(at)) => format!("Not connected since {}, paired {paired}", clock(at, now)),
+        (false, None) => format!("Never connected, paired {paired}"),
     };
+    let name = row().gap(8.0).items_center().child(say(&*device.name, STRONG, kit::foreground()).shrink().truncate()).children(
+        device.connected.then(|| kit::pill().child(kit::dot(kit::success())).child(say("Connected", kit::SMALL_STRONG, kit::foreground()))),
+    );
     let confirm = Confirm {
         title: format!("Remove {}?", device.name),
         text: "It will need a new link to connect again.".into(),
@@ -36,9 +38,9 @@ fn line(device: &Device, failing: Option<&str>, now: i64) -> El {
         .grow(1.0)
         .min_w(0.0)
         .gap(1.0)
-        .child(say(&*device.name, STRONG, kit::foreground()).truncate())
-        .child(seen)
-        .children(failing.map(|reason| say(format!("Requests are failing: {reason}"), SMALL, kit::destructive()).max_lines(2)));
+        .child(name)
+        .child(say(seen, SMALL, kit::muted_text()).truncate())
+        .children(failing.map(|reason| say(format!("Its requests are failing: {reason}"), SMALL, kit::destructive()).max_lines(2)));
     row()
         .key(format!("device-{}", device.id))
         .pl(12.0)

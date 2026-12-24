@@ -7,6 +7,7 @@ license = "MIT"
 publish = false
 
 [dependencies]
+libc = "0.2"
 rune = { git = "https://github.com/anomalyco/rune", rev = "60692252b953373ac66b1322550544fcb3999d4f" }
 rune-notify = { git = "https://github.com/anomalyco/rune", rev = "60692252b953373ac66b1322550544fcb3999d4f" }
 serde = { version = "1", features = ["derive"] }

@@ -70,11 +70,11 @@ fn budget(state: &State, budget: &Budget) -> El {
         Some(monthly) => format!("{spent} of {}", money(monthly, false)),
         None => spent,
     };
-    let head = row().items_center().child(say(amount, kit::TITLE, kit::foreground())).child(spacer()).child(say(
-        share.map_or("this month".into(), percent),
-        SMALL,
-        kit::muted_text(),
-    ));
+    let label = row()
+        .child(say("Spent this month (estimate)", SMALL, kit::muted_text()))
+        .child(spacer())
+        .children(share.map(|share| say(percent(share), NUMBERS, kit::muted_text())));
+    let head = col().gap(4.0).child(label).child(say(amount, kit::TITLE, kit::foreground()));
     let bar = share.map(|share| {
         el().h(4.0)
             .w_full()
@@ -130,15 +130,31 @@ fn bridge(state: &State, overview: &Overview) -> El {
     let version = say(format!("v{}", overview.bridge.version), kit::MONO, kit::muted_text());
     let mut lines = vec![setting(server.name(), Some(server.origin.clone()), version)];
     if let Some(update) = &overview.bridge.update {
-        let title = if update.installing { format!("Updating to {}", update.version) } else { format!("{} is available", update.version) };
-        let control = if update.how == "dashboard" && !update.installing {
-            button("update", "Update", None, Look::Primary, !state.busy(), |state: &mut State| state.call(Call::post("/update", json!({}))))
-        } else if update.installing {
-            el()
+        let title = if update.installing {
+            format!("Updating to {}...", update.version)
         } else {
-            button("update-how", "How to update", None, Look::Outline, true, super::open_dashboard)
+            format!("VM Bridge {} is available", update.version)
         };
-        lines.push(setting(title, update.error.clone(), control));
+        let control = match update.how.as_str() {
+            _ if update.installing => el(),
+            "dashboard" => {
+                let label = if update.error.is_some() { "Try again" } else { "Update" };
+                button("update", label, None, Look::Primary, !state.busy(), |state: &mut State| {
+                    state.call(Call::post("/update", json!({})))
+                })
+            }
+            "command" => icon_button("update-copy", &icons::COPY, "Copy command", |state: &mut State, tx: &mut Tx| {
+                tx.copy("vmbridge update");
+                state.say("Command copied", false);
+            }),
+            _ => button("update-how", "How to update", None, Look::Outline, true, super::open_dashboard),
+        };
+        let command = || say("vmbridge update", kit::MONO, kit::muted_text());
+        let detail = match &update.error {
+            Some(error) if !update.installing => Some(say(&**error, SMALL, kit::destructive()).max_lines(2)),
+            _ => (update.how == "command").then(command),
+        };
+        lines.push(kit::entry(title, detail, control));
     }
     let buttons = row()
         .padding(12.0)

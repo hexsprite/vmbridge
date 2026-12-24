@@ -2,7 +2,7 @@ use rune::{Cursor, El, Tx, col, row, spacer};
 
 use super::icons;
 use super::kit::{self, SMALL, SMALL_STRONG, STRONG, glyph, say};
-use crate::format::{ago, lasted};
+use crate::format::{ended, lasted};
 use crate::model::{Activity, Overview, PullRequest, Session, SessionState};
 use crate::state::{State, Tab};
 
@@ -35,7 +35,7 @@ fn rank(state: SessionState) -> u8 {
     }
 }
 
-/// A session as T3's sidebar lays it out: its project and state, its title, then its model and pull request. `places`
+/// A session as T3's sidebar lays it out: its project and state, its title, then its model, pull request and app. `places`
 /// names its VM and opens it, for the list of every VM's sessions.
 pub fn session_row(state: &State, overview: &Overview, session: &Session, now: i64, places: bool) -> El {
     let project = overview.project(session.project_id);
@@ -49,12 +49,12 @@ pub fn session_row(state: &State, overview: &Overview, session: &Session, now: i
         top = top.child(say(place, SMALL, kit::faint()).shrink().truncate());
     }
     let bottom = row()
-        .gap(6.0)
+        .gap(10.0)
         .items_center()
-        .children(kit::agent(state, session.agent, 12.0))
         .child(say(session.model.unwrap_or("No model"), SMALL, kit::muted_text()).shrink().truncate())
         .child(spacer())
-        .children(session.pull_request.map(|pull| pull_request(session.id, pull)));
+        .children(session.pull_request.map(|pull| pull_request(session.id, pull)))
+        .child(kit::app(state, session.app));
     let card = col()
         .key(format!("session-{}", session.id))
         .px(12.0)
@@ -85,9 +85,9 @@ fn activity(activity: Activity, now: i64) -> El {
     let Activity { state, since } = activity;
     let (label, image, color) = kit::session_state(state);
     let words = match since {
-        Some(at) if state == SessionState::Done && now - at >= DONE_MS => return say(ago(at, now), SMALL, kit::muted_text()),
+        Some(at) if state == SessionState::Done && now - at >= DONE_MS => return say(ended(at, now), SMALL, kit::muted_text()),
         Some(at) if state.ongoing() => format!("{label} {}", lasted(now - at)),
-        Some(at) => format!("{label} {}", ago(at, now)),
+        Some(at) => format!("{label} {}", ended(at, now)),
         None => label.to_owned(),
     };
     row().gap(4.0).items_center().child(glyph(image, 14.0, color)).child(say(words, SMALL_STRONG, color))

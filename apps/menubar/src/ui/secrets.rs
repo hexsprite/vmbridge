@@ -1,13 +1,14 @@
-use rune::{El, Tx, col, row};
+use rune::{Color, El, Tx, col, row};
 use serde_json::json;
 
 use super::icons;
 use super::kit::{self, Look, MONO, SMALL, badge, button, field, icon_button, say};
+use crate::format::{count, elapsed};
 use crate::model::{AgentProfile, Overview, Provider};
 use crate::state::{Call, Confirm, State};
 
-pub fn view(state: &State, overview: &Overview) -> El {
-    col().gap(20.0).child(variables(state, overview)).children(agents(state, overview)).child(accounts(state, overview))
+pub fn view(state: &State, overview: &Overview, now: i64) -> El {
+    col().gap(20.0).child(variables(state, overview)).children(agents(state, overview)).child(accounts(state, overview, now))
 }
 
 /// Environment variables every VM gets. VM Bridge never sends their values back, so only names show.
@@ -28,7 +29,11 @@ fn variables(state: &State, overview: &Overview) -> El {
         // The title's line stays as tall as other sections'.
         .my(-4.0)
     });
-    kit::section("Environment variables", add, kit::rows(lines))
+    let total = (!overview.env.is_empty()).then(|| say(overview.env.len().to_string(), SMALL, kit::muted_text()));
+    let trailing = row().gap(8.0).items_center().children(total).children(add);
+    let waiting = overview.vms.iter().filter(|vm| vm.update_pending).count();
+    let waiting = (waiting > 0).then(|| say(format!("Not applied yet on {}", count(waiting, "VM")), SMALL, kit::muted_text()));
+    kit::section("Environment variables", Some(trailing), col().gap(8.0).child(kit::rows(lines)).children(waiting))
 }
 
 fn variable(state: &State, name: &str) -> El {
@@ -51,7 +56,7 @@ fn variable(state: &State, name: &str) -> El {
                 title: format!("Remove {remove}?"),
                 text: "VMs lose it once nothing runs on them. If it was a secret, revoke it at its source too.".into(),
                 action: "Remove",
-                call: Call::delete(format!("/env/{remove}")),
+                call: Call::delete(format!("/env/{remove}")).done(format!("{remove} removed")),
             });
         }))
         .opacity(if state.busy() { 0.7 } else { 1.0 })
@@ -83,53 +88,75 @@ fn form(state: &State, changing: Option<&str>) -> El {
     col().padding(12.0).gap(8.0).fill(kit::muted().alpha(0.5)).child(name).child(value).child(buttons)
 }
 
-/// The sign-ins agents use on every VM. Each agent uses one at a time.
+/// The sign-ins agents use on every VM, by agent as in the dashboard. Each agent uses one at a time.
 fn agents(state: &State, overview: &Overview) -> Option<El> {
     let line = |profile: &AgentProfile| {
-        let detail = profile.error.clone().or_else(|| profile.detail.clone());
-        let control = if profile.error.is_some() {
-            badge("Sign in again", kit::destructive())
-        } else if profile.in_use {
-            badge("In use", kit::success())
+        let method = match profile.method.as_str() {
+            "chatgpt" => "ChatGPT sign-in",
+            "setup-token" => "Claude account",
+            "auth-token" => "Auth token",
+            "api-key" => "API key",
+            _ => "Sign-in",
+        };
+        let detail = match (&profile.error, &profile.detail) {
+            (Some(error), _) => say(&**error, SMALL, kit::destructive()).max_lines(2),
+            (None, None) => say(method, SMALL, kit::muted_text()),
+            (None, Some(detail)) => {
+                row().items_center().child(say(format!("{method}, "), SMALL, kit::muted_text())).child(kit::private(state, detail))
+            }
+        };
+        let control = if profile.in_use {
+            badge("In use", kit::foreground())
         } else {
             let path = format!("/agents/{}/use", profile.id);
             button(format!("use-{}", profile.id), "Use", None, Look::Outline, !state.busy(), move |state: &mut State| {
                 state.call(Call::post(path.clone(), json!({})));
             })
         };
-        account(state, &profile.agent, &profile.name, detail, control)
+        account(state, &profile.agent, &profile.name, Some(detail), control)
     };
-    (!overview.agents.is_empty()).then(|| kit::section("Agent sign-ins", None, kit::rows(overview.agents.iter().map(line))))
+    let sorted = ["codex", "claude", "opencode"].iter().flat_map(|agent| overview.agents.iter().filter(move |one| one.agent == *agent));
+    (!overview.agents.is_empty()).then(|| kit::section("Agent sign-ins", None, kit::rows(sorted.map(line))))
 }
 
-fn accounts(state: &State, overview: &Overview) -> El {
-    let github = match &overview.github {
+fn accounts(state: &State, overview: &Overview, now: i64) -> El {
+    let (name, login, status) = match &overview.github {
         Some(account) => {
-            (account.name.clone().unwrap_or_else(|| account.login.clone()), Some(account.login.clone()), badge("Connected", kit::success()))
+            let login = say(format!("@{}", account.login), SMALL, kit::muted_text()).truncate();
+            (account.name.as_ref().unwrap_or(&account.login).as_str(), Some(login), badge("Connected", kit::success()))
         }
-        None => ("GitHub".into(), None, badge("Not connected", kit::muted_text())),
+        None => ("GitHub", None, badge("Not connected", kit::muted_text())),
     };
     let mark =
         rune::el().size(28.0, 28.0).center().radius(7.0).fill(kit::accent()).child(kit::glyph(&icons::GITHUB, 17.0, kit::foreground()));
-    let github = row().pl(12.0).items_center().child(mark).child(kit::setting(github.0, github.1, github.2).grow(1.0).min_w(0.0));
+    let github = row().pl(12.0).items_center().child(mark).child(kit::entry(name, login, status).grow(1.0).min_w(0.0));
     let provider = |provider: &Provider| {
-        let signed_in = provider.sign_in.as_ref().filter(|sign_in| sign_in.connected);
-        let detail = provider.problem.clone().or_else(|| match signed_in {
-            Some(sign_in) => sign_in.account.clone().or(Some("Signed in".into())),
-            None => (!provider.secrets_set.is_empty()).then(|| "Key saved".into()),
-        });
-        let control = if provider.problem.is_some() {
-            badge("Problem", kit::destructive())
-        } else if provider.is_default {
-            badge("Default", kit::foreground())
-        } else {
-            rune::el()
+        let (words, color) = provider_status(provider, now);
+        let setup = provider.setup.reason.as_ref().filter(|_| provider.setup.state == "failed");
+        let trouble = setup.map(|reason| format!("Setup failed: {reason}")).or_else(|| provider.problem.clone());
+        let signed_in = provider.sign_in.as_ref().filter(|sign_in| sign_in.connected).and_then(|sign_in| sign_in.account.as_ref());
+        let detail = match trouble {
+            Some(trouble) => Some(say(trouble, SMALL, kit::destructive()).max_lines(2)),
+            None => signed_in.map(|account| kit::private(state, account)),
         };
-        account(state, &provider.id, &provider.label, detail, control)
+        account(state, &provider.id, &provider.label, detail, badge(words, color))
     };
     kit::section("Accounts", None, kit::rows(std::iter::once(github).chain(overview.providers.iter().map(provider))))
 }
 
-fn account(state: &State, logo: &str, name: &str, detail: Option<String>, control: El) -> El {
-    row().pl(12.0).items_center().child(kit::logo(state, logo, 28.0)).child(kit::setting(name, detail, control).grow(1.0).min_w(0.0))
+/// How a provider is doing, in the dashboard's words and order.
+fn provider_status(provider: &Provider, now: i64) -> (String, Color) {
+    let setup = &provider.setup;
+    match setup.state.as_str() {
+        "building" => (format!("Setting up, {}", elapsed(setup.started_at.unwrap_or(now), now)), kit::primary()),
+        "ready" if setup.updating_since.is_some() => ("Updating snapshot".into(), kit::primary()),
+        "failed" => ("Setup failed".into(), kit::destructive()),
+        _ if provider.problem.is_some() => ("Needs attention".into(), kit::destructive()),
+        _ if provider.is_default => ("Default".into(), kit::foreground()),
+        _ => ("Added".into(), kit::muted_text()),
+    }
+}
+
+fn account(state: &State, logo: &str, name: &str, detail: Option<El>, control: El) -> El {
+    row().pl(12.0).items_center().child(kit::logo(state, logo, 28.0)).child(kit::entry(name, detail, control).grow(1.0).min_w(0.0))
 }

@@ -11,6 +11,8 @@ use serde_json::{Value, json};
 use ureq::http::{Method, Request, Response, header};
 use ureq::{Agent, Body};
 
+use crate::model::MODEL_LOGOS;
+
 #[derive(Debug)]
 pub enum Failure {
     /// VM Bridge answered with an error: its status and message.
@@ -31,6 +33,9 @@ type Answer<T> = Result<T, Failure>;
 
 /// How long the rest of an answer may take once it has started.
 const BODY: Duration = Duration::from_secs(60);
+
+/// How long a logo from models.dev may take. Everything else from the server waits for it.
+const LOGO: Duration = Duration::from_secs(5);
 
 pub struct Client {
     agent: Agent,
@@ -84,8 +89,19 @@ impl Client {
         *self.cookie.lock().unwrap() = None;
     }
 
-    /// A file VM Bridge serves, such as a project's logo, with its type.
+    /// A logo and its type: a project's, which VM Bridge serves, or a model provider's from models.dev.
     pub fn file(&self, url: &str) -> Answer<(Vec<u8>, String)> {
+        if url.starts_with(MODEL_LOGOS) {
+            // Without the session's cookie, which is VM Bridge's alone.
+            let request = self.agent.get(url).config().timeout_global(Some(LOGO)).build();
+            let mut response = request.call().map_err(|error| Failure::Unreachable(error.to_string()))?;
+            if !response.status().is_success() {
+                return Err(Failure::Refused(response.status().as_u16(), "No such logo.".into()));
+            }
+            let drawing = response.body_mut().read_to_string().map_err(|error| Failure::Unreachable(error.to_string()))?;
+            // They take the color of the text around them, which on this panel is light.
+            return Ok((drawing.replace("currentColor", "#fff").into_bytes(), "image/svg+xml".into()));
+        }
         let path = url.strip_prefix("/admin/api").ok_or_else(|| Failure::Unreachable("Not a VM Bridge file.".into()))?;
         let mut response = self.send(Method::GET, path, None)?;
         if !response.status().is_success() {

@@ -51,17 +51,22 @@ pub struct Update {
 pub struct Provider {
     pub id: String,
     pub label: String,
-    pub secrets_set: Vec<String>,
     pub is_default: bool,
     pub setup: ProviderSetup,
     pub problem: Option<String>,
     pub sign_in: Option<ProviderSignIn>,
 }
 
+/// The snapshot new VMs start from.
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
+#[serde(rename_all = "camelCase", default)]
 pub struct ProviderSetup {
     pub state: String,
+    pub started_at: Option<i64>,
+    /// A newer one is being made.
+    pub updating_since: Option<i64>,
+    /// Why making it failed.
+    pub reason: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -83,6 +88,7 @@ pub struct GitHub {
 pub struct AgentProfile {
     pub id: String,
     pub agent: String,
+    pub method: String,
     pub name: String,
     pub detail: Option<String>,
     pub in_use: bool,
@@ -139,6 +145,7 @@ pub struct Vm {
     pub name: String,
     pub provider: String,
     pub provider_label: String,
+    pub sandbox_id: Option<String>,
     pub size_label: String,
     /// A machine the user already has (AWS), which is released rather than deleted.
     pub existing_machine: bool,
@@ -151,10 +158,22 @@ pub struct Vm {
     pub sessions: Vec<T3Session>,
     pub open_code_sessions: Vec<OpenCodeSession>,
     pub t3_version: Option<String>,
+    /// The T3 version it moves to once nothing runs on it.
+    pub t3_update: Option<T3Update>,
+    /// It has not got the current sign-ins and variables yet.
+    pub update_pending: bool,
+    /// It has not got the current skills yet.
+    pub skills_pending: bool,
     pub stats: Option<Stats>,
     pub problem: Option<String>,
     pub watch_link: Option<WatchLink>,
     pub spot_risk: Option<SpotRisk>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct T3Update {
+    pub installing: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -218,8 +237,28 @@ pub struct T3Session {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct SessionAgent {
+    /// "claude", "codex" or "opencode", when it has a logo.
     pub kind: Option<String>,
+    pub name: String,
 }
+
+/// Who serves an OpenCode session's model. The ID names its logo.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct ModelProvider {
+    pub id: String,
+    pub name: String,
+}
+
+impl ModelProvider {
+    /// Its logo on models.dev, the catalog OpenCode names providers by, as in the dashboard.
+    pub fn logo(&self) -> Option<String> {
+        let plain = |letter: char| letter.is_ascii_alphanumeric() || matches!(letter, '-' | '_' | '.');
+        (!self.id.is_empty() && self.id.chars().all(plain)).then(|| format!("{MODEL_LOGOS}{}.svg", self.id))
+    }
+}
+
+pub const MODEL_LOGOS: &str = "https://models.dev/logos/";
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -227,6 +266,7 @@ pub struct OpenCodeSession {
     pub id: String,
     pub title: String,
     pub project_id: Option<String>,
+    pub provider: Option<ModelProvider>,
     pub model: Option<String>,
     pub activity: Activity,
     pub pull_request: Option<PullRequest>,
@@ -240,6 +280,13 @@ pub struct PullRequest {
     pub state: String,
 }
 
+/// The app a session runs in, and what it runs there.
+#[derive(Clone, Copy)]
+pub enum App<'a> {
+    T3(Option<&'a SessionAgent>),
+    OpenCode(Option<&'a ModelProvider>),
+}
+
 /// A T3 thread or an OpenCode session, whichever a VM runs, as the lists show them.
 pub struct Session<'a> {
     pub id: &'a str,
@@ -247,8 +294,7 @@ pub struct Session<'a> {
     pub title: &'a str,
     pub project_id: Option<&'a str>,
     pub model: Option<&'a str>,
-    /// "claude", "codex" or "opencode", when it has a logo.
-    pub agent: Option<&'a str>,
+    pub app: App<'a>,
     pub activity: Activity,
     pub pull_request: Option<&'a PullRequest>,
 }
@@ -261,7 +307,7 @@ impl Vm {
             title: &session.title,
             project_id: session.project_id.as_deref(),
             model: session.model.as_deref(),
-            agent: session.agent.as_ref().and_then(|agent| agent.kind.as_deref()),
+            app: App::T3(session.agent.as_ref()),
             activity: session.activity,
             pull_request: session.pull_request.as_ref(),
         });
@@ -271,7 +317,7 @@ impl Vm {
             title: &session.title,
             project_id: session.project_id.as_deref(),
             model: session.model.as_deref(),
-            agent: Some("opencode"),
+            app: App::OpenCode(session.provider.as_ref()),
             activity: session.activity,
             pull_request: session.pull_request.as_ref(),
         });
@@ -296,10 +342,33 @@ impl Used {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Stats {
+    pub at: i64,
     pub memory: Option<Used>,
+    /// Percent of the last seconds something waited for memory.
+    pub memory_pressure: Option<f64>,
     pub cpu: Option<Cpu>,
     pub disk: Option<Used>,
     pub high_memory: bool,
+    pub gpus: Vec<Gpu>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct Gpu {
+    pub name: String,
+    pub usage: Option<f32>,
+    pub memory: Option<Used>,
+    /// In degrees Celsius.
+    pub temperature: Option<f64>,
+    pub power: Option<Power>,
+}
+
+/// In watts.
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct Power {
+    pub draw: f64,
+    pub limit: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize)]
@@ -312,13 +381,15 @@ pub struct Cpu {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
+#[serde(rename_all = "camelCase", default)]
 pub struct Project {
     pub id: String,
     pub title: String,
     pub icon: ProjectIcon,
     pub url: String,
     pub branch: Option<String>,
+    /// The VMs that hold it, its first one first.
+    pub vm_ids: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]

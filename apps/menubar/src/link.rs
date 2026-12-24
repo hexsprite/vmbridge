@@ -9,7 +9,7 @@ use std::thread;
 use std::time::{Duration, SystemTime};
 
 use crate::client::{Client, Failure};
-use crate::model::{Auth, Live, Notice, Overview, ProjectIcon, Traffic};
+use crate::model::{Auth, Live, ModelProvider, Notice, Overview, ProjectIcon, Traffic};
 use crate::saved;
 
 /// How long to wait before each try in a row to connect again. The last repeats.
@@ -32,7 +32,7 @@ pub enum Event {
     Log(Vec<Traffic>),
     Traffic(Traffic),
     Notice(Notice),
-    /// A project's logo: its URL, bytes and type.
+    /// A project's or model provider's logo: its URL, bytes and type.
     Icon(String, Vec<u8>, String),
 }
 
@@ -379,18 +379,19 @@ impl Worker {
     }
 
     fn overview(&mut self, overview: Box<Overview>) {
-        let logos: Vec<String> = overview
-            .projects
-            .iter()
-            .filter_map(|project| match &project.icon {
-                ProjectIcon::Image { url } if !self.icons.contains(url) => Some(url.clone()),
-                _ => None,
-            })
-            .collect();
+        let projects = overview.projects.iter().filter_map(|project| match &project.icon {
+            ProjectIcon::Image { url } => Some(url.clone()),
+            _ => None,
+        });
+        let sessions = overview.vms.iter().flat_map(|vm| &vm.open_code_sessions);
+        let logos: Vec<String> =
+            projects.chain(sessions.filter_map(|session| session.provider.as_ref().and_then(ModelProvider::logo))).collect();
         (self.report)(Event::Overview(overview));
         for url in logos {
-            // Asked for once: a project whose logo fails shows its first letter.
-            self.icons.insert(url.clone());
+            // Asked for once: what has no logo, or one that fails, shows its first letter.
+            if !self.icons.insert(url.clone()) {
+                continue;
+            }
             if let Ok((bytes, kind)) = self.client.file(&url) {
                 (self.report)(Event::Icon(url, bytes, kind));
             }

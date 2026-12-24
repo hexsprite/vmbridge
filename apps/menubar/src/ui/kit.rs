@@ -5,7 +5,7 @@ use rune::{Color, Cursor, El, Icon, Image, SurfaceFit, TextEdit, Tx, col, el, ic
 
 use super::icons;
 use super::logos;
-use crate::model::{ProjectIcon, SessionState, VmState};
+use crate::model::{App, ProjectIcon, SessionAgent, SessionState, VmState};
 use crate::state::State;
 
 macro_rules! colors {
@@ -162,7 +162,11 @@ pub fn dot(color: Color) -> El {
 }
 
 pub fn badge(words: impl Into<String>, color: Color) -> El {
-    row().h(20.0).px(8.0).center().radius(10.0).fill(Color::srgb(0x161616)).child(say(words, SMALL_STRONG, color))
+    pill().child(say(words, SMALL_STRONG, color))
+}
+
+pub fn pill() -> El {
+    row().h(20.0).px(8.0).gap(6.0).center().radius(10.0).fill(Color::srgb(0x161616))
 }
 
 /// A titled group. The title sits outside the card, as on the dashboard's pages.
@@ -188,11 +192,34 @@ pub fn rows(rows: impl IntoIterator<Item = El>) -> El {
 
 /// One line of a card: its words, then what is on the right.
 pub fn setting(title: impl Into<String>, detail: Option<String>, control: El) -> El {
-    let mut words = col().grow(1.0).min_w(0.0).gap(1.0).child(say(title, BODY, foreground()).truncate());
-    if let Some(detail) = detail {
-        words = words.child(say(detail, SMALL, muted_text()).truncate());
-    }
+    entry(title, detail.map(|detail| say(detail, SMALL, muted_text()).truncate()), control)
+}
+
+/// A `setting` whose second line is more than grey words.
+pub fn entry(title: impl Into<String>, detail: Option<El>, control: El) -> El {
+    let words = col().grow(1.0).min_w(0.0).gap(1.0).child(say(title, BODY, foreground()).truncate()).children(detail);
     row().min_h(44.0).px(12.0).py(8.0).gap(12.0).items_center().child(words).child(control)
+}
+
+/// Something others may see on a shared screen, such as an email address: hidden until it is pressed, as in the dashboard.
+pub fn private(state: &State, value: &str) -> El {
+    let shown = state.revealed.contains(value);
+    let label = if shown { "Hide" } else { "Show" };
+    let words = if shown { value } else { "••••••••" };
+    let value = value.to_owned();
+    say(words, SMALL, muted_text())
+        .key(format!("private-{value}"))
+        .role("button")
+        .label(label)
+        .help(label)
+        .shrink()
+        .truncate()
+        .cursor(Cursor::Pointer)
+        .on_press(move |state: &mut State| {
+            if !state.revealed.remove(&value) {
+                state.revealed.insert(value.clone());
+            }
+        })
 }
 
 pub fn empty(words: &str) -> El {
@@ -237,9 +264,61 @@ pub fn logo(state: &State, name: &str, size: f32) -> El {
     }
 }
 
-/// An agent's logo without its tile, for beside text.
-pub fn agent(state: &State, name: Option<&str>, size: f32) -> Option<El> {
-    state.logos.get(name?).map(|image| picture(image, size))
+/// An agent's logo without its tile, or its initial when it has none.
+fn agent(state: &State, agent: &SessionAgent, size: f32) -> El {
+    match agent.kind.as_deref().and_then(|kind| state.logos.get(kind)) {
+        Some(image) => picture(image, size),
+        None => initial(&agent.name, size),
+    }
+}
+
+fn initial(name: &str, size: f32) -> El {
+    let letter = name.chars().take(1).collect::<String>().to_uppercase();
+    el().size(size, size).center().child(say(letter, TextStyle::new(size * 0.8, 600.0), muted_text()))
+}
+
+/// Every agent with a session on a VM, once each, side by side.
+pub fn agents<'a>(state: &State, apps: impl Iterator<Item = App<'a>>) -> El {
+    let opencode = SessionAgent { kind: Some("opencode".into()), name: "OpenCode".into() };
+    let mut seen: Vec<String> = Vec::new();
+    let mut stack = row().gap(4.0).items_center();
+    for app in apps {
+        let one = match app {
+            App::T3(Some(agent)) => agent,
+            App::T3(None) => continue,
+            App::OpenCode(_) => &opencode,
+        };
+        let id = one.kind.as_ref().unwrap_or(&one.name);
+        if !seen.contains(id) {
+            seen.push(id.clone());
+            stack = stack.child(agent(state, one, 16.0));
+        }
+    }
+    stack
+}
+
+/// The app a session runs in, with the logo of what it runs there on the corner.
+pub fn app(state: &State, app: App) -> El {
+    const SIZE: f32 = 20.0;
+    const MARK: f32 = 10.0;
+    let (name, mark, icon) = match app {
+        App::T3(by) => {
+            let icon = state.logos.get("t3code").map(|image| picture(image, SIZE).radius(5.0));
+            ("T3 Code", by.map(|by| (&by.name, agent(state, by, MARK))), icon.unwrap_or_else(|| logo(state, "t3code", SIZE)))
+        }
+        App::OpenCode(by) => {
+            let mark = by.map(|by| {
+                let image = by.logo().and_then(|url| state.icons.get(&url));
+                (&by.name, image.map_or_else(|| initial(&by.name, MARK), |image| picture(image, MARK)))
+            });
+            ("OpenCode", mark, logo(state, "opencode", SIZE))
+        }
+    };
+    let label = mark.as_ref().map_or(name.to_owned(), |(by, _)| format!("{name}, {by}"));
+    let corner = mark.map(|(_, mark)| {
+        el().size(14.0, 14.0).center().radius(7.0).fill(card()).border(1.0, line()).absolute(SIZE - 8.0, -6.0).child(mark)
+    });
+    el().size(SIZE, SIZE).help(&label).label(&label).child(icon).children(corner)
 }
 
 fn picture(image: &Image, size: f32) -> El {

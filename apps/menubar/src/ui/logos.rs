@@ -27,6 +27,7 @@ const FILES: &[(&str, &[u8])] = logos! {
     "claude" => "agents/claude.svg",
     "codex" => "agents/codex.svg",
     "opencode" => "agents/opencode.svg",
+    "t3code" => "agents/t3code.png",
 };
 
 pub fn all() -> impl Iterator<Item = (&'static str, &'static [u8])> {
