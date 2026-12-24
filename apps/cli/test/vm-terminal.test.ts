@@ -32,7 +32,7 @@ async function until<T>(what: string, answer: () => T | undefined | false | null
 }
 
 /** The size of the terminal for each app. Pi's and Grok's are those of their recorded screens. */
-const sizes = { claude: { cols: 80, rows: 24 }, pi: { cols: 40, rows: 10 }, grok: { cols: 60, rows: 14 } };
+const sizes = { claude: { cols: 80, rows: 24 }, pi: { cols: 40, rows: 10 }, grok: { cols: 60, rows: 14 }, droid: { cols: 60, rows: 14 } };
 
 /** Runs the terminal client in a pty, with this test in the place of VM Bridge and the VM's T3. */
 function open(terminal: Partial<AgentTerminal> = {}, bin = "", env: Record<string, string> = {}, app: keyof typeof sizes = "claude", early = false) {
@@ -812,4 +812,28 @@ test("the second Ctrl+Q takes Grok's screen away at once, and Grok need not wait
   const left = client.shown().slice(client.shown().indexOf("\x1b[?1049l"));
   expect(left).toContain("> hello");
   expect(left).not.toMatch(/Resume this|--resume|\x1b\[c/);
+});
+
+test("Droid gets an Enter once it is past its questions, and its advice on how to come back stays out", async () => {
+  const client = open({}, "", {}, "droid");
+  await client.attach({ pid: 7, history: "root@vm:~# ", sequence: 1 });
+  await until("the command", () => client.typed().length === 1);
+  client.event({ type: "output", data: `${marker}\x1b[?2004h\x1b]11;?\x07\x1b[?2004l`, sequence: 2 });
+  await client.sees("\x1b]11;?");
+  client.type("h");
+  await until("the text", () => client.typed()[1] === "h");
+  client.type("\r");
+  await Bun.sleep(100);
+  expect(client.typed()).toHaveLength(2);
+  client.event({ type: "output", data: "\x1b[?1004h\x1b[?2004h\x1b[?2031hWelcome", sequence: 3 });
+  await until("the Enter", () => client.typed()[2] === "\r");
+  // Two of them end it, which only Droid knows.
+  for (const count of [4, 5]) {
+    client.type("\x03");
+    await until("Ctrl+C", () => client.typed().length === count);
+  }
+  client.event({ type: "output", data: "\r\nPress Ctrl+C again to exit.\r\n\x1b[?2004l\r\nTo resume this session, run:\r\ndroid --resume 0a1b\r\n", sequence: 4 });
+  expect(await client.exited()).toBe(0);
+  expect(client.shown()).toContain("again to exit.");
+  expect(client.shown()).not.toMatch(/To resume|--resume/);
 });

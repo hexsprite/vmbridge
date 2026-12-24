@@ -1,5 +1,5 @@
 // What differs between the agents whose own app runs in a terminal on a VM. `vm-terminal.ts` shows such an app here and
-// `typing.ts` predicts what is typed in it. To add another agent, describe it as `claude.ts`, `pi.ts` and `grok.ts` do.
+// `typing.ts` predicts what is typed in it. To add another agent, describe it as `claude.ts`, `pi.ts`, `grok.ts` and `droid.ts` do.
 import type { Draft } from "./composer.ts";
 import type { Line } from "./line-edit.ts";
 

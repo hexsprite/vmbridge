@@ -7,6 +7,7 @@ import { pidFile, restartSignal, runningPid, stopProcess } from "./process.ts";
 import { protectLog, service, serviceAddresses } from "./service.ts";
 import { claudeCode } from "./claude.ts";
 import { codex } from "./codex.ts";
+import { droid } from "./droid.ts";
 import { grok } from "./grok.ts";
 import { launch, resume, type TerminalAgent } from "./launch.ts";
 import { openCode } from "./opencode.ts";
@@ -39,6 +40,8 @@ Usage:
   vmbridge pi resume [<id>]                            Open a worktree again, picked from a list
   vmbridge grok [--branch <name>]                      Open Grok Build on a VM, in a new worktree of this repository
   vmbridge grok resume [<id>]                          Open a worktree again, picked from a list
+  vmbridge droid [--branch <name>]                     Open Droid on a VM, in a new worktree of this repository
+  vmbridge droid resume [<id>]                         Open a worktree again, picked from a list
   vmbridge resume [<id>]                               Open any agent's session again, picked from a list
   vmbridge login <pairing link>                        Sign this terminal in to VM Bridge on another machine
 
@@ -219,7 +222,7 @@ async function stop() {
 }
 
 /** The agents that open on a VM, each its own command. */
-const terminalAgents: TerminalAgent[] = [openCode, codex, claudeCode, pi, grok];
+const terminalAgents: TerminalAgent[] = [openCode, codex, claudeCode, pi, grok, droid];
 
 async function main() {
   const { values, positionals } = parseArgs({
