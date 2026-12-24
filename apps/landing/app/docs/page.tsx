@@ -341,6 +341,7 @@ bun run compile        # dist/vmbridge
                   [<Code key="rm">vb rm vm-3f2a1c</Code>, "Deletes a VM and its disk, after asking. A script adds --yes."],
                   [<Code key="port">vb port 5173</Code>, "Opens a dev server on a VM at localhost:5173 on this computer."],
                   [<Code key="cp">vb cp dump.sql vm-3f2a1c:</Code>, "Copies a file to a VM. The other way round, it copies one from it."],
+                  [<Code key="shell">vb shell vm-3f2a1c</Code>, "Opens a shell on a VM, waking it first."],
                 ]}
               />
               <List
@@ -361,6 +362,7 @@ bun run compile        # dist/vmbridge
                     VM, keeps the file&apos;s permissions and replaces a file only with <Code>--force</Code>. It copies single files: use Git to move
                     code.
                   </>,
+                  "A command in vb shell keeps the VM awake. An idle prompt does not, and the next key wakes the VM again. When the connection drops, the shell ends with what runs in it, as with SSH.",
                   "A VM goes by its name or its ID. When two have the same name, use the ID.",
                   "Every paired device can do this, so remove the ones you no longer use under Devices.",
                 ]}

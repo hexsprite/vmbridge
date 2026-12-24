@@ -40,7 +40,7 @@ export function localVms(dir: string, github: Record<string, string> = {}) {
     return vm;
   };
 
-  const native = localT3();
+  const native = localT3(home);
   const t3 = Bun.serve<LocalSocket>({
     hostname: "127.0.0.1",
     port: 0,
@@ -60,14 +60,12 @@ export function localVms(dir: string, github: Record<string, string> = {}) {
       close: native.closed,
       message(socket, raw) {
         if ("tcp" in socket.data) return void socket.data.tcp.write(raw);
-        const { _tag, id, tag } = JSON.parse(String(raw)) as { _tag: string; id: string; tag: string };
-        if (_tag !== "Request") return;
+        const { _tag, id, tag, payload } = JSON.parse(String(raw)) as { _tag: string; id: string; tag: string; payload: Record<string, unknown> };
+        if (_tag !== "Request" || native.request(socket, id, tag, payload)) return;
         if (tag === "orchestration.subscribeShell") {
           const snapshot = { threads: threads.get(socket.data.vm) ?? [], archivedThreads: [], projects: [], snapshotSequence: 1 };
           socket.send(JSON.stringify({ _tag: "Chunk", requestId: id, values: [{ kind: "snapshot", snapshot }] }));
         }
-        const first = native.stream(tag, socket.data.vm);
-        if (first) socket.send(JSON.stringify({ _tag: "Chunk", requestId: id, values: [first] }));
         const config = { environment: { orchestrationProtocolVersion: 2, environmentId: socket.data.vm }, providers: [], settings: {} };
         const value = tag === "server.getConfig" ? config : null;
         if (!/subscribe/i.test(tag)) socket.send(JSON.stringify({ _tag: "Exit", requestId: id, exit: { _tag: "Success", value } }));
@@ -212,5 +210,5 @@ export function localVms(dir: string, github: Record<string, string> = {}) {
     keepAlive: async (box) => void events.push(`keep alive ${box.id}`),
   };
 
-  return { driver, events, vms, running, threads, servers: native.servers, faults, home, stop: () => t3.stop(true) };
+  return { driver, events, vms, running, threads, servers: native.servers, terminals: native.terminals, forgetMemory: native.forget, faults, home, stop: () => (native.stop(), t3.stop(true)) };
 }

@@ -523,6 +523,9 @@ export type CopyEvent =
   | { to: { id: string; path: string } }
   | { done: true };
 
+/** What the thread ID of a `vb shell` starts with. T3 ties every terminal to a thread, and these belong to none. */
+export const shellThreadPrefix = "vb-shell-";
+
 /** Where an installed skill comes from: skills.sh, a folder on the machine running VM Bridge, or the dashboard. */
 export type SkillSource = "skills.sh" | "local" | "upload";
 

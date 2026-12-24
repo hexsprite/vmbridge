@@ -106,8 +106,11 @@ export async function newVm(choice: { provider?: string; size?: string }, option
   print(vm, `${vm.name} is online on ${vm.providerLabel}.`, options);
 }
 
+/** Wakes the one VM a command names. */
+export const wakeNamed = (command: string, names: string[]) => act("POST", `${pathOf(named(command, names))}/wake`);
+
 export async function wakeVm(names: string[], options: VmOptions) {
-  const vm = await act("POST", `${pathOf(named("wake", names))}/wake`);
+  const vm = await wakeNamed("wake", names);
   print(vm, `${vm.name} is online.`, options);
 }
 

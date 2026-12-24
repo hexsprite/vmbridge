@@ -79,6 +79,7 @@ vmbridge rm <vm> [--yes] [--force]                Delete a VM
 vmbridge exec [--vm <vm> | --rm] -- <command...>  Run a command on a VM, and exit with its exit code
 vmbridge port [<local port>:]<port> [<vm>]        Reach a web server on a VM at localhost
 vmbridge cp <file> <vm>:<path> [--force]          Copy a file to a VM, or from one with <vm>:<file> <path>
+vmbridge shell <vm>                               Open a shell on a VM
 vmbridge login <pairing link>                     Sign this terminal in to another VM Bridge
 ```
 
@@ -99,6 +100,10 @@ have a server on it, add the VM's name. An open page does not keep its VM awake.
 `vb cp build.log vm-3f2a1c:` copies a file to a VM, and `vb cp vm-3f2a1c:app/build.log .` copies one from it. A sleeping VM
 wakes for it. Paths on the VM start at `/workspace`, or with `~/` at its home folder. The copy keeps the file's permissions
 and never replaces a file unless you add `--force`. It copies single files: use Git to move code.
+
+`vb shell vm-3f2a1c` opens a shell on a VM in `/workspace`, waking it first, and exits with the shell's exit code. The VM
+stays awake while a command runs in it. At an idle prompt it goes to sleep as usual, and the next key wakes it. When the
+connection drops or you close the window, the shell ends with what runs in it, as with SSH.
 
 Data lives in `~/.vmbridge` (set `VMBRIDGE_HOME` to move it).
 
