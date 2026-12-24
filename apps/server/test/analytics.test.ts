@@ -193,6 +193,23 @@ test("a model keeps the name its agent gave it when a later report leaves it out
   expect(hub.modelName("codex", "gpt-6.2-sol")).toBe("GPT-6.2-Sol");
 });
 
+test("after a restart, each agent's models have the names of its latest report on any VM", () => {
+  const store = new Store(openDatabase(":memory:"), testEncryption);
+  const config = (claude: [string, string], codex: [string, string]) => ({
+    providers: [
+      { instanceId: "claudeAgent", driver: "claudeAgent", enabled: true, checkedAt: claude[0], models: [{ slug: "claude-opus-5-6", name: claude[1] }] },
+      { instanceId: "codex", driver: "codex", enabled: true, checkedAt: codex[0], models: [{ slug: "gpt-6.2-sol", name: codex[1] }] },
+    ],
+  });
+  for (const id of ["vm1", "vm2"]) store.insertVm({ id, provider: "boxd", name: id, size: "2x8", state: "sleeping", createdAt: 0 });
+  store.saveSnapshot("vm1", "config", config(["2026-12-02T00:00:00Z", "Claude Opus 5.6"], ["2026-12-01T00:00:00Z", "GPT-6.2 Preview"]));
+  store.saveSnapshot("vm2", "config", config(["2026-12-01T00:00:00Z", "Claude Opus Preview"], ["2026-12-03T00:00:00Z", "GPT-6.2-Sol"]));
+  const fleet = new EventEmitter() as unknown as Fleet;
+  const hub = new Hub(store, new Settings(store.db), fleet, { record: () => {} } as unknown as Traffic, { get: () => null, lastDisk: () => null });
+  expect(hub.modelName("claudeAgent", "claude-opus-5-6")).toBe("Claude Opus 5.6");
+  expect(hub.modelName("codex", "gpt-6.2-sol")).toBe("GPT-6.2-Sol");
+});
+
 describe("turns from the shell", () => {
   test("each run is recorded once with its repository, agent and model", async () => {
     const store = new Store(openDatabase(":memory:"), testEncryption);

@@ -218,9 +218,8 @@ export class Hub extends EventEmitter<HubEvents> {
     this.configs = store.snapshots<ServerConfig>("config");
     const fallback = settings.get("fallbackConfig");
     if (fallback && !this.configs.size) this.configs.set(fallback.vmId, fallback.config);
-    // The latest report last, so its names win.
-    const reportedAt = (config: ServerConfig) => Math.max(0, ...(config.providers ?? []).map(checkedAt));
-    for (const config of [...this.configs.values()].sort((a, b) => reportedAt(a) - reportedAt(b))) this.learnModels(config);
+    // Each agent's latest report last, whichever VM it is from, so its names win.
+    this.learnModels([...this.configs.values()].flatMap((config) => config.providers ?? []).sort((a, b) => checkedAt(a) - checkedAt(b)));
     this.schedules = store.snapshots<ScheduledTasks>("scheduled_tasks");
     this.sequence = settings.get("shellSequence");
     fleet.onConnect = (vmId, backend) => this.attach(vmId, backend);
@@ -308,7 +307,7 @@ export class Hub extends EventEmitter<HubEvents> {
       this.settings.set("fallbackConfig", null);
     }
     this.configs.set(vmId, config);
-    this.learnModels(config);
+    this.learnModels(config.providers);
     this.store.saveSnapshot(vmId, "config", config);
     this.feedbackModes.set(vmId, (config.settings?.agentFeedback as Wire | undefined)?.mode);
     // Before the VM counts as awake, so the turns that woke it already use the mode.
@@ -330,7 +329,7 @@ export class Hub extends EventEmitter<HubEvents> {
           }
           const latest = this.configs.get(vmId);
           if (!latest) continue;
-          this.learnModels(latest);
+          this.learnModels(latest.providers);
           this.store.saveSnapshot(vmId, "config", latest);
         }
         this.emit("config");
@@ -1116,8 +1115,8 @@ export class Hub extends EventEmitter<HubEvents> {
    * Keeps the names a VM's agents list their models by. A later report without one does not remove it: an agent lists no
    * models while it starts, is signed out or is switched off, and drops the ones a new release replaced.
    */
-  private learnModels(config: ServerConfig) {
-    for (const { instanceId, models } of config.providers ?? []) {
+  private learnModels(reports: ProviderEntry[] = []) {
+    for (const { instanceId, models } of reports) {
       if (!Array.isArray(models)) continue;
       const learn = (id: unknown, name: unknown) => {
         if (typeof id === "string" && typeof name === "string") this.modelNames.set(`${instanceId}\n${id}`, name);
@@ -1185,7 +1184,7 @@ export class Hub extends EventEmitter<HubEvents> {
             const merged = new Map((config.providers ?? []).map((entry) => [entry.instanceId, entry]));
             for (const entry of result.providers) merged.set(entry.instanceId, entry);
             config.providers = [...merged.values()];
-            this.learnModels(config);
+            this.learnModels(config.providers);
             this.store.saveSnapshot(vmId, "config", config);
           }
           const outcome = result.providers?.find((entry) => entry.instanceId === instanceId)?.updateState as Wire | undefined;
@@ -1236,7 +1235,7 @@ export class Hub extends EventEmitter<HubEvents> {
         const merged = new Map((config.providers ?? []).map((entry) => [entry.instanceId, entry]));
         for (const entry of result.providers) merged.set(entry.instanceId, entry);
         config.providers = [...merged.values()];
-        this.learnModels(config);
+        this.learnModels(config.providers);
         this.store.saveSnapshot(vmId, "config", config);
       }
     }
