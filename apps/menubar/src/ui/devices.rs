@@ -23,7 +23,7 @@ fn line(device: &Device, failing: Option<&str>, now: i64) -> El {
     let paired = ago(device.created_at, now);
     let seen = match (device.connected, device.last_connected_at) {
         (true, _) => format!("Paired {paired}"),
-        (false, Some(at)) => format!("Not connected since {}, paired {paired}", clock(at, now)),
+        (false, Some(at)) => format!("Last seen {}, paired {paired}", clock(at, now)),
         (false, None) => format!("Never connected, paired {paired}"),
     };
     let name = row().gap(8.0).items_center().child(say(&*device.name, STRONG, kit::foreground()).shrink().truncate()).children(
