@@ -23,6 +23,7 @@ import { Devices } from "./Devices.tsx";
 import { Environment } from "./Environment.tsx";
 import { Notifications } from "./Notifications.tsx";
 import { Page, Section, type Tab } from "./Page.tsx";
+import { PeakUse } from "./PeakUse.tsx";
 
 export type SettingsTab = "vms" | "repos" | "env" | "devices" | "notifications" | "addresses" | "password";
 
@@ -124,6 +125,7 @@ function VmSettings({ overview }: { overview: Overview }) {
                   />
                 </div>
               ))}
+              <PeakUse vms={overview.vms.filter((vm) => overview.providers.some((provider) => provider.id === vm.provider && hasSizes(provider)))} projects={overview.projects} />
             </Field>
           )}
           <Field>

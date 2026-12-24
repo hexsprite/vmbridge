@@ -876,6 +876,7 @@ export class Admin {
     const agentReports = new Map(hub.agents().map((report) => [report.instanceId, report]));
     // How long each VM was awake in the last week, for how likely its provider is to take it back.
     const now = Date.now();
+    const peaks = store.peaks(now);
     const awakeMs = new Map<string, number>();
     for (const interval of this.deps.usage.intervals(now - spotRiskWindowMs, now, now)) {
       if (interval.state === "awake") awakeMs.set(interval.vmId, (awakeMs.get(interval.vmId) ?? 0) + interval.endedAt - interval.startedAt);
@@ -942,6 +943,7 @@ export class Admin {
           updatePending: fleet.behind(vm),
           t3Update: fleet.t3Update(vm),
           stats: vm.state === "ready" || vm.state === "busy" ? this.deps.stats.get(vm.id) : null,
+          peak: peaks.get(vm.id) ?? null,
           skillsPending: this.skillsPending(vm, skills),
           problem: problems.vms.get(vm.id) ?? null,
           spotRisk: spotRisk(

@@ -1,5 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { highMemory, parseStats } from "../src/vm/stats.ts";
+import { EventEmitter } from "node:events";
+import { openDatabase } from "../src/bun/sqlite.ts";
+import type { Fleet } from "../src/fleet.ts";
+import { Store } from "../src/store.ts";
+import { highMemory, parseStats, Stats } from "../src/vm/stats.ts";
+import { testEncryption } from "./key.ts";
 
 const gib = 2 ** 30;
 
@@ -98,5 +103,56 @@ describe("highMemory", () => {
     expect(parseStats(full, 1).highMemory).toBe(true);
     const stalled = output({ psi: "some avg10=23.50 avg60=4.00 avg300=1.00 total=99\nfull avg10=12.00 avg60=2.00 avg300=0.50 total=50" });
     expect(parseStats(stalled, 1)).toMatchObject({ memoryPressure: 23.5, highMemory: true });
+  });
+});
+
+describe("highest use over the last week", () => {
+  const day = 86_400_000;
+  const noon = 20_000 * day + day / 2;
+  const memory = (used: number) => ({ used: used * gib, total: 8 * gib });
+  const setup = () => {
+    const db = openDatabase(":memory:");
+    const store = new Store(db, testEncryption);
+    store.insertVm({ id: "a", provider: "boat", name: "a", size: "4x8", state: "ready", createdAt: 0 });
+    return { db, store };
+  };
+
+  test("keeps the highest memory and CPU, each from its own moment, and forgets them after 7 days", () => {
+    const { db, store } = setup();
+    store.raisePeak("a", memory(3), 0.2, noon);
+    store.raisePeak("a", memory(2), 0.9, noon + 1);
+    store.raisePeak("a", null, null, noon + 2);
+    expect(store.peaks(noon).get("a")).toEqual({ memory: memory(3), cpu: 0.9 });
+    store.raisePeak("a", memory(1), 0.1, noon + 6 * day);
+    expect(store.peaks(noon + 6 * day).get("a")).toEqual({ memory: memory(3), cpu: 0.9 });
+    expect(store.peaks(noon + 7 * day).get("a")).toEqual({ memory: memory(1), cpu: 0.1 });
+    // A VM that slept all week has none, and the old day goes with the next reading.
+    expect(store.peaks(noon + 20 * day).size).toBe(0);
+    store.raisePeak("a", memory(1), 0.1, noon + 7 * day);
+    expect(db.all("SELECT day FROM vm_peaks ORDER BY day")).toEqual([{ day: 20_006 }, { day: 20_007 }]);
+  });
+
+  test("a reading that is not higher writes nothing, and a VM deleted meanwhile keeps nothing", () => {
+    const { db, store } = setup();
+    store.raisePeak("a", memory(3), 0.5, noon);
+    const changes = () => db.one<{ count: number }>("SELECT total_changes() AS count")!.count;
+    const before = changes();
+    store.raisePeak("a", memory(3), 0.4, noon + 1);
+    expect(changes()).toBe(before);
+    store.deleteVm("a");
+    store.raisePeak("a", memory(4), 0.6, noon + 2);
+    expect(db.all("SELECT * FROM vm_peaks")).toEqual([]);
+  });
+
+  test("each reading of an awake VM counts, and stays once it sleeps", async () => {
+    const { store } = setup();
+    const box = { run: async () => ({ exitCode: 0, stdout: output() }) };
+    const fleet = Object.assign(new EventEmitter(), { box: () => box as typeof box | undefined, connected: () => ["a"] });
+    const stats = new Stats(fleet as unknown as Fleet, store);
+    await stats.sampleAll();
+    fleet.box = () => undefined;
+    fleet.emit("offline", "a");
+    expect(stats.get("a")).toBeNull();
+    expect(store.peaks().get("a")).toEqual({ memory: { used: (8155548 - 7774384) * 1024, total: 8155548 * 1024 }, cpu: expect.closeTo(15993 / 1.01e6 / 4, 6) });
   });
 });

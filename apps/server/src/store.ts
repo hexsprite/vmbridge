@@ -1,9 +1,13 @@
 import { EventEmitter } from "node:events";
 import type { Sql } from "./sql.ts";
-import type { PastProviderId, ProviderId, SpotCapacity, StartStep, VmSize, VmStart, VmState } from "@vmbridge/contracts";
+import type { PastProviderId, ProviderId, SpotCapacity, StartStep, Usage, VmPeak, VmSize, VmStart, VmState } from "@vmbridge/contracts";
 import { Encryption, EncryptionKeyError } from "./encryption.ts";
 import type { ScheduledTasks } from "./gateway/types.ts";
 import type { Plaintext } from "./settings.ts";
+
+const dayMs = 86_400_000;
+/** How many days of each VM's highest readings are kept. */
+const peakDays = 7;
 
 export interface VmRow {
   id: string;
@@ -729,5 +733,32 @@ export class Store extends EventEmitter<{ openCodeRevoked: [projectId: string] }
 
   dropHeldCommand(id: string) {
     this.db.run("DELETE FROM held_commands WHERE id = ?", id);
+  }
+
+  /** Raises a VM's highest readings of the day. Writes only when this one is higher, which is soon rare. */
+  raisePeak(vmId: string, memory: Usage | null, cpu: number | null, now = Date.now()) {
+    const day = Math.floor(now / dayMs);
+    const known = this.db.one<{ used: number | null; total: number | null; cpu: number | null }>(
+      "SELECT memory_used AS used, memory_total AS total, cpu FROM vm_peaks WHERE vm_id = ? AND day = ?",
+      vmId, day,
+    );
+    const top = memory && memory.used > (known?.used ?? -1) ? memory : null;
+    const topCpu = cpu !== null && cpu > (known?.cpu ?? -1) ? cpu : null;
+    // The VM can be deleted while it is read.
+    if ((!top && topCpu === null) || !this.vm(vmId)) return;
+    this.db.run(
+      "INSERT OR REPLACE INTO vm_peaks (vm_id, day, memory_used, memory_total, cpu) VALUES (?, ?, ?, ?, ?)",
+      vmId, day, top?.used ?? known?.used ?? null, top?.total ?? known?.total ?? null, topCpu ?? known?.cpu ?? null,
+    );
+    this.db.run("DELETE FROM vm_peaks WHERE day <= ?", day - peakDays);
+  }
+
+  /** Each VM's highest readings of the last `peakDays` days, today included. */
+  peaks(now = Date.now()): Map<string, VmPeak> {
+    const rows = this.db.all<{ vmId: string; used: number | null; total: number | null; cpu: number | null }>(
+      "SELECT vm_id AS vmId, MAX(memory_used) AS used, MAX(memory_total) AS total, MAX(cpu) AS cpu FROM vm_peaks WHERE day > ? GROUP BY vm_id",
+      Math.floor(now / dayMs) - peakDays,
+    );
+    return new Map(rows.map(({ vmId, used, total, cpu }) => [vmId, { memory: used !== null && total !== null ? { used, total } : null, cpu }]));
   }
 }

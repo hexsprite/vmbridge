@@ -64,7 +64,7 @@ export function openBridge(runtime: BridgeRuntime) {
     fleet.emit("changed");
     void fleet.shareSkills();
   });
-  const stats = new Stats(fleet);
+  const stats = new Stats(fleet, store);
   const openCodeSessions = new OpenCodeSessions(fleet);
   const pullRequests = new PullRequests(() => secrets.get("github.token"), () => fleet.emit("changed"));
   const usage = new Usage(store, () => fleet.connected(), (vmId) => fleet.waitingForMachine(vmId));

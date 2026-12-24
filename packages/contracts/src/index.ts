@@ -403,6 +403,8 @@ export interface VmInfo {
   t3Update: { version: string; installing: boolean } | null;
   /** The latest resource reading while the VM is awake. */
   stats: VmStats | null;
+  /** Its highest readings over the last 7 days. Null: none was taken. */
+  peak: VmPeak | null;
   /** The VM has not got the installed skills or synced instructions yet. A sleeping VM gets them when it wakes. */
   skillsPending: boolean;
   /** The latest background failure on this VM not since put right, such as a failed sleep that may leave it running. */
@@ -466,6 +468,13 @@ export interface VmStart {
   steps: StartStep[];
   /** Why it failed, during its last step. Null when it worked. */
   error: string | null;
+}
+
+/** The highest memory and CPU readings of a VM, each from its own moment. Null: not known. */
+export interface VmPeak {
+  memory: Usage | null;
+  /** Share of its vCPUs, 0 to 1. */
+  cpu: number | null;
 }
 
 /** Where an installed skill comes from: skills.sh, a folder on the machine running VM Bridge, or the dashboard. */

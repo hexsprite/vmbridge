@@ -530,6 +530,18 @@ export const migrations = [
     sent_at INTEGER
   );
   `,
+  // Each VM's highest memory and CPU reading of each day, for its highest over the last week (see vm/stats.ts). `day`
+  // counts days since the epoch.
+  `
+  CREATE TABLE IF NOT EXISTS vm_peaks (
+    vm_id TEXT NOT NULL REFERENCES vms(id) ON DELETE CASCADE,
+    day INTEGER NOT NULL,
+    memory_used INTEGER,
+    memory_total INTEGER,
+    cpu REAL,
+    PRIMARY KEY (vm_id, day)
+  );
+  `,
 ];
 
 /**

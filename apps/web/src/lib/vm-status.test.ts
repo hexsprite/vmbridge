@@ -38,6 +38,7 @@ const vm = (over: Partial<VmInfo>): VmInfo => ({
   updatePending: false,
   t3Update: null,
   stats: null,
+  peak: null,
   skillsPending: false,
   problem: null,
   spotRisk: null,
