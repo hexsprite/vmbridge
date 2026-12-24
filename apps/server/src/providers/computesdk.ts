@@ -107,7 +107,8 @@ export function computeSdkDriver(config: ProviderConfig, fetch?: Fetch): Driver 
         limits.set(box.id, { sandbox: await provider.extend(box.id, ran + longestRunMs) });
       } catch {
         // At a provider's own maximum every try is refused, and `ending` moves the VM. Any other failure may pass.
-        limits.set(box.id, { ...known, extendAt: Date.now() + extendAgainMs });
+        // An extension that worked meanwhile, or a sleep, has changed what is known.
+        if (limits.get(box.id) === known) limits.set(box.id, { ...known, extendAt: Date.now() + extendAgainMs });
       }
     },
 

@@ -2732,7 +2732,7 @@ describe("a dropped T3 connection", () => {
       saving?.("cp1");
       return new Promise(() => {});
     };
-    Object.assign(driver, { sleep: cutShort });
+    Object.assign(driver, { sleep: cutShort, states: async () => new Map([["sb1", "running"]]) });
     void fleet.sleep(vm.id);
     await until(() => store.snapshot(vm.id, "unfinished_checkpoint") === "cp1");
     fleet.close();
@@ -2752,6 +2752,22 @@ describe("a dropped T3 connection", () => {
     await newFleet().resume();
     await Bun.sleep(20);
     expect(events).toEqual(["sleep"]);
+  });
+
+  test("a VM the provider had paused before a stop of VM Bridge cut its sleep short stays asleep", async () => {
+    const { fleet, newFleet, store, driver, events } = setup();
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    Object.assign(driver, { sleep: () => new Promise(() => {}), states: async () => new Map([["sb1", "paused"]]) });
+    void fleet.sleep(vm.id);
+    await until(() => store.vm(vm.id)?.state === "sleeping");
+    fleet.close();
+
+    await newFleet().resume();
+    await until(() => store.vm(vm.id)!.lastSleptAt !== null);
+    await Bun.sleep(20);
+    expect(events).toEqual(["create", "wake"]);
+    expect(store.vm(vm.id)?.state).toBe("sleeping");
   });
 });
 

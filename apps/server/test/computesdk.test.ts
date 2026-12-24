@@ -320,6 +320,22 @@ describe("ComputeSDK's longest run", () => {
     expect(asked()).toBe(afterOne + 1);
   });
 
+  test("stays extended when another extend asked for at the same time fails", async () => {
+    const createdAt = new Date().toISOString();
+    let asked = 0;
+    const { driver } = fake({}, ({ path }) => {
+      if (path.endsWith("/extend") && ++asked === 2) return refused(400, "invalid_request");
+      if (path.startsWith("/sandboxes/box-1")) return { json: { sandbox: sandbox({ createdAt, timeoutMs: path.endsWith("/extend") ? 19 * hour : 12 * hour }) } };
+    });
+    const box = await driver.connect("box-1");
+    await driver.keepAlive(box);
+    setSystemTime(Date.now() + 7 * hour);
+    await Promise.all([driver.keepAlive(box), driver.keepAlive(box)]);
+    expect(asked).toBe(2);
+    setSystemTime(Date.now() + 4.9 * hour);
+    expect(await driver.ending!(box)).toBe(false);
+  });
+
   test("where it cannot be extended, the VM is due for a new machine shortly before the end", async () => {
     const createdAt = new Date().toISOString();
     const { driver } = fake({}, ({ path }) => {

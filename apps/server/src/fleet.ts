@@ -2010,11 +2010,24 @@ printf '%s' "$base"`,
       void this.bases.sweep(provider).catch(() => {});
     }
     for (const vm of this.store.vms()) {
-      // A VM that failed while awake, or whose sleep a stop cut short, may still run. Connected, the idle sweep can put
-      // it to sleep. Left alone, ComputeSDK would delete it with its files.
-      const awake = ["ready", "busy", "starting"].includes(vm.state) || (["error", "sleeping"].includes(vm.state) && mayBeAwake(vm));
+      // A VM that failed while awake may still run. Connected, the idle sweep can put it to sleep.
+      const awake = ["ready", "busy", "starting"].includes(vm.state) || (vm.state === "error" && mayBeAwake(vm));
       if (awake) void this.ensure(vm.id).catch(() => {});
+      else if (vm.state === "sleeping" && mayBeAwake(vm)) void this.resumeCutShort(vm).catch(() => {});
     }
+  }
+
+  /**
+   * A stop of VM Bridge cut this VM's sleep short. It reconnects unless the provider says it sleeps, so that the idle
+   * sweep can put it to sleep: left running, it is billed, and ComputeSDK would delete it with its files.
+   */
+  private async resumeCutShort({ id, provider, sandboxId }: VmRow) {
+    const states = await this.driver(provider).states(this.labels()).catch(() => undefined);
+    const state = states?.get(sandboxId!);
+    // Woken or deleted meanwhile.
+    if (this.closed || this.store.vm(id)?.state !== "sleeping") return;
+    if (state === "paused" || state === "stopped") this.store.updateVm(id, { lastSleptAt: Date.now() });
+    else await this.ensure(id);
   }
 
   /** What VM Bridge gives a VM on `provider`. Kubi VMs also get the agents' screen tools, and Kubi's key for agents when set. */
