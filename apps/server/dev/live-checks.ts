@@ -1,7 +1,7 @@
-import { SandboxError } from "@opencoredev/sandbox-sdk";
 import type { Provider } from "@opencoredev/sandbox-sdk/provider";
 import type { VmShape } from "@vmbridge/contracts";
 import { isProvider, providers, sizeOf, type Driver } from "../src/providers/index.ts";
+import { notFound } from "../src/providers/sdk.ts";
 import { conformanceChecks, type Check } from "../test/conformance.ts";
 
 /**
@@ -25,7 +25,6 @@ export interface LiveOptions {
   retryMs?: number;
 }
 
-const notFound = (error: unknown) => error instanceof SandboxError && error.code === "not_found";
 const reason = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
 /** Resolves with the names of the checks that failed and the IDs of VMs that could not be deleted. */

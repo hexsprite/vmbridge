@@ -46,7 +46,7 @@ The sandbox SDK has its own checks for a provider: commands that run too long or
 VMBRIDGE_PROVIDER_FILE=key.json bun scripts/live.ts bead --checks
 ```
 
-It makes about 20 VMs of the default size, one after another, and deletes each. It stops after 60 minutes (`--minutes` changes that) or on Ctrl-C, and then deletes what is left. If it is killed outright, the next run deletes those VMs first, so run it once at a time per account. It names any VM it could not delete. The last check starts a web server with Node, so it fails on an image without Node. AWS is left out, because its VMs are your own machines and the checks delete files in `/workspace`.
+It makes about 20 VMs of the default size, one after another, and deletes each. It stops after 60 minutes (`--minutes` changes that) or on Ctrl-C, and then deletes what is left. If it is killed outright, the next run deletes those VMs first, so run it once at a time per account. It names any VM it could not delete. The last check starts a web server with Node, so it fails on an image without Node. On Daytona, the SDK creates VMs in the `us` region unless `DAYTONA_TARGET` names another. AWS is left out, because its VMs are your own machines and the checks delete files in `/workspace`.
 
 `scripts/live.ts <provider>` without `--checks` tests VM Bridge as a whole on that provider: create, clone, sleep, wake and delete.
 
