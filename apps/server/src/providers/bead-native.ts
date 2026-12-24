@@ -196,9 +196,8 @@ export function beadNative(apiKey: () => string) {
     list,
     async destroy(id) {
       boxes.delete(id);
-      await call(id, async () => {
-        if (!(await bead.kill(id, options()))) throw new SandboxError(`bead sandbox ${id} was not found.`, { code: "not_found", provider: "bead", sandboxId: id });
-      });
+      // One already gone is fine, as with the SDK's own providers.
+      await call(id, () => bead.kill(id, options()));
     },
     exec: async (id, input) => execute(await connected(id), input),
     files: {
