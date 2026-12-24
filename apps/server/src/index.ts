@@ -36,8 +36,9 @@ import { vmRoutes } from "./gateway/vms.ts";
 import { hookPrefix } from "./gateway/webhooks.ts";
 import { Listeners } from "./bun/listeners.ts";
 import { publicOrigin, wantedHosts } from "./bun/network.ts";
-import { Secrets, type Plaintext } from "./settings.ts";
+import { Secrets, type Settings, type Plaintext } from "./settings.ts";
 import type { Sql } from "./sql.ts";
+import type { Store } from "./store.ts";
 import { CloudflareTunnel, requestOrigin } from "./bun/tunnel.ts";
 import { gzipJson } from "./bun/compress.ts";
 import { releaseCheck } from "./release.ts";
@@ -195,6 +196,23 @@ export async function start(options: StartOptions = {}) {
   }
 }
 
+/**
+ * Threads encrypted while VM Bridge runs (see `Store.sealProjections`) leave their old text in the file's free space.
+ * Rewriting the file clears it but blocks for seconds on a large one, so the next start does it, with no one connected.
+ */
+function clearOldThreads(db: Sql, settings: Settings, store: Store) {
+  if (store.hasUnsealedProjections()) return settings.set("rewriteDue", true);
+  if (!settings.get("rewriteDue")) return;
+  try {
+    db.exec("VACUUM");
+    db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+    settings.set("rewriteDue", false);
+  } catch (error) {
+    // Such as a full disk. The next start tries again.
+    console.error(`[database] could not clear the text of threads from before they were encrypted: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
 async function serveBridge(options: StartOptions, publicUrl: string | null, dir: string, db: BunSql) {
   const host = options.host;
   const development = process.env.VMBRIDGE_DEV === "1";
@@ -225,6 +243,7 @@ async function serveBridge(options: StartOptions, publicUrl: string | null, dir:
   });
   const { settings, key: encryptionKey, secrets, traffic, skills, fleet, boat, stats, openCodeSessions, usage, budget, facts, hub, gateway, commands, opencode, auth } = bridge;
   if (process.platform === "darwin") fleet.on("notice", notifyMac);
+  clearOldThreads(db, settings, bridge.store);
   // Defined before the server starts listening; its listener only opens once the tunnel is on.
   let tunnel: CloudflareTunnel;
   let listeners: Listeners<Socket>;

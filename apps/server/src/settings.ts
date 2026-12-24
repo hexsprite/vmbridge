@@ -76,6 +76,8 @@ export interface SettingValues {
   failedUpdate: { version: string; reason: string } | null;
   /** When the database file was last checked for space to give back (see bun/sqlite.ts `compactDatabase`). */
   compactedAt: number | null;
+  /** The next start rewrites the database file, to clear the text of threads saved before they were encrypted. */
+  rewriteDue: boolean;
   /** The port T3 clients see for each server found listening on a VM (see gateway/local-servers.ts). */
   previewPorts: PortBinding[];
   terminalOwners: DraftOwner[];
@@ -130,6 +132,7 @@ const defaults: { [K in keyof SettingValues]: () => SettingValues[K] } = {
   served: () => null,
   failedUpdate: () => null,
   compactedAt: () => null,
+  rewriteDue: () => false,
   previewPorts: () => [],
   terminalOwners: () => [],
   previewClears: () => [],

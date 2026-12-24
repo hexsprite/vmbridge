@@ -33,6 +33,8 @@ export function bridgeJobs(deps: { hub: Hub; fleet: Fleet; boat: BoatSignIn; sta
     { name: "webhook requests", everyMs: 15_000, run: () => hub.webhooks.deliverWaiting() },
     // Cheap unless a VM waits for a machine: each second, so the first tries come close to 5 seconds apart.
     { name: "retry waiting VMs", everyMs: 1_000, run: async () => fleet.retryWaiting() },
+    // One small query once every saved thread is encrypted, which is after the first minutes on this version.
+    { name: "encrypt saved threads", everyMs: 1_000, run: async () => hub.store.sealProjections() },
     // Finds machines started outside VM Bridge, and VMs waiting for one whose machine runs, within half a minute.
     {
       name: "watch machines",

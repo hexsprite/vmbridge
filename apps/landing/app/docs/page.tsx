@@ -767,16 +767,18 @@ bun run compile        # dist/vmbridge
 
             <Section id="encryption" title="Encryption">
               <p>
-                VM Bridge encrypts everything sensitive it saves, by default, with AES-256-GCM and a key that only your install has.
+                VM Bridge encrypts the secrets and conversations it saves with AES-256-GCM and a key that only your install has. That protects a
+                copy of the database file alone. It does not protect against someone who has your whole data folder, or who can run programs as you.
               </p>
               <List
                 items={[
                   <>
                     <strong>Encrypted:</strong> provider keys, the GitHub token, environment variables for VMs, each VM&apos;s T3 token, installed
-                    skill files and agent sign-ins.
+                    skill files, agent sign-ins and the conversations saved from VMs.
                   </>,
                   <>
-                    <strong>Not encrypted:</strong> chat history, queued messages, logs and settings. They stay in files only your user can read.
+                    <strong>Not encrypted:</strong> thread titles, images and files from chats, OpenCode&apos;s last prompts, file lists, changes waiting
+                    for a sleeping VM, logs and settings. They stay in files only your user can read.
                   </>,
                 ]}
               />
@@ -806,7 +808,8 @@ bun run compile        # dist/vmbridge
               </p>
               <p>
                 Updating from a version without encryption encrypts your saved data on first start. After that, older versions can&apos;t read it,
-                so don&apos;t go back to one.
+                so don&apos;t go back to one. Conversations saved before they were encrypted are encrypted in the background after the update.
+                Copies in <Code>~/.vmbridge/backups</Code> from before then still hold them as they were, until newer copies replace them.
               </p>
             </Section>
 

@@ -542,6 +542,11 @@ export const migrations = [
     PRIMARY KEY (vm_id, day)
   );
   `,
+  // Saved threads are encrypted now. These still have their old text, until `Store.sealProjections` gets to them.
+  `
+  CREATE TABLE IF NOT EXISTS unsealed_projections (thread_id TEXT PRIMARY KEY);
+  INSERT OR IGNORE INTO unsealed_projections (thread_id) SELECT thread_id FROM projections;
+  `,
 ];
 
 /**

@@ -150,8 +150,11 @@ export interface Turn {
 /** JSON caches of what each VM's T3 server last reported, kept so sleeping VMs still render. */
 type SnapshotKind = "shell" | "config" | "scheduled_tasks" | "opencode_due";
 
-/** Under Durable Object SQL's 2 MB value limit: a UTF-16 unit takes at most 3 bytes of UTF-8. */
-const projectionPartChars = 600_000;
+/** Under Durable Object SQL's 2 MB value limit: a UTF-16 unit takes at most 3 bytes of UTF-8, and sealing adds a third. */
+const projectionPartChars = 480_000;
+
+/** What a part of a saved thread is sealed for, so a part copied to another place or thread does not open. */
+const projectionContext = (threadId: string, seq: number) => `projection:${threadId}:${seq}`;
 
 /** `text` in parts of at most `size` units, never cut between the halves of a surrogate pair, which would not survive storing. */
 function textParts(text: string, size: number): string[] {
@@ -599,10 +602,57 @@ export class Store extends EventEmitter<{ openCodeRevoked: [projectId: string] }
 
   /** The cached projection of a thread, as the VM holding it reported it. */
   projection<T>(threadId: string, vmId: string): T | null {
-    const row = this.db.one<{ data: string }>("SELECT data FROM projections WHERE thread_id = ? AND vm_id = ?", threadId, vmId);
-    if (!row) return null;
-    const rest = this.db.all<{ data: string }>("SELECT data FROM projection_parts WHERE thread_id = ? ORDER BY seq", threadId);
-    return JSON.parse(row.data + rest.map((part) => part.data).join("")) as T;
+    if (!this.db.one("SELECT 1 FROM projections WHERE thread_id = ? AND vm_id = ?", threadId, vmId)) return null;
+    try {
+      return JSON.parse(this.projectionText(threadId)) as T;
+    } catch (error) {
+      // Changed or planted by something else. The VM still has the thread, so it counts as not saved.
+      if (error instanceof EncryptionKeyError) return null;
+      throw error;
+    }
+  }
+
+  private projectionText(threadId: string): string {
+    const parts = this.db.all<{ seq: number; data: string }>(
+      "SELECT 0 AS seq, data FROM projections WHERE thread_id = ?1 UNION ALL SELECT seq, data FROM projection_parts WHERE thread_id = ?1 ORDER BY seq",
+      threadId,
+    );
+    const unsealed = this.db.one("SELECT 1 FROM unsealed_projections WHERE thread_id = ?", threadId) !== undefined;
+    return parts.map((part) => (unsealed ? part.data : this.encryption.open(part.data, projectionContext(threadId, part.seq)))).join("");
+  }
+
+  private sealedParts(threadId: string, text: string) {
+    return textParts(text, projectionPartChars).map((part, seq) => this.encryption.seal(part, projectionContext(threadId, seq)));
+  }
+
+  /** Replaces the parts of a saved thread after its first, which are sealed as that one is. */
+  private setLaterParts(threadId: string, parts: string[]) {
+    this.db.run("DELETE FROM projection_parts WHERE thread_id = ?", threadId);
+    parts.forEach((part, index) => this.db.run("INSERT INTO projection_parts (thread_id, seq, data) VALUES (?, ?, ?)", threadId, index + 1, part));
+    this.db.run("DELETE FROM unsealed_projections WHERE thread_id = ?", threadId);
+  }
+
+  /** Whether threads saved before they were encrypted still are not. */
+  hasUnsealedProjections() {
+    return this.db.one("SELECT 1 FROM unsealed_projections LIMIT 1") !== undefined;
+  }
+
+  /**
+   * Encrypts threads saved before they were, a few at a time, so requests are answered in between. Until its turn comes
+   * a thread is read as it is. One transaction per thread: a stop in between leaves the rest for the next start.
+   */
+  sealProjections(chars = 4_000_000) {
+    for (let done = 0; done < chars; ) {
+      const next = this.db.one<{ threadId: string }>("SELECT thread_id AS threadId FROM unsealed_projections LIMIT 1");
+      if (!next) return;
+      this.db.transaction(() => {
+        const text = this.projectionText(next.threadId);
+        const [first = "", ...rest] = this.sealedParts(next.threadId, text);
+        this.db.run("UPDATE projections SET data = ? WHERE thread_id = ?", first, next.threadId);
+        this.setLaterParts(next.threadId, rest);
+        done += text.length;
+      });
+    }
   }
 
   /** The stamp each of a VM's saved threads was saved with, by thread. Null for a copy saved without one. */
@@ -613,7 +663,7 @@ export class Store extends EventEmitter<{ openCodeRevoked: [projectId: string] }
 
   /** Keeps the newest projection: a late, older response never replaces a newer one from the same VM. */
   saveProjection(threadId: string, vmId: string, updatedAt: string | null, stamp: string | null, data: unknown) {
-    const [first = "", ...rest] = textParts(JSON.stringify(data), projectionPartChars);
+    const [first = "", ...rest] = this.sealedParts(threadId, JSON.stringify(data));
     const save = () => {
       const saved = this.db.run(
         `INSERT INTO projections (thread_id, vm_id, updated_at, stamp, data) VALUES (?, ?, ?, ?, ?)
@@ -622,9 +672,7 @@ export class Store extends EventEmitter<{ openCodeRevoked: [projectId: string] }
              OR excluded.updated_at >= projections.updated_at`,
         threadId, vmId, updatedAt, stamp, first,
       );
-      if (!saved) return;
-      this.db.run("DELETE FROM projection_parts WHERE thread_id = ?", threadId);
-      rest.forEach((part, index) => this.db.run("INSERT INTO projection_parts (thread_id, seq, data) VALUES (?, ?, ?)", threadId, index + 1, part));
+      if (saved) this.setLaterParts(threadId, rest);
     };
     // A copy: the VM has the thread, and its sleep is noted after this.
     this.db.unsynced(() => this.db.transaction(save));

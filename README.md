@@ -24,7 +24,8 @@ On a budget? Agent37 is the cheapest provider VM Bridge supports.
 - Environment variables, skills and your `AGENTS.md` / `CLAUDE.md` reach every VM.
 - Monthly spending budget with a warning at 80%.
 - A message on your phone or in Slack when a thread needs you, finishes or fails.
-- Secrets are encrypted at rest.
+- Provider keys, sign-ins and saved conversations are encrypted in the database. That protects a copy of the
+  database file alone: the key is in the same folder, `~/.vmbridge`, unless you set `VMBRIDGE_ENCRYPTION_KEY`.
 - Reach it over Tailscale, Cloudflare Tunnel or your local network, or deploy it to Cloudflare
   Workers or Railway.
 
