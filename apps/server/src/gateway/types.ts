@@ -66,8 +66,9 @@ const time = (value: unknown) => {
 
 /** What a thread is doing, decided in the order T3's sidebar decides its status. */
 export function threadActivity(thread: Wire): SessionActivity {
-  const request = thread.pendingRuntimeRequest as { kind?: unknown } | null | undefined;
-  if (request) return { state: request.kind === "user_input" ? "input" : "approval", since: null };
+  const request = thread.pendingRuntimeRequest as { kind?: unknown; createdAt?: unknown } | null | undefined;
+  // T3 answers a sign-in refresh itself.
+  if (request && request.kind !== "auth_refresh") return { state: request.kind === "user_input" ? "input" : "approval", since: time(request.createdAt) };
   const run = String(thread.activityRunStatus ?? thread.status);
   const started = time(thread.activityRunStartedAt) ?? time(thread.latestRunStartedAt);
   if (run === "running" || run === "waiting") return { state: thread.blockedOnThreadWait === true ? "waiting" : "working", since: started };

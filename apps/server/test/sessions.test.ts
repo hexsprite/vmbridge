@@ -58,8 +58,10 @@ test("a thread's status is decided as T3's sidebar decides it", () => {
   const ms = Date.parse(at);
   const cases: [Record<string, unknown>, ReturnType<typeof threadActivity>][] = [
     // A question for the user outranks the run it belongs to.
-    [{ status: "running", activeRunId: "r1", pendingRuntimeRequest: { kind: "user_input" } }, { state: "input", since: null }],
+    [{ status: "running", activeRunId: "r1", pendingRuntimeRequest: { kind: "user_input", createdAt: at } }, { state: "input", since: ms }],
     [{ status: "running", pendingRuntimeRequest: { kind: "command_execution_approval" } }, { state: "approval", since: null }],
+    // T3 refreshes a sign-in without the user.
+    [{ status: "running", activityRunStartedAt: at, pendingRuntimeRequest: { kind: "auth_refresh", createdAt: at } }, { state: "working", since: ms }],
     [{ status: "running", activityRunStartedAt: at }, { state: "working", since: ms }],
     [{ status: "running", latestRunStartedAt: at, blockedOnThreadWait: true }, { state: "waiting", since: ms }],
     [{ status: "queued" }, { state: "starting", since: null }],

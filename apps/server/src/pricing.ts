@@ -223,6 +223,12 @@ function asleepHourly(provider: ProviderId, size: VmShape) {
   return asleep.diskGibHour * (size.diskGb ?? 0);
 }
 
+/** Whether a sleeping VM is billed for its disk and nothing else. */
+export function asleepDiskOnly(provider: ProviderId) {
+  const { asleep, storageGibMonth } = published[provider];
+  return asleep === 0 ? storageGibMonth !== null : asleep !== null && "diskGibHour" in asleep;
+}
+
 export function pricing(provider: ProviderId): ProviderPricing {
   const { running, asleep, ...rest } = published[provider];
   return {

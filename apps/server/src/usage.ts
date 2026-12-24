@@ -1,10 +1,10 @@
 import type { Sql } from "./sql.ts";
-import { providerIds, type Estimate, type PastProviderId, type ProviderId, type SnapshotUsage, type UsageReport, type VmSize } from "@vmbridge/contracts";
+import { providerIds, type Estimate, type PastProviderId, type ProviderId, type SnapshotUsage, type UsageReport, type VmCost, type VmSize } from "@vmbridge/contracts";
 import { githubName } from "./gateway/repos.ts";
 import { mayBeAwake } from "./fleet.ts";
-import { cost, estimate, eurUsd, pricing } from "./pricing.ts";
+import { asleepDiskOnly, cost, estimate, eurUsd, pricing } from "./pricing.ts";
 import { pastSizeLabel } from "./providers/index.ts";
-import type { Store } from "./store.ts";
+import type { Store, VmRow } from "./store.ts";
 
 /**
  * Awake: VM Bridge is connected to its T3 server, or the VM may still run at its provider, such as while VM Bridge
@@ -53,6 +53,8 @@ export interface SnapshotSpan {
   startedAt: number;
   endedAt: number;
 }
+
+const hourMs = 3_600_000;
 
 /** How often open intervals are saved, which bounds what a crash loses. */
 export const heartbeatMs = 60_000;
@@ -105,18 +107,39 @@ export class Usage {
     else this.db.run("UPDATE vm_usage SET open = 0, ended_at = ? WHERE open = 1 AND state = 'awake'", now);
   }
 
+  /** Null: neither, as while it wakes from sleep. */
+  private stateOf(vm: VmRow, awake: Set<string>): VmUsageState | null {
+    if (vm.state === "sleeping") return "asleep";
+    if (awake.has(vm.id)) return "awake";
+    // Stopped, such as a spot instance AWS took back, so only its disk is billed, however long it waits.
+    if (this.waiting(vm.id)) return "asleep";
+    return vm.state !== "gone" && mayBeAwake(vm) ? "awake" : null;
+  }
+
+  /** What each VM costs per hour now. */
+  hourly(): Map<string, Pick<VmCost, "hourly" | "diskOnly">> {
+    const awake = new Set(this.awake());
+    return new Map(
+      this.store.vms().map((vm) => {
+        // Its machine starts, and bills, before VM Bridge connects.
+        const starting = vm.state === "provisioning" || vm.state === "starting";
+        const state = this.stateOf(vm, awake) ?? (starting ? "awake" : "asleep");
+        // Never created, so there is nothing to bill.
+        if (!vm.sandboxId && !starting) return [vm.id, { hourly: 0, diskOnly: false }];
+        const own = state === "awake" ? vm.runningHourly : vm.asleepHourly;
+        const { amount, partial } = intervalCost({ provider: vm.provider, size: vm.size, hourly: own }, state === "awake" ? hourMs : 0, state === "asleep" ? hourMs : 0);
+        return [vm.id, { hourly: partial ? null : amount, diskOnly: state === "asleep" && (own !== null || asleepDiskOnly(vm.provider)) }];
+      }),
+    );
+  }
+
   /** Opens and closes intervals to match the fleet now. `heartbeat` also saves `now` on the ones still open. */
   sync(now = Date.now(), heartbeat = false) {
     const awake = new Set(this.awake());
     const projects = this.store.projects();
     const wanted = new Map<string, { name: string; provider: ProviderId; size: VmSize; state: VmUsageState; repos: string[]; hourly: number | null; machine: string | null }>();
     for (const vm of this.store.vms()) {
-      let state: VmUsageState | null = null;
-      if (vm.state === "sleeping") state = "asleep";
-      else if (awake.has(vm.id)) state = "awake";
-      // Stopped, such as a spot instance AWS took back, so only its disk is billed, however long it waits.
-      else if (this.waiting(vm.id)) state = "asleep";
-      else if (vm.state !== "gone" && mayBeAwake(vm)) state = "awake";
+      const state = this.stateOf(vm, awake);
       if (!state) continue;
       const repos = projects.filter((project) => project.vms.some((entry) => entry.vmId === vm.id)).map((project) => project.url);
       const hourly = state === "awake" ? vm.runningHourly : vm.asleepHourly;

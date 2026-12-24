@@ -307,7 +307,7 @@ export type SessionState = "working" | "starting" | "approval" | "input" | "wait
 
 export interface SessionActivity {
   state: SessionState;
-  /** Ms since the epoch: when the running turn started, or the last one finished. Null when unknown. */
+  /** Ms since the epoch: when the running turn started, it asked the user, or the last turn finished. Null when unknown. */
   since: number | null;
 }
 
@@ -402,6 +402,17 @@ export interface VmInfo {
   problem: string | null;
   /** For VMs on spot instances: how likely the provider is to take it back. */
   spotRisk: SpotRisk | null;
+  cost: VmCost;
+}
+
+/** What a VM costs, estimated in US dollars as the Usage page does. */
+export interface VmCost {
+  /** Per hour in its current state, without storage billed per GiB. Null: the price is not known. */
+  hourly: number | null;
+  /** It is billed for its disk alone. */
+  diskOnly: boolean;
+  /** Since the start of this month, in VM Bridge's time zone. */
+  month: Estimate;
 }
 
 /** Where an installed skill comes from: skills.sh, a folder on the machine running VM Bridge, or the dashboard. */

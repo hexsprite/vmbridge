@@ -819,6 +819,8 @@ export class Admin {
       if (!github || !branch || branch === "HEAD" || branch === project.branch) return null;
       return this.deps.pullRequests.get(github, branch);
     };
+    const costs = this.deps.usage.hourly();
+    const month = this.deps.budget.vms(now);
     const vms = store
       .vms()
       .filter((vm) => vm.state !== "gone")
@@ -881,6 +883,7 @@ export class Admin {
             vm.spotCapacity,
             now,
           ),
+          cost: { ...(costs.get(vm.id) ?? { hourly: null, diskOnly: false }), month: month.get(vm.id) ?? { amount: 0, partial: false } },
         };
       });
     return {

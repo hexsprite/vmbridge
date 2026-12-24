@@ -24,7 +24,7 @@ export class BudgetReached extends Error {}
  * deletes anything: at the limit, early wakes stop, and with `stopAtLimit` on, new VMs and wakes are refused too.
  */
 export class Budget {
-  private cached: { at: number; from: number; spent: Estimate } | null = null;
+  private cached: { at: number; from: number; spent: Estimate; vms: Map<string, Estimate> } | null = null;
 
   constructor(
     private readonly settings: Settings,
@@ -34,19 +34,24 @@ export class Budget {
   status(now = Date.now()): BudgetStatus {
     const { monthlyUsd, stopAtLimit } = this.settings.get("budget");
     const from = monthStart(now);
-    const spent = this.spent(from, now);
+    const { spent } = this.month(from, now);
     let level: BudgetStatus["level"] = "ok";
     if (monthlyUsd !== null && spent.amount >= monthlyUsd) level = "over";
     else if (monthlyUsd !== null && spent.amount >= monthlyUsd * warnAt) level = "warning";
     return { monthlyUsd, stopAtLimit, spent, monthStart: from, level };
   }
 
-  private spent(from: number, now: number): Estimate {
+  /** This month's estimate for each VM with time on record in it. */
+  vms(now = Date.now()) {
+    return this.month(monthStart(now), now).vms;
+  }
+
+  private month(from: number, now: number) {
     const cached = this.cached;
-    if (cached && cached.from === from && now >= cached.at && now - cached.at < spendTtlMs) return cached.spent;
-    const spent = this.usage.report(from, now, now).total;
-    this.cached = { at: now, from, spent };
-    return spent;
+    if (cached && cached.from === from && now >= cached.at && now - cached.at < spendTtlMs) return cached;
+    const report = this.usage.report(from, now, now);
+    this.cached = { at: now, from, spent: report.total, vms: new Map(report.vms.map((vm) => [vm.vmId, vm.estimate])) };
+    return this.cached;
   }
 
   /** Why new VMs and wakes are refused now, or null when they are not. */

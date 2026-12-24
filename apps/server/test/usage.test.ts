@@ -169,6 +169,64 @@ describe("VM intervals", () => {
   });
 });
 
+describe("cost now", () => {
+  const costOf = (usage: Usage, id = "a") => usage.hourly().get(id);
+
+  test("follows the VM awake and asleep, at the prices usage is billed at", () => {
+    const { store, usage, addVm, wake, sleep } = setup();
+    addVm("a");
+    store.updateVm("a", { sandboxId: "box-a" });
+    wake("a", 0);
+    expect(costOf(usage)).toEqual({ hourly: hourly("boat", "4x8")!, diskOnly: false });
+    sleep("a", hour);
+    expect(costOf(usage)).toEqual({ hourly: 0, diskOnly: false });
+    // Its machine runs again before VM Bridge connects.
+    store.updateVm("a", { state: "starting", lastConnectedAt: 1, lastSleptAt: 2 });
+    expect(costOf(usage)?.hourly).toBe(hourly("boat", "4x8")!);
+  });
+
+  test("euro prices are in dollars, and a price nobody publishes is unknown, not zero", () => {
+    const { store, usage, addVm, wake, sleep } = setup();
+    addVm("a", "boxd");
+    addVm("b", "railway");
+    for (const id of ["a", "b"]) {
+      store.updateVm(id, { sandboxId: `box-${id}` });
+      wake(id, 0);
+    }
+    expect(costOf(usage)?.hourly).toBeCloseTo(hourly("boxd", "2x8")! * eurUsd.rate);
+    sleep("b", hour);
+    expect(costOf(usage, "b")).toEqual({ hourly: null, diskOnly: false });
+  });
+
+  test("a machine with its own price uses it, and pays for its disk while stopped", () => {
+    const { store, waiting, usage, addVm, awake, wake } = setup();
+    addVm("a", "aws");
+    store.updateVm("a", { sandboxId: "i-a", lastConnectedAt: 1 });
+    wake("a", 0);
+    expect(costOf(usage)).toEqual({ hourly: null, diskOnly: false });
+    store.updateVm("a", { runningHourly: 0.09, asleepHourly: 0.004 });
+    expect(costOf(usage)).toEqual({ hourly: 0.09, diskOnly: false });
+    // AWS took it back.
+    awake.delete("a");
+    store.updateVm("a", { state: "error" });
+    waiting.add("a");
+    expect(costOf(usage)).toEqual({ hourly: 0.004, diskOnly: true });
+  });
+
+  test("a VM that failed to sleep still costs its awake price, and one never created costs nothing", () => {
+    const { store, usage, addVm, awake, wake } = setup();
+    addVm("a");
+    store.updateVm("a", { sandboxId: "box-a", lastConnectedAt: 1 });
+    wake("a", 0);
+    awake.delete("a");
+    store.updateVm("a", { state: "error" });
+    expect(costOf(usage)?.hourly).toBe(hourly("boat", "4x8")!);
+    addVm("b");
+    store.updateVm("b", { state: "error" });
+    expect(costOf(usage, "b")).toEqual({ hourly: 0, diskOnly: false });
+  });
+});
+
 describe("snapshots", () => {
   test("base snapshots stay open while replaced ones wait for deletion", () => {
     const { db, store, usage } = setup();
