@@ -25,6 +25,7 @@ function setup(ids: string[], read: (vmId: string) => Promise<Shell>) {
     backend: (id: string) => connected.get(id),
     leased: () => false,
     stale: () => false,
+    t3Update: () => null,
     openCodeBusy: async () => false,
     idleMinutes: () => 5,
     sleep: async (id: string) => {
