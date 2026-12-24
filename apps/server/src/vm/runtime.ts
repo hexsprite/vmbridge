@@ -12,7 +12,19 @@ export const t3DataDir = `${root}/t3`;
 /** VM Bridge clones each project's repository here. */
 export const checkoutRoot = "/workspace";
 
+/** `value` as one word for any POSIX shell, whatever it holds. A shell word cannot hold a NUL byte. */
 export const quote = (value: string) => `'${value.replaceAll("'", `'\\''`)}'`;
+
+/**
+ * Kills a command that is still running, with everything it started. `tag` is a name of its own in the command's line,
+ * and the command must lead its process group, as GNU `timeout` does, so the negative PID reaches its children.
+ */
+export function killTagged(tag: string) {
+  // `[v]` keeps the pattern from matching this kill itself. No `--`: dash, the usual Linux `sh`, takes it for a PID and
+  // kills nothing.
+  const pattern = quote(`[${tag.slice(0, 1)}]${tag.slice(1)}`);
+  return `for p in $(pgrep -f ${pattern}); do kill -9 -"$p" 2>/dev/null; kill -9 "$p" 2>/dev/null; done; true`;
+}
 
 /**
  * Each attempt has its own staging folder. Rename instead of moving into a directory a late attempt

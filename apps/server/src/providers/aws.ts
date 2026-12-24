@@ -2,10 +2,10 @@ import { SandboxError, type ErrorCode } from "@opencoredev/sandbox-sdk";
 import type { Provider, SandboxInfo } from "@opencoredev/sandbox-sdk/provider";
 import type { AwsInstanceChoice, SelectOption, SpotCapacity } from "@vmbridge/contracts";
 import { sleep } from "../runtime.ts";
-import { checkoutRoot, openCodeDir, root, t3DataDir } from "../vm/runtime.ts";
+import { checkoutRoot, openCodeDir, quote, root, t3DataDir } from "../vm/runtime.ts";
 import { AwsError, awsApi, child, field, filters, items, numbered, onDemandPrice, type AwsKeys, type XmlNode } from "./aws-api.ts";
 import { sdkDriver } from "./sdk.ts";
-import { forgetHost, quote, sshDir, sshFailed, sshKey, sshProblem, sshReason, sshSandbox, sshTransport, type SshTarget, type Transport } from "./ssh.ts";
+import { forgetHost, sshDir, sshFailed, sshKey, sshProblem, sshReason, sshSandbox, sshTransport, type SshTarget, type Transport } from "./ssh.ts";
 import { noCapacity, required, type MachineInfo, type ProviderDefinition } from "./types.ts";
 
 /**

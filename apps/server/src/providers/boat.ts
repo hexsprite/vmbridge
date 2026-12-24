@@ -3,6 +3,7 @@ import { connectSandbox, SandboxError, type ErrorCode } from "@opencoredev/sandb
 import { createHttpClient, type ExecInput, type ExecResult, type Fetch, type FileInfo, type HttpClient, type Provider, type SandboxInfo } from "@opencoredev/sandbox-sdk/provider";
 import type { SelectOption } from "@vmbridge/contracts";
 import { sleep } from "../runtime.ts";
+import { quote } from "../vm/runtime.ts";
 import { notFound, sdkDriver } from "./sdk.ts";
 import { bySize, required, shape, type Box, type Credentials, type ProviderConfig, type ProviderDefinition } from "./types.ts";
 
@@ -74,7 +75,6 @@ const plainEnv = new Set(["CI", "PAGER", "GIT_TERMINAL_PROMPT", "DEBIAN_FRONTEND
 /** Runs once per VM: the SDK runs commands in /workspace, which the VM's user cannot create alone. */
 const prepareWorkspace = `flock -x /tmp/.sandbox-sdk-workspace-ready.lock sh -c 'if [ ! -f /tmp/.sandbox-sdk/prepared-workspace ]; then sudo mkdir -p /workspace && sudo chown "$(id -u):$(id -g)" /workspace && mkdir -p /tmp/.sandbox-sdk && touch /tmp/.sandbox-sdk/prepared-workspace || exit 1; fi'`;
 
-const quote = (value: string) => `'${value.replaceAll("'", `'\\''`)}'`;
 const fail = (message: string, code: ErrorCode = "provider", sandboxId?: string) => new SandboxError(message, { code, provider: "boat", sandboxId });
 
 /** The SDK's metadata in a VM name. Writing the same encoding keeps VMs from either version readable by both. */

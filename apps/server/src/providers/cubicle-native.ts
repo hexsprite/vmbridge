@@ -5,6 +5,7 @@ import {
 import { SandboxError, type ErrorCode } from "@opencoredev/sandbox-sdk";
 import type { CreateInput, ExecInput, ExecResult, FileInfo, Preview, Provider, SandboxInfo } from "@opencoredev/sandbox-sdk/provider";
 import { noCapacity } from "./types.ts";
+import { quote } from "../vm/runtime.ts";
 
 /**
  * Cubicle (cubicle.sh) through `@cubicle-hq/sdk`, which only uses `fetch`, so the same driver runs on Bun and on
@@ -155,8 +156,6 @@ async function unbusy<T>(action: () => Promise<T>, limitMs = busyMs, whileBusy?:
     }
   }
 }
-
-const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
 
 /**
  * The file a command runs from. Cubicle keeps each command's arguments for 7 days where every member of the

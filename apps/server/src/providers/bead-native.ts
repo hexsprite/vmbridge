@@ -5,6 +5,7 @@ import {
 } from "@beadrun/sdk/sandbox";
 import { SandboxError } from "@opencoredev/sandbox-sdk";
 import type { ExecInput, ExecResult, FileInfo, Provider, SandboxInfo } from "@opencoredev/sandbox-sdk/provider";
+import { quote } from "../vm/runtime.ts";
 
 const timeoutMs = 60 * 60_000;
 type BeadBox = InstanceType<typeof BeadSandbox>;
@@ -53,7 +54,6 @@ async function execute(box: BeadBox, input: ExecInput): Promise<ExecResult> {
 
   // Read the new session leader before forwarding stdout. setsid may fork, so
   // the SDK command handle's PID need not be the guest process group ID.
-  const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
   const script = 'printf "%s\\n" "$$"; exec bash -c "$1"';
   let header = "";
   let group = "";

@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { SandboxError, type ErrorCode } from "@opencoredev/sandbox-sdk";
 import type { ExecInput, ExecResult, FileInfo, Provider } from "@opencoredev/sandbox-sdk/provider";
 import { sleep } from "../runtime.ts";
+import { killTagged, quote } from "../vm/runtime.ts";
 
 /**
  * SSH to machines VM Bridge has no command API for (Vast.ai, AWS), through the `ssh` command on the computer VM Bridge
@@ -283,8 +284,6 @@ export function forgetHost(id: string, dir: string) {
   rmSync(join(dir, "hosts", id), { force: true });
 }
 
-export const quote = (value: string) => `'${value.replaceAll("'", `'\\''`)}'`;
-
 /** ssh's own last line on a failed connection, as ": reason", with any IPv4 address left out. */
 export function sshReason(stderr: string) {
   const line = stderr.trim().split("\n").at(-1)?.trim().replace(/\b\d{1,3}(?:\.\d{1,3}){3}\b/g, "the host");
@@ -340,9 +339,7 @@ export function sshSandbox({ transport, fail, machine }: SshSandboxOptions) {
     let aborted = false;
     const onAbort = () => {
       aborted = true;
-      // `[v]` keeps the pattern from matching the kill itself, and `timeout` leads the command's process group.
-      const pattern = quote(`[v]${tag.slice(1)}`);
-      void transport.run(id, `for p in $(pgrep -f ${pattern}); do kill -9 -"$p" 2>/dev/null; kill -9 "$p" 2>/dev/null; done; true`, { timeoutMs: 30_000 }).catch(() => {});
+      void transport.run(id, killTagged(tag), { timeoutMs: 30_000 }).catch(() => {});
     };
     input.signal?.addEventListener("abort", onAbort, { once: true });
     const started = Date.now();
