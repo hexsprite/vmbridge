@@ -1,6 +1,6 @@
 import type { SignedInBrowser } from "@vmbridge/contracts";
 import type { Sql } from "../sql.ts";
-import { timingSafeEqual } from "node:crypto";
+import { createHmac, timingSafeEqual } from "node:crypto";
 import { passwordHashSecret, passwordLengthSecret, type Secrets } from "../settings.ts";
 import type { Place } from "./access-log.ts";
 import type { Passwords } from "./password.ts";
@@ -10,6 +10,8 @@ const sessionMs = 30 * 86_400_000;
 const minLength = 8;
 /** What a new password needs once anyone on the internet can reach the login page. */
 export const publicMinLength = 12;
+/** The cookie outlives its session, so the browser is still known when it logs in again. The longest browsers allow. */
+const cookieSeconds = 400 * 86_400;
 const cookieName = "vmbridge_session";
 // Over HTTPS the prefix makes browsers refuse the cookie unless it is Secure and host-only, so no other site on the
 // domain and no plain HTTP page can set or replace it. Sessions issued before it keep working under the plain name.
@@ -17,10 +19,10 @@ const secureCookieName = `__Host-${cookieName}`;
 const maxFailures = 5;
 /**
  * Failed attempts allowed from every address together, so guesses spread over many addresses (a botnet, or one IPv6
- * block) stay this slow too. Attempts from this machine itself do not count toward it and are never refused by it,
- * so an attack from outside can lock out everyone else for as long as it runs, plus a minute, but never someone at
- * the machine VM Bridge runs on. Loopback keeps its own per-address limit, shared by every loopback address and by
- * anyone `tailscale serve` cannot name (tagged devices, Funnel).
+ * block) stay this slow too. Attempts from this machine itself and from known browsers do not count toward it and are
+ * never refused by it, so an attack from outside can lock out new browsers for as long as it runs, plus a minute, but
+ * never a known browser or someone at the machine VM Bridge runs on. Loopback keeps its own per-address limit, shared
+ * by every loopback address and by anyone `tailscale serve` cannot name (tagged devices, Funnel).
  */
 const maxGlobalFailures = 20;
 const failureWindowMs = 60_000;
@@ -29,18 +31,28 @@ const watchEveryMs = 30_000;
 /** How often a session in use writes when it was last used. */
 const usedEveryMs = 5 * 60_000;
 
+/** A browser that logged in with the current password before. `browser` is the random part of its signed cookie. */
+interface KnownBrowser {
+  browser: string;
+}
+
+/** Who an attempt is throttled as: a known browser, or for any other its address. */
+type Sender = string | KnownBrowser;
+
 /**
  * The dashboard has one secret key, chosen in onboarding or from the terminal. Logging in with it
  * issues a cookie session. Failed attempts are throttled per address, and across all of them, because the dashboard
- * listens on the LAN and tailnet and can be put on the internet with Cloudflare Tunnel.
+ * listens on the LAN and tailnet and can be put on the internet with Cloudflare Tunnel. A browser that logged in before
+ * has its own limit instead, so strangers cannot use up the owner's attempts, even behind a proxy that gives every
+ * visitor one address.
  */
 export class DashboardAuth {
   /**
-   * Recent attempts per address that failed or are still being checked. Only attempts the limits let through are added
-   * and expired ones are swept, so it never holds many more than `maxGlobalFailures` addresses.
+   * Recent attempts per address or known browser that failed or are still being checked. Only attempts the limits let
+   * through are added and expired ones are swept, so it never holds many more than `maxGlobalFailures` addresses.
    */
   private readonly failures = new Map<string, number[]>();
-  /** The same for every address but loopback together, oldest first. */
+  /** The same for every address but loopback together, without known browsers, oldest first. */
   private readonly globalFailures: number[] = [];
   private readonly watchers = new Set<() => void>();
   /** Whether the internet can reach the dashboard. Set where that is known. */
@@ -87,11 +99,15 @@ export class DashboardAuth {
     this.checkWatched();
   }
 
-  /** Sets a new key only when `current` is the key in use. Returns false when it is not. Throws when the address is throttled. */
-  async changeKey(current: string, next: string, address: string): Promise<boolean> {
-    if (!(await this.verify(current, address))) return false;
+  /**
+   * Sets a new key only when `current` is the key in use, and returns null when it is not. Throws when the sender is
+   * throttled. The Set-Cookie value it returns has no session, but keeps the browser known, which a new key ends for
+   * every other one.
+   */
+  async changeKey(current: string, next: string, sender: Sender, secure: boolean): Promise<string | null> {
+    if (!(await this.verify(current, sender))) return null;
     await this.setKey(next);
-    return true;
+    return cookie(this.signedToken(), secure);
   }
 
   /**
@@ -111,7 +127,7 @@ export class DashboardAuth {
   async claim(code: string, key: string, address: string, secure: boolean, place: Place = {}): Promise<string | null> {
     const succeeded = this.throttle(address);
     const expected = this.setupCode;
-    if (!expected || this.hasKey() || !timingSafeEqual(Buffer.from(hashToken(code)), Buffer.from(hashToken(expected)))) return null;
+    if (!expected || this.hasKey() || !same(code, expected)) return null;
     // A right code with a short password is not a guess, so it is not counted.
     succeeded();
     this.checkLength(key);
@@ -121,21 +137,45 @@ export class DashboardAuth {
     return this.session(secure, place);
   }
 
-  /** Returns a Set-Cookie value, or null when the key is wrong. Throws when the address is throttled. */
-  async login(key: string, address: string, secure: boolean, place: Place = {}): Promise<string | null> {
-    if (!(await this.verify(key, address))) return null;
+  /** Returns a Set-Cookie value, or null when the key is wrong. Throws when the sender is throttled. */
+  async login(key: string, sender: Sender, secure: boolean, place: Place = {}): Promise<string | null> {
+    if (!(await this.verify(key, sender))) return null;
     return this.session(secure, place);
+  }
+
+  /**
+   * The browser behind a request when it logged in with the current password before, also once that session ended.
+   * It is only trusted to have its own limit on attempts. Copies of a cookie share that limit.
+   */
+  knownBrowser(request: Request): KnownBrowser | null {
+    if (!this.hasKey()) return null;
+    for (const value of sessionTokens(request)) {
+      const [token, signature] = value.split(".");
+      if (token && signature && same(signature, this.sign(token))) return { browser: token };
+    }
+    return null;
+  }
+
+  /** Only for someone who just gave the current password: each one gets its own limit on attempts. */
+  private signedToken(): string {
+    const token = newToken();
+    return `${token}.${this.sign(token)}`;
+  }
+
+  /** Signs with the password's salted hash, so a new password ends every signature without a list of browsers to keep. */
+  private sign(token: string): string {
+    return createHmac("sha256", this.secrets.get(passwordHashSecret)!).update(`vmbridge-browser-v1:${token}`).digest("base64url");
   }
 
   private session(secure: boolean, { device = null, address = null }: Place): string {
     const now = Date.now();
-    const token = newToken();
+    const token = this.signedToken();
     this.db.run(
       "INSERT INTO admin_sessions (token_hash, id, browser, address, created_at, last_used_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
       hashToken(token), crypto.randomUUID(), device, address, now, now, now + sessionMs,
     );
     this.db.run("DELETE FROM admin_sessions WHERE expires_at < ?", now);
-    return cookie(token, sessionMs / 1000, secure);
+    return cookie(token, secure);
   }
 
   authenticated(request: Request): boolean {
@@ -168,11 +208,10 @@ export class DashboardAuth {
     return ended;
   }
 
-  /** Returns Set-Cookie values that clear the cookie under both names. */
-  logout(request: Request): string[] {
+  /** Ends the request's sessions. The browser keeps its cookie, which then only makes it a known one. */
+  logout(request: Request): void {
     for (const token of sessionTokens(request)) this.db.run("DELETE FROM admin_sessions WHERE token_hash = ?", hashToken(token));
     this.checkWatched();
-    return [cookie("", 0, false), cookie("", 0, true)];
   }
 
   /**
@@ -201,24 +240,25 @@ export class DashboardAuth {
 
   /**
    * Counts an attempt as failed before its key is checked, with nothing awaited in between, so attempts running at the
-   * same time all see each other and the ones past a limit are refused before any hashing. Throws when the address,
+   * same time all see each other and the ones past a limit are refused before any hashing. Throws when the sender,
    * or every address together, failed too often lately. Returns a function to call once the attempt succeeds, which
-   * clears the address's failures and takes this attempt back from the shared count.
+   * clears the sender's failures and takes this attempt back from the shared count.
    */
-  private throttle(address: string): () => void {
+  private throttle(sender: Sender): () => void {
     const now = Date.now();
     this.sweep(now);
-    const local = isLoopback(address);
+    const known = typeof sender !== "string";
     // One bucket for every loopback address, which a local process can otherwise pick from 127.0.0.0/8 at will.
-    const bucket = local ? "loopback" : address;
+    const bucket = known ? `browser:${sender.browser}` : isLoopback(sender) ? "loopback" : sender;
+    const shared = !known && bucket !== "loopback";
     const recent = this.failures.get(bucket) ?? [];
-    if (recent.length >= maxFailures || (!local && this.globalFailures.length >= maxGlobalFailures)) throw new TooManyAttempts();
+    if (recent.length >= maxFailures || (shared && this.globalFailures.length >= maxGlobalFailures)) throw new TooManyAttempts();
     recent.push(now);
     this.failures.set(bucket, recent);
-    if (!local) this.globalFailures.push(now);
+    if (shared) this.globalFailures.push(now);
     return () => {
       this.failures.delete(bucket);
-      const index = local ? -1 : this.globalFailures.lastIndexOf(now);
+      const index = shared ? this.globalFailures.lastIndexOf(now) : -1;
       if (index >= 0) this.globalFailures.splice(index, 1);
     };
   }
@@ -235,8 +275,8 @@ export class DashboardAuth {
   }
 
   /** Checks a key against the one in use, throttling failed attempts. */
-  async verify(key: string, address: string): Promise<boolean> {
-    const succeeded = this.throttle(address);
+  async verify(key: string, sender: Sender): Promise<boolean> {
+    const succeeded = this.throttle(sender);
     const hash = this.secrets.get(passwordHashSecret);
     const { ok, outdated } = hash ? await this.passwords.verify(key, hash) : { ok: false, outdated: false };
     if (!ok) return false;
@@ -262,8 +302,10 @@ export class TooManyAttempts extends Error {
   }
 }
 
-function cookie(value: string, maxAge: number, secure: boolean): string {
-  return `${secure ? secureCookieName : cookieName}=${value}; Path=/; Max-Age=${maxAge};${secure ? " Secure;" : ""} HttpOnly; SameSite=Strict`;
+const same = (given: string, expected: string) => timingSafeEqual(Buffer.from(hashToken(given)), Buffer.from(hashToken(expected)));
+
+function cookie(value: string, secure: boolean): string {
+  return `${secure ? secureCookieName : cookieName}=${value}; Path=/; Max-Age=${cookieSeconds};${secure ? " Secure;" : ""} HttpOnly; SameSite=Strict`;
 }
 
 function sessionTokens(request: Request): string[] {

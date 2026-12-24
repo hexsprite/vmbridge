@@ -83,7 +83,8 @@ Object, so nothing has to be set up again.
   do not have. Docker (experimental) does not work here either: it runs VMs on the computer VM Bridge runs on. Run
   VM Bridge on your own computer to use them.
 - Passwords are hashed with PBKDF2-SHA256 at 100,000 rounds, the most Workers allows, instead of
-  argon2id. A login is limited to a few tries per visitor and per minute overall, as on Bun.
+  argon2id. A login is limited to a few tries per visitor and per minute overall, as on Bun. A browser that logged in
+  before has its own limit.
 - Branch lookups skip the check that keeps them off private addresses, because a Worker cannot reach
   private addresses at all.
 

@@ -32,7 +32,7 @@ export const vmSandbox = "sandbox allow-scripts allow-forms allow-popups allow-d
  * policy the response already has, such as a project logo's, stays beside the dashboard's, and browsers enforce both.
  */
 export function withSecurityHeaders(response: Response): Response {
-  // Copied as Headers, which keep every Set-Cookie, such as logout's two.
+  // Copied as Headers, which keep every Set-Cookie.
   const headers = new Headers(response.headers);
   for (const [name, value] of Object.entries(securityHeaders)) {
     if (name === "content-security-policy") headers.append(name, value);

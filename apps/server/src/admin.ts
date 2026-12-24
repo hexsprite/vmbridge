@@ -122,7 +122,7 @@ export class BadRequest extends Error {}
 const json = (value: unknown, status = 200) => Response.json(value, { status, headers: { "cache-control": "no-store" } });
 /** The dashboard asks the user, and sends the request again with what they chose. */
 const stillRunning = (titles: string[]) => json({ error: `Still running: ${titles.join(", ")}.` }, 409);
-const loggedIn = (cookie: string) => new Response(JSON.stringify({ ok: true }), { headers: { "content-type": "application/json", "set-cookie": cookie } });
+const withCookie = (cookie: string) => new Response(JSON.stringify({ ok: true }), { headers: { "content-type": "application/json", "set-cookie": cookie } });
 /** The addresses other devices can use, the one most can reach first. */
 const addressPreference: AddressKind[] = ["public", "cloudflare", "worker", "tailscale-https", "tailscale-dns", "tailscale", "lan"];
 
@@ -201,10 +201,10 @@ export class Admin {
       const { db } = this.deps.store;
       if (path === "/login" && request.method === "POST") {
         const { key } = await body(request);
-        const cookie = await auth.login(typeof key === "string" ? key : "", address, secure, place);
+        const cookie = await auth.login(typeof key === "string" ? key : "", auth.knownBrowser(request) ?? address, secure, place);
         recordAccess(db, cookie ? "signed-in" : "sign-in-failed", place);
         if (!cookie) return json({ error: "That key is not right." }, 401);
-        return loggedIn(cookie);
+        return withCookie(cookie);
       }
       // The first password, set in onboarding with the code only the terminal that started VM Bridge printed.
       if (path === "/setup" && request.method === "POST") {
@@ -212,13 +212,13 @@ export class Admin {
         const cookie = await auth.claim(typeof code === "string" ? code : "", typeof key === "string" ? key : "", address, secure, place);
         recordAccess(db, cookie ? "signed-in" : "sign-in-failed", place);
         if (!cookie) return json({ error: "This setup link does not work. Open the link printed in the terminal where VM Bridge is running." }, 401);
-        return loggedIn(cookie);
+        return withCookie(cookie);
       }
       // Before the session check: Boat's page sends the browser here from another site, which never brings the
       // dashboard's SameSite=Strict cookie. The sign-in's state is what proves the person started it (see BoatSignIn).
       if (path === "/providers/boat/callback" && request.method === "GET") return await this.boatCallback(request, address);
       if (!auth.authenticated(request)) return json({ error: "Log in first." }, 401);
-      return await this.route(request, path, address);
+      return await this.route(request, path, origin);
     } catch (error) {
       if (error instanceof TooManyAttempts) return json({ error: error.message }, 429);
       if (error instanceof MoveRefused) return json({ error: error.message }, 409);
@@ -227,7 +227,7 @@ export class Admin {
     }
   }
 
-  private async route(request: Request, path: string, address: string): Promise<Response> {
+  private async route(request: Request, path: string, { address, secure }: RequestOrigin): Promise<Response> {
     const { settings, secrets, store, fleet, hub, clients, auth, gateway, agents, skills } = this.deps;
     const method = request.method;
     const [, section, id, action, item] = path.split("/");
@@ -245,9 +245,8 @@ export class Admin {
     }
     if (path === "/logout" && method === "POST") {
       note("signed-out");
-      const headers = new Headers({ "content-type": "application/json" });
-      for (const cookie of auth.logout(request)) headers.append("set-cookie", cookie);
-      return new Response(JSON.stringify({ ok: true }), { headers });
+      auth.logout(request);
+      return json({ ok: true });
     }
     if (path === "/key" && method === "POST") {
       if (this.deps.passwordSource) throw new BadRequest(`Change the password in ${this.deps.passwordSource}.`);
@@ -255,10 +254,10 @@ export class Admin {
       const current = typeof input.current === "string" ? input.current : "";
       const next = text(input.key, "The password");
       // Not 401: the session is still fine, and the dashboard treats 401 as logged out.
-      const changed = await auth.changeKey(current, next, address);
-      note(changed ? "password-changed" : "sign-in-failed");
-      if (!changed) return json({ error: "The current password is not right." }, 403);
-      return json({ ok: true });
+      const cookie = await auth.changeKey(current, next, auth.knownBrowser(request) ?? address, secure);
+      note(cookie ? "password-changed" : "sign-in-failed");
+      if (!cookie) return json({ error: "The current password is not right." }, 403);
+      return withCookie(cookie);
     }
     if (path === "/onboarding" && method === "POST") {
       const { sync } = await body(request);
@@ -371,7 +370,7 @@ export class Admin {
       const input = await body(request);
       if (id === "cloudflare" && input.enabled === true && !settings.get("cloudflareTunnel").enabled) {
         if (typeof input.password !== "string" || !input.password) throw new BadRequest("Type your current password.");
-        if (!(await auth.verify(input.password, address))) {
+        if (!(await auth.verify(input.password, auth.knownBrowser(request) ?? address))) {
           note("sign-in-failed");
           return json({ error: "The current password is not right." }, 403);
         }

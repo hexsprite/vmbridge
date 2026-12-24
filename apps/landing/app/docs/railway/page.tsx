@@ -325,7 +325,7 @@ vb opencode`}</Block>
                     It can&apos;t read the skills or <Code>AGENTS.md</Code> on your computer. Upload skills, and paste <Code>AGENTS.md</Code> and{" "}
                     <Code>CLAUDE.md</Code>, under <strong>Skills</strong> in the dashboard.
                   </>,
-                  "Everyone reaches it through Railway's proxy, so all visitors share one limit on failed logins.",
+                  "Everyone reaches it through Railway's proxy, so new browsers share one limit on failed logins. A browser that logged in before has its own.",
                 ]}
               />
             </Section>

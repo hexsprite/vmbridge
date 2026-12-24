@@ -77,6 +77,16 @@ describe("behind a proxy with its own address", () => {
     expect(urls[0]!.url).toStartWith(`https://${name}/pair#token=`);
   });
 
+  test("wrong passwords from other visitors do not keep a browser that logged in before from logging in again", async () => {
+    const login = (key: string, headers: Record<string, string> = {}) => api("/login", { method: "POST", headers, body: JSON.stringify({ key }) });
+    const cookie = (await login(password)).headers.get("set-cookie")!.split(";")[0]!;
+    expect((await api("/logout", { method: "POST", headers: { cookie }, body: "{}" })).headers.get("set-cookie")).toBeNull();
+    // Every visitor has the proxy's address here, whatever its headers say.
+    for (let i = 0; i < 5; i++) expect((await login("wrong password", { "x-real-ip": `203.0.113.${i}` })).status).toBe(401);
+    expect((await login(password, { "x-real-ip": "203.0.113.9" })).status).toBe(429);
+    expect((await login(password, { cookie })).status).toBe(200);
+  });
+
   test("the healthcheck's own name still gets the dashboard page, and other names still get no API", async () => {
     const page = await fetch(`http://127.0.0.1:${bridge.port}/dashboard`, { headers: { host: "healthcheck.railway.app" } });
     expect(page.status).toBe(200);
