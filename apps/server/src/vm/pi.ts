@@ -57,8 +57,10 @@ const changed = changedSince(json(last), mine);
 // A model belongs to its provider.
 const model = ["defaultProvider", "defaultModel"];
 for (const key of changed.some((key) => model.includes(key)) ? [...changed, ...model] : changed) state[key] = mine[key];
-if (changed.length) replace(last, mine);
-return changed.length > 0;`);
+if (changed.length) {
+  save();
+  replace(last, mine);
+}`);
 
 /** Notes in the worktree's folder whether Pi works or waits. Pi tells only its extensions. */
 const extension = `import { writeFileSync } from "node:fs";

@@ -7,10 +7,10 @@ import type { TerminalProgram } from "./terminal-programs.ts";
 /** Answers the first-run questions for a worktree in Claude Code's own state file: the setup is done and the folder is trusted. */
 export const firstRunScript = editJson(`const [worktree] = args;
 const project = state.projects?.[worktree];
-if (state.hasCompletedOnboarding && project?.hasTrustDialogAccepted) return false;
+if (state.hasCompletedOnboarding && project?.hasTrustDialogAccepted) return;
 state.hasCompletedOnboarding = true;
 state.projects = { ...state.projects, [worktree]: { ...project, hasTrustDialogAccepted: true } };
-return true;`);
+save();`);
 
 export const claude: TerminalProgram = {
   kind: "claude",

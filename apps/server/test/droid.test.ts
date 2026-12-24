@@ -197,15 +197,32 @@ test("the last prompt in a worktree is what the user typed, also once Droid's fi
   expect(Math.abs(Date.now() - time)).toBeLessThan(10_000);
 });
 
-test("a conversation without notes counts as one with a prompt, but not one that hooks saw no prompt in", async () => {
-  const { at, box, hook, write } = await prepared();
+test("with hooks off, a conversation the user asked something in still counts and goes on, but not a new one or a helper's", async () => {
+  const { at, box, folder, hook, write } = await prepared();
+  write(`${root}/droid-cli/droid`, '#!/bin/bash\nshift 2; echo "[$*]"\n', 0o700);
   const last = async () => (await programSessions(box, [{ program: droid, worktree }])).get(worktree)!.prompt;
-  write(`${root}/droid/.factory/sessions/${at(worktree).replaceAll("/", "-")}/s1.jsonl`, "{}\n");
-  expect(await last()).toEqual({ text: "", at: expect.any(Number) });
-  hook("SessionStart", { source: "startup", calling_session_id: "s0" }, "startup");
-  expect(await last()).toEqual({ text: "", at: expect.any(Number) });
+  const resumed = () => Bun.spawnSync(["bash", at(`${folder}/start.sh`)], { env: { PATH: process.env.PATH } }).stdout.toString().match(/\[(.*)\]\n$/)![1];
+  let written = Date.now() / 1000 - 60;
+  const conversation = (id: string, first: object, asked: boolean) => {
+    const path = `${root}/droid/.factory/sessions/${at(worktree).replaceAll("/", "-")}/${id}.jsonl`;
+    write(path, [{ type: "session_start", id, ...first }, ...(asked ? [{ type: "message", message: { role: "user" } }] : [])].map((line) => `${JSON.stringify(line)}\n`).join(""));
+    utimesSync(at(path), ++written, written);
+  };
+  conversation("new", {}, false);
+  expect([await last(), resumed()]).toEqual([null, ""]);
+  // It ran before the hooks were turned off.
   hook("SessionStart", { source: "startup" }, "startup");
-  expect(await last()).toBeNull();
+  conversation("older", {}, true);
+  conversation("asked", {}, true);
+  const askedAt = written * 1000;
+  conversation("newer", {}, false);
+  expect([await last(), resumed()]).toEqual([{ text: "", at: askedAt }, "--resume asked"]);
+  conversation("helper", { callingSessionId: "asked" }, true);
+  expect(resumed()).toBe("--resume asked");
+  // What the hooks noted counts more.
+  hook("UserPromptSubmit", { prompt: "hi" });
+  write(`${root}/droid/.factory/sessions/x/s1.jsonl`, "{}\n");
+  expect([(await last())!.text, resumed()]).toEqual(["hi", "--resume s1"]);
 });
 
 describe("installing Droid", () => {
