@@ -51,6 +51,7 @@ const groups: DocsGroup[] = [
       { id: "placement", title: "Where repositories run" },
       { id: "sleep", title: "Sleep and wake" },
       { id: "providers", title: "Providers" },
+      { id: "move", title: "Move to another provider" },
     ],
   },
   {
@@ -441,7 +442,7 @@ bun run compile        # dist/vmbridge
                     <strong>New threads.</strong> Each goes to the least loaded of its project&apos;s VMs with room, as described below.
                   </>,
                   <>
-                    <strong>Running threads stay put.</strong> A thread&apos;s worktree, branch and unpushed changes live on its VM, so it never moves.
+                    <strong>Running threads stay put.</strong> A thread&apos;s worktree, branch and unpushed changes live on its VM, so it stays there.
                     Branch lists show branches from all of a project&apos;s VMs, and a new thread from a branch only one VM has starts on that VM.
                     Extra VMs sleep like any other and are never deleted on their own.
                   </>,
@@ -464,7 +465,7 @@ bun run compile        # dist/vmbridge
                   "New threads and OpenCode worktrees follow the same rules, so a busy repository spreads over up to 4 VMs, including VMs other repositories use.",
                   "If a provider is down or full, a new VM goes to another provider you added, and the thread says so. A repository rule that names a provider is kept to.",
                   "If no VM can be added, the thread runs on the least loaded VM and says it may be slow. VM Bridge tries adding a VM again after 10 minutes.",
-                  "A thread's worktree, branch and unpushed changes live on its VM, so a running thread never moves. A new thread from a branch only one VM has starts on that VM.",
+                  "A thread's worktree, branch and unpushed changes live on its VM, so a thread stays there unless you move the whole VM. A new thread from a branch only one VM has starts on that VM.",
                   "Deleting a VM on the dashboard names every repository on it first.",
                 ]}
               />
@@ -589,6 +590,38 @@ bun run compile        # dist/vmbridge
                   </>,
                   <>
                     <strong>Superserve</strong> has one machine size. Some sizes need a paid plan: 8 and 16 vCPU on <strong>Boat</strong> and <strong>Cubicle</strong>, anything above 4 vCPU, 8 GB on <strong>Freestyle</strong>, and any size but 4 vCPU, 8 GB on <strong>Instabox</strong>. The provider refuses a size the plan does not allow.
+                  </>,
+                ]}
+              />
+            </Section>
+
+            <Section id="move" title="Move to another provider">
+              <p>
+                Your agents, on any cloud, and you can leave whenever you like. Right-click a VM and choose <strong>Move to another provider</strong>, or
+                open its details, then pick where it goes and its size.
+              </p>
+              <List
+                items={[
+                  <>
+                    <strong>What moves.</strong> Everything in <Code>/workspace</Code>: threads, repositories, worktrees, uncommitted and untracked
+                    files, agent sessions, automations, and OpenCode&apos;s data and passwords. T3 Code and OpenCode stay connected as they were.
+                  </>,
+                  <>
+                    <strong>What stays behind.</strong> Tools and files outside <Code>/workspace</Code>. VM Bridge installs T3 and the agents on the new
+                    VM. When its CPU is of another type, <Code>node_modules</Code> folders Git ignores stay behind too, and VM Bridge names the
+                    repositories to install again.
+                  </>,
+                  <>
+                    <strong>While it moves.</strong> VM Bridge refuses to start while an agent works on the VM. Terminals and dev servers stop for the
+                    copy. Messages you send wait, and go out once the move is done. The files pass through VM Bridge, so its connection sets the pace.
+                  </>,
+                  <>
+                    <strong>Before it switches.</strong> VM Bridge compares every file on both VMs, checks that Git sees the same in each repository and
+                    that T3 lists the same threads. If anything fails, or VM Bridge restarts, the old VM goes on as before and the new one is deleted.
+                  </>,
+                  <>
+                    <strong>The old VM.</strong> It stays asleep, unchanged, until you delete it. You pay for both VMs until then. Cubicle&apos;s pay as
+                    you go plan deletes a VM that sleeps for 14 days, whatever VM Bridge does.
                   </>,
                 ]}
               />

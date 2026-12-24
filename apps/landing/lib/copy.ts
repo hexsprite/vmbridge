@@ -145,7 +145,7 @@ export const copy = {
     /** 40 */
     title: "Thirteen supported sandbox providers",
     /** 150 */
-    body: "Use your own accounts and API keys, and add several providers at once.",
+    body: "Your agents, on any cloud, and you can leave whenever you like. Use your own accounts and API keys, with several providers at once.",
   },
 
   /** Screenshots of the dashboard behind four tabs. */
