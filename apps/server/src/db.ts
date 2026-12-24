@@ -56,7 +56,7 @@ function moveLegacySizes() {
   `;
 }
 
-// Append only. Entry N (from 1) runs once, in its own transaction, and is then recorded in the migrations table.
+// Append only. Entry N (from 1) runs once and is then recorded in the migrations table.
 export const migrations = [
   `
   CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -546,7 +546,8 @@ export const migrations = [
 
 /**
  * Brings the schema up to date. `legacyVersion` is the `PRAGMA user_version` older versions tracked migrations with:
- * on the first start with a migrations table, the ones it counts are recorded as done instead of run again.
+ * on the first start with a migrations table, the ones it counts are recorded as done instead of run again. All of them
+ * run in one transaction, so when one fails the database stays as the version before left it, which can still use it.
  */
 export function migrate(db: Sql, legacyVersion = 0) {
   db.exec("CREATE TABLE IF NOT EXISTS migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL)");
@@ -558,10 +559,12 @@ export function migrate(db: Sql, legacyVersion = 0) {
       }
     });
   }
-  for (let next = done(); next < migrations.length; next++) {
-    db.transaction(() => {
+  const first = done();
+  if (first >= migrations.length) return;
+  db.transaction(() => {
+    for (let next = first; next < migrations.length; next++) {
       db.exec(migrations[next]!);
       db.run("INSERT INTO migrations (version, applied_at) VALUES (?, ?)", next + 1, Date.now());
-    });
-  }
+    }
+  });
 }

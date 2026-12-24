@@ -878,7 +878,10 @@ export class Admin {
   private availableUpdate(): BridgeUpdate | null {
     const version = this.deps.update.available();
     if (!version) return null;
-    return { version, how: this.deps.update.how, installing: this.installing, error: this.installError };
+    // An update that was undone restarted VM Bridge, so its reason comes from the database.
+    const undone = this.deps.settings.get("failedUpdate");
+    const error = this.installError ?? (undone?.version === version ? undone.reason : null);
+    return { version, how: this.deps.update.how, installing: this.installing, error };
   }
 
   overview(): Overview {

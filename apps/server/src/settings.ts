@@ -13,7 +13,7 @@ export interface ProviderPreference {
   displayName?: string;
 }
 
-interface SettingValues {
+export interface SettingValues {
   /** Stable T3 environment identity. Never changes once created. */
   bridgeId: string;
   /** Whether first-run onboarding was finished. Until then the dashboard sends you there. */
@@ -67,6 +67,13 @@ interface SettingValues {
   budgetNoticeMonth: number | null;
   /** The latest VM Bridge release seen on GitHub, for the dashboard's update notice. Checked every few hours. */
   latestRelease: { version: string; checkedAt: number } | null;
+  /**
+   * The version that last took requests with this database, how many migrations the database had, and when it stopped:
+   * null while it runs, or when it was killed. An update that fails is undone by it (see apps/cli/src/undo.ts).
+   */
+  served: { version: string; schema: number; until: number | null } | null;
+  /** The update that did not start and was undone, and why, for the dashboard's update notice. */
+  failedUpdate: { version: string; reason: string } | null;
   /** When the database file was last checked for space to give back (see bun/sqlite.ts `compactDatabase`). */
   compactedAt: number | null;
   /** The port T3 clients see for each server found listening on a VM (see gateway/local-servers.ts). */
@@ -120,6 +127,8 @@ const defaults: { [K in keyof SettingValues]: () => SettingValues[K] } = {
   budget: () => ({ monthlyUsd: null, stopAtLimit: false }),
   budgetNoticeMonth: () => null,
   latestRelease: () => null,
+  served: () => null,
+  failedUpdate: () => null,
   compactedAt: () => null,
   previewPorts: () => [],
   terminalOwners: () => [],

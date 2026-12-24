@@ -12,6 +12,7 @@ import { login, openCode, resumeOpenCode } from "./opencode.ts";
 import { placementMcp } from "./placement-mcp.ts";
 import { prepareLink } from "./peer-runs.ts";
 import { forwardPort } from "./port.ts";
+import { previousVersion, saveStartError, undoHere } from "./undo.ts";
 import { update, updateFromDashboard } from "./update.ts";
 import { listVms, newVm, removeVm, sleepVm, wakeVm } from "./vms.ts";
 
@@ -155,11 +156,19 @@ async function run({ awsProvider, ...options }: ReturnType<typeof serverOptions>
     console.log(`Stopping the VM Bridge already running (process ${existing}).`);
     await stopProcess(existing, restartSignal, restartDeadlineMs + 5_000);
   }
-  await ensureKey({ ask: false });
   // The dashboard installs updates only for the background service, which the update starts again. A terminal's VM
   // Bridge would end with nothing to start it, so its dashboard shows `vmbridge update` instead.
   const asService = compiled && (await service.pid()) === process.pid;
-  const server = await start({ ...options, ...(asService ? { installUpdate: updateFromDashboard } : {}) });
+  // An update's first start. The service's is watched by the update itself, and a terminal's undoes the update here.
+  const previous = asService ? null : previousVersion();
+  let server: Awaited<ReturnType<typeof start>>;
+  try {
+    await ensureKey({ ask: false });
+    server = await start({ ...options, ...(asService ? { installUpdate: updateFromDashboard } : {}), ...(previous ? { startWithinMs: 60_000 } : {}) });
+  } catch (error) {
+    if (asService) saveStartError(error);
+    throw previous ? undoHere(previous, error) : error;
+  }
   mkdirSync(dataDir(), { recursive: true, mode: 0o700 });
   writeFileSync(pidFile(), String(process.pid));
   saveAddress(options.host, server.port);

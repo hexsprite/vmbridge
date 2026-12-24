@@ -52,6 +52,14 @@ export function runningPid(): number | null {
   return alive(pid) && isVmBridge(pid) ? pid : null;
 }
 
+/** Where a background service answers on this machine, from the options its command line always has (see service.ts). */
+export function localUrl(pid: number) {
+  const args = Bun.spawnSync(["ps", "-ww", "-p", String(pid), "-o", "args="], { env: childEnv() }).stdout.toString();
+  const host = / --host (\S+)/.exec(args)?.[1] ?? "127.0.0.1";
+  const reached = host === "0.0.0.0" || host === "::" ? "127.0.0.1" : host.includes(":") ? `[${host}]` : host;
+  return `http://${reached}:${/ --port (\d+)/.exec(args)?.[1] ?? defaultPort}/admin/api/auth`;
+}
+
 async function exited(pid: number, ms: number) {
   const deadline = Date.now() + ms;
   while (alive(pid)) {

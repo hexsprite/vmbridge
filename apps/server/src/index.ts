@@ -15,7 +15,8 @@ import { withSecurityHeaders } from "./security-headers.ts";
 import { runJobs } from "./bun/jobs.ts";
 import { bunPasswords } from "./bun/password.ts";
 import { openSocket } from "./bun/socket.ts";
-import { compactDatabase, openDatabase } from "./bun/sqlite.ts";
+import { type BunSql, compactDatabase, openDatabase } from "./bun/sqlite.ts";
+import { migrations } from "./db.ts";
 import { openEncryption } from "./encryption.ts";
 import { openBridge } from "./bridge.ts";
 import { notifyMac } from "./bun/notify.ts";
@@ -50,9 +51,13 @@ export const dataDir = () => process.env.VMBRIDGE_HOME || join(homedir(), ".vmbr
 export const databasePath = (dir = dataDir()) => join(dir, "main.db");
 /** Running as the compiled release binary, not with Bun from source. Only the binary can update itself. */
 export const compiled = Bun.main.startsWith("/$bunfs/") || Bun.main.startsWith("B:/~BUN/");
+export { copyPath, noRoomForCopy, restoreCopy } from "./bun/backups.ts";
+export { inspectDatabase, openDatabase } from "./bun/sqlite.ts";
+export { EncryptionKeyError } from "./encryption.ts";
 export { githubHeaders } from "./github.ts";
 export { checksumFor, isNewer, latestVersion, releaseRepo } from "./release.ts";
 export { tokenExchange } from "./gateway/http.ts";
+export { Settings } from "./settings.ts";
 
 /**
  * Data saved before encryption existed is sealed, until `openEncryption` says that ran. Each table moves in one
@@ -139,14 +144,33 @@ export interface StartOptions {
    * install fails; when it works, this process is stopped before it settles. Without it the dashboard shows the command.
    */
   installUpdate?: () => Promise<void>;
+  /** Fail when VM Bridge does not listen this long after its database is ready. Without it a start may take any time. */
+  startWithinMs?: number;
 }
 
 export async function start(options: StartOptions = {}) {
-  const host = options.host;
   // Read first, so a wrong value stops the start before anything is opened.
   const publicUrl = publicOrigin(options.publicUrl ?? process.env.VMBRIDGE_PUBLIC_URL);
   const dir = options.dir ?? dataDir();
   const db = openDatabase(databasePath(dir));
+  const { startWithinMs } = options;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const tooLong = new Promise<never>((_, reject) => {
+    if (startWithinMs) timer = setTimeout(() => reject(new Error(`It did not start within ${startWithinMs / 1000} seconds.`)), startWithinMs);
+  });
+  try {
+    return await Promise.race([serveBridge(options, publicUrl, dir, db), tooLong]);
+  } catch (error) {
+    // Nothing else closes it, and an update that is undone replaces the file.
+    db.close();
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function serveBridge(options: StartOptions, publicUrl: string | null, dir: string, db: BunSql) {
+  const host = options.host;
   const development = process.env.VMBRIDGE_DEV === "1";
   const dashboard = await openDashboard(development);
   // Set before the bridge calls it, once listening.
@@ -291,6 +315,8 @@ export async function start(options: StartOptions = {}) {
    */
   const listen = async (hostname: string, port: number, viaTunnel: boolean) => {
     const listener = serve(hostname, port, viaTunnel);
+    // Before the first request can arrive: from then on this version may have made VMs only this database knows.
+    settings.set("served", { version, schema: migrations.length, until: null });
     if (development) await fetch(new URL("/dashboard", listener.url)).then((response) => response.arrayBuffer(), () => {});
     return listener;
   };
@@ -375,6 +401,7 @@ export async function start(options: StartOptions = {}) {
       hub.close();
       fleet.close();
       usage.close();
+      settings.set("served", { version, schema: migrations.length, until: Date.now() });
       db.close();
     },
   };

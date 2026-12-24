@@ -1,9 +1,10 @@
 import { Database, type SQLQueryBindings } from "bun:sqlite";
 import { chmodSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
-import { migrate } from "../db.ts";
-import type { Settings } from "../settings.ts";
+import { migrate, migrations } from "../db.ts";
+import type { Settings, SettingValues } from "../settings.ts";
 import type { Sql, SqlValue } from "../sql.ts";
+import { copyBeforeChange } from "./backups.ts";
 
 /** `Sql` on bun:sqlite. Statements are cached by their text, so the core can pass SQL strings freely. */
 export class BunSql implements Sql {
@@ -69,6 +70,26 @@ export function compactDatabase(db: BunSql, settings: Pick<Settings, "get" | "se
   return { before: before * pageSize, after: pages() * pageSize };
 }
 
+/** How many migrations a database has had. 0 for a new one. */
+function schemaVersion(db: BunSql, legacyVersion = 0) {
+  if (!db.one("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'migrations'")) return legacyVersion;
+  return db.one<{ version: number | null }>("SELECT MAX(version) AS version FROM migrations")?.version ?? legacyVersion;
+}
+
+/** How many migrations a database has had, and who last served from it, without changing it as `openDatabase` may. */
+export function inspectDatabase(path: string) {
+  const database = new Database(path, { strict: true });
+  try {
+    const db = new BunSql(database);
+    const { user_version: legacyVersion } = database.query<{ user_version: number }, []>("PRAGMA user_version").get()!;
+    const schema = schemaVersion(db, legacyVersion);
+    const row = schema > 0 ? db.one<{ value: string }>("SELECT value FROM settings WHERE key = 'served'") : undefined;
+    return { schema, served: row ? (JSON.parse(row.value) as SettingValues["served"]) : null };
+  } finally {
+    database.close();
+  }
+}
+
 export function openDatabase(path: string): BunSql {
   if (path !== ":memory:") {
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
@@ -81,6 +102,8 @@ export function openDatabase(path: string): BunSql {
   database.run("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
   const { user_version: legacyVersion } = database.query<{ user_version: number }, []>("PRAGMA user_version").get()!;
   const db = new BunSql(database);
+  const had = schemaVersion(db, legacyVersion);
+  if (path !== ":memory:" && had > 0 && had < migrations.length) copyBeforeChange(database, path);
   migrate(db, legacyVersion);
   return db;
 }

@@ -167,6 +167,12 @@ export default function Docs() {
                 Then run <Code>vmbridge</Code> and open the setup link it prints. To update later, run <Code>vmbridge update</Code>. It
                 only installs programs that GitHub confirms were built by VM Bridge&apos;s own release workflow.
               </p>
+              <p>
+                If the new version does not start within 60 seconds, the version before comes back with its data, and the update says why. The
+                version before is kept as <Code>vmbridge.previous</Code>. Before a new version changes the database, it saves a copy in{" "}
+                <Code>~/.vmbridge/backups</Code>, and the last three stay there. Don&apos;t put one back yourself once the new version has worked:
+                VM Bridge deletes VMs it does not know, so it would delete the ones made since the copy.
+              </p>
               <p>To build from source instead, with Bun 1.4.4 or newer:</p>
               <Block>{`git clone https://github.com/vkpdeveloper/vmbridge
 cd vmbridge

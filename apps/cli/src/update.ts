@@ -1,8 +1,11 @@
-import { readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { constants, copyFileSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { checksumFor, childEnv, compiled, dataDir, isNewer, latestVersion, releaseRepo, version } from "@vmbridge/server";
-import { pidFile, restartSignal, runningPid, stopProcess } from "./process.ts";
+import {
+  checksumFor, childEnv, compiled, databasePath, dataDir, inspectDatabase, isNewer, latestVersion, noRoomForCopy, openDatabase, releaseRepo, Settings, version,
+} from "@vmbridge/server";
+import { localUrl, restartSignal, runningPid, stopProcess } from "./process.ts";
 import { service } from "./service.ts";
+import { clearStartError, previousPath, reasonOf, startError, undoUpdate } from "./undo.ts";
 
 /** The release file for this machine, named as install.sh names it. */
 function releaseFile() {
@@ -30,21 +33,73 @@ export function verifyChecksum(bytes: Uint8Array, sums: string, file: string) {
   }
 }
 
-async function restart(latest: string) {
+const answers = (url: string) =>
+  fetch(url, { redirect: "manual", signal: AbortSignal.timeout(5_000) }).then((response) => response.status < 500, () => false);
+
+/** The background service, as `restart` uses it. Tests bring their own. */
+type Manager = Pick<typeof service, "pid" | "start" | "stop" | "logLocation">;
+
+/**
+ * Restarts VM Bridge on the program an update just put at `program`. When the background service does not answer in
+ * time, the program and database from before the update go back and this throws with the reason. A VM Bridge in a
+ * terminal does the same itself, when it is next started there (see `undoHere`).
+ */
+export async function restart(latest: string, program: string, manager: Manager = service, { answerMs = 60_000, retryMs = 15_000 } = {}) {
   const pid = runningPid();
   if (!pid) return console.log("VM Bridge is not running. Start it with `vmbridge`.");
-  if (pid !== (await service.pid())) {
+  if (pid !== (await manager.pid())) {
     return console.log(`VM Bridge is still running in a terminal (process ${pid}). Run \`vmbridge\` again to restart it with ${latest}.`);
   }
+  // An address that does not answer now, such as one set outside the service's command, can't tell anything later either.
+  const address = localUrl(pid);
+  const url = (await answers(address)) ? address : null;
+
+  /** Whether the service started as another process than `before` and answers. */
+  const started = async (before: number) => {
+    const from = Date.now();
+    while (Date.now() - from < answerMs) {
+      const next = runningPid();
+      if (next && next !== before && (!url || (await answers(url)))) return true;
+      // The service manager tries again after a failure, which can be a passing one.
+      if (startError() && Date.now() - from > retryMs) return false;
+      await Bun.sleep(200);
+    }
+    return false;
+  };
+
+  clearStartError();
   // The service exits cleanly on this signal, so its manager leaves it stopped until it is started again here.
   await stopProcess(pid, restartSignal, 15_000);
-  await service.start();
-  for (let i = 0; i < 300; i++) {
-    const next = runningPid();
-    if (next && next !== pid) return console.log(`VM Bridge restarted with ${latest}.`);
-    await Bun.sleep(100);
+  const before = { version, schema: inspectDatabase(databasePath()).schema, until: Date.now() };
+  let reason = `It did not answer within ${answerMs / 1000} seconds.`;
+  try {
+    await manager.start();
+    if (await started(pid)) return console.log(`VM Bridge restarted with ${latest}.`);
+  } catch (error) {
+    reason = reasonOf(error);
   }
-  console.log(`The background service did not start again. See ${pidFile()} and the service log.`);
+  reason = startError() ?? reason;
+  clearStartError();
+
+  const failed = `VM Bridge ${latest} did not start: ${reason}`;
+  const log = `The service log has more: ${manager.logLocation()}`;
+  // Asked to exit for a restart first, which puts no VMs to sleep. Then the service, whose manager would start it again.
+  const stuck = await manager.pid();
+  if (stuck) await stopProcess(stuck, restartSignal, 15_000);
+  await manager.stop();
+  try {
+    undoUpdate(program, latest, before);
+  } catch (error) {
+    await manager.start();
+    throw new Error(`${failed} ${log}. VM Bridge ${version} could not be put back: ${reasonOf(error)}`);
+  }
+  const message = `${failed} VM Bridge ${version} is back, with its data as it was.`;
+  const db = openDatabase(databasePath());
+  new Settings(db).set("failedUpdate", { version: latest, reason: message });
+  db.close();
+  await manager.start();
+  if (!(await started(stuck ?? pid))) throw new Error(`${message} It did not answer either. ${log}`);
+  throw new Error(`${message} ${log}`);
 }
 
 export async function update({ check }: { check: boolean }) {
@@ -54,6 +109,9 @@ export async function update({ check }: { check: boolean }) {
   const latest = await latestVersion();
   if (!isNewer(latest, version)) return console.log(`VM Bridge ${version} is up to date.`);
   if (check) return console.log(`VM Bridge ${latest} is available (this is ${version}). Install it with \`vmbridge update\`.`);
+
+  const noRoom = noRoomForCopy(databasePath());
+  if (noRoom) throw new Error(`There is no room for a copy of the database, which an update needs in case it fails: ${noRoom}. Nothing was changed.`);
 
   const file = releaseFile();
   const base = `https://github.com/${releaseRepo}/releases/download/v${latest}`;
@@ -73,6 +131,8 @@ export async function update({ check }: { check: boolean }) {
     writeFileSync(next, bytes, { mode: 0o755 });
     const reported = Bun.spawnSync([next, "--version"], { env: childEnv() }).stdout.toString().trim();
     if (reported !== latest) throw new Error("The downloaded VM Bridge does not run on this machine. Nothing was changed.");
+    // A copy, so `vmbridge` is never missing. It costs no space where the disk can share it, as on macOS.
+    copyFileSync(target, previousPath(target), constants.COPYFILE_FICLONE);
     renameSync(next, target);
   } catch (error) {
     if (error instanceof Error && "code" in error && (error.code === "EACCES" || error.code === "EPERM")) {
@@ -83,7 +143,7 @@ export async function update({ check }: { check: boolean }) {
     rmSync(next, { force: true });
   }
   console.log(`Updated VM Bridge from ${version} to ${latest}.`);
-  await restart(latest);
+  await restart(latest, target);
 }
 
 /**
