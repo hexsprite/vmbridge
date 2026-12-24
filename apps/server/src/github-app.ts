@@ -72,8 +72,8 @@ export class GitHubApps {
   private saved?: SavedApp[];
   /** By repository in lower case: the installation that reaches it, or null when none does. */
   private readonly reach = new Map<string, { installation: number | null; at: number }>();
-  /** The tokens each VM has, by installation, with the repositories they cover. */
-  private readonly given = new Map<string, Map<number, AppToken & { names: string }>>();
+  /** The tokens each VM got that still work, the newest last, with the repositories they cover. Replaced ones too: a copy works until it runs out. */
+  private readonly given = new Map<string, (AppToken & { installation: number; names: string })[]>();
   /** One request at a time for each VM, or two at once would each make tokens and VM Bridge would forget one of them. */
   private readonly queues = new Map<string, Promise<unknown>>();
   /** Tokens for VM Bridge's own reads, by installation. */
@@ -264,16 +264,16 @@ export class GitHubApps {
         error = reason;
       }
     }
-    const held = this.given.get(vmId) ?? new Map<number, AppToken & { names: string }>();
+    const held = (this.given.get(vmId) ?? []).filter((token) => fresh(token, 0));
     this.given.set(vmId, held);
     const tokens = await Promise.all(
       [...wanted].map(async ([installation, { app, names }]) => {
         const key = names.map((name) => name.toLowerCase()).sort().join();
-        let token = held.get(installation);
+        let token = held.findLast((entry) => entry.installation === installation);
         if (token?.names !== key || !fresh(token, renewEarlyMs)) {
           try {
-            token = { ...(await this.mint(app, installation, { repositories: names })), names: key };
-            held.set(installation, token);
+            token = { ...(await this.mint(app, installation, { repositories: names })), installation, names: key };
+            held.push(token);
           } catch (reason) {
             // It lacks a repository, or is about to stop working.
             if (token?.names !== key || !fresh(token, renewEarlyMs / 4)) error = reason;
@@ -285,10 +285,10 @@ export class GitHubApps {
     return { tokens: tokens.flat(), missing, error };
   }
 
-  /** Ends the tokens a VM has. Those from before VM Bridge last started are not known, and run out within the hour. */
+  /** Ends every token a VM got. Those from before VM Bridge last started are not known, and run out within the hour. */
   revoke(vmId: string) {
     return this.queued(vmId, async () => {
-      const held = [...(this.given.get(vmId)?.values() ?? [])];
+      const held = this.given.get(vmId) ?? [];
       this.given.delete(vmId);
       await Promise.all(held.map(({ token }) => github("/installation/token", token, { method: "DELETE" }).catch(() => {})));
     });

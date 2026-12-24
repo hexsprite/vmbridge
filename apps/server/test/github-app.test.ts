@@ -138,6 +138,16 @@ describe("tokens for a VM", () => {
     expect(github.covers(other.tokens[0]!.token)).toEqual(["octocat/app"]);
   });
 
+  test("one that was replaced ends too, as the VM may have kept a copy", async () => {
+    await installed("octocat", "octocat/app", "octocat/web");
+    const first = (await apps.vmTokens("vm1", ["octocat/app"])).tokens[0]!.token;
+    const next = (await apps.vmTokens("vm1", ["octocat/app", "octocat/web"])).tokens[0]!.token;
+    // Until then a clone or fetch that started with it can finish.
+    expect(github.covers(first)).toEqual(["octocat/app"]);
+    await apps.revoke("vm1");
+    expect([github.covers(first), github.covers(next)]).toEqual([null, null]);
+  });
+
   test("an app that lost a repository, was uninstalled or deleted is noticed", async () => {
     await installed("octocat", "octocat/app", "octocat/web");
     await apps.vmTokens("vm1", ["octocat/app", "octocat/web"]);

@@ -98,7 +98,7 @@ function Confirm({ vm, onClose }: { vm: VmInfo; onClose: () => void }) {
 }
 
 function Held({ vm, held, overview, onClose }: { vm: VmInfo; held: HeldCredential[]; overview: Overview; onClose: () => void }) {
-  const own = `VM Bridge already replaced the passwords it made for this VM${overview.githubApps.some((app) => app.installed) ? " and ended its GitHub App tokens" : ""}.`;
+  const own = `VM Bridge already replaced the passwords it made for this VM${overview.githubApps.some((app) => app.installed) ? " and ended its GitHub App tokens, which last an hour at most" : ""}.`;
   const action = useAction();
   const ssh = vm.provider === "ssh";
   const trust = () =>
