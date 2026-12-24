@@ -49,7 +49,7 @@ export interface WakeVm extends CreateVm {
   checkpoint: string | null;
 }
 
-/** The machine a VM runs on, for providers whose VMs each run on their own (AWS). */
+/** The machine a VM runs on, for providers that price each VM (AWS, Vast.ai). */
 export interface MachineInfo {
   /** The machine's own name, such as an EC2 instance's Name tag. Null: it has none, and the VM keeps its name. */
   name: string | null;

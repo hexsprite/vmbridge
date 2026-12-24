@@ -3,7 +3,7 @@ import { createHttpClient, type Fetch, type Provider, type SandboxInfo } from "@
 import { sleep } from "../runtime.ts";
 import { sdkDriver } from "./sdk.ts";
 import { forgetHost, sshDir, sshKey, sshProblem, sshReason, sshSandbox, sshTransport, type SshTarget, type Transport } from "./ssh.ts";
-import { required, shape, type ProviderDefinition } from "./types.ts";
+import { required, shape, type MachineInfo, type ProviderDefinition } from "./types.ts";
 
 /**
  * Vast.ai (vast.ai) over its REST API, as a sandbox-sdk provider. Vast.ai rents GPU machines from independent hosts, and
@@ -126,6 +126,12 @@ interface Instance {
   ssh_port?: number | null;
   ports?: Record<string, { HostIp: string; HostPort: string }[]> | null;
   start_date?: number | null;
+  gpu_name?: string | null;
+  cpu_cores_effective?: number | null;
+  /** Dollars per hour while it runs, its disk included. */
+  dph_total?: number | null;
+  /** Dollars per hour for its disk, all a stopped instance pays. */
+  storage_total_cost?: number | null;
 }
 
 interface Offer {
@@ -166,6 +172,8 @@ export type VastProvider = Provider<Record<string, never>, "pause" | "size"> & {
   /** Throws a readable error when the key is refused, or this computer cannot run SSH. */
   verify(): Promise<void>;
   reverse?: Transport["reverse"];
+  /** The rented machine and what its host charges for it. */
+  machine(id: string): Promise<MachineInfo>;
 };
 
 const fail = (message: string, code: ErrorCode, sandboxId?: string) => new SandboxError(message, { code, provider: "vast", sandboxId });
@@ -473,6 +481,18 @@ export function vast(options: VastOptions): VastProvider {
       await json("GET", "/v0/users/current/");
     },
 
+    async machine(id) {
+      const current = await instance(id);
+      const cores = current.cpu_cores_effective ? `, ${Math.floor(current.cpu_cores_effective)} vCPU` : "";
+      return {
+        name: null,
+        machine: `${current.gpu_name ?? "1 GPU"}${cores}`,
+        runningHourly: current.dph_total ?? null,
+        asleepHourly: current.storage_total_cost ?? null,
+        spotCapacity: null,
+      };
+    },
+
     create,
 
     find: async (key) => {
@@ -535,6 +555,6 @@ export const vastProvider: ProviderDefinition = {
 
   open(config) {
     const provider = vast({ apiKey: required(config, "apiKey", "Vast.ai API key"), gpu: config.values.gpu, maxPrice: config.values.maxPrice });
-    return { ...sdkDriver({ id: "vast", provider, sleep: "pause" }), reverse: provider.reverse, verify: provider.verify };
+    return { ...sdkDriver({ id: "vast", provider, sleep: "pause" }), reverse: provider.reverse, verify: provider.verify, machine: provider.machine };
   },
 };

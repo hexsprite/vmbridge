@@ -5,7 +5,7 @@ import { openDatabase } from "../src/bun/sqlite.ts";
 import type { Fleet } from "../src/fleet.ts";
 import { Hub } from "../src/gateway/hub.ts";
 import type { Wire } from "../src/gateway/types.ts";
-import { eurUsd, pricing } from "../src/pricing.ts";
+import { pricing } from "../src/pricing.ts";
 import { Settings } from "../src/settings.ts";
 import { Store } from "../src/store.ts";
 import { Traffic } from "../src/traffic.ts";
@@ -78,7 +78,7 @@ describe("report", () => {
     expect(days[0]!.providers[0]!.estimate).toEqual({ amount: 2 * 0.036, partial: false });
     // boxd bills memory while paused: one hour awake, then 23 asleep.
     const boxd = pricing("boxd").sizes.find((price) => price.size === "2x8")!;
-    const boxdDay = (boxd.runningHourly! + 23 * boxd.asleepHourly!) * eurUsd.rate;
+    const boxdDay = boxd.runningHourly! + 23 * boxd.asleepHourly!;
     expect(days[1]!.providers[1]!.estimate.amount).toBeCloseTo(boxdDay, 6);
     // Matches what the Costs tab totals, in US dollars.
     expect(total.amount).toBeCloseTo(4 * 0.036 + boxdDay, 6);

@@ -22,7 +22,7 @@ export interface VmInterval {
   state: VmUsageState;
   /** URLs of the projects the VM held during it. */
   repos: string[];
-  /** The machine's own price per hour in this state, from providers that price each VM (AWS). Null: published prices. */
+  /** The machine's own price per hour in this state, from providers that price each VM (AWS, Vast.ai). Null: published prices. */
   hourly: number | null;
   machine: string | null;
   startedAt: number;
@@ -38,7 +38,9 @@ export function intervalCost(interval: Pick<VmInterval, "provider" | "size" | "h
     const asleep = estimate(interval.provider, interval.size, 0, asleepMs);
     return { amount: asleep.amount, partial: true };
   }
-  return estimate(interval.provider, interval.size, awakeMs, asleepMs);
+  const published = estimate(interval.provider, interval.size, awakeMs, asleepMs);
+  // Vast.ai's published prices are its cheapest offers. A machine whose own price was not read costs at least that.
+  return interval.provider === "vast" && awakeMs > 0 ? { ...published, partial: true } : published;
 }
 
 /** How long a base snapshot or sleep checkpoint was kept at its provider. */

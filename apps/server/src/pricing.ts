@@ -27,11 +27,11 @@ interface Published {
 
 const asOf = "2026-11-23";
 
-/** Estimates are in US dollars, so euro prices (boxd's) convert at this ECB reference rate. Update it with the prices. */
+/** Estimates are in US dollars, so a price set in euros converts at this ECB reference rate. Update it with the prices. */
 export const eurUsd = {
-  rate: 1.099,
+  rate: 1.0678,
   source: "https://www.ecb.europa.eu/stats/policy_and_exchange_rates/euro_reference_exchange_rates/html/eurofxref-graph-usd.en.html",
-  asOf: "2026-11-20",
+  asOf: "2026-12-23",
 };
 const hoursPerMonth = 730;
 
@@ -75,17 +75,17 @@ const published: Record<ProviderId, Published> = {
     plans: "From $20 a month, all of it paid back as VM time. 8 vCPU machines from $100 a month, 16 vCPU from $250. 7 day trial with a card.",
   },
   boxd: {
-    currency: "EUR",
+    currency: "USD",
     source: "https://boxd.sh/pricing",
-    asOf,
-    running: { vcpuHour: 0.039, gibHour: 0.012 },
+    asOf: "2026-12-24",
+    running: { vcpuHour: 0.047, gibHour: 0.014 },
     // VM Bridge pauses boxd VMs, which is standby: memory in use and disk written are billed.
-    asleep: { gibHour: 0.012 },
-    storageGibMonth: 0.058,
+    asleep: { gibHour: 0.014 },
+    storageGibMonth: 0.000096 * hoursPerMonth,
     sleeping: "Paused VMs pay for memory in use and disk written, not CPU.",
     snapshots: "Not published.",
-    plans: "Pay as you go, €30 credit when a card is added. Up to 100 VMs.",
-    caveat: "boxd bills only busy vCPUs and memory in use, so the estimate is the most it could cost.",
+    plans: "Pay as you go. $5 credit to start and $25 more when a card is added. Up to 100 VMs.",
+    caveat: "boxd bills only busy vCPUs and memory in use, so the estimate is the most it could cost. An account billed in euros pays €0.039 per vCPU and €0.012 per GiB an hour.",
   },
   cubicle: {
     currency: "USD",
@@ -160,15 +160,16 @@ const published: Record<ProviderId, Published> = {
   railway: {
     currency: "USD",
     source: "https://railway.com/pricing",
-    asOf,
-    running: { vcpuHour: 0.00001929 * 3600, gibHour: 0.00001929 * 3600 },
+    asOf: "2026-12-24",
+    // The rates for sandboxes, which are twice those for services. Published per minute.
+    running: { vcpuHour: 0.000926 * 60, gibHour: 0.000463 * 60 },
     // Asleep is a checkpoint and the sandbox is destroyed: no compute. Checkpoint storage is not published.
     asleep: null,
     storageGibMonth: null,
     sleeping: "The sandbox is destroyed, so no compute. Checkpoint storage is not published.",
-    snapshots: "Checkpoints: price not published. 10 to 100 per environment by plan.",
+    snapshots: "Checkpoints: price not published. 1,000 to 10,000 per environment by plan.",
     plans: "Hobby $5 a month with $5 usage included, Pro $20. Trial: $5 credit, 2 vCPU and 2 GB at most.",
-    caveat: "Railway bills CPU actually used, so the estimate is the most it could cost.",
+    caveat: "Railway bills only the CPU and memory in use, so the estimate is the most it could cost.",
   },
   superserve: {
     currency: "USD",
@@ -184,20 +185,21 @@ const published: Record<ProviderId, Published> = {
   vast: {
     currency: "USD",
     source: "https://vast.ai/pricing",
-    asOf: "2026-12-17",
-    running: { perSize: { "4x8": 0.058, "8x16": 0.077, "16x32": 0.121, "32x64": 0.196, "64x128": 0.47 } },
+    asOf: "2026-12-24",
+    // The cheapest offers found by the driver's own search. Costs use each rented machine's price (see Driver.machine).
+    running: { perSize: { "4x8": 0.051, "8x16": 0.077, "16x32": 0.103, "32x64": 0.21, "64x128": 0.367 } },
     asleep: { diskGibHour: 0.2 / hoursPerMonth },
     storageGibMonth: 0.2,
     sleeping: "A stopped VM pays only for its disk, about $0.20 per GB a month (some hosts charge $0.40).",
     snapshots: "Not available.",
     plans: "Prepaid credit, billed per second. At zero credit Vast.ai stops your VMs.",
-    caveat: "Prices are the cheapest offers for any GPU and change by host. Picking a GPU model costs more.",
+    caveat: "These are the cheapest offers for any GPU, and picking a GPU model costs more. Your costs use the price of the machine each VM rented, without its data transfer.",
   },
   bead: {
     currency: "USD",
     source: "https://bead.run/pricing.json",
-    asOf: "2026-12-17",
-    running: { vcpuHour: 0.0045, gibHour: 0.0035 },
+    asOf: "2026-12-24",
+    running: { vcpuHour: 0.004, gibHour: 0.00225 },
     asleep: null,
     storageGibMonth: 0.06,
     sleeping: "Paused VMs pay for retained disk and memory only.",

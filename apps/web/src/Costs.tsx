@@ -75,7 +75,7 @@ function Report({ report, added }: { report: UsageReport; added: string[] }) {
         </div>
         <p className="text-xs text-muted-foreground">
           Estimate from each provider's published prices{asOf && ` as of ${day(asOf)}`}, at full use of each VM's size
-          {report.vms.some((vm) => vm.machine) && ", or from each instance's own price at AWS"}. Storage billed per GiB is not included
+          {report.vms.some((vm) => vm.machine) && ", or from the machine's own price on AWS and Vast.ai"}. Storage billed per GiB is not included
           {report.total.partial && ", and + marks time without a known price"}.
           {report.prices.some((price) => price.currency === "EUR") && ` Euro prices convert at €1 = ${usd(report.eurUsd.rate)}, the European Central Bank rate of ${day(report.eurUsd.asOf)}.`}
         </p>

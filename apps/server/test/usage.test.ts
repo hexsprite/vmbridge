@@ -209,9 +209,13 @@ describe("costs", () => {
   });
 
   test("hourly prices follow the published rates", () => {
-    // boxd: 2 vCPU, 8 GiB at €0.039 and €0.012.
-    expect(hourly("boxd", "2x8")).toBeCloseTo(2 * 0.039 + 8 * 0.012, 6);
-    expect(hourly("boxd", "8x32")).toBeCloseTo(8 * 0.039 + 32 * 0.012, 6);
+    // boxd: 2 vCPU, 8 GiB at $0.047 and $0.014.
+    expect(hourly("boxd", "2x8")).toBeCloseTo(2 * 0.047 + 8 * 0.014, 6);
+    expect(hourly("boxd", "8x32")).toBeCloseTo(8 * 0.047 + 32 * 0.014, 6);
+    // Railway: $40 a vCPU and $20 a GB for a 30 day month.
+    expect(hourly("railway", "2x4")).toBeCloseTo((2 * 40 + 4 * 20) / 720, 4);
+    // bead publishes the whole machine too.
+    expect(hourly("bead", "4x8")).toBeCloseTo(0.034, 6);
     // Boat prices machines flat.
     expect(hourly("boat", "8x16")).toBe(0.072);
     expect(hourly("boat", "16x32")).toBe(0.2);
@@ -221,9 +225,7 @@ describe("costs", () => {
 
   test("estimates charge awake and asleep time in US dollars, and flag asleep time without a price", () => {
     expect(estimate("boat", "4x8", 10 * hour, 100 * hour)).toEqual({ amount: 0.36, partial: false });
-    // boxd publishes euros.
-    expect(pricing("boxd").currency).toBe("EUR");
-    expect(estimate("boxd", "2x8", hour, 2 * hour).amount).toBeCloseTo((2 * 0.039 + 8 * 0.012 + 2 * 8 * 0.012) * eurUsd.rate, 6);
+    expect(estimate("boxd", "2x8", hour, 2 * hour).amount).toBeCloseTo(2 * 0.047 + 8 * 0.014 + 2 * 8 * 0.014, 6);
     expect(estimate("railway", "2x4", hour, hour).partial).toBe(true);
     expect(estimate("railway", "2x4", hour, 0).partial).toBe(false);
   });
@@ -277,6 +279,26 @@ describe("costs", () => {
     expect(unknown.estimate.partial).toBe(true);
   });
 
+  test("a Vast.ai VM costs what its machine does, and at least the cheapest offer while that is unknown", () => {
+    const { store, usage, wake, sleep } = setup();
+    for (const id of ["h100", "unread"]) store.insertVm({ id, provider: "vast", name: id, size: "4x8", state: "provisioning", createdAt: 0 });
+    store.updateVm("h100", { machine: "H100 PCIE, 16 vCPU", runningHourly: 2.5444, asleepHourly: 0.0222 });
+    for (const id of ["h100", "unread"]) {
+      wake(id, 0);
+      sleep(id, 2 * hour);
+    }
+    const { vms } = usage.report(0, 12 * hour, 12 * hour);
+    const costOf = (id: string) => vms.find((vm) => vm.vmId === id)!.estimate;
+    expect(costOf("h100")).toEqual({ amount: expect.closeTo(2 * 2.5444 + 10 * 0.0222, 6), partial: false });
+    expect(costOf("unread")).toEqual({ amount: expect.closeTo(estimate("vast", "4x8", 2 * hour, 10 * hour).amount, 6), partial: true });
+  });
+
+  test("Agent37, listed as the cheapest, has the lowest price at every size it offers", () => {
+    for (const { size, runningHourly } of pricing("agent37").sizes) {
+      for (const provider of providerIds) if (provider !== "agent37") expect(hourly(provider, size) ?? Infinity).toBeGreaterThan(runningHourly!);
+    }
+  });
+
   test("the report totals every provider in one US dollar figure", () => {
     const { usage, addVm, wake, sleep } = setup();
     addVm("a", "boat");
@@ -286,7 +308,7 @@ describe("costs", () => {
     sleep("a", hour);
     sleep("b", hour);
     const report = usage.report(0, hour, hour);
-    expect(report.total.amount).toBeCloseTo(0.036 + hourly("boxd", "2x8")! * eurUsd.rate, 6);
+    expect(report.total.amount).toBeCloseTo(0.036 + hourly("boxd", "2x8")!, 6);
     expect(report.total.partial).toBe(false);
     expect(report.eurUsd).toEqual(eurUsd);
   });

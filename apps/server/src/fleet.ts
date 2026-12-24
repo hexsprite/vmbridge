@@ -616,7 +616,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
   }
 
   /**
-   * Records the VM's own machine, for providers whose VMs each run on their own (AWS), in the background. Its prices can
+   * Records the VM's own machine, for providers that price each VM (AWS, Vast.ai), in the background. Its prices can
    * change on every wake, such as a spot price or a new public address, and usage bills intervals at them (see usage.ts).
    * The VM takes the machine's name when it has one, so it shows as the instance the user knows.
    */
