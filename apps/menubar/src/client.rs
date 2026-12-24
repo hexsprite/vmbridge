@@ -97,7 +97,7 @@ impl Client {
     }
 
     /// Reads the event stream line by line until it ends or `line` returns false. `notifies` tells VM Bridge that this
-    /// app shows its notices, so on the same machine it stops showing them itself.
+    /// app takes care of its notices, so on the same machine it stops showing them itself.
     pub fn events(&self, agent: &Agent, notifies: bool, mut line: impl FnMut(String) -> bool) -> Answer<()> {
         let path = if notifies { "/events?notifies=1" } else { "/events" };
         let response = self.send_with(agent, Method::GET, path, None)?;

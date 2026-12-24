@@ -334,12 +334,14 @@ impl State {
         tx.request_poll();
     }
 
+    /// Whether VM Bridge leaves its notifications on this Mac to this app. Turned off here they stay off, but while macOS
+    /// does not let this app show them, VM Bridge does.
     fn notifies(&self) -> bool {
-        self.saved.notifications() && self.permission == Permission::Allowed
+        !self.saved.notifications() || self.permission == Permission::Allowed
     }
 
     fn notify(&self, index: usize, notice: &Notice) {
-        if !self.notifies() {
+        if !self.saved.notifications() || self.permission != Permission::Allowed {
             return;
         }
         let server = &self.servers[index];
@@ -720,6 +722,22 @@ mod tests {
         };
         assert_eq!(after(|state| state.show_tab(Tab::Settings)), None);
         assert_eq!(after(|state| state.show_vm("vm2".into())).as_deref(), Some("vm2"));
+    }
+
+    #[test]
+    fn vm_bridge_only_notifies_when_the_app_is_on_but_not_allowed_to() {
+        let mut state = State::new(None);
+        for (on, permission, leaves_it_to_the_app) in [
+            (true, Permission::Allowed, true),
+            (true, Permission::Denied, false),
+            (true, Permission::NotDetermined, false),
+            (false, Permission::Allowed, true),
+            (false, Permission::Denied, true),
+        ] {
+            state.saved.set_notifications(on);
+            state.permission = permission;
+            assert_eq!(state.notifies(), leaves_it_to_the_app, "on: {on}, {permission:?}");
+        }
     }
 
     #[test]

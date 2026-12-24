@@ -143,12 +143,12 @@ export class Admin {
   /** The dashboard's install of a new release is running. A second Update click while it runs does nothing. */
   private installing = false;
   private installError: string | null = null;
-  /** Event streams of the menu bar app on this machine that show notices as notifications themselves. */
+  /** Event streams of the menu bar app on this machine that take care of notices: it shows them, or the user turned them off there. */
   private notifiers = 0;
 
   constructor(private readonly deps: AdminDeps) {}
 
-  /** The menu bar app is showing notices on this machine, so VM Bridge need not. */
+  /** The menu bar app takes care of notices on this machine, so VM Bridge must not show them. */
   get notified() {
     return this.notifiers > 0;
   }

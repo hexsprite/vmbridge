@@ -135,7 +135,7 @@ impl Link {
         self.send(Command::Refresh);
     }
 
-    /// Whether this app may show notifications.
+    /// Whether VM Bridge leaves its notifications on this Mac to this app.
     pub fn set_notifies(&self, on: bool) {
         self.send(Command::Notifies(on));
     }
@@ -530,7 +530,7 @@ mod tests {
         while !matches!(next(&events), Event::Notice(_)) {}
         link.set_notifies(false);
         while !matches!(next(&events), Event::Notice(_)) {}
-        // VM Bridge must not go on leaving its notices to an app that stopped showing them.
+        // VM Bridge must not go on leaving its notices to an app that may no longer show them.
         let closed = (0..100).any(|_| {
             thread::sleep(Duration::from_millis(20));
             seen.lock().unwrap().contains(&"closed GET /events?notifies=1".to_owned())

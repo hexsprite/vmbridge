@@ -92,6 +92,9 @@ running on the same Mac, and connects to deployments on Cloudflare, Railway or a
 asks for the dashboard password once and keeps it in the Keychain until you sign out. After an update that changes the
 app, macOS asks whether it may still read that password. Allow it, or type the password in the app again.
 
+While the app is signed in to the VM Bridge on the same Mac, notifications come from the app, and turning them off in
+its settings turns them off. When it is closed, signed out or not allowed to notify, VM Bridge shows them itself.
+
 To build it from source, with [Rust](https://rustup.rs) and Xcode's command line tools, run
 `apps/menubar/bundle.sh --install`.
 
