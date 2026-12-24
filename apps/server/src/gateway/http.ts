@@ -5,6 +5,7 @@ import type { Frame } from "../vm/backend.ts";
 import type { RelayUpgrade } from "./relay.ts";
 import { assetPrefix, bridgeAssetUrl, heldOwner, relayedAsset, uploadPrefix } from "./attachments.ts";
 import type { Commands } from "./exec.ts";
+import { copiesPath, copyRequest, isCopyPart } from "./copies.ts";
 import { bridgeAuth, bridgeScopes, type Hub } from "./hub.ts";
 import { mcpUpPrefix, mcpUpstream } from "./mcp-upstream.ts";
 import { InboundPeers, managerPath, peerPath } from "./inbound-peers.ts";
@@ -227,6 +228,7 @@ export class T3Gateway {
     // T3 desktop probes a random loopback port. A negative answer is expected on a remote
     // machine and must not flag the authenticated device as failing on the dashboard.
     if (path === previewTunnelPath && response.headers.has("x-t3-tunnel-port-refused")) return response;
+    if (response.ok && isCopyPart(path)) return response;
     if (!seen.clientId) {
       // Anyone can send these, so failures are only counted, by path and reason. Pairing logs itself; discovery and
       // preflights are not worth a line. A session check with a bad token answers 200 but is still a refusal.
@@ -347,6 +349,7 @@ export class T3Gateway {
     if (path === "/api/vmbridge/opencode" && this.openCodeWorktrees) return this.openCodeWorktrees(request);
     if (/^\/api\/vmbridge\/vms(\/|$)/.test(path) && this.vms) return this.vms(request);
     if (path === "/api/vmbridge/exec" && request.method === "POST" && this.commands) return this.command(this.commands, request, client.id);
+    if (path.startsWith(copiesPath)) return copyRequest(this.hub, request, url);
     if (/^\/api\/vmbridge\/ports\/\d+$/.test(path) && request.method === "GET") return portRequest(this.hub, this.rpc.localServers, url);
     if (path === "/api/orchestration/shell" && request.method === "GET") return json(this.hub.shell());
     if (path === "/api/projects" && request.method === "GET") {

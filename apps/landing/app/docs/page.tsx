@@ -340,6 +340,7 @@ bun run compile        # dist/vmbridge
                   [<Code key="sleep">vb sleep vm-3f2a1c</Code>, "Saves the VM's threads and puts it to sleep."],
                   [<Code key="rm">vb rm vm-3f2a1c</Code>, "Deletes a VM and its disk, after asking. A script adds --yes."],
                   [<Code key="port">vb port 5173</Code>, "Opens a dev server on a VM at localhost:5173 on this computer."],
+                  [<Code key="cp">vb cp dump.sql vm-3f2a1c:</Code>, "Copies a file to a VM. The other way round, it copies one from it."],
                 ]}
               />
               <List
@@ -354,6 +355,11 @@ bun run compile        # dist/vmbridge
                   <>
                     <Code>vb port</Code> looks on every awake VM. Add a VM&apos;s name when several have a server on that port. When the port is
                     taken on your computer, put a free one in front, as in <Code>vb port 5174:5173</Code>. An open page does not keep its VM awake.
+                  </>,
+                  <>
+                    <Code>vb cp</Code> starts paths on the VM at <Code>/workspace</Code>, or with <Code>~/</Code> at its home folder. It wakes the
+                    VM, keeps the file&apos;s permissions and replaces a file only with <Code>--force</Code>. It copies single files: use Git to move
+                    code.
                   </>,
                   "A VM goes by its name or its ID. When two have the same name, use the ID.",
                   "Every paired device can do this, so remove the ones you no longer use under Devices.",

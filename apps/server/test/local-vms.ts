@@ -24,11 +24,12 @@ export function localVms(dir: string, github: Record<string, string> = {}) {
   const running = new Map<number, { id: string; command: string }>();
   /** What each VM's T3 lists as its threads. */
   const threads = new Map<string, object[]>();
-  const faults = { wake: null as Error | null, wakeMs: 0, destroy: null as Error | null, /** T3 answers nobody. */ t3: false, /** Output comes all at once at the end, as from boxd on Workers. */ atOnce: false };
+  const faults = { wake: null as Error | null, wakeMs: 0, destroy: null as Error | null, /** T3 answers nobody. */ t3: false, /** Output comes all at once at the end, as from boxd on Workers. */ atOnce: false, /** Runs before each file write. */ write: async () => {} };
   let made = 0;
 
   const home = (id: string) => join(dir, id);
-  const local = (id: string, text: string) => vmFolders.reduce((moved, folder) => moved.replaceAll(folder, home(id) + folder), text);
+  /** A path the VM answered is moved already. */
+  const local = (id: string, text: string) => vmFolders.reduce((moved, folder) => moved.replaceAll(home(id) + folder, folder).replaceAll(folder, home(id) + folder), text);
   const save = (path: string, text: string | Uint8Array) => {
     mkdirSync(dirname(path), { recursive: true });
     writeFileSync(path, text);
@@ -168,7 +169,10 @@ export function localVms(dir: string, github: Record<string, string> = {}) {
         if (!existsSync(file)) throw missing();
         return readFileSync(file);
       },
-      write: async (id, path, data) => save(local(id, path), data),
+      async write(id, path, data) {
+        await faults.write();
+        save(local(id, path), data);
+      },
       list: async () => [],
       async stat(id, path) {
         const file = local(id, path);

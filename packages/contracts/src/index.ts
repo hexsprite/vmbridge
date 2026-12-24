@@ -511,6 +511,18 @@ export interface VmPort {
   port: number;
 }
 
+/** How much of a file `vb cp` sends or asks for at once. VM Bridge takes no larger request body. */
+export const copyPartBytes = 2 * 1024 * 1024;
+
+/** One line of what VM Bridge answers `vb cp`. The last one is what was asked for, or the error. */
+export type CopyEvent =
+  | { step: string }
+  | { detail: string }
+  | { error: string }
+  | { file: { size: number; mode: number; sha256: string } }
+  | { to: { id: string; path: string } }
+  | { done: true };
+
 /** Where an installed skill comes from: skills.sh, a folder on the machine running VM Bridge, or the dashboard. */
 export type SkillSource = "skills.sh" | "local" | "upload";
 

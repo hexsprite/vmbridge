@@ -78,6 +78,7 @@ vmbridge sleep <vm> [--force]                     Put a VM to sleep
 vmbridge rm <vm> [--yes] [--force]                Delete a VM
 vmbridge exec [--vm <vm> | --rm] -- <command...>  Run a command on a VM, and exit with its exit code
 vmbridge port [<local port>:]<port> [<vm>]        Reach a web server on a VM at localhost
+vmbridge cp <file> <vm>:<path> [--force]          Copy a file to a VM, or from one with <vm>:<file> <path>
 vmbridge login <pairing link>                     Sign this terminal in to another VM Bridge
 ```
 
@@ -94,6 +95,10 @@ stays awake until it ends. Exit code 125 means VM Bridge could not run it. For p
 `vb port 5173` makes a dev server on port 5173 of an awake VM answer at `localhost:5173`, for programs on this computer
 only, until you press Ctrl+C. When that port is taken here, put a free one in front: `vb port 5174:5173`. When several VMs
 have a server on it, add the VM's name. An open page does not keep its VM awake.
+
+`vb cp build.log vm-3f2a1c:` copies a file to a VM, and `vb cp vm-3f2a1c:app/build.log .` copies one from it. A sleeping VM
+wakes for it. Paths on the VM start at `/workspace`, or with `~/` at its home folder. The copy keeps the file's permissions
+and never replaces a file unless you add `--force`. It copies single files: use Git to move code.
 
 Data lives in `~/.vmbridge` (set `VMBRIDGE_HOME` to move it).
 

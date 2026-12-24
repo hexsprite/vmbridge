@@ -63,7 +63,7 @@ export function wakeError(store: Store, vmId: string, error: unknown) {
 }
 
 /** Wakes a VM, passing on what the wake does. */
-async function wake(fleet: Fleet, store: Store, vmId: string, send: (event: VmActionEvent) => void) {
+export async function wake(fleet: Fleet, store: Store, vmId: string, send: (event: { detail: string }) => void) {
   await fleet.ensureTelling(vmId, (detail) => send({ detail })).catch((error: unknown) => {
     throw wakeError(store, vmId, error);
   });

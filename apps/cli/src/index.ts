@@ -6,6 +6,7 @@ import { compiled, linkManager, dashboardKey, dataDir, defaultPort, start, versi
 import { pidFile, restartSignal, runningPid, saveAddress, stopProcess } from "./process.ts";
 import { protectLog, service, serviceAddresses } from "./service.ts";
 import { exec, failedExit } from "./exec.ts";
+import { copyFile } from "./cp.ts";
 import { login, openCode, resumeOpenCode } from "./opencode.ts";
 import { placementMcp } from "./placement-mcp.ts";
 import { prepareLink } from "./peer-runs.ts";
@@ -36,6 +37,8 @@ Usage:
                                                        spares what runs on it.
   vmbridge exec [--vm <vm> | --rm] -- <command...>     Run a command on a VM, and exit with its exit code
   vmbridge port [<local port>:]<port> [<vm>]           Reach a web server on a VM at localhost on this computer
+  vmbridge cp <file> <vm>:<path> [--force]             Copy a file to a VM, or from one with <vm>:<file> <path>. Paths on a
+                                                       VM start at /workspace. --force replaces a file.
   vmbridge login <pairing link>                        Sign this terminal in to VM Bridge on another machine
 
 exec runs in a new checkout of this repository, on its VM. The checkout is of the current branch as origin has it, so
@@ -289,6 +292,8 @@ async function main() {
     }
     case "port":
       return forwardPort(positionals.slice(1));
+    case "cp":
+      return copyFile(positionals.slice(1), values);
     case "login":
       return login(subcommand);
     case "service":
