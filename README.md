@@ -55,8 +55,10 @@ See [docs/railway.md](docs/railway.md).
 
 1. Run `vmbridge` and open the setup link it prints.
 2. Set a dashboard password, add a provider and sign in your agents.
-3. Under **Settings**, **Devices**, create a pairing link and paste it into T3 Code as a remote
-   environment. For OpenCode, run `vb opencode` in a repository instead.
+3. Scan the last step's QR code with T3 Code, or paste its link there as a remote environment. For
+   OpenCode, run `vb opencode` in a repository instead.
+
+Pair more devices under **Settings**, **Devices**.
 
 ## Commands
 

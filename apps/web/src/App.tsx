@@ -11,7 +11,7 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { useAction } from "@/hooks/use-action";
 import { failingDevices, sinceText } from "@/lib/devices";
 import { cn } from "@/lib/utils";
-import { api, onLoggedOut, useLive, useTick } from "./api.ts";
+import { api, loopback, onLoggedOut, useLive, useTick } from "./api.ts";
 import { Logo } from "./brand.tsx";
 import { Accounts } from "./Accounts.tsx";
 import { BudgetBanner } from "./Budget.tsx";
@@ -87,7 +87,7 @@ export function App() {
 }
 
 // Loopback traffic never leaves the machine, so plain HTTP is only a concern from other addresses.
-const unencrypted = location.protocol === "http:" && !/^(localhost|127(\.\d+){3}|\[::1\])$/.test(location.hostname);
+const unencrypted = location.protocol === "http:" && !loopback;
 
 function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
   const [key, setKey] = useState("");

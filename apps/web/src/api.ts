@@ -32,6 +32,9 @@ export async function api<T>(path: string, options: { method?: string; body?: un
   return value;
 }
 
+/** The browser runs on the machine VM Bridge runs on, as far as its address tells. */
+export const loopback = typeof location !== "undefined" && /^(localhost|127(\.\d+){3}|\[::1\])$/.test(location.hostname);
+
 const trafficLimit = 300;
 
 /** How long to wait before opening the event stream again after each failure in a row. */

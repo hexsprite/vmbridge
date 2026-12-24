@@ -273,7 +273,8 @@ bun run compile        # dist/vmbridge
 
             <Section id="pair" title="Pair T3 Code">
               <p>
-                Under <strong>Settings</strong>, <strong>Devices</strong>, name the device and create a pairing link. In T3 Code, add a remote environment and paste the link.
+                The last step of onboarding shows a pairing link and its QR code. For more devices, name each one under{" "}
+                <strong>Settings</strong>, <strong>Devices</strong> and create a link. In T3 Code, add a remote environment and paste the link.
               </p>
               <List
                 items={[

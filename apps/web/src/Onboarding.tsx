@@ -1,17 +1,19 @@
 import { useEffect, useRef, useState, type ComponentProps, type CSSProperties, type ReactNode } from "react";
 import { flushSync } from "react-dom";
 import { HugeiconsIcon } from "@hugeicons/react";
-import { ComputerTerminal01Icon, GithubIcon, LinkSquare02Icon, Loading03Icon, MagicWand01Icon, Plug01Icon, Robot01Icon, SquareLock02Icon, Tick02Icon } from "@hugeicons/core-free-icons";
-import type { GitHubAccount, LocalSkill, Overview } from "@vmbridge/contracts";
+import { ComputerTerminal01Icon, GithubIcon, LaptopIcon, LinkSquare02Icon, Loading03Icon, MagicWand01Icon, Plug01Icon, Robot01Icon, SquareLock02Icon, Tick02Icon } from "@hugeicons/core-free-icons";
+import type { CreatedPairing, GitHubAccount, LocalSkill, Overview } from "@vmbridge/contracts";
 import { Button } from "@/components/ui/button";
 import { Field, FieldDescription, FieldError, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { useAction } from "@/hooks/use-action";
 import { cn } from "@/lib/utils";
-import { api, useLive } from "./api.ts";
+import { api, loopback, useLive, useTick } from "./api.ts";
 import { AgentLogo, Logo, ProviderLogo } from "./brand.tsx";
 import { agentNames, AgentSection, githubTokenHint, githubTokenUrl, Providers, ProviderStatus } from "./Accounts.tsx";
+import { CopyButton } from "./CopyButton.tsx";
+import { PairingLinks } from "./Devices.tsx";
 
 const steps = [
   { id: "password", label: "Password", icon: SquareLock02Icon },
@@ -19,13 +21,14 @@ const steps = [
   { id: "agents", label: "Agents", icon: Robot01Icon },
   { id: "github", label: "GitHub", icon: GithubIcon },
   { id: "sync", label: "Skills", icon: MagicWand01Icon },
+  { id: "pair", label: "Device", icon: LaptopIcon },
 ] as const;
 type Step = (typeof steps)[number]["id"] | "done";
 const order: Step[] = [...steps.map((step) => step.id), "done"];
 
 /**
- * First run: a password, a VM provider, agent sign-ins, GitHub and skill sync, one screen each. The password needs the setup
- * code from the terminal's link; every later step needs the session it starts. `onChanged` reloads the login state.
+ * First run: a password, a VM provider, agent sign-ins, GitHub, skill sync and a first device, one screen each. The password
+ * needs the setup code from the terminal's link; every later step needs the session it starts. `onChanged` reloads the login state.
  */
 export function Onboarding({ hasPassword, onChanged }: { hasPassword: boolean; onChanged: () => Promise<void> }) {
   const [step, setStep] = useState<Step>(hasPassword ? "provider" : "password");
@@ -305,6 +308,8 @@ function PasswordStep({ onDone }: { onDone: () => void }) {
 function LiveSteps({ step, go, onFinish }: { step: Exclude<Step, "password">; go: (step: Step) => void; onFinish: () => Promise<void> }) {
   const { overview } = useLive();
   const [sync, setSync] = useState(true);
+  // Kept here, so going back and forth between steps does not make a link each time.
+  const [link, setLink] = useState<ShownLink | null>(null);
   if (step === "provider") return <ProviderStep overview={overview} onNext={() => go("agents")} />;
   // Later steps are only reachable once the overview has loaded.
   if (!overview) return null;
@@ -316,9 +321,10 @@ function LiveSteps({ step, go, onFinish }: { step: Exclude<Step, "password">; go
   if (step === "agents") return <AgentsStep overview={overview} back={back("provider")} onNext={() => go("github")} />;
   if (step === "github") return <GitHubStep account={overview.github} back={back("agents")} onNext={() => go("sync")} />;
   if (step === "sync") {
-    if (!overview.machine) return <UploadLaterStep back={back("github")} onNext={() => go("done")} />;
-    return <SyncStep overview={overview} sync={sync} onSync={setSync} back={back("github")} onNext={() => go("done")} />;
+    if (!overview.machine) return <UploadLaterStep back={back("github")} onNext={() => go("pair")} />;
+    return <SyncStep overview={overview} sync={sync} onSync={setSync} back={back("github")} onNext={() => go("pair")} />;
   }
+  if (step === "pair") return <PairStep overview={overview} link={link} onLink={setLink} back={back("sync")} onNext={() => go("done")} />;
   return <Done overview={overview} sync={sync} onOpen={onFinish} />;
 }
 
@@ -471,7 +477,7 @@ function UploadLaterStep({ back, onNext }: { back: ReactNode; onNext: () => void
         <>
           {back}
           <ActionButton type="submit" busy={finish.busy}>
-            Finish
+            Continue
           </ActionButton>
         </>
       }
@@ -511,7 +517,7 @@ function SyncStep({
         <>
           {back}
           <ActionButton type="submit" busy={finish.busy}>
-            Finish
+            Continue
           </ActionButton>
         </>
       }
@@ -542,6 +548,111 @@ function SyncStep({
   );
 }
 
+interface ShownLink {
+  created: CreatedPairing;
+  /** When to replace it, on this browser's clock. */
+  until: number;
+}
+
+/** Pairs the first device. The link is made as the step shows, and replaced while it still shows when it runs out. */
+function PairStep({
+  overview,
+  link,
+  onLink,
+  back,
+  onNext,
+}: {
+  overview: Overview;
+  link: ShownLink | null;
+  onLink: (link: ShownLink) => void;
+  back: ReactNode;
+  onNext: () => void;
+}) {
+  const now = useTick(5_000);
+  const create = useAction();
+  const connected = overview.clients.find((client) => client.lastConnectedAt !== null);
+  // A terminal signed in with `vb login` or `vb opencode` is paired, but never holds a connection open.
+  const paired = connected ?? overview.clients[0];
+  const created = link && link.until > now ? link.created : null;
+
+  const createLink = () =>
+    void create.run(async () => {
+      const next = await api<CreatedPairing>("/pairing", { body: { name: "First device" } });
+      // Only how long it lasts counts, since the server's clock can differ. Replaced a little early, so one shown always works.
+      onLink({ created: next, until: Date.now() + next.link.expiresAt - next.link.createdAt - 15_000 });
+    });
+  // A tab left open in the background waits, instead of making a link every 15 minutes.
+  const needsLink = !paired && !created && !document.hidden;
+  useEffect(() => {
+    if (needsLink) createLink();
+  }, [needsLink]);
+
+  const isConnected = connected !== undefined;
+  useEffect(() => {
+    if (!isConnected) return;
+    // Long enough to read that it connected.
+    const timer = setTimeout(onNext, 1_500);
+    return () => clearTimeout(timer);
+  }, [isConnected]);
+
+  // The address this browser uses reaches VM Bridge from this computer.
+  const loginUrl = created && (created.urls.find((option) => new URL(option.url).origin === location.origin) ?? created.urls[0])?.url;
+
+  return (
+    <StepFrame
+      title="Connect T3 Code"
+      actions={
+        <>
+          {back}
+          <ActionButton variant={paired ? "default" : "outline"} onClick={onNext}>
+            {paired ? "Continue" : "Skip"}
+          </ActionButton>
+        </>
+      }
+    >
+      {paired ? (
+        <div key="paired" role="status" className="pop-in flex items-center gap-3 rounded-xl border p-4 sm:p-5">
+          <HugeiconsIcon icon={LaptopIcon} className="size-5 shrink-0 text-muted-foreground" strokeWidth={1.75} />
+          <span className="min-w-0 flex-1 truncate font-medium">{paired.name}</span>
+          <span className="flex items-center gap-2 text-success">
+            {connected ? "Connected" : "Paired"}
+            <HugeiconsIcon icon={Tick02Icon} className="size-5 shrink-0" strokeWidth={2.25} />
+          </span>
+        </div>
+      ) : (
+        <div key="link">
+          {created && <PairingLinks key={created.link.id} created={created} />}
+          {create.error && (
+            <div className="flex flex-col items-start gap-3">
+              <FieldError>{create.error}</FieldError>
+              <Button variant="outline" size="lg" className="h-10 px-4" disabled={create.busy} onClick={createLink}>
+                Try again
+              </Button>
+            </div>
+          )}
+        </div>
+      )}
+      {!connected && (
+        <section className="flex flex-col gap-3">
+          <h2 className="font-medium">{paired ? "OpenCode" : "Or use OpenCode"}</h2>
+          <p className="text-muted-foreground">{loopback || paired ? "Run this in a repository." : "On a computer with VM Bridge installed, run these in a repository."}</p>
+          {!loopback && !paired && loginUrl && <Command text={`vb login "${loginUrl}"`} />}
+          <Command text="vb opencode" />
+        </section>
+      )}
+    </StepFrame>
+  );
+}
+
+function Command({ text }: { text: string }) {
+  return (
+    <div className="flex items-center gap-2 rounded-lg border bg-muted/30 py-1 pr-1 pl-3">
+      <code className="min-w-0 flex-1 truncate font-mono text-xs text-muted-foreground">{text}</code>
+      <CopyButton value={text} label="Copy command" />
+    </div>
+  );
+}
+
 function SkillsIcon() {
   return (
     <span className="grid size-7 shrink-0 place-items-center rounded-md bg-accent text-muted-foreground ring-1 ring-white/10">
@@ -553,6 +664,7 @@ function SkillsIcon() {
 function Done({ overview, sync, onOpen }: { overview: Overview; sync: boolean; onOpen: () => Promise<void> }) {
   const provider = overview.providers.find((entry) => entry.isDefault) ?? overview.providers[0];
   const agents = overview.agents.filter((profile) => profile.inUse);
+  const device = overview.clients.find((client) => client.lastConnectedAt !== null) ?? overview.clients[0];
   // The setup panel turns into the dashboard's.
   const open = () => {
     if (!document.startViewTransition) return void onOpen();
@@ -597,6 +709,7 @@ function Done({ overview, sync, onOpen }: { overview: Overview; sync: boolean; o
       ),
     },
     { label: "Skills", value: !overview.machine ? <span className="text-muted-foreground">Add them under Skills</span> : sync ? "Synced to every VM" : "Off" },
+    { label: "Device", value: device ? <span className="truncate">{device.name}</span> : <span className="text-muted-foreground">Not paired yet</span> },
   ];
 
   return (

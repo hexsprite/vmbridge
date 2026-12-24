@@ -151,7 +151,8 @@ function Pair({ clients, links, onCreated }: { clients: ClientInfo[]; links: Pai
 // Addresses that reach this machine from anywhere come first, so the QR a phone scans works off the local network too.
 const reach: AddressKind[] = ["public", "cloudflare", "worker", "tailscale-https", "tailscale-dns", "tailscale", "lan", "local"];
 
-function PairingLinks({ created }: { created: CreatedPairing }) {
+/** A new link's addresses, QR code and text to copy. Setup shows it too. */
+export function PairingLinks({ created }: { created: CreatedPairing }) {
   const [selected, setSelected] = useState(() => created.urls.toSorted((a, b) => reach.indexOf(a.kind) - reach.indexOf(b.kind))[0]?.url ?? "");
   const url = created.urls.find((option) => option.url === selected);
   return (
@@ -160,7 +161,7 @@ function PairingLinks({ created }: { created: CreatedPairing }) {
         Link for <span className="text-foreground">{created.link.name}</span>. Works once, for 15 minutes. Scan it with T3 Code, or copy it into a remote environment.
       </FieldDescription>
       <div className="flex flex-col gap-5 sm:flex-row">
-        <RadioGroup value={selected} onValueChange={setSelected} aria-label="Address" className="min-w-0 flex-1 gap-1.5">
+        <RadioGroup value={selected} onValueChange={setSelected} aria-label="Address" className="min-w-0 flex-1 content-start gap-1.5">
           {created.urls.map((option) => (
             <label
               key={option.url}
