@@ -2,18 +2,34 @@
 # Builds "VM Bridge.app", the menu bar app, into apps/menubar/target.
 #   ./bundle.sh            build it
 #   ./bundle.sh --install  build it, copy it to ~/Applications and open it
-# CODESIGN_IDENTITY picks a signing identity. Without one the app is signed ad hoc, and macOS asks about its saved
-# password again after each new build.
+#   ./bundle.sh --release  build it for both kinds of Mac, and zip it for a GitHub release
+# CODESIGN_IDENTITY picks a signing identity. Without one, and for a release, the app is signed ad hoc, and macOS asks
+# about its saved password again after each new build.
 set -eu
 cd "$(dirname "$0")"
 
 version="$(sed -n 's/.*"version": "\([^"]*\)".*/\1/p' ../../package.json | head -1)"
-cargo build --release --locked
+# What the app is made of, for the CLI to tell whether a release changed it. Only commits count, not edits.
+trees="$(git rev-parse HEAD:./ HEAD:../web/src/assets)"
+source="$(printf '%s' "$trees" | git hash-object --stdin)"
+
+if [ "${1:-}" = --release ]; then
+  identity=-
+  binary=target/vmbridge-menubar
+  rustup target add aarch64-apple-darwin x86_64-apple-darwin
+  cargo build --release --locked --target aarch64-apple-darwin --target x86_64-apple-darwin
+  lipo -create -output "$binary" \
+    target/aarch64-apple-darwin/release/vmbridge-menubar target/x86_64-apple-darwin/release/vmbridge-menubar
+else
+  identity="${CODESIGN_IDENTITY:--}"
+  binary=target/release/vmbridge-menubar
+  cargo build --release --locked
+fi
 
 app="target/VM Bridge.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-cp target/release/vmbridge-menubar "$app/Contents/MacOS/VM Bridge"
+cp "$binary" "$app/Contents/MacOS/VM Bridge"
 cp assets/AppIcon.icns "$app/Contents/Resources/"
 cat > "$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -30,11 +46,17 @@ cat > "$app/Contents/Info.plist" <<EOF
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>
+  <key>VMBridgeSource</key><string>$source</string>
 </dict>
 </plist>
 EOF
-codesign --force --options runtime --sign "${CODESIGN_IDENTITY:--}" "$app"
+codesign --force --options runtime --sign "$identity" "$app"
 echo "Built $PWD/$app ($version)"
+
+if [ "${1:-}" = --release ]; then
+  ditto -c -k --keepParent "$app" target/vmbridge-menubar-darwin.zip
+  echo "Zipped $PWD/target/vmbridge-menubar-darwin.zip"
+fi
 
 if [ "${1:-}" = --install ]; then
   mkdir -p "$HOME/Applications"
