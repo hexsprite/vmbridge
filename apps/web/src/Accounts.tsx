@@ -553,6 +553,7 @@ function GitHub({ overview }: { overview: Overview }) {
             variant="outline"
             size="lg"
             className="h-9"
+            disabled={action.busy}
             onClick={() => {
               action.setError(null);
               setForm({ kind: "add" });

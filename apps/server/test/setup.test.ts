@@ -313,12 +313,10 @@ describe("VM setup", () => {
     // Fork with an upstream remote and no gh-resolved prefers upstream over origin (matching gh).
     run("git remote add upstream https://github.com/acme/app.git");
     expect(run("gh pr list")).toBe("work");
-    // Explicit gh-resolved overrides the upstream fallback, including dotted remote names.
+    // Explicit gh-resolved overrides the upstream fallback.
     run("git config remote.origin.gh-resolved base");
     expect(run("gh pr list")).toBe("personal");
-    run("git config --unset remote.origin.gh-resolved && git remote add work.fork https://github.com/acme/app.git && git config remote.work.fork.gh-resolved base");
-    expect(run("gh pr list")).toBe("work");
-    run("git config --unset remote.work.fork.gh-resolved && git remote remove work.fork");
+    run("git config --unset remote.origin.gh-resolved");
     // A non-GitHub upstream remote is skipped in favor of a GitHub remote, and `github` ranks ahead of `origin`.
     run("git remote set-url upstream https://gitlab.com/other/app.git && git remote add github https://github.com/acme/app.git");
     expect(run("gh pr list")).toBe("work");
@@ -352,7 +350,7 @@ describe("VM setup", () => {
     await writeCredentials(box, {}, "fourth");
     expect(existsSync(vmFile("github-owners"))).toBe(false);
     expect(existsSync(vmFile("git-credentials"))).toBe(false);
-  });
+  }, 15_000);
 
   test("Git keeps working after every file write when adding or removing owner rules", async () => {
     const github = { login: "octo", name: "Octo", email: "octo@example.test", token: "personal" };

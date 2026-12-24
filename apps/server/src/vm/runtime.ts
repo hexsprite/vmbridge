@@ -333,7 +333,7 @@ checkout_repo() {
         resolved="\${resolved#base:}"
         if owner_from_repo "$resolved" >/dev/null; then printf '%s' "$resolved"; return 0; fi ;;
     esac
-  done < <(git config --get-regexp '^remote\\..*\\.gh-resolved$' 2>/dev/null)
+  done < <(git config --get-regexp '^remote\\.[^.]+\\.gh-resolved$' 2>/dev/null)
   for remote in upstream github origin; do
     url=$(git remote get-url "$remote" 2>/dev/null)
     if [ -n "$url" ] && owner_from_repo "$url" >/dev/null; then printf '%s' "$url"; return 0; fi
