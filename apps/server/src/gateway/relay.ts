@@ -2,6 +2,8 @@
 export interface ViewerSocket {
   send(data: string | Uint8Array): unknown;
   sendText?(data: string): unknown;
+  /** What it still has to send, in bytes. Workers cannot tell. */
+  getBufferedAmount?(): number;
   close(code?: number, reason?: string): void;
 }
 
@@ -9,6 +11,8 @@ export interface ViewerSocket {
 export interface Viewer {
   opened(socket: ViewerSocket): void;
   received(data: string | ArrayBuffer | Uint8Array): void;
+  /** Some of what waited for the client was sent. Workers never say so. */
+  drained(): void;
   closed(): void;
 }
 

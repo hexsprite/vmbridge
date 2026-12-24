@@ -119,9 +119,18 @@ export function localT3(home: (vm: string) => string) {
     opened(socket: ServerWebSocket<LocalSocket>) {
       if (!("tcp" in socket.data)) return;
       const { tcp } = socket.data;
+      tcp.on("data", (bytes) => {
+        // Compressed for whoever takes it, as T3 does.
+        socket.send(bytes, true);
+        // T3 waits here too. Bun would drop what goes past its limit.
+        if (socket.getBufferedAmount() > 1024 * 1024) tcp.pause();
+      });
       // T3 ends a tunnel when either side does.
-      tcp.on("data", (bytes) => void socket.send(bytes)).on("end", () => socket.close(1000)).on("error", () => socket.close(1011));
+      tcp.on("end", () => socket.close(1000)).on("error", () => socket.close(1011));
       tcp.resume();
+    },
+    drained(socket: ServerWebSocket<LocalSocket>) {
+      if ("tcp" in socket.data) socket.data.tcp.resume();
     },
     closed(socket: ServerWebSocket<LocalSocket>) {
       if ("tcp" in socket.data) socket.data.tcp.destroy();

@@ -178,7 +178,9 @@ export class Backend {
     for (const [key, value] of query) url.searchParams.set(key, value);
     url.searchParams.set("wsTicket", ((await ticket.json()) as { ticket: string }).ticket);
     try {
-      return await this.openSocket(url, this.preview.headers ?? {}, timeoutMs);
+      // Not compressed, or a pause would not hold: Bun keeps what a compressed read still had, and hands all of it over
+      // once it goes on, however often it is paused again. That can be over 100 MB (see `tunnelRelay`).
+      return await this.openSocket(url, this.preview.headers ?? {}, timeoutMs, undefined, false);
     } catch (error) {
       throw new Error(`Cannot open ${path} on VM ${this.vmId}: ${error instanceof Error ? error.message : String(error)}`);
     }

@@ -56,7 +56,9 @@ export function localVms(dir: string, github: Record<string, string> = {}) {
       return answer === null ? new Response(null, { status: 404 }) : answer;
     },
     websocket: {
+      perMessageDeflate: true,
       open: native.opened,
+      drain: native.drained,
       close: native.closed,
       message(socket, raw) {
         if ("tcp" in socket.data) return void socket.data.tcp.write(raw);

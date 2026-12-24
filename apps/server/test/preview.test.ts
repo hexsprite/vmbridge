@@ -264,6 +264,8 @@ function fakeT3Server(listening: number[] = [], upload?: (request: Request) => P
         return new Response(url.search, { headers: { "set-cookie": "private", "content-disposition": "attachment; filename=test.txt" } });
       }
       if (url.pathname === "/api/preview/tunnel" && url.searchParams.get("wsTicket") === "vm-media-ticket") {
+        // A pause does not hold compressed data back (see `Backend.media`).
+        expect(request.headers.get("sec-websocket-extensions")).toBeNull();
         if (!listening.includes(Number(url.searchParams.get("port")))) return new Response(null, { status: 404, headers: { "x-t3-tunnel-port-refused": "1" } });
         return bun.upgrade(request, { data: { url } }) ? undefined : new Response(null, { status: 400 });
       }
@@ -707,6 +709,34 @@ describe("loopback tunnel", () => {
         stop();
       }
     });
+  });
+
+  test("reads no more from the VM while a slow client has enough to take in", () => {
+    const calls: string[] = [];
+    const vm = Object.assign(new EventTarget(), {
+      isPaused: false,
+      pause: () => (calls.push("pause"), (vm.isPaused = true)),
+      resume: () => (calls.push("resume"), !(vm.isPaused = false)),
+      send: () => {},
+      close: () => void calls.push("close"),
+    });
+    let waiting = 0;
+    const { viewer, end } = tunnelRelay(vm as unknown as WebSocket, () => {});
+    viewer.opened({ send: () => 1, getBufferedAmount: () => waiting, close: () => {} });
+    const arrives = () => vm.dispatchEvent(new MessageEvent("message", { data: new Uint8Array([1]) }));
+    arrives();
+    expect(calls).toEqual([]);
+    waiting = 2 * 1024 * 1024;
+    arrives();
+    viewer.drained();
+    expect(calls).toEqual(["pause"]);
+    waiting = 1024;
+    viewer.drained();
+    viewer.drained();
+    expect(calls).toEqual(["pause", "resume"]);
+    // Paused, the VM's side would never see that it was closed.
+    end(1000, "");
+    expect(calls).toEqual(["pause", "resume", "resume", "close"]);
   });
 
   test("ends rather than leave out bytes a slow client has no room for", () => {

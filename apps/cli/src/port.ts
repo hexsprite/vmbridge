@@ -7,8 +7,13 @@ import { ask } from "./opencode.ts";
 const usage = "Usage: vb port [<local port>:]<port> [<VM name or ID>]";
 /** VM Bridge takes a tunnel ticket for 5 minutes. */
 const ticketMs = 4 * 60_000;
-/** How much may wait to be sent before this stops reading the local side. */
+/** How much may wait for one side before this stops reading the other. */
 const mostWaiting = 1024 * 1024;
+/**
+ * How often this tells VM Bridge that it is there. VM Bridge ends a connection it heard nothing from for 2 minutes, and
+ * gets no answer to its own question while the local side takes its time.
+ */
+const pingMs = 30_000;
 /**
  * How long a tunnel may stay quiet once the local side has sent all it will. A WebSocket cannot say that only one side is
  * done, so the VM's server never learns it, and may keep a connection open that nobody uses.
@@ -46,16 +51,26 @@ function join(local: Socket, url: URL, ended: (reason: string) => void) {
     const tunnel = new WebSocket(url);
     tunnel.binaryType = "arraybuffer";
     let quiet: ReturnType<typeof setTimeout> | undefined;
+    let ping: ReturnType<typeof setInterval> | undefined;
+    const close = () => {
+      // While it is paused, it would not see the other side close.
+      tunnel.resume();
+      tunnel.close();
+    };
     tunnel.onmessage = ({ data }: MessageEvent<string | ArrayBuffer>) => {
       quiet?.refresh();
       local.write(typeof data === "string" ? data : new Uint8Array(data));
+      if (local.writableLength > mostWaiting) tunnel.pause();
     };
+    local.on("drain", () => tunnel.resume());
     tunnel.onclose = tunnel.onerror = () => resolve(false);
     tunnel.onopen = () => {
       resolve(true);
       tunnel.onerror = null;
+      ping = setInterval(() => tunnel.ping(), pingMs);
       tunnel.onclose = ({ code, reason }) => {
         clearTimeout(quiet);
+        clearInterval(ping);
         if (code === 1000) return local.end();
         // Cut off. Whoever connected must not take what came for all there is.
         local.resetAndDestroy();
@@ -71,9 +86,10 @@ function join(local: Socket, url: URL, ended: (reason: string) => void) {
           local.resume();
         }, 10);
       });
-      local.on("end", () => (quiet = setTimeout(() => tunnel.close(), quietMs)));
-      local.on("close", () => tunnel.close());
-      if (local.destroyed) tunnel.close();
+      // Not while the local side still takes in what came.
+      local.on("end", () => (quiet = setTimeout(() => (local.writableLength ? quiet!.refresh() : close()), quietMs)));
+      local.on("close", close);
+      if (local.destroyed) close();
       else local.resume();
     };
   });
