@@ -16,7 +16,10 @@ pub fn password(origin: &str) -> Option<String> {
     }
 }
 
+/// Replaces the old entry rather than changing it: macOS lets only the app that made an entry read it without asking, and
+/// after an update that is the old one.
 pub fn save_password(origin: &str, password: &str) {
+    forget_password(origin);
     if let Err(error) = Credentials::system().write_account(APP_ID, origin, password.as_bytes()) {
         eprintln!("vmbridge: could not save the password: {error}");
     }

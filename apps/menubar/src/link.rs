@@ -15,6 +15,8 @@ use crate::saved;
 /// How long to wait before each try in a row to connect again. The last repeats.
 const RETRIES: [u64; 5] = [3, 5, 10, 15, 30];
 const POLL: Duration = Duration::from_secs(5);
+/// How long the saved password may take before the user is asked to type it.
+const KEYCHAIN: Duration = Duration::from_secs(2);
 /// VM Bridge sends something at least every 25 seconds, so a stream silent this long is dead, as after the Mac slept.
 const SILENT: Duration = Duration::from_secs(60);
 
@@ -44,6 +46,8 @@ enum Command {
 
 enum Message {
     Command(Command),
+    /// The password in the Keychain. It comes late when macOS asks the user first, as after an update.
+    Saved(Option<String>),
     /// A line of the event stream with this number.
     Line(u64, String),
     Ended(u64),
@@ -60,7 +64,8 @@ enum Next {
 }
 
 /// A server's password in the Keychain. Signing out deletes it at once, even while the connection's thread waits for an
-/// answer, and a sign-in that was still under way then does not save it again.
+/// answer, and a sign-in that was still under way then does not save it again. Each change has its own thread, as it waits
+/// while macOS asks the user about any password.
 struct Kept {
     origin: String,
     wanted: AtomicBool,
@@ -68,16 +73,16 @@ struct Kept {
 }
 
 impl Kept {
-    fn save(&self, password: &str) {
-        let _changing = self.changing.lock().unwrap_or_else(PoisonError::into_inner);
-        if self.wanted.load(Ordering::Relaxed) {
-            saved::save_password(&self.origin, password);
-        }
+    fn wanted(&self) -> bool {
+        self.wanted.load(Ordering::Relaxed)
     }
 
-    fn delete(&self) {
-        let _changing = self.changing.lock().unwrap_or_else(PoisonError::into_inner);
-        saved::forget_password(&self.origin);
+    fn change(self: &Arc<Self>, change: impl FnOnce(&Self) + Send + 'static) {
+        let kept = self.clone();
+        thread::spawn(move || {
+            let _changing = kept.changing.lock().unwrap_or_else(PoisonError::into_inner);
+            change(&kept);
+        });
     }
 }
 
@@ -137,11 +142,9 @@ impl Link {
 
     fn forget(&self) {
         self.kept.wanted.store(false, Ordering::Relaxed);
-        let kept = self.kept.clone();
-        // The Keychain may take a moment, and this is the main thread.
-        thread::spawn(move || {
-            if !kept.wanted.load(Ordering::Relaxed) {
-                kept.delete();
+        self.kept.change(|kept| {
+            if !kept.wanted() {
+                saved::forget_password(&kept.origin);
             }
         });
     }
@@ -169,7 +172,11 @@ struct Worker {
 
 impl Worker {
     fn run(mut self) {
-        self.password = saved::password(&self.client.origin);
+        let (origin, messages) = (self.client.origin.clone(), self.messages.clone());
+        thread::spawn(move || messages.send(Message::Saved(saved::password(&origin))));
+        if !self.wait(Some(KEYCHAIN)) {
+            return;
+        }
         let mut failures = 0;
         loop {
             let started = self.stream;
@@ -212,7 +219,12 @@ impl Worker {
                     self.forget();
                     return true;
                 }
-                Ok(Message::Command(Command::Refresh)) if pause.is_some() => return true,
+                Ok(Message::Saved(Some(password))) if self.password.is_none() && self.kept.wanted() => {
+                    self.password = Some(password);
+                    self.typed = false;
+                    return true;
+                }
+                Ok(Message::Saved(None) | Message::Command(Command::Refresh)) if pause.is_some() => return true,
                 Ok(Message::Command(Command::Notifies(on))) => self.notifies = on,
                 Ok(Message::Command(Command::Close)) => {
                     self.forget();
@@ -247,13 +259,20 @@ impl Worker {
             };
             match self.client.login(&password) {
                 Ok(()) if self.typed => {
-                    self.kept.save(&password);
+                    self.kept.change(move |kept| {
+                        if kept.wanted() {
+                            saved::save_password(&kept.origin, &password);
+                        }
+                    });
                     self.typed = false;
                 }
                 Ok(()) => {}
                 Err(Failure::Refused(401, _)) => {
                     self.password = None;
-                    self.kept.delete();
+                    // The saved one may still be right when this one was typed.
+                    if !self.typed {
+                        self.kept.change(|kept| saved::forget_password(&kept.origin));
+                    }
                     (self.report)(Event::SignedOut(Some("That password is not right.".into())));
                     return Next::Idle;
                 }
@@ -308,7 +327,7 @@ impl Worker {
                     }
                 }
                 Ok(Message::Ended(number)) if number == stream => return Next::Retry,
-                Ok(Message::Line(..) | Message::Ended(_)) => {}
+                Ok(Message::Line(..) | Message::Ended(_) | Message::Saved(_)) => {}
                 Ok(Message::Command(command)) => match command {
                     Command::SignOut => {
                         self.forget();
@@ -470,7 +489,11 @@ mod tests {
         assert!(matches!(next(&events), Event::Log(_)));
         assert!(matches!(next(&events), Event::Online));
         assert!(matches!(next(&events), Event::Notice(notice) if notice.title == "fern is up"));
-        assert_eq!(saved::password(&origin).as_deref(), Some("right"));
+        let saved = (0..100).any(|_| {
+            thread::sleep(Duration::from_millis(20));
+            saved::password(&origin).as_deref() == Some("right")
+        });
+        assert!(saved);
         assert!(seen.lock().unwrap().contains(&"GET /events?notifies=1".to_owned()));
 
         // The app starts again, with only the saved password.
@@ -479,6 +502,24 @@ mod tests {
         link.sign_out();
         while !matches!(next(&events), Event::SignedOut(None)) {}
         assert_eq!(saved::password(&origin), None);
+    }
+
+    #[test]
+    fn a_saved_password_that_comes_late_signs_in_unless_the_user_signed_out() {
+        let (origin, _) = bridge();
+        let (link, events) = open(&origin, false);
+        assert!(matches!(next(&events), Event::SignedOut(None)));
+        // macOS asked the user first, who typed a wrong password meanwhile.
+        link.sign_in("wrong".into());
+        assert!(matches!(next(&events), Event::SignedOut(Some(_))));
+        let late = || link.messages.send(Message::Saved(Some("right".into()))).unwrap();
+        late();
+        assert!(matches!(next(&events), Event::Overview(_)));
+
+        link.sign_out();
+        while !matches!(next(&events), Event::SignedOut(None)) {}
+        late();
+        assert!(events.recv_timeout(Duration::from_millis(300)).is_err());
     }
 
     #[test]
