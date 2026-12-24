@@ -19,11 +19,11 @@ export function localVms(dir: string, github: Record<string, string> = {}) {
   const vms = new Map<string, SandboxInfo>();
   /** What the provider was asked to do, such as "sleep vm1". */
   const events: string[] = [];
-  /** Process groups running now, by VM. */
-  const running = new Map<number, string>();
+  /** Process groups running now. */
+  const running = new Map<number, { id: string; command: string }>();
   /** What each VM's T3 lists as its threads. */
   const threads = new Map<string, object[]>();
-  const faults = { wake: null as Error | null, wakeMs: 0, destroy: null as Error | null, /** T3 answers nobody. */ t3: false };
+  const faults = { wake: null as Error | null, wakeMs: 0, destroy: null as Error | null, /** T3 answers nobody. */ t3: false, /** Output comes all at once at the end, as from boxd on Workers. */ atOnce: false };
   let made = 0;
 
   const home = (id: string) => join(dir, id);
@@ -109,7 +109,7 @@ export function localVms(dir: string, github: Record<string, string> = {}) {
       stderr: "pipe",
       detached: true,
     });
-    running.set(child.pid, id);
+    running.set(child.pid, { id, command: input.command });
     let stopped = false;
     const stop = () => {
       stopped = true;
@@ -121,6 +121,7 @@ export function localVms(dir: string, github: Record<string, string> = {}) {
     input.signal?.addEventListener("abort", stop, { once: true });
     const read = async (stream: "stdout" | "stderr") => {
       const decoder = new TextDecoder();
+      if (faults.atOnce) return input.onChunk({ stream, text: await child[stream].text() });
       for await (const bytes of child[stream]) input.onChunk({ stream, text: decoder.decode(bytes, { stream: true }) });
     };
     await Promise.all([read("stdout"), read("stderr"), child.exited]);
@@ -149,7 +150,7 @@ export function localVms(dir: string, github: Record<string, string> = {}) {
       events.push(`destroy ${id}`);
       if (faults.destroy) throw faults.destroy;
       vms.delete(id);
-      for (const [pid, vm] of running) if (vm === id) process.kill(-pid, "SIGKILL");
+      for (const [pid, entry] of running) if (entry.id === id) process.kill(-pid, "SIGKILL");
       rmSync(home(id), { recursive: true, force: true });
     },
     exec,

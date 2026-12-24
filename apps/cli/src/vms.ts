@@ -40,8 +40,11 @@ export function vmTable(vms: DeviceVm[]) {
 
 /** One line on stderr that says what happens now, replaced as it goes on. Only in a terminal, so scripts get none. */
 export function progress(out: NodeJS.WriteStream = process.stderr) {
+  let shown = false;
   const show = (text: string) => {
-    if (out.isTTY) out.write(`\r\x1b[2K${text.slice(0, (out.columns || 80) - 1)}`);
+    if (!out.isTTY || (!shown && !text)) return;
+    out.write(`\r\x1b[2K${text.slice(0, (out.columns || 80) - 1)}`);
+    shown = text !== "";
   };
   let step = "";
   return {

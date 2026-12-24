@@ -69,7 +69,7 @@ export async function login(link: string | undefined) {
   console.log(`Signed in to VM Bridge at ${url.origin}.`);
 }
 
-function git(args: string[], cwd?: string) {
+export function git(args: string[], cwd?: string) {
   const result = Bun.spawnSync(["git", ...args], { cwd, stderr: "pipe" });
   return result.success ? result.stdout.toString().trim() : null;
 }
@@ -125,7 +125,7 @@ export async function ask(path: string, init: RequestInit) {
 }
 
 /** This repository's folder, its `origin` and its branch. */
-function repository() {
+export function repository() {
   const root = git(["rev-parse", "--show-toplevel"]);
   if (!root) throw new Error("Run this inside a git repository.");
   const remote = git(["remote", "get-url", "origin"], root);

@@ -73,12 +73,19 @@ vmbridge new [--provider <id>] [--size <id>]      Make a VM
 vmbridge wake <vm>                                Wake a VM, by its name or ID
 vmbridge sleep <vm> [--force]                     Put a VM to sleep
 vmbridge rm <vm> [--yes] [--force]                Delete a VM
+vmbridge exec [--vm <vm> | --rm] -- <command...>  Run a command on a VM, and exit with its exit code
 vmbridge login <pairing link>                     Sign this terminal in to another VM Bridge
 ```
 
 `ls`, `new`, `wake`, `sleep` and `rm` take `--json` for scripts. They wait until the VM is ready, asleep or gone,
 and exit with 1 when that failed, with the reason on stderr. `sleep` and `rm` refuse while an agent works on the VM,
 unless you add `--force`. Every paired device can use them.
+
+`vb exec -- bun test` runs `bun test` on this repository's VM, in a new checkout of your current branch as `origin` has
+it, so push first. Its output and exit code are the command's. `--vm` runs it on a VM you name, in `/workspace`, and `--rm`
+on a new VM that is deleted afterwards. The command gets no input, its output has to be text, and Ctrl+C stops it. The VM
+stays awake until it ends. Exit code 125 means VM Bridge could not run it. For pipes, run a shell:
+`vb exec -- sh -c 'bun test | tail'`.
 
 Data lives in `~/.vmbridge` (set `VMBRIDGE_HOME` to move it).
 

@@ -40,6 +40,7 @@ const groups: DocsGroup[] = [
       { id: "pair", title: "Pair T3 Code" },
       { id: "opencode", title: copy.opencode.title },
       { id: "terminal", title: "VMs from a terminal" },
+      { id: "exec", title: "Run a command on a VM" },
     ],
   },
   {
@@ -321,6 +322,35 @@ bun run compile        # dist/vmbridge
                   </>,
                   "A VM goes by its name or its ID. When two have the same name, use the ID.",
                   "Every paired device can do this, so remove the ones you no longer use under Devices.",
+                ]}
+              />
+            </Section>
+
+            <Section id="exec" title="Run a command on a VM">
+              <p>
+                <Code>vb exec</Code> runs one command on a VM and gives back its output and exit code, so a script can use a VM as if the command ran
+                here.
+              </p>
+              <Command text="vb exec -- bun test" />
+              <Table
+                head={["Command", "Where it runs"]}
+                rows={[
+                  [<Code key="repo">vb exec -- bun test</Code>, "On this repository's VM, made when there is none, in a new checkout of your current branch."],
+                  [<Code key="vm">vb exec --vm vm-3f2a1c -- df -h</Code>, "On the VM you name, in /workspace."],
+                  [<Code key="rm">vb exec --rm -- bun test</Code>, "On a new VM, deleted once the command ends. In a repository it gets a checkout too."],
+                ]}
+              />
+              <List
+                items={[
+                  "The checkout has your branch as origin has it, so push first. It is removed afterwards, unless the command left changes in it that are not pushed.",
+                  <>
+                    Everything after <Code>--</Code> reaches the command as you wrote it. For pipes and other shell syntax, run a shell:{" "}
+                    <Code>{"vb exec -- sh -c 'bun test | tail'"}</Code>.
+                  </>,
+                  "The command has the environment variables and sign-ins your agents have there. It gets no input, and its output has to be text.",
+                  "Ctrl+C stops it. So does a lost connection, or VM Bridge stopping.",
+                  "A command can run for up to 24 hours. Its VM stays awake until it ends, then sleeps after the idle time as usual.",
+                  "Exit code 125 means VM Bridge could not run the command, or not to its end. Any other is the command's own.",
                 ]}
               />
             </Section>

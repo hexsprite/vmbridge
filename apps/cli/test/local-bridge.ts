@@ -28,8 +28,7 @@ export async function localBridge(options: { github?: (dir: string) => Record<st
   settings.set("defaultProvider", "boxd");
   settings.set("t3Version", "1.0.0");
   const { token } = new Clients(db).createLink("Terminal");
-  const starting = () => start({ dir: data, host: "127.0.0.1", port: 0 });
-  let bridge = await starting();
+  const bridge = await start({ dir: data, host: "127.0.0.1", port: 0 });
   const origin = () => `http://127.0.0.1:${bridge.port}`;
 
   /** Starts the real CLI, with no terminal. */
@@ -50,11 +49,11 @@ export async function localBridge(options: { github?: (dir: string) => Record<st
 
   let cookie = "";
   /** A request as the dashboard sends it. */
-  const dashboard = async (path: string, body: object) => {
-    const send = (to: string, content: object) =>
-      fetch(`${origin()}/admin/api${to}`, { method: "POST", headers: { origin: origin(), cookie, "content-type": "application/json" }, body: JSON.stringify(content) });
+  const dashboard = async (path: string, body: object, method = "POST") => {
+    const send = (to: string, content: object, method = "POST") =>
+      fetch(`${origin()}/admin/api${to}`, { method, headers: { origin: origin(), cookie, "content-type": "application/json" }, body: JSON.stringify(content) });
     if (!cookie) cookie = (await send("/login", { key: password })).headers.get("set-cookie")!.split(";")[0]!;
-    return send(path, body);
+    return send(path, body, method);
   };
 
   return {

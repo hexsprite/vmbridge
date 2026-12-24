@@ -5,6 +5,7 @@ import { parseArgs } from "node:util";
 import { compiled, linkManager, dashboardKey, dataDir, defaultPort, start, version } from "@vmbridge/server";
 import { pidFile, restartSignal, runningPid, stopProcess } from "./process.ts";
 import { protectLog, service, serviceAddresses } from "./service.ts";
+import { exec, failedExit } from "./exec.ts";
 import { login, openCode, resumeOpenCode } from "./opencode.ts";
 import { placementMcp } from "./placement-mcp.ts";
 import { prepareLink } from "./peer-runs.ts";
@@ -32,7 +33,13 @@ Usage:
   vmbridge sleep <vm> [--force]                        Put a VM to sleep. --force does so while something runs on it.
   vmbridge rm <vm> [--yes] [--force]                   Delete a VM. --yes does not ask first, and --force neither asks nor
                                                        spares what runs on it.
+  vmbridge exec [--vm <vm> | --rm] -- <command...>     Run a command on a VM, and exit with its exit code
   vmbridge login <pairing link>                        Sign this terminal in to VM Bridge on another machine
+
+exec runs in a new checkout of this repository, on its VM. The checkout is of the current branch as origin has it, so
+push first. With --vm it runs on that VM instead, in /workspace, and with --rm on a new VM that is deleted afterwards.
+The command gets no input, and its output has to be text. Ctrl+C stops it. Exit code ${failedExit} means VM Bridge could not
+run it. For pipes and other shell syntax, run a shell: vb exec -- sh -c 'bun test | tail'
 
 ls, new, wake, sleep and rm take --json to print JSON. They exit with 1 when they fail, and say why on stderr.
 
@@ -212,8 +219,9 @@ async function stop() {
 }
 
 async function main() {
-  const { values, positionals } = parseArgs({
+  const { values, positionals, tokens } = parseArgs({
     allowPositionals: true,
+    tokens: true,
     options: {
       host: { type: "string" },
       port: { type: "string" },
@@ -228,6 +236,8 @@ async function main() {
       yes: { type: "boolean", short: "y" },
       provider: { type: "string" },
       size: { type: "string" },
+      vm: { type: "string" },
+      rm: { type: "boolean" },
       "enable-aws-provider": { type: "boolean" },
       help: { type: "boolean", short: "h" },
       version: { type: "boolean", short: "v" },
@@ -269,6 +279,11 @@ async function main() {
       return sleepVm(positionals.slice(1), values);
     case "rm":
       return removeVm(positionals.slice(1), values);
+    case "exec": {
+      // Everything after `--` is the command's, its own options too.
+      const end = tokens.find(({ kind }) => kind === "option-terminator")?.index ?? Infinity;
+      return exec(process.argv.slice(2).slice(end + 1), values);
+    }
     case "login":
       return login(subcommand);
     case "service":
@@ -298,6 +313,7 @@ async function main() {
 main().catch((error: unknown) => {
   // It may quote a VM, whose control characters would act on this terminal.
   console.error((error instanceof Error ? error.message : String(error)).replace(/[^\P{Cc}\n]/gu, ""));
-  process.exit(1);
+  // Set apart from what a command on a VM can answer.
+  process.exit(process.argv[2] === "exec" ? failedExit : 1);
 });
 

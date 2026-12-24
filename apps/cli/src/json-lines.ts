@@ -1,4 +1,4 @@
-/** VM Bridge sends at least an empty line every 15 seconds, so after this long without one the connection is dead. */
+/** VM Bridge sends at least an empty line every few seconds, so after this long without one the connection is dead. */
 const silenceMs = 60_000;
 
 /** The events of an answer in JSON lines, each as it comes. */
