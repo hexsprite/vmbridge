@@ -210,11 +210,15 @@ export const installOpenCodeCli = `if ! ${cliReady}; then
     ${openCodeCli} --version 2>/dev/null | grep -qxF "opencode v${openCodeCliVersion}" ||
       npm install -g --prefix ${openCodeDir}/cli --cache ${openCodeDir}/npm-cache --no-audit --no-fund --loglevel=error @opencode/cli@${openCodeCliVersion} >&2 || exit 1
     printf %s ${openCodeCliVersion} > ${checkedCli}
+    rm -rf ${openCodeDir}/npm-cache
   ) 9>${openCodeDir}/cli.lock
 fi`;
 
 /** An agent CLI's npm package at the version this VM Bridge release installs. */
 const agentPackage = (name: keyof typeof agents.dependencies) => `${name}@${agents.dependencies[name]}`;
+
+/** npm's cache for what VM Bridge installs, apart from the user's own. Hundreds of MB, and of no use once it is installed. */
+const npmCache = `${root}/npm-cache`;
 
 /**
  * Idempotent: installs Node when missing, the exact `t3` version, the agent CLIs, gh, and Git access. Connecting skips
@@ -282,7 +286,7 @@ setsid nohup bash -c ${quote(installOpenCodeCli)} > ${openCodeDir}/install.log 2
 # version pinned here, as after an update from T3, stays. T3 goes first, on its own: its npm launcher downloads T3's
 # runtime on first use, which takes about as long as installing the agent CLIs, so that download runs beside their npm
 # install rather than during a request.
-npm_install() { npm install -g --prefix "$root/npm" --no-audit --no-fund --loglevel=error "$@"; }
+npm_install() { npm install -g --prefix "$root/npm" --cache ${npmCache} --no-audit --no-fund --loglevel=error "$@"; }
 installed="$(node -p "require('$root/npm/lib/node_modules/t3/package.json').version" 2>/dev/null || true)"
 [ "$installed" = "$version" ] || npm_install "t3@$version"
 # Tried twice: the launcher does not resume a download cut off partway, and the second try starts it over.
@@ -307,6 +311,7 @@ if [ \${#agents[@]} -gt 0 ]; then
   fi
 fi
 mkdir -p "$root/codex" "$root/claude"
+rm -rf ${npmCache}
 wait "$t3_pid"
 [ -z "\${gh_pid:-}" ] || wait "$gh_pid"
 
@@ -373,6 +378,9 @@ for (const name of old) {
 
 /** Fails when it could not tell what to remove. */
 export const removeOldT3 = `node -e ${quote(removeOldT3Script)} ${t3Versions} ${root}/npm/lib/node_modules/t3/package.json`;
+
+/** Frees what only VM Bridge put on the VM and can download again. It writes nothing, so it works on a full disk. */
+export const clearCaches = `rm -rf ${npmCache} ${openCodeDir}/npm-cache; [ ! -r ${root}/env ] || . ${root}/env; ${removeOldT3}`;
 
 // Sets only VMBRIDGE_ variables, which the dashboard cannot: assigning a name the env file exported would change it for T3
 // and its agents, and a value set in the dashboard would change the script.
@@ -491,7 +499,7 @@ export function credentialsFingerprint(credentials: VmCredentials, encryption: E
 }
 
 /** Installs the OpenCode CLI unless the VM has it. Its output goes to stderr, as stdout is for reports. */
-const installOpenCode = `command -v opencode >/dev/null || npm install -g --prefix ${root}/npm --no-audit --no-fund --loglevel=error ${agentPackage("opencode-ai")} >&2`;
+const installOpenCode = `command -v opencode >/dev/null || { npm install -g --prefix ${root}/npm --cache ${npmCache} --no-audit --no-fund --loglevel=error ${agentPackage("opencode-ai")} >&2 && rm -rf ${npmCache}; }`;
 
 /**
  * Writes a file atomically, creating its folder, from base64 on stdin. Its temporary file gets a new name every time:

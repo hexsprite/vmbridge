@@ -147,7 +147,7 @@ describe("highest use over the last week", () => {
   test("each reading of an awake VM counts, and stays once it sleeps", async () => {
     const { store } = setup();
     const box = { run: async () => ({ exitCode: 0, stdout: output() }) };
-    const fleet = Object.assign(new EventEmitter(), { box: () => box as typeof box | undefined, connected: () => ["a"] });
+    const fleet = Object.assign(new EventEmitter(), { box: () => box as typeof box | undefined, connected: () => ["a"], diskRead: () => {} });
     const stats = new Stats(fleet as unknown as Fleet, store);
     await stats.sampleAll();
     fleet.box = () => undefined;

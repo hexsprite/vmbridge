@@ -1024,6 +1024,74 @@ describe("waking", () => {
     expect(calls).toEqual([]);
   });
 
+  /** A VM whose disk is full until `room` says its caches are cleared, or for good. */
+  async function fullDisk(room: boolean) {
+    const context = setup();
+    const { fleet, box, events } = context;
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    await fleet.sleep(vm.id);
+    events.length = 0;
+    let full = true;
+    const cleared: string[] = [];
+    const run = box.run.bind(box);
+    box.run = (async (command: string, options?: { stdin?: string }) => {
+      if (command.startsWith("rm -rf /workspace/.vmbridge/npm-cache")) {
+        cleared.push(command);
+        full = !room;
+        return ok();
+      }
+      if (command.includes("du -xk")) return ok("home /home/user\n2097152\t/workspace/app/node_modules");
+      if (full && command === "bash -s") return { ...failed, stderr: "mktemp: failed to create file via template: No space left on device" };
+      return run(command, options);
+    }) as Box["run"];
+    return { ...context, vm, cleared };
+  }
+
+  test("a full disk is cleared of VM Bridge's own caches, and the wake tried once more", async () => {
+    const { fleet, vm, cleared, events } = await fullDisk(true);
+    const details: string[] = [];
+    fleet.on("wakeDetail", (_, detail) => details.push(detail));
+    await fleet.ensure(vm.id);
+    expect(cleared).toHaveLength(1);
+    expect(events).toEqual(["wake"]);
+    expect(details).toContain("Disk full, clearing VM Bridge's caches");
+  });
+
+  test("a disk still full says so, names the largest folders and puts the VM back to sleep", async () => {
+    const { fleet, vm, cleared, events, store } = await fullDisk(false);
+    await expect(fleet.ensure(vm.id)).rejects.toThrow("Disk full. Largest folders: /workspace/app/node_modules (2.0 GB)");
+    expect(cleared).toHaveLength(1);
+    expect(events).toEqual(["wake", "sleep"]);
+    expect(store.vm(vm.id)).toMatchObject({ state: "error", error: "Disk full. Largest folders: /workspace/app/node_modules (2.0 GB)" });
+  });
+
+  test("another failure is not tried again, and clears nothing", async () => {
+    const { fleet, vm, box, calls } = await fullDisk(true);
+    const run = box.run.bind(box);
+    let setups = 0;
+    box.run = (async (command: string, options?: { stdin?: string }) => {
+      if (command === "bash -s") return setups++, { ...failed, stderr: "npm error 503" };
+      if (command.startsWith("df ")) return ok("/dev/vda 8000000 1000000 7000000 13% /workspace\n");
+      return run(command, options);
+    }) as Box["run"];
+    await expect(fleet.ensure(vm.id)).rejects.toThrow("npm error 503");
+    expect(setups).toBe(1);
+    expect(calls.filter((command) => command.startsWith("rm -rf"))).toEqual([]);
+  });
+
+  test("low disk space is told once, and again only after there was clear room", async () => {
+    const { fleet } = setup();
+    const vm = await fleet.create();
+    const notices: string[] = [];
+    fleet.on("notice", ({ title, body }) => notices.push(`${title}. ${body}`));
+    const free = (gb: number) => fleet.diskRead(vm.id, { total: 20 * 2 ** 30, used: (20 - gb) * 2 ** 30 });
+    for (const gb of [5, 2.4, 2, 3.2, 2.9]) free(gb);
+    expect(notices).toEqual([`${vm.name} is low on disk space. 2.4 GB is free. New threads go to other VMs until it has 3 GB.`]);
+    for (const gb of [4.5, 1]) free(gb);
+    expect(notices).toHaveLength(2);
+  });
+
   test("T3 refusing a request is told apart from the socket dropping", async () => {
     const { fleet, t3 } = setup();
     const backend = await fleet.ensure((await fleet.create()).id);

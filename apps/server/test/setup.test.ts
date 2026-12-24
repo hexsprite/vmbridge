@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Box } from "../src/providers/index.ts";
 import agents from "../src/vm/agents/package.json" with { type: "json" };
-import { prepareVm, removeOldT3, settledRelease, setupStamp, startT3, t3Port, type VmCredentials } from "../src/vm/runtime.ts";
+import { clearCaches, prepareVm, removeOldT3, settledRelease, setupStamp, startT3, t3Port, type VmCredentials } from "../src/vm/runtime.ts";
 
 // A curl that logs every URL and answers only GitHub CLI release downloads, with a fake gh of the asked version,
 // and only when GH_DOWNLOADS is set, and nodejs.org from the folder NODE_DIST. Everything else fails, as GitHub's API
@@ -354,6 +354,30 @@ describe("VM setup", () => {
     expect(replaced.codexAuth).toBeNull();
     expect(readFileSync(vmFile("codex/auth.json"), "utf8")).toBe(auth("2026-01-03T00:00:00Z"));
     expect(readdirSync(vmFile("codex"))).toEqual(["auth.json"]);
+  });
+
+  test("npm's cache for VM Bridge's installs is its own, and goes once they are done", async () => {
+    // An npm that fills the cache it is told to use, as the real one does.
+    const npm = readFileSync(join(dir, "bin", "npm"), "utf8");
+    writeFileSync(join(dir, "bin", "npm"), npm.replace("  shift\n", '  [ "$1" != --cache ] || { mkdir -p "$2"; echo package > "$2/file"; }\n  shift\n'));
+    await prepareVm(box, "1.0.0", { opencodeApiKey: "opencode-secret" }, "fingerprint");
+    const installs = log("npm.log");
+    expect(installs.length).toBeGreaterThan(2);
+    for (const line of installs) expect(line).toContain(` --cache ${vmFile("")}`);
+    expect(existsSync(vmFile("npm-cache"))).toBe(false);
+  });
+
+  test("clearing the caches leaves the user's own npm cache and everything else", async () => {
+    await prepareVm(box, "1.0.0", {}, "fingerprint");
+    for (const folder of [".npm/_cacache", ".vmbridge/npm-cache/_cacache", ".vmbridge/opencode/npm-cache/_cacache", ".vmbridge/opencode/v2/data"]) {
+      mkdirSync(join(dir, folder), { recursive: true });
+    }
+    const before = readdirSync(vmFile("")).filter((name) => name !== "npm-cache").toSorted();
+    await box.run(clearCaches);
+    expect(readdirSync(vmFile("")).toSorted()).toEqual(before);
+    expect(existsSync(vmFile("opencode/npm-cache"))).toBe(false);
+    expect(existsSync(vmFile("opencode/v2/data"))).toBe(true);
+    expect(existsSync(join(dir, ".npm/_cacache"))).toBe(true);
   });
 
   /** What every command printed, with base64 words decoded too, as an encoded secret is still one. */

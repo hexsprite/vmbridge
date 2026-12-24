@@ -1,13 +1,13 @@
 import { randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { SandboxError, type Preview } from "@opencoredev/sandbox-sdk";
-import type { ProviderId, ProviderSetup, StartPart, StartStep, VmProgress, VmSize, VmStart, VmState } from "@vmbridge/contracts";
-import { defaultIdleMinutes, hasSize, providers, sizeOf, type Box, type Driver } from "./providers/index.ts";
+import type { ProviderId, ProviderSetup, StartPart, StartStep, Usage, VmProgress, VmSize, VmStart, VmState } from "@vmbridge/contracts";
+import { type Box, defaultIdleMinutes, type Driver, hasSize, providers, sizeOf } from "./providers/index.ts";
 import { isNoCapacity, isTakenBack, type CreateVm, type SignIn } from "./providers/types.ts";
 import { median } from "./analytics.ts";
 import { BudgetReached } from "./budget.ts";
 import { envVars, type Settings, type Secrets } from "./settings.ts";
-import { busyNotice, choose, maxVmsPerProject, overflowRetryMs, roomiest, type VmLoad } from "./placement.ts";
+import { busyNotice, choose, maxVmsPerProject, minDiskFree, overflowRetryMs, roomiest, type VmLoad } from "./placement.ts";
 import { primaryVm, type ProjectRow, type Store, type VmRow } from "./store.ts";
 import { isNewer } from "./release.ts";
 import { sleep, type OpenSocket } from "./runtime.ts";
@@ -18,6 +18,7 @@ import { githubName } from "./gateway/repos.ts";
 import { hasLiveWork, type Shell } from "./gateway/types.ts";
 import type { Skills } from "./skills.ts";
 import { Bases } from "./vm/bases.ts";
+import { DiskFull, isDiskFull, largestFolders } from "./vm/disk.ts";
 import { newToken } from "./auth/tokens.ts";
 import {
   findWorktreeProgram,
@@ -40,7 +41,7 @@ import {
   type WorktreeState,
 } from "./vm/opencode.ts";
 import { syncSkills } from "./vm/skills.ts";
-import { checkoutRoot, cloneProgram, credentialsFingerprint, prepareVm, quote, readCodexAuth, root, runProgram, resolveT3Version, startT3, t3Port, writeCodexAuth, writeCredentials, type VmCredentials } from "./vm/runtime.ts";
+import { checkoutRoot, clearCaches, cloneProgram, credentialsFingerprint, prepareVm, quote, readCodexAuth, root, runProgram, resolveT3Version, startT3, t3Port, writeCodexAuth, writeCredentials, type VmCredentials } from "./vm/runtime.ts";
 
 type FleetEvents = {
   /** The VM can serve OpenCode, even if T3 has not connected yet. */
@@ -247,6 +248,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
   private readonly reconnecting = new Map<string, Promise<void>>();
   /** VMs `watchRunning` found running and is connecting to. */
   private readonly foundRunning = new Set<string>();
+  /** Awake or asleep VMs the user was told are low on disk space (see `diskRead`). */
+  private readonly lowDisks = new Set<string>();
   private closed = false;
   readonly bases: Bases;
 
@@ -819,12 +822,12 @@ export class Fleet extends EventEmitter<FleetEvents> {
       if (wasAsleep && !providers[vm.provider].features.keepsMemory) this.restarted.add(box);
       const woken = box;
       // A T3 server still running from before VM Bridge restarted may be in the middle of a turn: then the idle sweep restarts it later.
-      const backend = await this.connect(vm, box, await version, async (preview, descriptor) => {
+      const backend = await this.withRoom(vmId, box, signal, async () => this.connect(vm, woken, await version, async (preview, descriptor) => {
         if (wasAsleep || !vm.t3Token) return true;
         const environmentId = descriptor ? (JSON.parse(descriptor) as { environmentId?: string }).environmentId : undefined;
         const shell = await new Backend(vmId, preview, vm.t3Token, this.openSocket, environmentId).json<Shell>("/api/orchestration/shell").catch(() => null);
         return Boolean(shell && !hasLiveWork(shell)) && !(await openCodeBusy(woken).catch(() => true));
-      }, watch, wake);
+      }, watch, wake));
       watch.done();
       const steps = this.endSteps(vmId);
       this.touch(vmId);
@@ -888,6 +891,42 @@ export class Fleet extends EventEmitter<FleetEvents> {
       this.emit("wakeFailed", vmId, reason);
       throw error;
     }
+  }
+
+  /**
+   * Runs `connect`, and when a full disk fails it, clears the caches VM Bridge made on the VM and tries once more. A wake
+   * starts by writing the sign-ins, so otherwise nobody could get into a full VM to free space.
+   */
+  private async withRoom(vmId: string, box: Box, signal: AbortSignal | undefined, connect: () => Promise<Backend>) {
+    try {
+      return await connect();
+    } catch (error) {
+      // Connecting again could stop an OpenCode that already works there.
+      if (signal?.aborted || this.opencodes.has(vmId) || !(await isDiskFull(box, error))) throw error;
+    }
+    this.emit("wakeDetail", vmId, "Disk full, clearing VM Bridge's caches");
+    this.traffic.record({ kind: "system", operation: "Disk full, clearing VM Bridge's caches", vmId });
+    await box.run(clearCaches, { timeoutMs: 120_000 }).catch(() => {});
+    try {
+      return await connect();
+    } catch (error) {
+      if (signal?.aborted || !(await isDiskFull(box, error))) throw error;
+      this.emit("wakeDetail", vmId, "Disk full, finding the largest folders");
+      throw new DiskFull(await largestFolders(box));
+    }
+  }
+
+  /** Tells the user when a VM's disk runs low, once until it has had clear room again. */
+  diskRead(vmId: string, { total, used }: Usage) {
+    const free = total - used;
+    if (free >= minDiskFree + 2 ** 30) this.lowDisks.delete(vmId);
+    if (free >= minDiskFree || this.lowDisks.has(vmId)) return;
+    this.lowDisks.add(vmId);
+    this.emit("notice", {
+      tag: `disk-${vmId}`,
+      title: `${this.store.vm(vmId)?.name ?? "A VM"} is low on disk space`,
+      body: `${(free / 2 ** 30).toFixed(1)} GB is free. New threads go to other VMs until it has ${minDiskFree / 2 ** 30} GB.`,
+    });
   }
 
   /**

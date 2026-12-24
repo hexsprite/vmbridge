@@ -185,7 +185,10 @@ export class Stats {
         if (!result || result.exitCode === null || !result.stdout) return this.get(vmId);
         const stats = parseStats(result.stdout, Date.now());
         this.latest.set(vmId, stats);
-        if (stats.disk) this.disks.set(vmId, stats.disk);
+        if (stats.disk) {
+          this.disks.set(vmId, stats.disk);
+          this.fleet.diskRead(vmId, stats.disk);
+        }
         this.store.raisePeak(vmId, stats.memory, stats.cpu?.usage ?? null, stats.at);
         this.fleet.emit("changed");
         return stats;
