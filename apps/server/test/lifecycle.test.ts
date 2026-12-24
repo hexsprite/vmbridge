@@ -950,6 +950,21 @@ describe("VMs on machines the user already has", () => {
     await until(() => store.vm(unnamed.id)?.machine === "t3.small, spot");
     expect(store.vm(unnamed.id)?.name).toBe(unnamed.name);
   });
+
+  test("a name the user gave stays through wakes, and an empty one brings back the machine's", async () => {
+    const { fleet, store, driver } = setup();
+    let read = 0;
+    Object.assign(driver, { machine: async () => (read++, { name: "dev box", machine: "t3.large", runningHourly: 0.1, asleepHourly: 0.01 }) });
+    const { id, name } = await fleet.create();
+    fleet.rename(id, "Checkout rewrite");
+    await fleet.ensure(id);
+    await until(() => read === 1 && store.vm(id)?.machine === "t3.large");
+    expect(store.vm(id)).toMatchObject({ name: "Checkout rewrite", named: true });
+    fleet.rename(id, "");
+    expect(store.vm(id)).toMatchObject({ name, named: false });
+    await until(() => store.vm(id)?.name === "dev box");
+    expect(store.vm(id)?.named).toBe(false);
+  });
 });
 
 describe("VMs VM Bridge lost track of", () => {

@@ -549,6 +549,8 @@ export const migrations = [
   `,
   // VMs asked to sleep once their work is done (see gateway/sleep.ts).
   `ALTER TABLE vms ADD COLUMN sleep_when_done INTEGER NOT NULL DEFAULT 0;`,
+  // Whether the user gave a VM its name, which its repositories and AWS then leave alone.
+  `ALTER TABLE vms ADD COLUMN named INTEGER NOT NULL DEFAULT 0;`,
 ];
 
 /**

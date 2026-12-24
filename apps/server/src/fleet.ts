@@ -113,6 +113,9 @@ function stopwatch(operation: string, vmId: string) {
 /** Whether a VM may be running at its provider: it connected since it last went to sleep. */
 export const mayBeAwake = (vm: VmRow) => Boolean(vm.sandboxId) && (vm.lastConnectedAt ?? 0) > (vm.lastSleptAt ?? 0);
 
+/** What a VM is called until AWS or the user names it. */
+const autoName = (id: string) => `vm-${id.slice(0, 6)}`;
+
 const shortId = () =>crypto.randomUUID().replaceAll("-", "").slice(0, 12);
 
 /** How often `Fleet.watchRunning` asks the providers which VMs run. */
@@ -477,7 +480,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
     const driver = this.driver(provider);
     const id = shortId();
     if (choice.deleteAt) this.deleteAt(id, choice.deleteAt);
-    this.store.insertVm({ id, provider, name: `vm-${id.slice(0, 6)}`, size, state: "provisioning", createdAt: Date.now() });
+    this.store.insertVm({ id, provider, name: autoName(id), size, state: "provisioning", createdAt: Date.now() });
     this.emit("changed");
     return this.make(id, provider, size, driver, choice);
   }
@@ -773,18 +776,29 @@ export class Fleet extends EventEmitter<FleetEvents> {
   /**
    * Records the VM's own machine, for providers that price each VM (AWS, Vast.ai), in the background. Its prices can
    * change on every wake, such as a spot price or a new public address, and usage bills intervals at them (see usage.ts).
-   * The VM takes the machine's name when it has one, so it shows as the instance the user knows.
+   * The VM takes the machine's name when it has one, so it shows as the instance the user knows, unless the user gave it
+   * another here.
    */
   private saveMachine(vmId: string, driver: Driver, sandboxId: string) {
     if (!driver.machine) return;
     void driver
       .machine(sandboxId)
       .then(({ name, ...machine }) => {
-        if (!this.store.vm(vmId)) return;
-        this.store.updateVm(vmId, name ? { ...machine, name } : machine);
+        const vm = this.store.vm(vmId);
+        if (!vm) return;
+        this.store.updateVm(vmId, name && !vm.named ? { ...machine, name } : machine);
         this.emit("changed");
       })
       .catch((error: unknown) => this.failed("read VM prices", error, { vmId, provider: driver.id }));
+  }
+
+  /** Gives a VM the user's name for it, or with an empty one, its automatic name back. */
+  rename(vmId: string, name: string) {
+    this.store.updateVm(vmId, { name: name || autoName(vmId), named: name !== "" });
+    this.emit("changed");
+    const vm = this.store.vm(vmId);
+    // AWS's own name for it, which takes a moment to read.
+    if (!name && vm?.sandboxId) this.saveMachine(vmId, this.driver(vm.provider), vm.sandboxId);
   }
 
   /** Throws why a wake cannot even start, such as a spent budget, for callers that do not wait for `ensure` to say so. */

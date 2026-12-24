@@ -105,13 +105,19 @@ export const vmFilters = {
 
 export type VmFilter = keyof typeof vmFilters;
 
-/** Its repositories, numbered when several VMs hold the same one. A VM without any goes by its own name. */
+/** The name the user gave it, or its repositories, numbered when several VMs hold the same one. A VM without any goes by its own name. */
 export function vmTitle(vm: VmInfo, projects: ProjectInfo[]) {
   const own = projects.filter((project) => vm.projects.includes(project.id));
-  if (own.length === 0) return vm.name;
+  if (vm.named || own.length === 0) return vm.name;
   const names = own.map((project) => project.title).join(", ");
   const place = own.length === 1 ? own[0]!.vmIds.indexOf(vm.id) + 1 : 0;
   return place > 1 ? `${names} ${place}` : names;
+}
+
+/** What tells the VM apart below its title: its own name, or the repositories of one the user named. */
+export function vmSubtitle(vm: VmInfo, projects: ProjectInfo[]) {
+  if (vm.named) return vmTitle({ ...vm, named: false, name: "" }, projects) || null;
+  return vmTitle(vm, projects) === vm.name ? null : vm.name;
 }
 
 /** Waiting VMs first, then failed, then awake, then asleep. By name within each, so a VM that starts or stops working keeps its place. */

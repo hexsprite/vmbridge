@@ -8,7 +8,7 @@ import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/u
 import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group";
 import { Kbd } from "@/components/ui/kbd";
 import { cn } from "@/lib/utils";
-import { actionLabel, canSleep, canWake, costNow, fleetCost, isAwake, nextAction, removeLabel, vmFilters, vmRank, vmStatus, vmTitle, type VmAction, type VmFilter } from "@/lib/vm-status";
+import { actionLabel, canSleep, canWake, costNow, fleetCost, isAwake, nextAction, removeLabel, vmFilters, vmRank, vmStatus, vmSubtitle, vmTitle, type VmAction, type VmFilter } from "@/lib/vm-status";
 import { ProviderLogo } from "./brand.tsx";
 import { useNarrow } from "./Canvas.tsx";
 import { money } from "./Costs.tsx";
@@ -52,7 +52,7 @@ export const VmList = memo(function VmList({
         .map((vm) => {
           const projects = overview.projects.filter((project) => vm.projects.includes(project.id));
           const text = [vm.name, vm.providerLabel, vm.sizeLabel, ...projects.flatMap((project) => [project.title, project.url]), ...[...vm.sessions, ...vm.openCodeSessions].map((session) => session.title)];
-          return { vm, title: vmTitle(vm, overview.projects), text: text.join("\n").toLowerCase() };
+          return { vm, title: vmTitle(vm, overview.projects), subtitle: vmSubtitle(vm, overview.projects), text: text.join("\n").toLowerCase() };
         })
         .sort((a, b) => vmRank(a.vm) - vmRank(b.vm) || a.title.localeCompare(b.title, undefined, { numeric: true }) || a.vm.createdAt - b.vm.createdAt),
     [overview],
@@ -177,11 +177,12 @@ export const VmList = memo(function VmList({
               <span className="text-right">This month</span>
             </div>
             <ul ref={list} aria-label="VMs" className={cn(chosen.length > 0 && "pb-20")}>
-              {shown.map(({ vm, title }) => (
+              {shown.map(({ vm, title, subtitle }) => (
                 <VmRow
                   key={vm.id}
                   vm={vm}
                   title={title}
+                  subtitle={subtitle}
                   checked={checked.has(vm.id)}
                   busy={pending.has(vm.id)}
                   onCheck={(next) => onCheck(new Set(next ? [...checked, vm.id] : [...checked].filter((id) => id !== vm.id)))}
@@ -202,6 +203,7 @@ export const VmList = memo(function VmList({
 function VmRow({
   vm,
   title,
+  subtitle,
   checked,
   busy,
   onCheck,
@@ -210,6 +212,7 @@ function VmRow({
 }: {
   vm: VmInfo;
   title: string;
+  subtitle: string | null;
   checked: boolean;
   busy: boolean;
   onCheck: (checked: boolean) => void;
@@ -235,7 +238,7 @@ function VmRow({
         >
           {title}
         </button>
-        <span className="hidden truncate text-xs text-muted-foreground @3xl:block">{[title !== vm.name && vm.name, vm.sizeLabel].filter(Boolean).join(" · ")}</span>
+        <span className="hidden truncate text-xs text-muted-foreground @3xl:block">{[subtitle, vm.sizeLabel].filter(Boolean).join(" · ")}</span>
       </div>
       <div className="col-start-3 row-start-2 flex min-w-0 flex-col @3xl:col-start-auto @3xl:row-start-auto">
         <VmStatusLabel vm={vm} className="@3xl:text-sm" />

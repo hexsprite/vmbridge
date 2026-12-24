@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { ProjectInfo, SessionActivity, VmInfo, VmSession } from "@vmbridge/contracts";
-import { costNow, fleetCost, interrupts, nextAction, restartInterrupts, startAction, unusedVms, vmFilters, vmRank, vmStatus, vmTitle, startLabel, works } from "./vm-status.ts";
+import { costNow, fleetCost, interrupts, nextAction, restartInterrupts, startAction, unusedVms, vmFilters, vmRank, vmStatus, vmSubtitle, vmTitle, startLabel, works } from "./vm-status.ts";
 
 const now = 1_800_000_000_000;
 const min = 60_000;
@@ -17,6 +17,7 @@ const session = (title: string, state: SessionActivity["state"], minutesAgo: num
 const vm = (over: Partial<VmInfo>): VmInfo => ({
   id: "a",
   name: "vm-a",
+  named: false,
   provider: "boat",
   providerLabel: "Boat",
   sandboxId: "sb",
@@ -142,6 +143,15 @@ test("a failed VM offers what helps: sleep when it may still run, a new try when
   // Its create is still under way.
   expect(startAction(vm({ state: "provisioning", sandboxId: null }))).toBeNull();
   expect(["ready", "busy", "sleeping", "starting"].map((state) => nextAction(vm({ state: state as VmInfo["state"] })))).toEqual(["sleep", "sleep", "wake", null]);
+});
+
+test("a VM the user named goes by that name, with its repositories below", () => {
+  const projects = [{ id: "p1", title: "storefront", vmIds: ["b", "a"] }] as ProjectInfo[];
+  const shown = (over: Partial<VmInfo>) => [vmTitle(vm(over), projects), vmSubtitle(vm(over), projects)];
+  expect(shown({ name: "Checkout rewrite", named: true })).toEqual(["Checkout rewrite", "storefront 2"]);
+  expect(shown({ name: "Scratch", named: true, projects: [] })).toEqual(["Scratch", null]);
+  expect(shown({})).toEqual(["storefront 2", "vm-a"]);
+  expect(shown({ projects: [] })).toEqual(["vm-a", null]);
 });
 
 test("a VM is named by its repositories, numbered from the second VM of the same one", () => {

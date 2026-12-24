@@ -3,6 +3,7 @@ import {
   agentKinds,
   envUndoMs,
   machineNameMaxLength,
+  vmNameMaxLength,
   notificationKinds,
   providerIds,
   type AddressKind,
@@ -743,6 +744,13 @@ export class Admin {
         void fleet.ensure(id).catch(() => {});
         return json({ ok: true });
       }
+      if (!action && method === "PUT") {
+        // One line, as it goes into tables, logs and notifications.
+        const name = text((await body(request)).name, "The name").replace(/[\s\p{Cc}]+/gu, " ");
+        if (name.length > vmNameMaxLength) throw new BadRequest(`Keep the name to ${vmNameMaxLength} characters.`);
+        fleet.rename(id, name);
+        return json({ ok: true });
+      }
       // Tries again on a VM the provider refused to create, which has nothing to wake.
       if (action === "create" && method === "POST") {
         await fleet.createAgain(id);
@@ -968,6 +976,7 @@ export class Admin {
         return {
           id: vm.id,
           name: vm.name,
+          named: vm.named,
           provider: vm.provider,
           providerLabel: providers[vm.provider].label,
           sandboxId: vm.sandboxId,

@@ -22,6 +22,7 @@ export interface VmShape {
 }
 
 export const machineNameMaxLength = 40;
+export const vmNameMaxLength = 60;
 
 /** How long the dashboard offers to undo removing an environment variable. */
 export const envUndoMs = 10_000;
@@ -399,6 +400,8 @@ export interface GpuStats {
 export interface VmInfo {
   id: string;
   name: string;
+  /** The user gave it this name, so it goes by it instead of by its repositories. */
+  named: boolean;
   provider: ProviderId;
   providerLabel: string;
   sandboxId: string | null;

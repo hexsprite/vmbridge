@@ -62,6 +62,7 @@ export const heartbeatMs = 60_000;
 interface OpenInterval {
   id: number;
   vmId: string;
+  name: string;
   state: VmUsageState;
   repos: string;
   hourly: number | null;
@@ -147,7 +148,7 @@ export class Usage {
     }
 
     this.db.transaction(() => {
-      const open = this.db.all<OpenInterval>("SELECT id, vm_id AS vmId, state, repos, hourly FROM vm_usage WHERE open = 1");
+      const open = this.db.all<OpenInterval>("SELECT id, vm_id AS vmId, name, state, repos, hourly FROM vm_usage WHERE open = 1");
       for (const row of open) {
         const next = wanted.get(row.vmId);
         // A project added during the interval counts for all of it.
@@ -159,6 +160,7 @@ export class Usage {
           continue;
         }
         wanted.delete(row.vmId);
+        if (next.name !== row.name) this.db.run("UPDATE vm_usage SET name = ? WHERE id = ?", next.name, row.id);
         // The VM's own price arrives a moment after it wakes (see Fleet.saveRates), and then counts for the whole interval.
         if (row.hourly === null && next.hourly !== null) this.db.run("UPDATE vm_usage SET hourly = ?, machine = ? WHERE id = ?", next.hourly, next.machine, row.id);
         if (heartbeat) this.db.run("UPDATE vm_usage SET ended_at = ? WHERE id = ?", now, row.id);
@@ -242,6 +244,7 @@ export class Usage {
       const length = interval.endedAt - interval.startedAt;
       const vm = vms.get(interval.vmId) ?? { name: interval.name, provider: interval.provider, size: interval.size, machine: null, awakeMs: 0, asleepMs: 0, repos: new Set(), estimates: [] };
       vms.set(interval.vmId, vm);
+      vm.name = interval.name;
       // The latest machine, as an AWS VM can claim another instance after its first is released.
       vm.machine = interval.machine ?? vm.machine;
       const asleep = interval.state === "asleep";

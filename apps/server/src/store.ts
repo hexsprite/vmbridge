@@ -14,6 +14,8 @@ export interface VmRow {
   provider: ProviderId;
   sandboxId: string | null;
   name: string;
+  /** The user gave it this name. */
+  named: boolean;
   size: VmSize;
   state: VmState;
   error: string | null;
@@ -41,7 +43,7 @@ export interface VmRow {
 }
 
 /** A VM as its row holds it: the spot capacity as JSON, and a yes or no as 1 or 0. */
-type StoredVm = Omit<VmRow, "spotCapacity" | "sleepWhenDone"> & { spotCapacity: string | null; sleepWhenDone: number };
+type StoredVm = Omit<VmRow, "spotCapacity" | "sleepWhenDone" | "named"> & { spotCapacity: string | null; sleepWhenDone: number; named: number };
 
 /** One VM holding a project. */
 export interface ProjectVm {
@@ -78,7 +80,7 @@ export interface OpenCodeWorktreeRow {
 /** The VM a project's root path and new automations go to. */
 export const primaryVm = (project: ProjectRow): ProjectVm | undefined => project.vms[0];
 
-const vmColumns = `id, provider, sandbox_id AS sandboxId, name, size, state, error, t3_token AS t3Token, opencode_password AS opencodePassword,
+const vmColumns = `id, provider, sandbox_id AS sandboxId, name, named, size, state, error, t3_token AS t3Token, opencode_password AS opencodePassword,
   t3_version AS t3Version, t3_credentials AS t3Credentials, skills, checkpoint, created_at AS createdAt, last_activity_at AS lastActivityAt,
   last_connected_at AS lastConnectedAt, last_slept_at AS lastSleptAt, sleep_when_done AS sleepWhenDone, machine, running_hourly AS runningHourly, asleep_hourly AS asleepHourly,
   spot_capacity AS spotCapacity`;
@@ -87,6 +89,7 @@ const projectColumns = `id, url, branch, title, created_at AS createdAt`;
 
 const vmFields = {
   name: "name",
+  named: "named",
   sandboxId: "sandbox_id",
   state: "state",
   error: "error",
@@ -227,6 +230,7 @@ export class Store extends EventEmitter<{ openCodeRevoked: [projectId: string] }
     return {
       ...vm,
       sleepWhenDone: vm.sleepWhenDone === 1,
+      named: vm.named === 1,
       spotCapacity: vm.spotCapacity ? (JSON.parse(vm.spotCapacity) as SpotCapacity) : null,
       t3Token: vm.t3Token && this.encryption.open(vm.t3Token, `vm:${vm.id}:t3Token`),
       opencodePassword: vm.opencodePassword && this.encryption.open(vm.opencodePassword, `vm:${vm.id}:opencodePassword`),
@@ -269,6 +273,7 @@ export class Store extends EventEmitter<{ openCodeRevoked: [projectId: string] }
       ...update,
       ...(update.spotCapacity !== undefined && { spotCapacity: update.spotCapacity && JSON.stringify(update.spotCapacity) }),
       ...(update.sleepWhenDone !== undefined && { sleepWhenDone: Number(update.sleepWhenDone) }),
+      ...(update.named !== undefined && { named: Number(update.named) }),
     };
     if (update.t3Token) sealed.t3Token = this.encryption.seal(update.t3Token, `vm:${id}:t3Token`);
     if (update.opencodePassword) sealed.opencodePassword = this.encryption.seal(update.opencodePassword, `vm:${id}:opencodePassword`);

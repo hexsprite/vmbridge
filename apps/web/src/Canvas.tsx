@@ -41,7 +41,7 @@ import { toast } from "sonner";
 import { useAction } from "@/hooks/use-action";
 import { sinceText } from "@/lib/devices";
 import { cn } from "@/lib/utils";
-import { actionLabel, canSleep, costNow, isAwake, removeLabel, sleepAction, startAction, vmStatus, vmTitle, type VmAction } from "@/lib/vm-status";
+import { actionLabel, canSleep, costNow, isAwake, removeLabel, sleepAction, startAction, vmStatus, vmSubtitle, vmTitle, type VmAction } from "@/lib/vm-status";
 import { ago, api, useTick } from "./api.ts";
 import { Logo, ProjectIcon, ProviderLogo } from "./brand.tsx";
 import { SizeOption } from "./price.tsx";
@@ -52,6 +52,7 @@ import { ConnectOpenCode } from "./OpenCode.tsx";
 import { AgentAvatar, OpenCodeSessionItem, T3SessionItem } from "./SessionRow.tsx";
 import { RecentStarts, StartLine, StartSteps } from "./VmStarts.tsx";
 import { monthCost, StatusDot, VmStatusLabel } from "./VmStatus.tsx";
+import { VmName } from "./VmName.tsx";
 import { VmPorts } from "./VmPorts.tsx";
 import { VmT3 } from "./VmT3.tsx";
 
@@ -834,10 +835,7 @@ export function VmDetails({
     >
       <header className="flex items-center gap-3 p-4">
         <ProviderLogo id={vm.provider} className="size-9 rounded-lg" />
-        <div className="min-w-0 flex-1">
-          <div className="truncate font-semibold">{title}</div>
-          {title !== vm.name && <div className="truncate text-xs text-muted-foreground">{vm.name}</div>}
-        </div>
+        <VmName vm={vm} title={title} subtitle={vmSubtitle(vm, overview.projects)} />
         <Button variant="ghost" size="icon" aria-label="Close" onClick={onClose}>
           <HugeiconsIcon icon={Cancel01Icon} strokeWidth={2} />
         </Button>

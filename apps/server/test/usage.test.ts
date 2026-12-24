@@ -120,6 +120,20 @@ describe("VM intervals", () => {
     expect(report.vms).toMatchObject([{ vmId: "a", awakeMs: hour, deleted: true }]);
   });
 
+  test("a renamed VM goes by its new name for all of its time, also once it is deleted", () => {
+    const { store, usage, addVm, wake, sleep } = setup();
+    addVm("a");
+    wake("a", 0);
+    sleep("a", hour);
+    wake("a", 2 * hour);
+    store.updateVm("a", { name: "Checkout rewrite" });
+    usage.sync(2.5 * hour);
+    expect(usage.report(0, 3 * hour, 3 * hour).vms.map((vm) => vm.name)).toEqual(["Checkout rewrite"]);
+    store.deleteVm("a");
+    usage.sync(3 * hour);
+    expect(usage.report(0, 4 * hour, 4 * hour).vms).toMatchObject([{ name: "Checkout rewrite", deleted: true }]);
+  });
+
   test("a crash ends awake intervals at the last heartbeat and keeps asleep ones going", () => {
     const { store, awake, usage, addVm, wake, sleep } = setup();
     addVm("a");
