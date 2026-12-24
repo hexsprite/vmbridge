@@ -1192,6 +1192,7 @@ export const microsandboxProvider: ProviderDefinition = {
     shape(32, 32, { diskGb: 64 }),
   ],
   defaultSize: "4x8",
+  idleMinutes: 30,
 
   open(config) {
     required(config, "apiKey", "microsandbox API key");

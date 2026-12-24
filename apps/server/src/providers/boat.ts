@@ -624,6 +624,7 @@ export const boatProvider: ProviderDefinition = {
   },
   sizes: machines.map((machine) => machine.size),
   defaultSize: "2x4",
+  idleMinutes: 30,
 
   open(config) {
     const signedIn = () => config.signIn?.connected() === true;

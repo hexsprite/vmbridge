@@ -30,7 +30,7 @@ export const steps: Step[] = [
     links: [false, false],
     paired: false,
     vm: "pick",
-    log: (p) => [`Provider ${p.name} connected`, `Size: ${p.defaultSize}`, "Sleep after 5 idle minutes"],
+    log: (p) => [`Provider ${p.name} connected`, `Size: ${p.defaultSize}`, `Sleep after ${p.idleMinutes ?? 5} idle minutes`],
   },
   {
     title: "Pair T3 Code",
@@ -62,7 +62,7 @@ export const steps: Step[] = [
     links: [true, false],
     paired: true,
     vm: "asleep",
-    log: (p) => ["Idle 5 min, sleeping vm-df9bca", `${p.name}: ${p.sleep.toLowerCase()}`, "thread read from saved copy  0.1 ms"],
+    log: (p) => [`Idle ${p.idleMinutes ?? 5} min, sleeping vm-df9bca`, `${p.name}: ${p.sleep.toLowerCase()}`, "thread read from saved copy  0.1 ms"],
   },
   {
     title: "Wake on send",

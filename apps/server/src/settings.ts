@@ -1,6 +1,6 @@
 import { legacySizes, type LegacySize } from "./db.ts";
 import type { Sql } from "./sql.ts";
-import { machineNameMaxLength, type AgentFeedbackMode, type AgentKind, type GitHubAccount, type ProviderId, type RepoRule, type VmSize } from "@vmbridge/contracts";
+import { machineNameMaxLength, providerIds, type AgentFeedbackMode, type AgentKind, type GitHubAccount, type ProviderId, type RepoRule, type VmSize } from "@vmbridge/contracts";
 import { Encryption } from "./encryption.ts";
 import type { Grant as InboundPeer, Pin } from "./gateway/inbound-peers.ts";
 import type { KeybindingRule } from "./gateway/keybindings.ts";
@@ -29,7 +29,8 @@ interface SettingValues {
   providerOptions: Partial<Record<ProviderId, Record<string, string>>>;
   /** The size new VMs on each provider get unless a repository rule picks one. Missing: `ProviderDefinition.defaultSize`. */
   vmSizes: Partial<Record<ProviderId, VmSize>>;
-  idleMinutes: number;
+  /** Minutes each provider's VMs sit idle before they sleep. Missing: `defaultIdleMinutes`. */
+  providerIdleMinutes: Partial<Record<ProviderId, number>>;
   /** Exact npm `t3` version for new VMs; null resolves the latest release when a VM is created. */
   t3Version: string | null;
   /** The GitHub account VM Bridge's token belongs to. The token itself is the `github.token` secret. */
@@ -102,7 +103,7 @@ const defaults: { [K in keyof SettingValues]: () => SettingValues[K] } = {
   repoRules: () => [],
   providerOptions: () => ({}),
   vmSizes: () => ({}),
-  idleMinutes: () => 5,
+  providerIdleMinutes: () => ({}),
   t3Version: () => null,
   github: () => null,
   shellSequence: () => 0,
@@ -142,6 +143,7 @@ export class Settings {
       this.set("onboarded", hasPassword && this.get("providers").length > 0);
     }
     this.moveLegacySizes();
+    this.moveLegacyIdleMinutes();
   }
 
   /**
@@ -169,6 +171,18 @@ export class Settings {
       const fallback = this.get("defaultProvider");
       this.set("repoRules", rules.map((rule) => (legacy(rule.size) ? { ...rule, size: sizeOn(rule.provider ?? fallback, rule.size) } : rule)));
     }
+  }
+
+  /**
+   * The idle time was one number for every provider. A saved one stays in force on all of them, also ones added later,
+   * until it is changed there.
+   */
+  private moveLegacyIdleMinutes() {
+    const setting = this.db.one<{ value: string }>("SELECT value FROM settings WHERE key = 'idleMinutes'");
+    if (!setting) return;
+    const minutes = JSON.parse(setting.value) as number;
+    this.set("providerIdleMinutes", Object.fromEntries(providerIds.map((id) => [id, minutes])));
+    this.db.run("DELETE FROM settings WHERE key = 'idleMinutes'");
   }
 
   get<K extends keyof SettingValues>(key: K): SettingValues[K] {

@@ -29,6 +29,7 @@ const vm = (over: Partial<VmInfo>): VmInfo => ({
   lastActivityAt: now,
   lastConnectedAt: now - 60 * min,
   lastSleptAt: null,
+  idleMinutes: 5,
   sleepsAt: now + 2 * min,
   projects: ["p1"],
   sessions: [],

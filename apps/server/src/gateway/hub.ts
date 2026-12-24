@@ -1961,12 +1961,11 @@ export class Hub extends EventEmitter<HubEvents> {
   // Idle sleep
 
   /**
-   * Sleeps VMs idle longer than the configured minutes. The VM's own shell decides: a running
+   * Sleeps VMs idle longer than their provider's minutes. The VM's own shell decides: a running
    * turn, queued work, a pending approval, or an automation about to run keeps it awake, and so does an agent running
    * in OpenCode. First, an idle VM still running with older sign-ins restarts T3 to take the new ones.
    */
   async sweep(now = Date.now()) {
-    const idleMs = this.settings.get("idleMinutes") * 60_000;
     const sleeps: Promise<unknown>[] = [];
     for (const vm of this.store.vms()) {
       // Automations need their VM awake to run. One that came due since the VM slept, as while VM Bridge was stopped,
@@ -2008,8 +2007,9 @@ export class Hub extends EventEmitter<HubEvents> {
       }
       // Failed while it may still run, with no connection to tell whether anything does: it sleeps once idle as long. One
       // waiting for its provider to have a machine for it is not running, and the fleet keeps trying to bring it back.
-      if (vm.state === "error" && mayBeAwake(vm) && !this.fleet.leased(vm.id) && !this.fleet.waitingForMachine(vm.id) && now - (vm.lastActivityAt ?? vm.createdAt) >= idleMs) {
-        this.traffic.record({ kind: "system", operation: `Failed and idle ${this.settings.get("idleMinutes")} min, sleeping VM`, vmId: vm.id });
+      const minutes = this.fleet.idleMinutes(vm.provider);
+      if (vm.state === "error" && mayBeAwake(vm) && !this.fleet.leased(vm.id) && !this.fleet.waitingForMachine(vm.id) && now - (vm.lastActivityAt ?? vm.createdAt) >= minutes * 60_000) {
+        this.traffic.record({ kind: "system", operation: `Failed and idle ${minutes} min, sleeping VM`, vmId: vm.id });
         sleeps.push(this.fleet.sleep(vm.id).catch(() => {}));
       }
     }
@@ -2018,7 +2018,7 @@ export class Hub extends EventEmitter<HubEvents> {
     const next = async (): Promise<void> => {
       const vmId = connected.shift();
       if (vmId === undefined) return;
-      await this.sweepVm(vmId, idleMs, now).catch((error: unknown) => {
+      await this.sweepVm(vmId, now).catch((error: unknown) => {
         this.traffic.record({ kind: "system", operation: "idle sweep", vmId, status: "error", reason: message(error) });
       });
       return next();
@@ -2027,7 +2027,7 @@ export class Hub extends EventEmitter<HubEvents> {
   }
 
   /** The idle sweep of one connected VM. */
-  private async sweepVm(vmId: string, idleMs: number, now: number) {
+  private async sweepVm(vmId: string, now: number) {
     const backend = this.fleet.backend(vmId);
     const vm = this.store.vm(vmId);
     if (!backend || !vm || this.fleet.leased(vmId)) return;
@@ -2041,6 +2041,8 @@ export class Hub extends EventEmitter<HubEvents> {
     });
     if (!shell) return;
     this.unanswered.delete(vmId);
+    const minutes = this.fleet.idleMinutes(vm.provider);
+    const idleMs = minutes * 60_000;
     // Only asked when the VM would otherwise restart or sleep, as asking runs a command on it. A busy OpenCode counts as
     // activity, so the next sweeps leave it for another idle period.
     const due = this.fleet.stale(vmId) || now - (vm.lastActivityAt ?? vm.createdAt) >= idleMs;
@@ -2056,7 +2058,7 @@ export class Hub extends EventEmitter<HubEvents> {
     this.updateForModels(vmId);
     // An update holds the VM awake until it is done.
     if (this.fleet.leased(vmId) || now - (vm.lastActivityAt ?? vm.createdAt) < idleMs) return;
-    this.traffic.record({ kind: "system", operation: `Idle ${this.settings.get("idleMinutes")} min, sleeping VM`, vmId });
+    this.traffic.record({ kind: "system", operation: `Idle ${minutes} min, sleeping VM`, vmId });
     await this.sleepVm(vmId, shell);
   }
 

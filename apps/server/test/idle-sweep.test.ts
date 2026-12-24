@@ -26,6 +26,7 @@ function setup(ids: string[], read: (vmId: string) => Promise<Shell>) {
     leased: () => false,
     stale: () => false,
     openCodeBusy: async () => false,
+    idleMinutes: () => 5,
     sleep: async (id: string) => {
       connected.delete(id);
       slept.push(id);

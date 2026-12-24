@@ -552,6 +552,7 @@ export const vastProvider: ProviderDefinition = {
   },
   sizes: [vastSize(4, 8, 40), vastSize(8, 16, 60), vastSize(16, 32, 100), vastSize(32, 64, 200), vastSize(64, 128, 300)],
   defaultSize: "4x8",
+  idleMinutes: 30,
 
   open(config) {
     const provider = vast({ apiKey: required(config, "apiKey", "Vast.ai API key"), gpu: config.values.gpu, maxPrice: config.values.maxPrice });

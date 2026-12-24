@@ -808,7 +808,7 @@ export function VmDetails({
     ["Created", ago(vm.createdAt, now)],
     ["Last activity", ago(vm.lastActivityAt, now)],
   ];
-  if (status.kind === "needs-you") rows.splice(2, 0, ["Sleeps", `${overview.settings.idleMinutes} min after you answer`]);
+  if (status.kind === "needs-you") rows.splice(2, 0, ["Sleeps", `${vm.idleMinutes} min after you answer`]);
   if (vm.spotRisk) rows.push([`Chance ${vm.providerLabel} stops it`, riskLevels[vm.spotRisk.level]]);
   // A fresh reading on open. It arrives through the overview, and the server never wakes a VM for it.
   useEffect(() => {

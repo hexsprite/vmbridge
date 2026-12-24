@@ -133,6 +133,11 @@ export interface ProviderDefinition {
   /** The size new VMs get unless a setting or repository rule picks one: the closest to 2 vCPU and 8 GB. */
   defaultSize: VmSize;
   /**
+   * Minutes its VMs sit idle before they sleep, unless Settings has a number for it. Set where a wake is slow and time
+   * awake cheap. Missing: 5.
+   */
+  idleMinutes?: number;
+  /**
    * Its VMs run on machines the user already has (AWS): a new VM starts one instead of creating it, and deleting the VM
    * stops the machine and frees it instead of deleting it. Sizes mean nothing, so none is asked for.
    */

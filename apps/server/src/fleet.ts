@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { SandboxError, type Preview } from "@opencoredev/sandbox-sdk";
 import type { ProviderId, ProviderSetup, StartPart, StartStep, VmProgress, VmSize, VmStart, VmState } from "@vmbridge/contracts";
-import { hasSize, providers, sizeOf, type Box, type Driver } from "./providers/index.ts";
+import { defaultIdleMinutes, hasSize, providers, sizeOf, type Box, type Driver } from "./providers/index.ts";
 import { isNoCapacity, isTakenBack, type CreateVm, type SignIn } from "./providers/types.ts";
 import { median } from "./analytics.ts";
 import { BudgetReached } from "./budget.ts";
@@ -403,6 +403,11 @@ export class Fleet extends EventEmitter<FleetEvents> {
   /** The size new VMs on a provider get unless a repository rule picks another. */
   private defaultSize(provider: ProviderId): VmSize {
     return this.settings.get("vmSizes")[provider] ?? providers[provider].defaultSize;
+  }
+
+  /** Minutes a provider's VMs sit idle before they sleep. */
+  idleMinutes(provider: ProviderId) {
+    return this.settings.get("providerIdleMinutes")[provider] ?? defaultIdleMinutes(provider);
   }
 
   /** The base snapshot new VMs on a provider start from, at the size they get by default. */

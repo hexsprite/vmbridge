@@ -348,6 +348,9 @@ export const providerEnabled = (provider: ProviderId) => !providers[provider].ex
 /** Whether a provider offers this size. */
 export const hasSize = (provider: ProviderId, size: VmSize) => providers[provider].sizes.some((entry) => entry.id === size);
 
+/** Minutes a provider's VMs sit idle before they sleep when Settings has no number for it. */
+export const defaultIdleMinutes = (provider: ProviderId) => providers[provider].idleMinutes ?? 5;
+
 /**
  * One of a provider's sizes. IDs come from the database, where a migration should have moved any the provider no
  * longer lists, so an unknown one is the provider's default.

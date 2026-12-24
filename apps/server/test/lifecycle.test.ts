@@ -2044,6 +2044,46 @@ function idleFleet() {
 describe("idle sleep", () => {
   const later = () => Date.now() + 24 * 60 * 60_000;
 
+  test("comes after the provider's own minutes, or the ones Settings has for it", async () => {
+    const minute = 60_000;
+    const cases = [
+      { provider: "boxd", saved: {}, minutes: 5 },
+      { provider: "boat", saved: { boxd: 7 }, minutes: 30 },
+      { provider: "boat", saved: { boat: 12 }, minutes: 12 },
+    ] as const;
+    for (const { provider, saved, minutes } of cases) {
+      const { fleet, hub, store, settings, recorded, events } = idleFleet();
+      settings.set("providers", ["boxd", "boat"]);
+      settings.set("providerIdleMinutes", saved);
+      const vm = await fleet.create({ provider });
+      await fleet.ensure(vm.id);
+      const active = store.vm(vm.id)!.lastActivityAt!;
+      await hub.sweep(active + minutes * minute - 1);
+      expect(events).toEqual(["create", "wake"]);
+      await hub.sweep(active + minutes * minute);
+      expect(events).toEqual(["create", "wake", "sleep"]);
+      expect(recorded.map((event) => event.operation)).toContain(`Idle ${minutes} min, sleeping VM`);
+    }
+  });
+
+  test("of a failed VM that may still run waits as long", async () => {
+    const { fleet, hub, store, settings, driver, events } = idleFleet();
+    settings.set("providers", ["boxd", "boat"]);
+    const vm = await fleet.create({ provider: "boat" });
+    await fleet.ensure(vm.id);
+    const active = store.vm(vm.id)!.lastActivityAt!;
+    driver.sleep = async () => {
+      events.push("sleep failed");
+      throw new Error("Boat is down.");
+    };
+    await fleet.sleep(vm.id).catch(() => {});
+    expect(store.vm(vm.id)?.state).toBe("error");
+    await hub.sweep(active + 29 * 60_000);
+    expect(events).toEqual(["create", "wake", "sleep failed"]);
+    await hub.sweep(active + 31 * 60_000);
+    expect(events).toEqual(["create", "wake", "sleep failed", "sleep failed"]);
+  });
+
   test("is dropped when a request takes the VM while transcripts are being saved", async () => {
     const { fleet, hub, t3, events } = idleFleet();
     const vm = await fleet.create();

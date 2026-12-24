@@ -3,10 +3,12 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { providerIds } from "@vmbridge/contracts";
 import { BunSql, compactDatabase, compactEveryMs, openDatabase } from "../src/bun/sqlite.ts";
 import { Clients } from "../src/auth/clients.ts";
 import { migrate, migrations } from "../src/db.ts";
 import { analyticsReport } from "../src/analytics.ts";
+import { defaultIdleMinutes } from "../src/providers/index.ts";
 import { Secrets, Settings } from "../src/settings.ts";
 import { Store } from "../src/store.ts";
 import { Traffic } from "../src/traffic.ts";
@@ -105,7 +107,7 @@ test("only copies of what VMs report skip the wait for the disk, so a power cut 
     expect(isSynced(() => store.saveSnapshot("vm1", "opencode_due", 5))).toBe(true);
     expect(isSynced(() => store.holdCommand("c1", "vm1", { type: "message.dispatch" }, 0))).toBe(true);
     expect(isSynced(() => new Secrets(db, testEncryption).set("key", "value"))).toBe(true);
-    expect(isSynced(() => settings.set("idleMinutes", 20))).toBe(true);
+    expect(isSynced(() => settings.set("providerIdleMinutes", { boxd: 20 }))).toBe(true);
 
     expect(isSynced(() => store.saveSnapshot("vm1", "shell", { threads: [] }))).toBe(false);
     expect(isSynced(() => store.touchVm("vm1", 7))).toBe(false);
@@ -218,6 +220,27 @@ test("the one size setting becomes each added provider's size, and rules get the
   expect(settings.get("vmSizes")).toEqual({ boxd: "4x16", freestyle: "4x8" });
   expect(settings.get("repoRules").map((rule) => rule.size)).toEqual(["1x4", "4x8", null]);
   expect(db.one("SELECT value FROM settings WHERE key = 'vmSize'")).toBeUndefined();
+  db.close();
+});
+
+test("an idle time saved for every provider stays in force on each, also ones added later, until it is changed", () => {
+  const db = openDatabase(":memory:");
+  db.run("INSERT INTO settings (key, value) VALUES ('idleMinutes', '45')");
+
+  const idle = new Settings(db).get("providerIdleMinutes");
+  expect(providerIds.map((id) => idle[id])).toEqual(providerIds.map(() => 45));
+
+  // A later start leaves what was changed since.
+  new Settings(db).set("providerIdleMinutes", { boxd: 10 });
+  expect(new Settings(db).get("providerIdleMinutes")).toEqual({ boxd: 10 });
+  db.close();
+});
+
+test("without a saved idle time each provider keeps its own, and none sleeps sooner than the 5 minutes all had", () => {
+  const db = openDatabase(":memory:");
+  expect(new Settings(db).get("providerIdleMinutes")).toEqual({});
+  expect(providerIds.filter((id) => defaultIdleMinutes(id) < 5)).toEqual([]);
+  expect(providerIds.filter((id) => defaultIdleMinutes(id) > 5)).toEqual(["boat", "microsandbox", "vast"]);
   db.close();
 });
 

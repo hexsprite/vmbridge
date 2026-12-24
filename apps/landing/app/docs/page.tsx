@@ -261,7 +261,7 @@ bun run compile        # dist/vmbridge
               />
               <p>
                 Under <strong>Settings</strong>, <strong>VMs</strong> you choose the size for new VMs (by default each provider&apos;s own default,
-                listed under Providers below), how many idle minutes before a VM sleeps (5 by default), and the T3 version to install on VMs. Left
+                listed under Providers below), how many idle minutes before its VMs sleep (5 by default, 30 on Boat, microsandbox and Vast.ai), and the T3 version to install on VMs. Left
                 empty, VMs take each T3 release once it is 3 days old: VM Bridge checks every hour and rebuilds its base snapshots, while new VMs keep
                 starting from the previous ones. A version you enter is used right away, such as one with an urgent fix. Clear it later and VMs stay on
                 it until a newer release is 3 days old. Running VMs update once their threads stop, and sleeping ones when they wake. When a new

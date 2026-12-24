@@ -66,6 +66,8 @@ export interface ProviderInfo {
   sizes: VmShape[];
   /** The size new VMs get when no setting or rule picks one. */
   defaultSize: VmSize;
+  /** Minutes its VMs sit idle before they sleep when Settings has no number for it. */
+  defaultIdleMinutes: number;
   /** Non-secret field values. Secret fields report only whether they are set. */
   values: Record<string, string>;
   secretsSet: string[];
@@ -386,6 +388,8 @@ export interface VmInfo {
   lastActivityAt: number | null;
   lastConnectedAt: number | null;
   lastSleptAt: number | null;
+  /** Minutes it sits idle before it sleeps. */
+  idleMinutes: number;
   /** When the idle timer will put the VM to sleep, if it is awake and idle. */
   sleepsAt: number | null;
   projects: string[];
@@ -648,7 +652,8 @@ export interface BridgeSettings {
   machineName: string;
   /** The size new VMs on each provider get unless a repository rule picks one. Missing: the provider's default size. */
   vmSizes: Partial<Record<ProviderId, VmSize>>;
-  idleMinutes: number;
+  /** Minutes each provider's VMs sit idle before they sleep. Missing: the provider's default. */
+  providerIdleMinutes: Partial<Record<ProviderId, number>>;
   t3Version: string | null;
   /** Set in T3 on every VM. */
   agentFeedback: AgentFeedbackMode;

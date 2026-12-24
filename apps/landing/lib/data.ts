@@ -15,6 +15,8 @@ export interface Provider {
   sizes: string[];
   /** Used for new VMs unless Settings picks another. One of `sizes`. */
   defaultSize: string;
+  /** Minutes idle before its VMs sleep. Missing: 5. */
+  idleMinutes?: number;
   reach: string;
   safetyNet: string;
   /** Measured on fresh VMs in live runs. Missing when not measured yet. */
@@ -98,6 +100,7 @@ export const providers: Provider[] = [
     wake: "Resume",
     sizes: ["2 vCPU, 4 GB", "4 vCPU, 8 GB", "8 vCPU, 16 GB", "16 vCPU, 32 GB"],
     defaultSize: "2 vCPU, 4 GB",
+    idleMinutes: 30,
     reach: "Preview host with a cookie",
     safetyNet: "Stops 12 h after start",
   },
@@ -172,6 +175,7 @@ export const providers: Provider[] = [
     wake: "Start (a reboot)",
     sizes: ["1 GPU, 4+ vCPU, 8+ GB", "1 GPU, 8+ vCPU, 16+ GB", "1 GPU, 16+ vCPU, 32+ GB", "1 GPU, 32+ vCPU, 64+ GB", "1 GPU, 64+ vCPU, 128+ GB"],
     defaultSize: "1 GPU, 4+ vCPU, 8+ GB",
+    idleMinutes: 30,
     reach: "SSH tunnel",
     safetyNet: "None",
   },
@@ -186,6 +190,7 @@ export const providers: Provider[] = [
     wake: "Start",
     sizes: ["2 vCPU, 4 GB", "4 vCPU, 8 GB", "8 vCPU, 16 GB", "16 vCPU, 16 GB", "32 vCPU, 32 GB"],
     defaultSize: "4 vCPU, 8 GB",
+    idleMinutes: 30,
     reach: "Public Service URL",
     safetyNet: "Stops after 60 min idle",
     measured: { ready: "24 s", wakeSeconds: [35, 35], browseMs: 113 },
@@ -396,7 +401,7 @@ export const faq = [
   {
     question: "How do sleep and wake work?",
     answer:
-      "A VM goes to sleep after it has been idle for a set time, 5 minutes by default, with no agent turn or OpenCode agent running. When you send a message in one of its threads, or a prompt from OpenCode, VM Bridge wakes the VM and then delivers it. Waking takes about 6 to 16 seconds on most providers and about 45 seconds on Railway.",
+      "A VM goes to sleep after it has been idle for a set time, 5 minutes by default (30 on Boat, microsandbox and Vast.ai), with no agent turn or OpenCode agent running. When you send a message in one of its threads, or a prompt from OpenCode, VM Bridge wakes the VM and then delivers it. Waking takes about 6 to 16 seconds on most providers and about 45 seconds on Railway.",
   },
   {
     question: "Where are my data and keys stored?",

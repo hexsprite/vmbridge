@@ -3,7 +3,7 @@ import { parseAsStringLiteral, useQueryState } from "nuqs";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { toast } from "sonner";
 import { Add01Icon, Cancel01Icon, CommandLineIcon, ComputerIcon, Delete02Icon, GitBranchIcon, GithubIcon, GlobalIcon, Key01Icon, LaptopIcon, Notification01Icon, Tick02Icon, UnfoldMoreIcon } from "@hugeicons/core-free-icons";
-import { agentFeedbackModes, machineNameMaxLength, type AddressTest, type AgentFeedbackMode, type BridgeNetworkInfo, type BridgeSettings, type CloudflareInfo, type Overview, type ProviderId, type RepoRule, type TrafficEvent } from "@vmbridge/contracts";
+import { agentFeedbackModes, machineNameMaxLength, type AddressTest, type AgentFeedbackMode, type BridgeNetworkInfo, type BridgeSettings, type CloudflareInfo, type Overview, type ProviderId, type ProviderInfo, type RepoRule, type TrafficEvent } from "@vmbridge/contracts";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
@@ -54,7 +54,6 @@ export function Settings({ overview, traffic, onLoggedOut }: { overview: Overvie
 function VmSettings({ overview }: { overview: Overview }) {
   const [form, setForm] = useState<BridgeSettings>(overview.settings);
   const action = useAction();
-  const sized = sizedProviders(overview);
   return (
     <Section title="VMs">
       <form
@@ -76,46 +75,57 @@ function VmSettings({ overview }: { overview: Overview }) {
               onChange={(event) => setForm({ ...form, machineName: event.target.value })}
             />
           </Field>
-          {sized.length > 0 && (
+          {overview.providers.length > 0 && (
             <Field>
-              <FieldLabel>Size for new VMs</FieldLabel>
-              {sized.map((provider) => (
-                <div key={provider.id} className="grid grid-cols-[8rem_minmax(0,1fr)] items-center gap-3">
-                  <span className="flex min-w-0 items-center gap-2 text-sm">
+              <div className={cn(providerRow, "items-end")}>
+                <FieldLabel className="sm:col-start-2">Size for new VMs</FieldLabel>
+                <FieldLabel>Sleep after idle (min)</FieldLabel>
+              </div>
+              {overview.providers.map((provider) => (
+                <div key={provider.id} className={providerRow}>
+                  <span className="col-span-2 flex min-w-0 items-center gap-2 text-sm sm:col-span-1">
                     <ProviderLogo id={provider.id} className="size-4 shrink-0 rounded" />
                     <span className="truncate">{provider.label}</span>
                   </span>
-                  <Select
-                    value={form.vmSizes[provider.id] ?? provider.defaultSize}
-                    onValueChange={(value) => setForm({ ...form, vmSizes: { ...form.vmSizes, [provider.id]: value } })}
-                  >
-                    <SelectTrigger aria-label={`${provider.label} size`} className="w-full data-[size=default]:h-9">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {provider.sizes.map((size) => (
-                        <SelectItem key={size.id} value={size.id}>
-                          {size.label}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
+                  {hasSizes(provider) ? (
+                    <Select
+                      value={form.vmSizes[provider.id] ?? provider.defaultSize}
+                      onValueChange={(value) => setForm({ ...form, vmSizes: { ...form.vmSizes, [provider.id]: value } })}
+                    >
+                      <SelectTrigger aria-label={`${provider.label} size`} className="w-full data-[size=default]:h-9">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {provider.sizes.map((size) => (
+                          <SelectItem key={size.id} value={size.id}>
+                            {size.label}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  ) : (
+                    <span className="truncate text-sm text-muted-foreground">{provider.sizes[0]?.label}</span>
+                  )}
+                  <Input
+                    aria-label={`${provider.label} idle minutes before sleep`}
+                    className="h-9"
+                    type="number"
+                    min={1}
+                    max={240}
+                    placeholder={String(provider.defaultIdleMinutes)}
+                    value={form.providerIdleMinutes[provider.id] ?? ""}
+                    onChange={(event) =>
+                      setForm({
+                        ...form,
+                        // Empty is left out of the save, which goes back to the provider's default.
+                        providerIdleMinutes: { ...form.providerIdleMinutes, [provider.id]: event.target.value ? Number(event.target.value) : undefined },
+                      })
+                    }
+                  />
                 </div>
               ))}
             </Field>
           )}
-          <Field>
-            <FieldLabel htmlFor="idle-minutes">Sleep after idle (minutes)</FieldLabel>
-            <Input
-              id="idle-minutes"
-              className="h-9"
-              type="number"
-              min={1}
-              max={240}
-              value={form.idleMinutes}
-              onChange={(event) => setForm({ ...form, idleMinutes: Number(event.target.value) })}
-            />
-          </Field>
           <Field>
             <FieldLabel htmlFor="t3-version">T3 version</FieldLabel>
             <Input id="t3-version" className="h-9" value={form.t3Version ?? ""} placeholder="Automatic" onChange={(event) => setForm({ ...form, t3Version: event.target.value || null })} />
@@ -151,8 +161,11 @@ function VmSettings({ overview }: { overview: Overview }) {
 
 const fallback = "default";
 
-/** Added providers with sizes to pick from. AWS VMs are the user's own machines, and some providers have one size. */
-const sizedProviders = (overview: Overview) => overview.providers.filter((entry) => entry.added && !entry.existingMachines && entry.sizes.length > 1);
+/** A provider's name, size and idle minutes, with the name on its own line on phones. */
+const providerRow = "grid grid-cols-[minmax(0,1fr)_6rem] items-center gap-x-3 gap-y-1.5 sm:grid-cols-[8rem_minmax(0,1fr)_9rem]";
+
+/** Whether there are sizes to pick from. AWS VMs are the user's own machines, and some providers have one size. */
+const hasSizes = (provider: ProviderInfo) => !provider.existingMachines && provider.sizes.length > 1;
 
 /** T3's own names for its agent feedback modes. */
 const feedbackLabels: Record<AgentFeedbackMode, string> = { off: "Off", "on-request": "When I ask", auto: "Automatic" };
@@ -170,7 +183,7 @@ const feedbackDescriptions: Record<AgentFeedbackMode, string> = {
  */
 function RuleChoices({ overview, rule, onChange }: { overview: Overview; rule: RepoRule; onChange: (change: Partial<RepoRule>) => void }) {
   const provider = overview.providers.find((entry) => entry.id === (rule.provider ?? overview.defaultProvider));
-  const sized = provider && !provider.existingMachines && provider.sizes.length > 1;
+  const sized = provider && hasSizes(provider);
   const size = provider?.sizes.some((entry) => entry.id === rule.size) ? rule.size : null;
   return (
     <>
@@ -338,7 +351,7 @@ function RepoRules({ overview }: { overview: Overview }) {
           </form>
         </div>
         {action.error && <FieldError>{action.error}</FieldError>}
-        <p className="text-[13px] text-muted-foreground">New VMs for a repository use its provider{sizedProviders(overview).length ? " and size" : ""}. When it is busy, its extra VMs match its first one.</p>
+        <p className="text-[13px] text-muted-foreground">New VMs for a repository use its provider{overview.providers.some(hasSizes) ? " and size" : ""}. When it is busy, its extra VMs match its first one.</p>
       </div>
     </Section>
   );

@@ -35,7 +35,7 @@ import { githubName } from "./gateway/repos.ts";
 import { agentKind, agentName } from "./gateway/agents.ts";
 import { str, threadActivity } from "./gateway/types.ts";
 import { BoatSignInError, type BoatSignIn } from "./providers/boat-sign-in.ts";
-import { hasSize, isProvider, providerEnabled, providers, sizeOf } from "./providers/index.ts";
+import { defaultIdleMinutes, hasSize, isProvider, providerEnabled, providers, sizeOf } from "./providers/index.ts";
 import type { Notifications } from "./notifications.ts";
 import { envVars, machineName, saveEnvVars, type Secrets, type Settings } from "./settings.ts";
 import { InstructionsError, isInstructionName } from "./instructions.ts";
@@ -573,10 +573,15 @@ export class Admin {
         }
         settings.set("vmSizes", sizes);
       }
-      if (input.idleMinutes !== undefined) {
-        const minutes = Number(input.idleMinutes);
-        if (!Number.isInteger(minutes) || minutes < 1 || minutes > 240) throw new BadRequest("Idle minutes must be 1 to 240.");
-        settings.set("idleMinutes", minutes);
+      if (input.providerIdleMinutes !== undefined) {
+        if (typeof input.providerIdleMinutes !== "object" || input.providerIdleMinutes === null) throw new BadRequest("Send the idle minutes of each provider.");
+        const idle: Partial<Record<ProviderId, number>> = {};
+        for (const [provider, minutes] of Object.entries(input.providerIdleMinutes)) {
+          if (!isProvider(provider)) throw new BadRequest("Unknown provider.");
+          if (typeof minutes !== "number" || !Number.isInteger(minutes) || minutes < 1 || minutes > 240) throw new BadRequest("Idle minutes must be 1 to 240.");
+          idle[provider] = minutes;
+        }
+        settings.set("providerIdleMinutes", idle);
       }
       if (input.t3Version !== undefined) {
         const version = input.t3Version === null ? "" : text(input.t3Version, "The T3 version");
@@ -764,6 +769,7 @@ export class Admin {
       features: definition.features,
       sizes: definition.sizes,
       defaultSize: definition.defaultSize,
+      defaultIdleMinutes: defaultIdleMinutes(id),
       values,
       secretsSet,
       configured: Boolean(signIn?.connected) || definition.fields.every((field) => !field.required || Boolean(all[field.key])),
@@ -853,7 +859,6 @@ export class Admin {
     const defaultProvider = settings.get("defaultProvider");
     const agents = this.deps.agents.list();
     const projects = store.projects();
-    const idleMs = settings.get("idleMinutes") * 60_000;
     const skills = this.deps.skills.state();
     const problems = this.deps.traffic.problems();
     // What T3 lists for each agent, from the VMs' last reports: its name and its models' names.
@@ -884,6 +889,7 @@ export class Admin {
         // The hub marks a VM busy from T3's threads only. A running OpenCode session shows the same.
         const openCodeWorking = openCodeSessions.some((session) => session.activity.state === "working");
         const idle = vm.state === "ready" && !openCodeWorking && !fleet.leased(vm.id);
+        const idleMinutes = fleet.idleMinutes(vm.provider);
         return {
           id: vm.id,
           name: vm.name,
@@ -899,7 +905,8 @@ export class Admin {
           lastActivityAt: vm.lastActivityAt,
           lastConnectedAt: vm.lastConnectedAt,
           lastSleptAt: vm.lastSleptAt,
-          sleepsAt: idle ? (vm.lastActivityAt ?? vm.createdAt) + idleMs : null,
+          idleMinutes,
+          sleepsAt: idle ? (vm.lastActivityAt ?? vm.createdAt) + idleMinutes * 60_000 : null,
           projects: projects.filter((project) => project.vms.some((entry) => entry.vmId === vm.id)).map((project) => project.id),
           sessions: hub.vmThreads(vm.id).map((thread) => {
             const selection = thread.modelSelection as { model?: unknown; provider?: unknown } | undefined;
@@ -955,7 +962,7 @@ export class Admin {
       settings: {
         machineName: settings.get("machineName"),
         vmSizes: settings.get("vmSizes"),
-        idleMinutes: settings.get("idleMinutes"),
+        providerIdleMinutes: settings.get("providerIdleMinutes"),
         t3Version: settings.get("t3Version"),
         agentFeedback: settings.get("agentFeedback"),
       },
