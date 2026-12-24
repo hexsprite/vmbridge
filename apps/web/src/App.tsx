@@ -21,6 +21,7 @@ import { Onboarding } from "./Onboarding.tsx";
 import { Settings, type SettingsTab } from "./Settings.tsx";
 import { Skills } from "./Skills.tsx";
 import { Usage, type UsageTab } from "./Usage.tsx";
+import { VmMenu } from "./VmMenu.tsx";
 import { Vms } from "./Vms.tsx";
 
 const views = [
@@ -40,16 +41,16 @@ interface ViewTabs {
   settings: SettingsTab;
 }
 
-type Place = { [V in View]: { view: V; tab?: V extends keyof ViewTabs ? ViewTabs[V] : never } }[View];
+type Place = { [V in View]: { view: V; tab?: V extends keyof ViewTabs ? ViewTabs[V] : never; vm?: V extends "canvas" ? string : never } }[View];
 
 /**
- * The view and its page's tab live in the URL so a reload keeps your place. A new view starts on its first tab unless the link names one.
+ * The view, its page's tab and the open VM (see Vms.tsx) live in the URL so a reload keeps your place. A new view starts on its first tab unless the link names one.
  * Links from before pages were merged are rewritten in main.tsx.
  */
 function useView() {
   // `q` is the search in Logs, which a link can fill in (see VmLogsLink). It does not outlast the visit.
-  const [{ view, tab }, setUrl] = useQueryStates({ view: parseAsStringLiteral(views.map((entry) => entry.id)), tab: parseAsString, q: parseAsString });
-  return [view, tab, (next: Place) => void setUrl({ view: next.view, tab: next.tab ?? null, q: null })] as const;
+  const [{ view, tab }, setUrl] = useQueryStates({ view: parseAsStringLiteral(views.map((entry) => entry.id)), tab: parseAsString, q: parseAsString, vm: parseAsString });
+  return [view, tab, (next: Place) => void setUrl({ view: next.view, tab: next.tab ?? null, q: null, vm: next.vm ?? null })] as const;
 }
 
 interface AuthState {
@@ -145,6 +146,7 @@ function Dashboard({ onLoggedOut }: { onLoggedOut: () => void }) {
           {online ? "Live" : "Reconnecting"}
         </div>
       </header>
+      {overview && <VmMenu overview={overview} onOpen={(vm) => go({ view: "canvas", vm })} />}
       {overview && <BudgetBanner budget={overview.budget} onView={() => go({ view: "usage", tab: "costs" })} />}
 
       <div className="flex min-h-0 flex-1 flex-col sm:flex-row">

@@ -233,9 +233,8 @@ function VmCard({ data }: NodeProps<VmNode>) {
   return (
     <div
       className={cn(
-        "w-[300px] cursor-pointer rounded-xl border bg-card transition-[border-color,opacity]",
+        "w-[300px] cursor-pointer rounded-xl border bg-card transition-[border-color]",
         selected ? "border-primary ring-1 ring-primary" : settling ? "border-dashed border-primary/60" : "hover:border-input",
-        vm.state === "sleeping" && !selected && "opacity-60",
       )}
     >
       <Handle type="target" position={Position.Left} isConnectable={false} className={hidden} />
@@ -268,14 +267,14 @@ function VmCard({ data }: NodeProps<VmNode>) {
             <ProjectIcon icon={project.icon} />
             <span className="truncate">{project.title}</span>
             {project.vmIds.length > 1 && (
-              <span className="ml-auto shrink-0 text-xs text-faint">
+              <span className="ml-auto shrink-0 text-xs">
                 VM {project.vmIds.indexOf(vm.id) + 1} of {project.vmIds.length}
               </span>
             )}
           </span>
         ))}
-        {projects.length > shown.length && <span className="pl-6 text-faint">+{projects.length - shown.length} more</span>}
-        {projects.length === 0 && <span className="text-faint">No repository yet</span>}
+        {projects.length > shown.length && <span className="pl-6">+{projects.length - shown.length} more</span>}
+        {projects.length === 0 && <span>No repository yet</span>}
         {vm.progress && <StartLine progress={vm.progress} />}
         {vm.state === "error" && vm.error && <p className="line-clamp-2 text-xs text-destructive">{vm.error}</p>}
         {vm.state !== "error" && vm.problem && <p className="line-clamp-2 text-xs text-destructive">{vm.problem}</p>}
@@ -445,7 +444,9 @@ export function Canvas({
     const bridgeHeight = sizes.bridge?.height ?? 66;
     const devicePosition = (index: number) => (narrow ? { x: 48, y: index * 84 } : { x: 0, y: column(deviceCount, 68, 20)(index) });
     const vmPosition = (index: number) => (narrow ? { x: 48, y: bridgeTop + bridgeHeight + 40 + index * 236 } : { x: 780, y: column(Math.max(overview.vms.length, 1), 190, 28)(index) });
-    if (clients.length === 0) nodes.push({ id: "empty-devices", type: "empty", position: devicePosition(0), data: { label: "Pair a device to start" } });
+    // Only what opens something is a stop for the keyboard.
+    const opens = { focusable: true, ariaRole: "button" } as const;
+    if (clients.length === 0) nodes.push({ id: "empty-devices", type: "empty", position: devicePosition(0), data: { label: "Pair a device to start" }, ...opens });
     clients.forEach((client, index) => {
       nodes.push({ id: `device-${client.id}`, type: "device", position: devicePosition(index), data: { client } });
       edges.push({
@@ -471,7 +472,7 @@ export function Canvas({
       const projects = overview.projects.filter((project) => entry.projects.includes(project.id));
       const live = entry.state === "ready" || entry.state === "busy";
       const traffic = flow((event) => event.vmId === entry.id);
-      nodes.push({ id: entry.id, type: "vm", position: vmPosition(index), data: { vm: entry, projects, selected: entry.id === selected } });
+      nodes.push({ id: entry.id, type: "vm", position: vmPosition(index), data: { vm: entry, projects, selected: entry.id === selected }, ...opens, ariaLabel: vmTitle(entry, overview.projects) });
       edges.push({
         id: `edge-vm-${entry.id}`,
         source: "bridge",
@@ -483,8 +484,21 @@ export function Canvas({
     return { nodes: nodes.map((node) => ({ ...node, measured: sizes[node.id] })), edges };
   }, [overview, traffic, flowClock, selected, narrow, sizes]);
 
+  const activate = (id: string) => {
+    if (id === "empty-devices") onPair();
+    else if (overview.vms.some((entry) => entry.id === id)) onSelect(id === selected ? null : id);
+  };
+
   return (
-    <div className="relative h-full">
+    <div
+      className="relative h-full"
+      onKeyDown={(event) => {
+        const node = event.target instanceof HTMLElement && event.target.classList.contains("react-flow__node") ? event.target.dataset.id : undefined;
+        if (!node || (event.key !== "Enter" && event.key !== " ")) return;
+        event.preventDefault();
+        activate(node);
+      }}
+    >
       <CanvasMenu overview={overview} target={overview.vms.find((entry) => entry.id === menuTarget) ?? null} onDetails={onSelect} onPair={onPair} onAct={onAct}>
         <Stacked.Provider value={narrow}>
           <ReactFlow
@@ -503,10 +517,9 @@ export function Canvas({
             fitViewOptions={{ padding: 0.25, maxZoom: 1 }}
             minZoom={0.3}
             maxZoom={1.5}
-            onNodeClick={(_, node) => {
-              if (node.type === "vm") onSelect(node.id === selected ? null : node.id);
-              if (node.id === "empty-devices") onPair();
-            }}
+            nodesFocusable={false}
+            edgesFocusable={false}
+            onNodeClick={(_, node) => activate(node.id)}
             onPaneClick={() => onSelect(null)}
             // Picks which menu opens; the right-click then reaches CanvasMenu's trigger.
             onNodeContextMenu={(_, node) => setMenuTarget(node.type === "vm" ? node.id : null)}

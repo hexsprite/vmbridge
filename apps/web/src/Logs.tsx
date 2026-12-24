@@ -110,9 +110,9 @@ const filterIds = Object.keys(logFilters) as LogFilter[];
 
 /** Opens Logs with only this VM's lines. */
 export function VmLogsLink({ vm }: { vm: VmInfo }) {
-  const [, setUrl] = useQueryStates({ view: parseAsString, tab: parseAsString, q: parseAsString });
+  const [, setUrl] = useQueryStates({ view: parseAsString, tab: parseAsString, q: parseAsString, vm: parseAsString });
   return (
-    <Button variant="outline" size="sm" className="self-start" onClick={() => void setUrl({ view: "logs", tab: null, q: vm.name })}>
+    <Button variant="outline" size="sm" className="self-start" onClick={() => void setUrl({ view: "logs", tab: null, q: vm.name, vm: null })}>
       <HugeiconsIcon icon={File01Icon} data-icon="inline-start" strokeWidth={1.75} />
       Show logs
     </Button>

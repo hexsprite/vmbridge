@@ -1,4 +1,5 @@
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useQueryState } from "nuqs";
 import { toast } from "sonner";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { FlowConnectionIcon, ListViewIcon } from "@hugeicons/core-free-icons";
@@ -92,7 +93,8 @@ export async function sendEach(action: VmAction, vms: VmInfo[]) {
 
 export function Vms({ overview, traffic, onPair }: { overview: Overview; traffic: TrafficEvent[]; onPair: () => void }) {
   const [view, setView] = useState<View>(() => savedView() ?? (overview.vms.length >= listFrom ? "list" : "canvas"));
-  const [selected, setSelected] = useState<string | null>(null);
+  // In the address, so a reload keeps it open and other pages can link to it.
+  const [selected, setSelected] = useQueryState("vm");
   const [checked, setChecked] = useState<ReadonlySet<string>>(new Set());
   const [pending, setPending] = useState<ReadonlySet<string>>(new Set());
   const [asking, setAsking] = useState<Question>({ action: "sleep", ids: [], open: false });
@@ -104,8 +106,12 @@ export function Vms({ overview, traffic, onPair }: { overview: Overview; traffic
   const select = useCallback((id: string | null) => {
     if (id) opener.current = document.activeElement;
     else refocus(opener.current);
-    setSelected(id);
+    void setSelected(id);
   }, []);
+  // Deleted, here or since the link to it was made.
+  useEffect(() => {
+    if (selected && !vm) void setSelected(null);
+  }, [selected, vm]);
 
   const run = async (action: VmAction, vms: VmInfo[]) => {
     const ids = new Set(vms.map((entry) => entry.id));
