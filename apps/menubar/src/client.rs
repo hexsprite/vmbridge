@@ -177,6 +177,12 @@ pub fn host(origin: &str) -> &str {
     authority.split(':').next().unwrap_or_default()
 }
 
+/// What tells an origin from others: its host, and its port unless it is the scheme's own.
+pub fn name(origin: &str) -> &str {
+    let (scheme, authority) = origin.split_once("://").unwrap_or(("", origin));
+    authority.strip_suffix(if scheme == "https" { ":443" } else { ":80" }).unwrap_or(authority)
+}
+
 fn loopback(host: &str) -> bool {
     host == "localhost" || host == "[::1]" || host.parse::<Ipv4Addr>().is_ok_and(|address| address.is_loopback())
 }
@@ -203,6 +209,21 @@ mod tests {
         ];
         for (typed, expected) in cases {
             assert_eq!(origin(typed).as_deref(), Some(expected), "{typed}");
+        }
+    }
+
+    #[test]
+    fn servers_on_one_host_have_different_names() {
+        let cases = [
+            ("http://macmini:3774", "macmini:3774"),
+            ("http://macmini:4774", "macmini:4774"),
+            ("http://macmini:80", "macmini"),
+            ("https://vmbridge.me.workers.dev", "vmbridge.me.workers.dev"),
+            ("https://vmbridge.me.workers.dev:443", "vmbridge.me.workers.dev"),
+            ("http://[::1]:3774", "[::1]:3774"),
+        ];
+        for (origin, expected) in cases {
+            assert_eq!(name(origin), expected);
         }
     }
 

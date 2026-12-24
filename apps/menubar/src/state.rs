@@ -90,7 +90,7 @@ impl Server {
     }
 
     pub fn name(&self) -> &str {
-        if self.local() { "This Mac" } else { client::host(&self.origin) }
+        if self.local() { "This Mac" } else { client::name(&self.origin) }
     }
 
     pub fn highlights(&self, now: i64) -> Vec<Highlight> {
@@ -441,6 +441,8 @@ impl State {
     /// The panel opened: shows what is true now rather than when the stream last spoke.
     pub fn opened(&mut self) {
         self.open = true;
+        // Takes the caret if the password is asked for, now or once the server has answered.
+        self.fields.password.focused = true;
         self.want_permission();
         for link in self.servers.iter().filter_map(|server| server.link.as_ref()) {
             link.refresh();

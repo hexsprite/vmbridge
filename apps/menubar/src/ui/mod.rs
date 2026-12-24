@@ -126,7 +126,7 @@ fn header(state: &State) -> El {
         .child(mark)
         .child(switcher)
         .child(spacer())
-        .child(row().gap(6.0).items_center().child(kit::dot(color)).child(say(words, SMALL, kit::muted_text())))
+        .children((!state.adding).then(|| row().gap(6.0).items_center().child(kit::dot(color)).child(say(words, SMALL, kit::muted_text()))))
         .child(icon_button("dashboard", &icons::OPEN, "Open dashboard", open_dashboard))
 }
 
@@ -384,6 +384,41 @@ mod tests {
         panel.update(|state, _| state.opened());
         panel.frame(0.0);
         assert!(panel.next_wake().is_some());
+    }
+
+    #[test]
+    fn the_password_has_the_caret_whenever_the_panel_opens() {
+        let caret = |panel: &Runtime<State>| panel.elements().into_iter().find(|part| part.focused).and_then(|part| part.key);
+        let mut panel = Runtime::new(State::new(None), view, SIZE, Env::new(true, 2.0));
+        panel.update(|state, _| state.opened());
+        panel.frame(0.0);
+        assert_eq!(caret(&panel), None, "it still connects");
+        panel.update(|state, _| state.servers[0].status = Status::SignedOut(None));
+        panel.frame(0.0);
+        assert_eq!(caret(&panel).as_deref(), Some("password"));
+        // Closed with the focus elsewhere, then opened again.
+        panel.update(|_, tx| tx.focus("quit", true));
+        panel.frame(0.0);
+        assert_eq!(caret(&panel).as_deref(), Some("quit"));
+        panel.update(|state, _| state.opened());
+        panel.frame(0.0);
+        assert_eq!(caret(&panel).as_deref(), Some("password"));
+    }
+
+    #[test]
+    fn the_form_that_adds_a_server_shows_no_other_servers_status() {
+        let status = |panel: &Runtime<State>| panel.elements().iter().any(|part| part.text.as_deref() == Some("Signed out"));
+        let mut state = State::new(None);
+        state.servers[0].status = Status::SignedOut(None);
+        let mut panel = Runtime::new(state, view, SIZE, Env::new(true, 2.0));
+        panel.frame(0.0);
+        assert!(status(&panel));
+        panel.update(|state, tx| {
+            tx.instant();
+            state.start_adding();
+        });
+        panel.frame(0.0);
+        assert!(!status(&panel));
     }
 
     #[test]
