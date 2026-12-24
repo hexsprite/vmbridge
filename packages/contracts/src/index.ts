@@ -504,6 +504,13 @@ export interface VmPeak {
   cpu: number | null;
 }
 
+/** Where `vb port` finds a server: the VM, and the port it has there. */
+export interface VmPort {
+  vmId: string;
+  name: string;
+  port: number;
+}
+
 /** Where an installed skill comes from: skills.sh, a folder on the machine running VM Bridge, or the dashboard. */
 export type SkillSource = "skills.sh" | "local" | "upload";
 

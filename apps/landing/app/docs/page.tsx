@@ -339,6 +339,7 @@ bun run compile        # dist/vmbridge
                   [<Code key="wake">vb wake vm-3f2a1c</Code>, "Wakes a VM and waits until it is ready."],
                   [<Code key="sleep">vb sleep vm-3f2a1c</Code>, "Saves the VM's threads and puts it to sleep."],
                   [<Code key="rm">vb rm vm-3f2a1c</Code>, "Deletes a VM and its disk, after asking. A script adds --yes."],
+                  [<Code key="port">vb port 5173</Code>, "Opens a dev server on a VM at localhost:5173 on this computer."],
                 ]}
               />
               <List
@@ -349,6 +350,10 @@ bun run compile        # dist/vmbridge
                   <>
                     <Code>vb sleep</Code> and <Code>vb rm</Code> refuse while an agent works on the VM, and name the thread. <Code>--force</Code>{" "}
                     goes ahead anyway.
+                  </>,
+                  <>
+                    <Code>vb port</Code> looks on every awake VM. Add a VM&apos;s name when several have a server on that port. When the port is
+                    taken on your computer, put a free one in front, as in <Code>vb port 5174:5173</Code>. An open page does not keep its VM awake.
                   </>,
                   "A VM goes by its name or its ID. When two have the same name, use the ID.",
                   "Every paired device can do this, so remove the ones you no longer use under Devices.",

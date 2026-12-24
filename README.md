@@ -77,6 +77,7 @@ vmbridge wake <vm>                                Wake a VM, by its name or ID
 vmbridge sleep <vm> [--force]                     Put a VM to sleep
 vmbridge rm <vm> [--yes] [--force]                Delete a VM
 vmbridge exec [--vm <vm> | --rm] -- <command...>  Run a command on a VM, and exit with its exit code
+vmbridge port [<local port>:]<port> [<vm>]        Reach a web server on a VM at localhost
 vmbridge login <pairing link>                     Sign this terminal in to another VM Bridge
 ```
 
@@ -89,6 +90,10 @@ it, so push first. Its output and exit code are the command's. `--vm` runs it on
 on a new VM that is deleted afterwards. The command gets no input, its output has to be text, and Ctrl+C stops it. The VM
 stays awake until it ends. Exit code 125 means VM Bridge could not run it. For pipes, run a shell:
 `vb exec -- sh -c 'bun test | tail'`.
+
+`vb port 5173` makes a dev server on port 5173 of an awake VM answer at `localhost:5173`, for programs on this computer
+only, until you press Ctrl+C. When that port is taken here, put a free one in front: `vb port 5174:5173`. When several VMs
+have a server on it, add the VM's name. An open page does not keep its VM awake.
 
 Data lives in `~/.vmbridge` (set `VMBRIDGE_HOME` to move it).
 

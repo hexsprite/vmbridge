@@ -9,6 +9,7 @@ import { exec, failedExit } from "./exec.ts";
 import { login, openCode, resumeOpenCode } from "./opencode.ts";
 import { placementMcp } from "./placement-mcp.ts";
 import { prepareLink } from "./peer-runs.ts";
+import { forwardPort } from "./port.ts";
 import { update, updateFromDashboard } from "./update.ts";
 import { listVms, newVm, removeVm, sleepVm, wakeVm } from "./vms.ts";
 
@@ -34,6 +35,7 @@ Usage:
   vmbridge rm <vm> [--yes] [--force]                   Delete a VM. --yes does not ask first, and --force neither asks nor
                                                        spares what runs on it.
   vmbridge exec [--vm <vm> | --rm] -- <command...>     Run a command on a VM, and exit with its exit code
+  vmbridge port [<local port>:]<port> [<vm>]           Reach a web server on a VM at localhost on this computer
   vmbridge login <pairing link>                        Sign this terminal in to VM Bridge on another machine
 
 exec runs in a new checkout of this repository, on its VM. The checkout is of the current branch as origin has it, so
@@ -285,6 +287,8 @@ async function main() {
       const end = tokens.find(({ kind }) => kind === "option-terminator")?.index ?? Infinity;
       return exec(process.argv.slice(2).slice(end + 1), values);
     }
+    case "port":
+      return forwardPort(positionals.slice(1));
     case "login":
       return login(subcommand);
     case "service":

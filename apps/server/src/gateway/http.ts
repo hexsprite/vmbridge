@@ -11,6 +11,7 @@ import { InboundPeers, managerPath, peerPath } from "./inbound-peers.ts";
 import { iconOwner, keptIconHeaders } from "./icons.ts";
 import { keptOwner } from "./kept-images.ts";
 import { prepareRunRequest } from "./peer-runs.ts";
+import { portRequest } from "./ports.ts";
 import {
   downloadPreview,
   pickerGone,
@@ -346,6 +347,7 @@ export class T3Gateway {
     if (path === "/api/vmbridge/opencode" && this.openCodeWorktrees) return this.openCodeWorktrees(request);
     if (/^\/api\/vmbridge\/vms(\/|$)/.test(path) && this.vms) return this.vms(request);
     if (path === "/api/vmbridge/exec" && request.method === "POST" && this.commands) return this.command(this.commands, request, client.id);
+    if (/^\/api\/vmbridge\/ports\/\d+$/.test(path) && request.method === "GET") return portRequest(this.hub, this.rpc.localServers, url);
     if (path === "/api/orchestration/shell" && request.method === "GET") return json(this.hub.shell());
     if (path === "/api/projects" && request.method === "GET") {
       const projects = (this.hub.shell().projects ?? []).map((project) => ({ ...project, deletedAt: null }));
@@ -474,7 +476,8 @@ export class T3Gateway {
    * `LocalServers`), through that VM's own tunnel and no other. Refused as T3 refuses: 400 without an upgrade or a
    * port, 403 without the scope, and 404 marked as a refused port for any port no awake VM lists now, which is also
    * how the desktop app learns VM Bridge is not on its own machine. The VM's side opens before the upgrade, so a
-   * server that is gone fails the handshake rather than an open socket.
+   * server that is gone fails the handshake rather than an open socket. `vb port` adds `vm`, and then the port is that
+   * VM's own.
    */
   private async previewTunnel(request: Request, url: URL, relay: RelayUpgrade, seen: Seen) {
     const port = Number(url.searchParams.get("port") ?? Number.NaN);
@@ -493,7 +496,8 @@ export class T3Gateway {
       seen.refusal = { reason: `no ${tunnelScope} scope`, clientId };
       return json({ code: "insufficient_scope", requiredScope: tunnelScope, requiredPermission: tunnelScope, traceId: crypto.randomUUID() }, 403);
     }
-    const target = await this.rpc.localServers.target(port);
+    const vmId = url.searchParams.get("vm");
+    const target = vmId ? (await this.rpc.localServers.listening(port, [vmId]))[0] : await this.rpc.localServers.target(port);
     if (!target) {
       return new Response(`Nothing accepted a connection on loopback port ${port}.`, { status: 404, headers: { "x-t3-tunnel-port-refused": "1" } });
     }
