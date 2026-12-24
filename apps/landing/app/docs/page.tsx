@@ -622,8 +622,8 @@ bun run compile        # dist/vmbridge
                 are skipped. Turning it off keeps what it installed until you remove it. skills.sh skills are not affected.
               </p>
               <p>
-                Every VM also has a built-in skill, <Code>vmbridge-vm</Code>. It tells agents that their VM sleeps, what that ends, and how to wait
-                for a long job. What it says about the VM comes from <Code>/workspace/.vmbridge/vm.json</Code>, which VM Bridge keeps up to date. To
+                Every VM also has a built-in skill, <Code>vmbridge-vm</Code>. It tells agents that their VM sleeps, what that ends, how to wait for
+                a long job, and to show visible changes with a screenshot or recording. What it says about the VM comes from <Code>/workspace/.vmbridge/vm.json</Code>, which VM Bridge keeps up to date. To
                 replace it, install your own skill named <Code>vmbridge-vm</Code>.
               </p>
               <Table

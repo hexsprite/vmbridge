@@ -753,15 +753,51 @@ async function probeT3(box: Box) {
 }
 
 /**
+ * Puts T3's browser where T3 looks for it, then the libraries, fonts and sandbox permission it needs. T3 downloads its
+ * browser, about 130 MB, only once an agent opens a page, and has no command to do so before. So this fetches the version
+ * T3's own program names, and keeps it only if that program holds the download's checksum too.
+ */
+const browserScript = `. ${root}/env
+# T3 does not start its browser as root, so there it would only fill the disk.
+[ "$(id -u)" != 0 ] || exit 0
+case "$(uname -m)" in x86_64) platform=linux64 ;; aarch64|arm64) platform=linux-arm64 ;; *) exit 0 ;; esac
+t3="${t3Versions}/$(node -p 'require(process.argv[1]).version' ${root}/npm/lib/node_modules/t3/package.json)/t3"
+version="$(grep -aoE '[0-9]{3}[.]0[.][0-9]{4,5}[.][0-9]{1,3}' "$t3" | sort -u)"
+folder=${t3DataDir}/tools/chrome-headless-shell/$platform
+mkdir -p "$folder"
+staging="$(mktemp -d "$folder/.install-XXXXXX")"
+trap 'rm -rf "$staging"' EXIT
+zip="$staging/browser.zip"
+url="https://storage.googleapis.com/chrome-for-testing-public/$version/$platform/chrome-headless-shell-$platform.zip"
+# A download that stalls is given up within seconds.
+if command -v curl >/dev/null; then curl -fsSL --connect-timeout 10 --speed-limit 100000 --speed-time 15 --max-time 180 -o "$zip" "$url"
+else timeout 180 wget -q -T 15 -t 1 -O "$zip" "$url"; fi
+sum="$(sha256sum "$zip" | cut -d ' ' -f 1)"
+grep -qaF "$sum" "$t3" || { echo "The download is not the browser T3 expects." >&2; exit 1; }
+timeout 120 npm exec --yes --cache "$staging/npm" --package=extract-zip@2.0.1 -- extract-zip "$zip" "$staging" >&2
+mv "$staging/chrome-headless-shell-$platform" "$folder/$version"
+timeout 180 sudo -n "$t3" browser setup --base-dir ${t3DataDir} >&2`;
+
+/**
  * Sets up a VM to save as a base snapshot for new VMs: the tools only, with no sign-ins, variables or GitHub token.
- * Checks that T3 starts, then stops it and removes its data, so each VM made from the base gets its own T3 server.
+ * Checks that T3 starts, then stops it and removes its data, so each VM made from the base gets its own T3 server. Only
+ * T3's browser stays (see `browserScript`).
  * The setup stamp stays, so those VMs skip setup when they first connect.
  */
 export async function prepareBase(box: Box, t3Version: string) {
   // No sign-ins, so nothing to fingerprint; the env file goes before the snapshot anyway.
   await prepareVm(box, t3Version, {}, "");
+  // Beside T3's start, to take less time. Without it the base is as good as before: T3 gets its browser on first use.
+  const browser = runProgram(box, browserScript, "Preparing T3's browser", 7 * 60_000).catch((error: unknown) =>
+    console.error(`T3's browser is not ready in the base snapshot: ${error instanceof Error ? error.message : String(error)}`),
+  );
   await startT3(box, null);
   await box.process("t3").stop();
+  await browser;
   // Providers snapshot a running VM like a power cut (Instabox says so), so writes still in memory would be lost.
-  await check(box, `rm -rf ${t3DataDir} ${root}/env ${gitConfigPath} && sync`, "Clearing the base VM");
+  await check(
+    box,
+    `{ [ ! -d ${t3DataDir} ] || find ${t3DataDir} -mindepth 1 -maxdepth 1 ! -name tools -exec rm -rf {} +; } && rm -rf ${root}/env ${gitConfigPath} && sync`,
+    "Clearing the base VM",
+  );
 }

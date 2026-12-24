@@ -1,10 +1,10 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Box } from "../src/providers/index.ts";
 import agents from "../src/vm/agents/package.json" with { type: "json" };
-import { clearCaches, prepareVm, removeOldT3, settledRelease, setupStamp, startT3, t3Port, type VmCredentials } from "../src/vm/runtime.ts";
+import { clearCaches, prepareBase, prepareVm, removeOldT3, settledRelease, setupStamp, startT3, t3Port, type VmCredentials } from "../src/vm/runtime.ts";
 
 // A curl that logs every URL and answers only GitHub CLI release downloads, with a fake gh of the asked version,
 // and only when GH_DOWNLOADS is set, and nodejs.org from the folder NODE_DIST. Everything else fails, as GitHub's API
@@ -528,4 +528,82 @@ describe("old T3 versions", () => {
     for (let i = 0; i < 200 && kept().length > 1; i++) await Bun.sleep(50);
     expect(kept()).toEqual(["1.1.0"]);
   }, 15_000);
+});
+
+describe("T3's browser in a base snapshot", () => {
+  const archive = "the browser's archive";
+  const tools = () => vmFile("t3/tools/chrome-headless-shell");
+  const executable = (name: string, text: string) => {
+    writeFileSync(join(dir, "bin", name), text);
+    chmodSync(join(dir, "bin", name), 0o755);
+  };
+  const base = { ...box, start: async () => void (t3Up = true), process: () => ({ stop: async () => {} }) } as unknown as Box;
+
+  /** Everything the step uses from outside, faked: T3's program, the download, the unpacker, the user and sudo. */
+  function fakes({ user = 1000, sum = new Bun.CryptoHasher("sha256").update(archive).digest("hex"), download = `printf %s "${archive}" > "$out"`, sudo = 0 } = {}) {
+    mkdirSync(vmFile("t3-home/runtime/versions/1.0.0"), { recursive: true });
+    writeFileSync(vmFile("t3-home/runtime/versions/1.0.0/t3"), `\0const v="158.0.8127.88",sums={linux64:"${sum}"}\0`);
+    mkdirSync(vmFile("npm/lib/node_modules/t3"), { recursive: true });
+    writeFileSync(vmFile("npm/lib/node_modules/t3/package.json"), '{"version":"1.0.0"}');
+    // Set up already, as the tests above cover that.
+    writeFileSync(vmFile("setup-stamp"), setupStamp("1.0.0"));
+    executable("id", `#!/bin/sh\necho ${user}\n`);
+    executable("uname", "#!/bin/sh\necho x86_64\n");
+    // The real one waits for everything this machine has to write.
+    executable("sync", "#!/bin/sh\n");
+    executable("sudo", `#!/bin/sh\necho "$*" >> "${dir}/sudo.log"\nexit ${sudo}\n`);
+    executable("curl", `#!/bin/bash\nwhile [ $# -gt 1 ]; do [ "$1" != -o ] || out="$2"; shift; done\necho "$1" >> "$CURL_LOG"\ncase "$1" in *chrome-for-testing*) ${download} ;; *) exit 22 ;; esac\n`);
+    // `npm exec ... -- extract-zip <archive> <folder>`; anything else as before.
+    const npm = readFileSync(join(dir, "bin", "npm"), "utf8");
+    executable("npm", npm.replace("#!/bin/bash\n", `#!/bin/bash\nif [ "$1" = exec ]; then out="\${@: -1}/chrome-headless-shell-linux64"; mkdir -p "$out"; echo browser > "$out/chrome-headless-shell"; exit 0; fi\n`));
+  }
+  const build = async () => {
+    const errors = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await prepareBase(base, "1.0.0");
+      return errors.mock.calls.map(([line]) => String(line));
+    } finally {
+      errors.mockRestore();
+    }
+  };
+  /** T3 wrote its data while it ran, which no VM made from the base may get. */
+  const t3Data = () => {
+    mkdirSync(vmFile("t3/userdata"), { recursive: true });
+    writeFileSync(vmFile("t3/userdata/state.sqlite"), "");
+    writeFileSync(vmFile("t3/credentials"), "");
+  };
+
+  test("is there, set up, and all that stays of T3's data", async () => {
+    fakes();
+    t3Data();
+    expect(await build()).toEqual([]);
+    expect(readdirSync(vmFile("t3"))).toEqual(["tools"]);
+    expect(readdirSync(join(tools(), "linux64"))).toEqual(["158.0.8127.88"]);
+    expect(readFileSync(join(tools(), "linux64/158.0.8127.88/chrome-headless-shell"), "utf8")).toBe("browser\n");
+    expect(log("sudo.log")).toEqual([`-n ${vmFile("t3-home/runtime/versions/1.0.0/t3")} browser setup --base-dir ${vmFile("t3")}`]);
+    expect(existsSync(vmFile("env"))).toBe(false);
+  });
+
+  test.each([
+    ["a download that fails", { download: "exit 28" }, []],
+    ["another file than T3 expects", { sum: "0".repeat(64) }, []],
+    ["a VM without sudo", { sudo: 1 }, ["158.0.8127.88"]],
+  ])("%s leaves the base good, and is logged", async (_, options, kept) => {
+    fakes(options);
+    t3Data();
+    const errors = await build();
+    expect(errors).toEqual([expect.stringContaining("T3's browser is not ready in the base snapshot")]);
+    expect(readdirSync(vmFile("t3"))).toEqual(["tools"]);
+    // Nor a half download, which every VM made from the base would carry.
+    expect(readdirSync(join(tools(), "linux64"))).toEqual(kept);
+    expect(existsSync(vmFile("env"))).toBe(false);
+    expect(readFileSync(vmFile("setup-stamp"), "utf8")).toBe(setupStamp("1.0.0"));
+  });
+
+  test("is left out where commands run as root, as T3 does not start it there", async () => {
+    fakes({ user: 0 });
+    expect(await build()).toEqual([]);
+    expect(log("curl.log").filter((url) => url.includes("chrome"))).toEqual([]);
+    expect(existsSync(vmFile("t3/tools"))).toBe(false);
+  });
 });
