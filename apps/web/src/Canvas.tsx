@@ -909,6 +909,7 @@ function VmDetails({ vm, overview, onClose }: { vm: VmInfo; overview: Overview; 
             </div>
           ))}
         </dl>
+        {vm.reason && <p className="text-[13px] text-muted-foreground">{vm.reason}</p>}
         {vm.spotRisk && vm.spotRisk.reasons.length > 0 && (
           <p className={cn("rounded-lg border p-3 text-[13px]", vm.spotRisk.level === "high" ? "border-warning/40 bg-warning/10" : "text-muted-foreground")}>{vm.spotRisk.reasons.join(" ")}</p>
         )}
