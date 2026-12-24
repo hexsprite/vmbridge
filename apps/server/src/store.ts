@@ -715,6 +715,17 @@ export class Store extends EventEmitter<{ openCodeRevoked: [projectId: string] }
     );
   }
 
+  /** How many VMs each provider failed to create, wake or put to sleep since `from`, even if a later try worked. */
+  vmFailures(from: number): Map<PastProviderId, number> {
+    const rows = this.db.all<{ provider: PastProviderId | null; count: number }>(
+      `SELECT COALESCE(e.provider, v.provider, (SELECT provider FROM vm_events WHERE vm_id = e.vm_id LIMIT 1)) AS provider, COUNT(*) AS count
+         FROM errors e LEFT JOIN vms v ON v.id = e.vm_id
+         WHERE e.at >= ? AND e.kind = 'provider' AND (e.operation LIKE 'create VM%' OR e.operation IN ('wake VM', 'sleep VM')) GROUP BY 1`,
+      from,
+    );
+    return new Map(rows.flatMap(({ provider, count }) => (provider ? [[provider, count]] : [])));
+  }
+
   /** Thread commands applied while their VM was away, waiting to be replayed on it. Oldest first. */
   heldCommands(vmId: string) {
     return this.db.all<{ id: string; payload: string; createdAt: number }>(

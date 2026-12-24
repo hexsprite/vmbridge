@@ -13,6 +13,7 @@ import { ago, api, useTick } from "./api.ts";
 import { ProviderLogo } from "./brand.tsx";
 import { BudgetSection } from "./Budget.tsx";
 import { Section } from "./Page.tsx";
+import { rate, unitPrice } from "./price.tsx";
 import { Confirm } from "./Vms.tsx";
 
 export const ranges = [
@@ -395,15 +396,6 @@ export function money({ amount, partial }: Estimate) {
   const format = new Intl.NumberFormat(undefined, { style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: 2 });
   const text = amount > 0 && amount < 0.01 ? `<${format.format(0.01)}` : format.format(amount);
   return partial ? `${text} +` : text;
-}
-
-/** Small unit prices keep enough digits to tell providers apart. */
-const unitPrice = (amount: number) => new Intl.NumberFormat(undefined, { style: "currency", currency: "USD", minimumFractionDigits: 2, maximumSignificantDigits: 3 }).format(amount);
-
-/** A price per hour. Null: not published. */
-function rate(hourly: number | null) {
-  if (hourly === null) return "Unknown";
-  return hourly === 0 ? "Free" : `${unitPrice(hourly)}/h`;
 }
 
 const day = (date: string) => new Date(`${date}T00:00:00`).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });

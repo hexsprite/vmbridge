@@ -24,6 +24,7 @@ import { Environment } from "./Environment.tsx";
 import { Notifications } from "./Notifications.tsx";
 import { Page, Section, type Tab } from "./Page.tsx";
 import { PeakUse } from "./PeakUse.tsx";
+import { SizeOption } from "./price.tsx";
 
 export type SettingsTab = "vms" | "repos" | "env" | "devices" | "notifications" | "addresses" | "password";
 
@@ -99,7 +100,7 @@ function VmSettings({ overview }: { overview: Overview }) {
                       <SelectContent>
                         {provider.sizes.map((size) => (
                           <SelectItem key={size.id} value={size.id}>
-                            {size.label}
+                            <SizeOption size={size} provider={provider} />
                           </SelectItem>
                         ))}
                       </SelectContent>
@@ -216,7 +217,7 @@ function RuleChoices({ overview, rule, onChange }: { overview: Overview; rule: R
             <SelectItem value={fallback}>Default size</SelectItem>
             {provider.sizes.map((entry) => (
               <SelectItem key={entry.id} value={entry.id}>
-                {entry.label}
+                <SizeOption size={entry} provider={provider} />
               </SelectItem>
             ))}
           </SelectContent>

@@ -11,6 +11,7 @@ import {
   type Overview,
   type ProviderId,
   type ProviderInfo,
+  type ProviderListing,
   type RepoRule,
   type UsageReport,
   type VmInfo,
@@ -44,6 +45,8 @@ import { SkillError, type Skills } from "./skills.ts";
 import type { Store, VmRow } from "./store.ts";
 import type { Traffic } from "./traffic.ts";
 import { hoursElsewhere, type Usage } from "./usage.ts";
+import { asleepDiskOnly, priceIs, pricedSizes } from "./pricing.ts";
+import { usualWake } from "./wake-times.ts";
 import { spotRisk, spotRiskWindowMs } from "./spot-risk.ts";
 import type { Budget } from "./budget.ts";
 import { envNameProblem, envValueProblem } from "./vm/runtime.ts";
@@ -331,7 +334,9 @@ export class Admin {
     if (section === "providers") {
       if (!id) {
         const shown = providerIds.filter((provider) => providerEnabled(provider) || settings.get("providers").includes(provider));
-        return json(shown.map((provider) => this.providerInfo(provider)));
+        const problems = this.deps.traffic.problems();
+        const failures = store.vmFailures(Date.now() - 7 * 86_400_000);
+        return json(shown.map((provider): ProviderListing => ({ ...this.providerInfo(provider, problems), wake: usualWake(store, provider), failures: failures.get(provider) ?? 0 })));
       }
       if (!isProvider(id)) return json({ error: "Unknown provider." }, 404);
       const definition = providers[id];
@@ -778,7 +783,9 @@ export class Admin {
       fields: definition.fields,
       existingMachines: definition.existingMachines === true,
       features: definition.features,
-      sizes: definition.sizes,
+      sizes: pricedSizes(id),
+      priceIs: priceIs(id),
+      asleepDiskOnly: asleepDiskOnly(id),
       defaultSize: definition.defaultSize,
       defaultIdleMinutes: defaultIdleMinutes(id),
       values,

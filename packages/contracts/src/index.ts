@@ -63,7 +63,11 @@ export interface ProviderInfo {
   fields: ProviderField[];
   features: ProviderFeatures;
   /** Smallest first. */
-  sizes: VmShape[];
+  sizes: PricedSize[];
+  /** What `runningHourly` says: the price, the most it could be where only what is used is billed, or the cheapest offer (Vast.ai). */
+  priceIs: "exact" | "most" | "least";
+  /** A sleeping VM is billed for its disk alone, as `VmCost.diskOnly`. */
+  asleepDiskOnly: boolean;
   /** The size new VMs get when no setting or rule picks one. */
   defaultSize: VmSize;
   /** Minutes its VMs sit idle before they sleep when Settings has no number for it. */
@@ -83,6 +87,21 @@ export interface ProviderInfo {
   problem: string | null;
   /** Present for providers VM Bridge can connect to by signing in (Boat), instead of pasting a key. */
   signIn: ProviderSignIn | null;
+}
+
+/** A size with its published prices per hour in US dollars (see `SizePrice`). */
+export type PricedSize = VmShape & Omit<SizePrice, "size">;
+
+/** A provider as Accounts lists it, with how it has done lately. */
+export interface ProviderListing extends ProviderInfo {
+  /** How long a wake usually takes, until T3 answers. Null: never measured. */
+  wake: {
+    ms: number;
+    /** From this VM Bridge's own latest wakes, rather than VM Bridge's test runs. */
+    own: boolean;
+  } | null;
+  /** VMs it failed to create, wake or put to sleep in the last 7 days. */
+  failures: number;
 }
 
 /**

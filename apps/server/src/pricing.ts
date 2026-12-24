@@ -1,4 +1,4 @@
-import type { Estimate, PastProviderId, ProviderId, ProviderPricing, VmShape, VmSize } from "@vmbridge/contracts";
+import type { Estimate, PastProviderId, PricedSize, ProviderId, ProviderInfo, ProviderPricing, VmShape, VmSize } from "@vmbridge/contracts";
 import { isProvider, providers, sizeOf } from "./providers/index.ts";
 import { microsandboxRates } from "./providers/microsandbox.ts";
 
@@ -211,18 +211,27 @@ export function asleepDiskOnly(provider: ProviderId) {
   return asleep === 0 ? storageGibMonth !== null : asleep !== null && "diskGibHour" in asleep;
 }
 
+/** The provider's sizes, smallest first, with their prices. */
+export const pricedSizes = (provider: ProviderId): PricedSize[] =>
+  providers[provider].sizes.map((size) => ({
+    ...size,
+    runningHourly: runningHourly(provider, size),
+    asleepHourly: asleepHourly(provider, size),
+  }));
+
+/** What a running price stands for (see `ProviderInfo.priceIs`). */
+export function priceIs(provider: ProviderId): ProviderInfo["priceIs"] {
+  if (provider === "vast") return "least";
+  return published[provider].billsUse ? "most" : "exact";
+}
+
 export function pricing(provider: ProviderId): ProviderPricing {
   const { running, asleep, billsUse, ...rest } = published[provider];
   return {
     ...rest,
     provider,
     label: providers[provider].label,
-    sizes: providers[provider].sizes.map((size) => ({
-      size: size.id,
-      label: size.label,
-      runningHourly: runningHourly(provider, size),
-      asleepHourly: asleepHourly(provider, size),
-    })),
+    sizes: pricedSizes(provider).map(({ id, label, runningHourly, asleepHourly }) => ({ size: id, label, runningHourly, asleepHourly })),
   };
 }
 

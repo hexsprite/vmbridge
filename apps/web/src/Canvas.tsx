@@ -44,6 +44,7 @@ import { cn } from "@/lib/utils";
 import { canSleep, canWake, costNow, isAwake, removeLabel, vmStatus, vmTitle, wakeLabel, type VmAction } from "@/lib/vm-status";
 import { ago, api, useTick } from "./api.ts";
 import { Logo, ProjectIcon, ProviderLogo } from "./brand.tsx";
+import { SizeOption } from "./price.tsx";
 import { CopyButton } from "./CopyButton.tsx";
 import { VmLogsLink } from "./Logs.tsx";
 import { ConnectOpenCode } from "./OpenCode.tsx";
@@ -668,7 +669,7 @@ export function NewVm({ overview }: { overview: Overview }) {
                 <SelectContent>
                   {chosen.sizes.map((entry) => (
                     <SelectItem key={entry.id} value={entry.id}>
-                      {entry.label}
+                      <SizeOption size={entry} provider={chosen} />
                     </SelectItem>
                   ))}
                 </SelectContent>

@@ -3,7 +3,7 @@ import { parseAsStringLiteral, useQueryState } from "nuqs";
 import { toast } from "sonner";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { GithubIcon, LinkSquare02Icon, Plug01Icon, Robot01Icon } from "@hugeicons/core-free-icons";
-import { agentKinds, boatOutcomes, type AgentAuthMethod, type AgentKind, type AgentProfile, type ClaudeLogin, type CodexLogin, type GitHubAccount, type Overview, type ProviderField, type ProviderId, type ProviderInfo, type SelectOption } from "@vmbridge/contracts";
+import { type AgentAuthMethod, type AgentKind, agentKinds, type AgentProfile, boatOutcomes, type ClaudeLogin, type CodexLogin, type GitHubAccount, type Overview, type ProviderField, type ProviderId, type ProviderInfo, type ProviderListing, type SelectOption } from "@vmbridge/contracts";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -29,6 +29,7 @@ import { ago, api, elapsed, useTick } from "./api.ts";
 import { AgentLogo, ProviderLogo } from "./brand.tsx";
 import { CopyButton } from "./CopyButton.tsx";
 import { Page, Section, type Tab } from "./Page.tsx";
+import { sizePrice } from "./price.tsx";
 import { Private } from "./Private.tsx";
 import { sendEach } from "./Vms.tsx";
 
@@ -40,8 +41,8 @@ const sleepModes = { pause: "Pauses: memory and disk kept", stop: "Stops: disk k
  * Listed first, in this order, each with a badge and a link through VM Bridge's referral. "Cheapest" is by hourly price
  * at each size, so check it against apps/server/src/pricing.ts when prices there change.
  */
-const featuredProviders: { id: ProviderId; badge: string; link: string; url: string }[] = [
-  { id: "instabox", badge: "Recommended", link: "Sign up for Instabox", url: "https://go.instabox.sh/vmbridge" },
+const featuredProviders: { id: ProviderId; badge: string; note?: string; link: string; url: string }[] = [
+  { id: "instabox", badge: "Recommended", note: "Sponsors VM Bridge", link: "Sign up for Instabox", url: "https://go.instabox.sh/vmbridge" },
   { id: "agent37", badge: "Cheapest", link: "See Agent37 pricing", url: "https://www.agent37.com/pricing?ref=vmbridge" },
 ];
 const featuredProvider = (id: ProviderId) => featuredProviders.find((entry) => entry.id === id);
@@ -100,6 +101,27 @@ export function ProviderStatus({ provider }: { provider: ProviderInfo }) {
   if (provider.isDefault) return "Default";
   if (provider.added) return "Added";
   return provider.configured ? "Ready" : "Not set up";
+}
+
+/** The size cards compare: the same on every provider that has it. */
+const comparedSize = "4x8";
+
+/** What a VM costs and how it has done there, to choose a provider by. */
+function ProviderFacts({ provider }: { provider: ProviderListing }) {
+  const size = provider.sizes.find((entry) => entry.id === comparedSize) ?? provider.sizes.find((entry) => entry.id === provider.defaultSize);
+  const price = size && sizePrice(size, provider);
+  const wake = provider.wake && `wakes in about ${Math.round(provider.wake.ms / 1000)} s`;
+  return (
+    <div className="mt-1 flex flex-col gap-1 text-xs font-normal">
+      {price && <span>{price}</span>}
+      {(price || wake) && (
+        <span className="text-muted-foreground" title={provider.wake ? (provider.wake.own ? "The median of your last wakes there." : "From VM Bridge's own test runs.") : undefined}>
+          {[price && size.label, wake].filter(Boolean).join(", ")}
+        </span>
+      )}
+      {provider.failures > 0 && <span className="text-warning">{provider.failures === 1 ? "1 failure" : `${provider.failures} failures`} in the last 7 days</span>}
+    </div>
+  );
 }
 
 /** Ticks once a second while shown. */
@@ -161,14 +183,14 @@ function ProviderSetup({ provider, busy, onRetry }: { provider: ProviderInfo; bu
 
 /** Every provider, and the chosen one's settings. `bare` is for onboarding: no list heading, and the recommended ones in a group above the rest. */
 export function Providers({ overview, bare }: { overview: Overview; bare?: boolean }) {
-  const [list, setList] = useState<ProviderInfo[]>([]);
+  const [list, setList] = useState<ProviderListing[]>([]);
   const [chosen, setChosen] = useState<ProviderId | null>(overview.defaultProvider);
   const load = useAction();
   // Adding, removing or changing the default on one provider changes the others' status too.
   const added = overview.providers.map((provider) => provider.id).join();
   useEffect(() => {
     void load.run(async () => {
-      const providers = (await api<ProviderInfo[]>("/providers")).sort((a, b) => listRank(a.id) - listRank(b.id));
+      const providers = (await api<ProviderListing[]>("/providers")).sort((a, b) => listRank(a.id) - listRank(b.id));
       setList(providers);
       setChosen((current) => current ?? providers[0]?.id ?? null);
     });
@@ -191,10 +213,10 @@ export function Providers({ overview, bare }: { overview: Overview; bare?: boole
     else if (Object.hasOwn(boatOutcomes, outcome)) toast.error(boatOutcomes[outcome as keyof typeof boatOutcomes]);
   }, []);
   const provider = live.find((entry) => entry.id === chosen);
-  const replace = (next: ProviderInfo) => setList((current) => current.map((entry) => (entry.id === next.id ? next : entry)));
+  const replace = (next: ProviderInfo) => setList((current) => current.map((entry) => (entry.id === next.id ? { ...entry, ...next } : entry)));
 
-  const card = (entry: ProviderInfo) => {
-    const badge = featuredProvider(entry.id)?.badge;
+  const card = (entry: ProviderListing) => {
+    const { badge, note } = featuredProvider(entry.id) ?? {};
     return (
       <FieldLabel key={entry.id} htmlFor={`provider-${entry.id}`}>
         <Field orientation="horizontal" className="items-center">
@@ -204,10 +226,12 @@ export function Providers({ overview, bare }: { overview: Overview; bare?: boole
               {entry.label}
               {/* Onboarding's Recommended heading already says it. */}
               {badge && !(bare && badge === "Recommended") && <Badge variant="secondary">{badge}</Badge>}
+              {note && <span className="text-xs font-normal text-muted-foreground">{note}</span>}
             </FieldTitle>
             <FieldDescription>
               <ProviderStatus provider={entry} />
             </FieldDescription>
+            <ProviderFacts provider={entry} />
           </FieldContent>
           <RadioGroupItem value={entry.id} id={`provider-${entry.id}`} />
         </Field>
