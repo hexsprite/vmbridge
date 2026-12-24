@@ -1,4 +1,4 @@
-export type ProviderId = "boxd" | "instabox" | "daytona" | "boat" | "railway" | "e2b" | "freestyle" | "superserve" | "kubi" | "vast" | "agent37" | "bead";
+export type ProviderId = "boxd" | "instabox" | "daytona" | "boat" | "railway" | "e2b" | "freestyle" | "superserve" | "kubi" | "vast" | "agent37" | "microsandbox" | "cubicle" | "bead";
 
 export interface Provider {
   id: ProviderId;
@@ -23,6 +23,8 @@ export interface Provider {
 
 /** Instabox is the recommended provider: listed first, with a sign-up link through VM Bridge's referral. */
 export const instaboxSignUpUrl = "https://go.instabox.sh/vmbridge";
+/** Agent37 has the lowest hourly prices (see apps/server/src/pricing.ts): listed second, with its pricing page through VM Bridge's referral. */
+export const agent37PricingUrl = "https://www.agent37.com/pricing?ref=vmbridge";
 
 export const providers: Provider[] = [
   {
@@ -39,6 +41,21 @@ export const providers: Provider[] = [
     reach: "Published port",
     safetyNet: "Suspends after 30 min idle",
     measured: { ready: "22 s", wakeSeconds: [10.5, 10.5], browseMs: 229 },
+  },
+  {
+    id: "agent37",
+    name: "Agent37",
+    logo: "/providers/agent37.svg",
+    tile: "#fff",
+    inset: "12%",
+    color: "#c047d1",
+    sleep: "Pause, memory kept",
+    wake: "Resume",
+    sizes: ["2 vCPU, 4 GB", "4 vCPU, 8 GB", "4 vCPU, 16 GB", "4 vCPU, 32 GB"],
+    defaultSize: "4 vCPU, 8 GB",
+    reach: "Private preview with a key header",
+    safetyNet: "Sleeps after 60 min without traffic",
+    measured: { ready: "13 s", wakeSeconds: [6, 6], browseMs: 281 },
   },
   {
     id: "boxd",
@@ -173,19 +190,33 @@ export const providers: Provider[] = [
     safetyNet: "None",
   },
   {
-    id: "agent37",
-    name: "Agent37",
-    logo: "/providers/agent37.svg",
-    tile: "#fff",
+    id: "microsandbox",
+    name: "microsandbox",
+    logo: "/providers/microsandbox.svg",
+    tile: "#111113",
     inset: "12%",
-    color: "#c047d1",
+    color: "#bf84fe",
+    sleep: "Stop, disk kept",
+    wake: "Start",
+    sizes: ["2 vCPU, 4 GB", "4 vCPU, 8 GB", "8 vCPU, 16 GB", "16 vCPU, 16 GB", "32 vCPU, 32 GB"],
+    defaultSize: "4 vCPU, 8 GB",
+    reach: "Public Service URL",
+    safetyNet: "Stops after 60 min idle",
+    measured: { ready: "24 s", wakeSeconds: [35, 35], browseMs: 113 },
+  },
+  {
+    id: "cubicle",
+    name: "Cubicle",
+    logo: "/providers/cubicle.svg",
+    tile: "#000",
+    inset: "8%",
+    color: "#b35b31",
     sleep: "Pause, memory kept",
     wake: "Resume",
-    sizes: ["2 vCPU, 4 GB", "4 vCPU, 8 GB", "4 vCPU, 16 GB", "4 vCPU, 32 GB"],
+    sizes: ["2 vCPU, 4 GB", "4 vCPU, 8 GB", "8 vCPU, 16 GB", "16 vCPU, 32 GB"],
     defaultSize: "4 vCPU, 8 GB",
-    reach: "Private preview with a key header",
-    safetyNet: "Sleeps after 60 min without traffic",
-    measured: { ready: "13 s", wakeSeconds: [6, 6], browseMs: 281 },
+    reach: "Private preview with a token header",
+    safetyNet: "Pauses after 60 min without activity",
   },
   {
     id: "bead",
@@ -231,7 +262,7 @@ export type Agent = (typeof agents)[number];
 
 /** Real terminal output beside each step, index-matched to copy.steps.items. */
 export const stepLogs: string[][] = [
-  ["$ vmbridge", "VM Bridge 1.1.48 is running.", "  This machine         http://127.0.0.1:3774/dashboard"],
+  ["$ vmbridge", "VM Bridge 1.1.54 is running.", "  This machine         http://127.0.0.1:3774/dashboard"],
   ["Provider boxd connected", "Size: 2 vCPU, 8 GB", "Sleep after 5 idle minutes"],
   ['Pairing link "MacBook" created', "MacBook paired", "iPhone paired"],
   ["Using vm-df9bca", "Cloning the repository", "Registering the project with T3"],
@@ -245,7 +276,7 @@ export const stepLogs: string[][] = [
 export const cliScripts: string[][] = [
   [
     "$ vmbridge",
-    "VM Bridge 1.1.48 is running.",
+    "VM Bridge 1.1.54 is running.",
     "",
     "  This machine         http://127.0.0.1:3774/dashboard",
     "  Tailscale IP         http://100.101.102.103:3774/dashboard",
@@ -270,7 +301,7 @@ export const cliScripts: string[][] = [
     "Type it again: ********",
     "Password saved.",
   ],
-  ["$ vmbridge update", "VM Bridge 1.1.48 is up to date."],
+  ["$ vmbridge update", "VM Bridge 1.1.54 is up to date."],
   [
     "$ vmbridge opencode",
     "  ✓ Ready in 1.5s   opencode/18eb61dc from main on vm-df9bca",
@@ -339,7 +370,7 @@ export const faq = [
   {
     question: "Which cloud providers does VM Bridge support?",
     answer:
-      "VM Bridge supports Instabox (recommended), boxd, Daytona, Boat, Railway, E2B, Freestyle, Superserve, Kubi, Vast.ai and Agent37. You can add several at once, pick a default for new VMs, and send a repository to a given provider.",
+      "VM Bridge supports Instabox (recommended), Agent37 (cheapest), boxd, Daytona, Boat, Railway, E2B, Freestyle, Superserve, Kubi, Vast.ai, microsandbox, Cubicle and bead. You can add several at once, pick a default for new VMs, and send a repository to a given provider.",
   },
   {
     question: "Which coding agents can I use?",

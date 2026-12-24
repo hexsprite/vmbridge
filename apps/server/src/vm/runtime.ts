@@ -163,9 +163,9 @@ const gitValue = (value: string) => `"${value.replaceAll("\\", "\\\\").replaceAl
  * the provider set for github.com, so git only ever uses VM Bridge's token.
  */
 function gitConfig({ github, githubOwners }: VmCredentials) {
+  const hasGitHub = Boolean(github || githubOwners?.length);
   const lines = ['[credential "https://github.com"]', "\thelper ="];
-  if (githubOwners?.length) lines.push("\tuseHttpPath = true", `\thelper = !bash ${root}/github-owners`);
-  else if (github) lines.push(`\thelper = store --file ${gitCredentialsPath}`);
+  if (hasGitHub) lines.push("\tuseHttpPath = true", `\thelper = !bash ${root}/github-owners`);
   const author = github ?? githubOwners?.find((entry) => entry.email);
   if (author?.email) {
     lines.push(
@@ -174,7 +174,7 @@ function gitConfig({ github, githubOwners }: VmCredentials) {
       `\temail = ${gitValue(author.email)}`,
     );
   }
-  if (github || githubOwners?.length) {
+  if (hasGitHub) {
     lines.push(
       // SSH remotes go over HTTPS with the token: VMs have no SSH key for GitHub.
       '[url "https://github.com/"]',
@@ -194,6 +194,7 @@ function ownerCredentials({ github, githubOwners = [] }: VmCredentials) {
 
 const githubHelper = `select_token() {
   local owner target
+  [ -r ${gitCredentialsPath} ] || return 1
   target=$(printf '%s' "$1" | LC_ALL=C tr 'A-Z' 'a-z')
   while IFS=$'\\t' read -r owner login password; do
     if [[ "$owner" = "$target" || "$owner" = "*" ]]; then return 0; fi
@@ -331,7 +332,10 @@ checkout_repo() {
         return 0 ;;
     esac
   done < <(git config --get-regexp '^remote\\.[^.]+\\.gh-resolved$' 2>/dev/null)
-  git remote get-url origin 2>/dev/null
+  for remote in upstream origin; do
+    url=$(git remote get-url "$remote" 2>/dev/null)
+    if [ -n "$url" ]; then printf '%s' "$url"; return 0; fi
+  done
 }
 
 owner_from_repo() {
@@ -552,8 +556,11 @@ const temp = path + ".vmbridge-" + require("crypto").randomUUID();
 fs.writeFileSync(temp, JSON.stringify(settings, null, 2) + "\\n");
 fs.renameSync(temp, path);`;
 
-/** Exits 0 when the first Codex auth.json was refreshed later than the second. */
-const newerScript = `const at=(p)=>Date.parse(JSON.parse(require("fs").readFileSync(p,"utf8")).last_refresh);process.exit(at(process.argv[1])>at(process.argv[2])?0:1)`;
+/**
+ * Exits 0 when the first Codex auth.json was refreshed later than the second, and 1 when either cannot be read. It
+ * prints nothing: Node's own message for a file that is not JSON quotes the file.
+ */
+const newerScript = `const at=(p)=>Date.parse(JSON.parse(require("fs").readFileSync(p,"utf8")).last_refresh);let newer=false;try{newer=at(process.argv[1])>at(process.argv[2])}catch{}process.exit(newer?0:1)`;
 
 let latest: { version: string; at: number } | undefined;
 
@@ -646,7 +653,7 @@ export async function runProgram(box: Box, body: string, what: string, timeoutMs
     ? await runFromFile(box, program, timeoutMs, signal)
     : await box.run("bash -s", { stdin: program, timeoutMs, signal });
   signal?.throwIfAborted();
-  // Only stderr's tail: setup output is install noise, and stdout can hold the VM's Codex sign-in.
+  // Only stderr's tail: setup output is install noise, and stdout is the program's answer.
   if (!result.ok) throw new Error(`${what} failed (exit ${result.exitCode}): ${result.stderr.slice(-600)}`);
   return result.stdout;
 }
@@ -654,16 +661,20 @@ export async function runProgram(box: Box, body: string, what: string, timeoutMs
 /** The sign-in files to write, Codex's aside, and those to delete because their sign-in is gone. */
 function signIns(credentials: VmCredentials, fingerprint: string) {
   const { github, githubOwners, codexAuthJson } = credentials;
-  const files: Record<string, string> = { [`${root}/env`]: envFile(credentials, fingerprint), [gitConfigPath]: gitConfig(credentials) };
-  files[ghWrapperPath] = ghWrapper;
-  if (githubOwners?.length) {
+  const hasGitHub = Boolean(github || githubOwners?.length);
+  const files: Record<string, string> = {
+    [`${root}/env`]: envFile(credentials, fingerprint),
+    [ghWrapperPath]: ghWrapper,
+  };
+  if (hasGitHub) {
+    // Write the helper and credentials before gitconfig so an upgrade from `store` never points Git at a missing helper.
     files[`${root}/github-owners`] = githubHelper;
     files[gitCredentialsPath] = ownerCredentials(credentials);
-  } else if (github) files[gitCredentialsPath] = `https://${encodeURIComponent(github.login)}:${encodeURIComponent(github.token)}@github.com\n`;
+  }
+  files[gitConfigPath] = gitConfig(credentials);
   // Older versions kept the GitHub token in `github` too.
   const removed = [`${root}/github`];
-  if (!files[gitCredentialsPath]) removed.push(gitCredentialsPath);
-  if (!githubOwners?.length) removed.push(`${root}/github-owners`);
+  if (!hasGitHub) removed.push(gitCredentialsPath, `${root}/github-owners`);
   if (!codexAuthJson) removed.push(codexAuthPath);
   return { files, cleanup: `rm -f ${removed.join(" ")}` };
 }
@@ -728,8 +739,9 @@ export async function prepareVm(box: Box, t3Version: string, credentials: VmCred
     lines.push(
       writes({ [incoming]: credentials.codexAuthJson }),
       // Codex on the VM may have refreshed its tokens while VM Bridge could not reach it, retiring the refresh token VM
-      // Bridge holds. Then the VM keeps its file and VM Bridge adopts it.
-      `if [ -f ${codexAuthPath} ] && node -e ${quote(newerScript)} ${codexAuthPath} ${incoming}; then rm -f ${incoming}; echo "codex $(base64 < ${codexAuthPath} | tr -d '\\n')"; else mv -f ${incoming} ${codexAuthPath}; fi`,
+      // Bridge holds. Then the VM keeps its file and VM Bridge adopts it. Only that is printed, never the file: a
+      // provider may keep what commands print, as Cubicle does for 7 days.
+      `if [ -f ${codexAuthPath} ] && node -e ${quote(newerScript)} ${codexAuthPath} ${incoming}; then rm -f ${incoming}; echo "codex newer"; else mv -f ${incoming} ${codexAuthPath}; fi`,
     );
   }
   lines.push(
@@ -748,8 +760,11 @@ export async function prepareVm(box: Box, t3Version: string, credentials: VmCred
     const value = report.get(key);
     return value === undefined ? null : Buffer.from(value, "base64").toString();
   };
+  const codexAuth = report.has("codex") ? await readCodexAuth(box) : null;
+  // The VM kept its own file, which can be another account's. Without reading it nobody would notice, so this fails.
+  if (report.has("codex") && !codexAuth) throw new Error("Could not read the VM's Codex sign-in. Try again.");
   return {
-    codexAuth: decoded("codex"),
+    codexAuth,
     skillsManifest: decoded("skills"),
     t3: { descriptor: decoded("t3"), credentials: report.get("started") ?? null, version: report.get("version") ?? null },
   };
@@ -818,16 +833,28 @@ export async function startT3(box: Box, token: string | null, restart = false, f
     credentials = undefined;
     version = undefined;
   }
-  token ??= (
-    await check(
-      box,
-      `. ${root}/env && t3 auth session issue --base-dir ${t3DataDir} --ttl 30d --label 'VM Bridge' --token-only`,
-      "Issuing a T3 session",
-    )
-  ).trim();
+  token ??= await issueT3Session(box);
   if (credentials === undefined) credentials = await box.files.read(startedCredentialsPath).catch(() => null);
   if (version === undefined) version = (await box.files.read(startedVersionPath).catch(() => "")).trim() || null;
   return { descriptor: JSON.parse(descriptor) as T3Server["descriptor"], token, credentials, version };
+}
+
+/**
+ * A new session token for VM Bridge. It comes back through a file only the VM's user can read, not as the command's
+ * output, which a provider may keep.
+ */
+async function issueT3Session(box: Box) {
+  const path = `${root}/t3-session-${crypto.randomUUID()}`;
+  try {
+    await check(
+      box,
+      `umask 077 && . ${root}/env && t3 auth session issue --base-dir ${t3DataDir} --ttl 30d --label 'VM Bridge' --token-only > ${path}`,
+      "Issuing a T3 session",
+    );
+    return (await box.files.read(path)).trim();
+  } finally {
+    await box.run(`rm -f ${path}`).catch(() => {});
+  }
 }
 
 async function probeT3(box: Box) {

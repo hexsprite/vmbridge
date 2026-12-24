@@ -10,6 +10,9 @@
 # - Secret VMBRIDGE_BOAT_CLIENT_ID: baked into release builds (may be empty).
 # - Branch protection on main must let GitHub Actions push (add it to the
 #   bypass list), or the release commit is rejected.
+# - Instabox's GitHub App connected to this repository, on a paid Instabox plan:
+#   every job runs on Instabox, and its Free plan refuses macOS jobs. A refused
+#   job stays queued on GitHub and holds up every later release.
 name: Release
 
 on:
@@ -35,7 +38,7 @@ jobs:
       github.ref_type == 'tag' ||
       (github.actor != 'github-actions[bot]' &&
       !startsWith(github.event.head_commit.message, 'chore: release '))
-    runs-on: ubuntu-latest
+    runs-on: instabox-medium
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -51,7 +54,7 @@ jobs:
   # run started, the push is rejected and the newer merge's run releases instead.
   version:
     needs: check
-    runs-on: ubuntu-latest
+    runs-on: instabox-medium
     permissions:
       contents: write
     outputs:
@@ -87,10 +90,10 @@ jobs:
       matrix:
         include:
           # macOS builds run on macOS so the binaries get signed.
-          - { os: macos-latest, target: bun-darwin-arm64 }
-          - { os: macos-latest, target: bun-darwin-x64 }
-          - { os: ubuntu-latest, target: bun-linux-x64 }
-          - { os: ubuntu-latest, target: bun-linux-arm64 }
+          - { os: instabox-macos, target: bun-darwin-arm64 }
+          - { os: instabox-macos, target: bun-darwin-x64 }
+          - { os: instabox-medium, target: bun-linux-x64 }
+          - { os: instabox-medium, target: bun-linux-arm64 }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -114,7 +117,7 @@ jobs:
   # publishes them.
   release:
     needs: [version, build]
-    runs-on: ubuntu-latest
+    runs-on: instabox-medium
     permissions:
       contents: write
       id-token: write

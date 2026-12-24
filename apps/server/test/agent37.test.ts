@@ -78,6 +78,24 @@ describe("Agent37 VMs", () => {
     expect(new Headers(kept.headers).get("x-agent37-key")).toBe("sk_live_new");
   });
 
+  test("a VM awake when the key is removed stops using it for commands, new previews and previews already kept", async () => {
+    const calls = fakeAgent37(() => instance("ab12cd34ef", { sandbox_sdk_id: "ab12cd34ef" }));
+    let saved: Record<string, string> = { apiKey: "sk_live_old" };
+    const driver = providers.agent37.open({ values: saved, latest: () => saved });
+    const box = await driver.connect("ab12cd34ef");
+    const kept = await box.preview(3773);
+    const before = calls.length;
+    saved = {};
+
+    const refused = { code: "auth", message: expect.stringContaining("Add an Agent37 API key in Accounts.") };
+    await expect(Promise.resolve(box.run("true"))).rejects.toMatchObject(refused);
+    await expect(driver.connect("ab12cd34ef")).rejects.toMatchObject(refused);
+    expect(calls.length).toBe(before);
+    // Headers are also read outside requests, so a missing key must not make reading them throw.
+    expect(new Headers((await box.preview(3773)).headers).get("x-agent37-key")).toBe("");
+    expect(new Headers(kept.headers).get("x-agent37-key")).toBe("");
+  });
+
   test("an instance ID that would move the key off agent37.app is refused", () => {
     for (const id of ["evil.com/x?", "a.b", "ab12-cd", ""]) {
       expect(() => agent37Preview(() => "sk_live_secret", id, 3773)).toThrow("instance ID");

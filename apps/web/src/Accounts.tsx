@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { parseAsStringLiteral, useQueryState } from "nuqs";
 import { toast } from "sonner";
 import { HugeiconsIcon } from "@hugeicons/react";
@@ -6,9 +6,9 @@ import { GithubIcon, LinkSquare02Icon, Plug01Icon, Robot01Icon } from "@hugeicon
 import { agentKinds, boatOutcomes, type AgentAuthMethod, type AgentKind, type AgentProfile, type ClaudeLogin, type CodexLogin, type GitHubAccount, type Overview, type ProviderField, type ProviderId, type ProviderInfo, type SelectOption } from "@vmbridge/contracts";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Field, FieldContent, FieldDescription, FieldError, FieldGroup, FieldLabel, FieldTitle } from "@/components/ui/field";
+import { Field, FieldContent, FieldDescription, FieldError, FieldGroup, FieldLabel, FieldLegend, FieldSet, FieldTitle } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
-import { Item, ItemActions, ItemContent, ItemDescription, ItemMedia, ItemTitle } from "@/components/ui/item";
+import { Item, ItemActions, ItemContent, ItemDescription, ItemFooter, ItemMedia, ItemTitle } from "@/components/ui/item";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { useAction } from "@/hooks/use-action";
@@ -23,10 +23,19 @@ type AccountsTab = "provider" | "github" | "agents";
 
 const sleepModes = { pause: "Pauses: memory and disk kept", stop: "Stops: disk kept", checkpoint: "Checkpoints: disk kept, new sandbox on wake" };
 
-/** Listed first and marked as recommended, with a sign-up link through VM Bridge's referral. */
-const recommendedProvider: ProviderId = "instabox";
-const instaboxSignUpUrl = "https://go.instabox.sh/vmbridge";
-
+/**
+ * Listed first, in this order, each with a badge and a link through VM Bridge's referral. "Cheapest" is by hourly price
+ * at each size, so check it against apps/server/src/pricing.ts when prices there change.
+ */
+const featuredProviders: { id: ProviderId; badge: string; link: string; url: string }[] = [
+  { id: "instabox", badge: "Recommended", link: "Sign up for Instabox", url: "https://go.instabox.sh/vmbridge" },
+  { id: "agent37", badge: "Cheapest", link: "See Agent37 pricing", url: "https://www.agent37.com/pricing?ref=vmbridge" },
+];
+const featuredProvider = (id: ProviderId) => featuredProviders.find((entry) => entry.id === id);
+const listRank = (id: ProviderId) => {
+  const index = featuredProviders.findIndex((entry) => entry.id === id);
+  return index === -1 ? featuredProviders.length : index;
+};
 
 export function Accounts({ overview }: { overview: Overview }) {
   const tabs: Tab<AccountsTab>[] = [
@@ -112,7 +121,7 @@ function ProviderSetup({ provider, busy, onRetry }: { provider: ProviderInfo; bu
   );
 }
 
-/** Every provider, and the chosen one's settings. `bare` leaves out the list's heading, for onboarding's own. */
+/** Every provider, and the chosen one's settings. `bare` is for onboarding: no list heading, and the recommended ones in a group above the rest. */
 export function Providers({ overview, bare }: { overview: Overview; bare?: boolean }) {
   const [list, setList] = useState<ProviderInfo[]>([]);
   const [chosen, setChosen] = useState<ProviderId | null>(overview.defaultProvider);
@@ -121,7 +130,7 @@ export function Providers({ overview, bare }: { overview: Overview; bare?: boole
   const added = overview.providers.map((provider) => provider.id).join();
   useEffect(() => {
     void load.run(async () => {
-      const providers = (await api<ProviderInfo[]>("/providers")).sort((a, b) => Number(b.id === recommendedProvider) - Number(a.id === recommendedProvider));
+      const providers = (await api<ProviderInfo[]>("/providers")).sort((a, b) => listRank(a.id) - listRank(b.id));
       setList(providers);
       setChosen((current) => current ?? providers[0]?.id ?? null);
     });
@@ -146,26 +155,46 @@ export function Providers({ overview, bare }: { overview: Overview; bare?: boole
   const provider = live.find((entry) => entry.id === chosen);
   const replace = (next: ProviderInfo) => setList((current) => current.map((entry) => (entry.id === next.id ? next : entry)));
 
+  const card = (entry: ProviderInfo) => {
+    const badge = featuredProvider(entry.id)?.badge;
+    return (
+      <FieldLabel key={entry.id} htmlFor={`provider-${entry.id}`}>
+        <Field orientation="horizontal" className="items-center">
+          <ProviderLogo id={entry.id} className="size-9 rounded-lg" />
+          <FieldContent className="min-w-0">
+            <FieldTitle className="w-full flex-wrap gap-y-1">
+              {entry.label}
+              {/* Onboarding's Recommended heading already says it. */}
+              {badge && !(bare && badge === "Recommended") && <Badge variant="secondary">{badge}</Badge>}
+            </FieldTitle>
+            <FieldDescription>
+              <ProviderStatus provider={entry} />
+            </FieldDescription>
+          </FieldContent>
+          <RadioGroupItem value={entry.id} id={`provider-${entry.id}`} />
+        </Field>
+      </FieldLabel>
+    );
+  };
+  const groups = [
+    { title: "Recommended", entries: live.filter((entry) => featuredProvider(entry.id)) },
+    { title: "Other providers", entries: live.filter((entry) => !featuredProvider(entry.id)) },
+  ];
+
   const picker = (
     <>
-      <RadioGroup value={chosen ?? ""} onValueChange={(value) => setChosen(value as ProviderId)} className="grid gap-2 sm:grid-cols-2">
-        {live.map((entry) => (
-          <FieldLabel key={entry.id} htmlFor={`provider-${entry.id}`}>
-            <Field orientation="horizontal" className="items-center">
-              <ProviderLogo id={entry.id} className="size-9 rounded-lg" />
-              <FieldContent>
-                <FieldTitle>
-                  {entry.label}
-                  {entry.id === recommendedProvider && <Badge variant="secondary">Recommended</Badge>}
-                </FieldTitle>
-                <FieldDescription>
-                  <ProviderStatus provider={entry} />
-                </FieldDescription>
-              </FieldContent>
-              <RadioGroupItem value={entry.id} id={`provider-${entry.id}`} />
-            </Field>
-          </FieldLabel>
-        ))}
+      <RadioGroup value={chosen ?? ""} onValueChange={(value) => setChosen(value as ProviderId)} className={bare ? "gap-8" : "grid gap-2 sm:grid-cols-2"}>
+        {bare
+          ? live.length > 0 &&
+            groups.map(({ title, entries }) => (
+              <FieldSet key={title} className="gap-0">
+                <FieldLegend variant="label" className="mb-3">
+                  {title}
+                </FieldLegend>
+                <div className="grid gap-2 sm:grid-cols-2">{entries.map(card)}</div>
+              </FieldSet>
+            ))
+          : live.map(card)}
       </RadioGroup>
       {load.error && <FieldError>{load.error}</FieldError>}
     </>
@@ -335,6 +364,8 @@ function ProviderForm({ provider, onSaved }: { provider: ProviderInfo; onSaved: 
       toast.success(`${provider.label} removed. Its VMs keep running.`);
     });
 
+  const featured = featuredProvider(provider.id);
+
   return (
     <Section title={`${provider.label} settings`}>
       <form
@@ -347,10 +378,10 @@ function ProviderForm({ provider, onSaved }: { provider: ProviderInfo; onSaved: 
         <div className="flex flex-wrap gap-1.5">
           <Badge variant="secondary">{sleepModes[provider.features.sleep]}</Badge>
         </div>
-        {provider.id === "instabox" && !provider.added && (
+        {featured && !provider.added && (
           <Button asChild variant="outline" size="lg" className="h-10 self-start px-4">
-            <a href={instaboxSignUpUrl} target="_blank" rel="noreferrer">
-              Sign up for Instabox
+            <a href={featured.url} target="_blank" rel="noreferrer">
+              {featured.link}
               <HugeiconsIcon icon={LinkSquare02Icon} data-icon="inline-end" strokeWidth={1.75} />
             </a>
           </Button>
@@ -502,7 +533,12 @@ function GitHub({ overview }: { overview: Overview }) {
     ...(overview.github ? [{ owner: null as string | null, account: overview.github }] : []),
     ...overview.githubOwners.map(({ owner, account }) => ({ owner, account })),
   ];
-  const open = form ?? (rows.length === 0 ? ({ kind: "add" } as const) : null);
+  const open =
+    form?.kind === "replace" && !rows.some((row) => row.owner === form.owner)
+      ? rows.length === 0
+        ? ({ kind: "add" } as const)
+        : null
+      : (form ?? (rows.length === 0 ? ({ kind: "add" } as const) : null));
   const now = Date.now();
   const close = () => {
     action.setError(null);
@@ -530,6 +566,17 @@ function GitHub({ overview }: { overview: Overview }) {
       <p className="text-sm text-muted-foreground">
         Git and gh use an owner’s token for its repositories and the default for other owners. Every VM receives all connected tokens.
       </p>
+      {open?.kind === "add" && (
+        <GitHubTokenForm
+          key={`add-${Boolean(overview.github)}`}
+          mode={open}
+          overview={overview}
+          action={action}
+          focusOnMount={form !== null}
+          onDone={close}
+          onCancel={rows.length > 0 ? close : undefined}
+        />
+      )}
       {rows.map(({ owner, account }, index) => {
         const isDefault = owner === null;
         const commitsAs = isDefault || (!overview.github && index === 0);
@@ -537,6 +584,7 @@ function GitHub({ overview }: { overview: Overview }) {
         const query = isDefault ? "" : `?owner=${encodeURIComponent(owner)}`;
         const expiresSoon = account.expiresAt != null && account.expiresAt - now < 7 * 24 * 60 * 60_000;
         const tokenLabel = account.scopes === null ? "Fine-grained" : `Classic${account.scopes.length ? `: ${account.scopes.join(", ")}` : ", no scopes"}`;
+        const replacingThis = open?.kind === "replace" && open.owner === owner;
         return (
           <Item key={owner ?? ":default"} variant="outline">
             <ItemMedia>
@@ -611,28 +659,34 @@ function GitHub({ overview }: { overview: Overview }) {
                 Disconnect
               </Button>
             </ItemActions>
+            {replacingThis && (
+              <ItemFooter className="border-t pt-3">
+                <GitHubTokenForm
+                  key={`replace-${owner ?? ":default"}`}
+                  mode={open}
+                  overview={overview}
+                  action={action}
+                  inline
+                  focusOnMount
+                  onDone={close}
+                  onCancel={close}
+                />
+              </ItemFooter>
+            )}
           </Item>
         );
       })}
       {!open && action.error && <FieldError>{action.error}</FieldError>}
-      {open && (
-        <GitHubTokenForm
-          key={open.kind === "add" ? `add-${Boolean(overview.github)}` : `replace-${open.owner ?? ":default"}`}
-          mode={open}
-          overview={overview}
-          action={action}
-          onDone={close}
-          onCancel={rows.length > 0 ? close : undefined}
-        />
-      )}
     </Section>
   );
 }
 
-function GitHubTokenForm({ mode, overview, action, onDone, onCancel }: {
+function GitHubTokenForm({ mode, overview, action, inline, focusOnMount, onDone, onCancel }: {
   mode: GitHubFormMode;
   overview: Overview;
   action: ReturnType<typeof useAction>;
+  inline?: boolean;
+  focusOnMount?: boolean;
   onDone: () => void;
   onCancel?: () => void;
 }) {
@@ -642,6 +696,9 @@ function GitHubTokenForm({ mode, overview, action, onDone, onCancel }: {
   );
   const [name, setName] = useState(mode.kind === "replace" && mode.owner ? mode.owner : "");
   const [token, setToken] = useState("");
+  const formRef = useRef<HTMLFormElement>(null);
+  const ownerInputRef = useRef<HTMLInputElement>(null);
+  const tokenInputRef = useRef<HTMLInputElement>(null);
   const isDefault = scope === "default";
   const addingOwner = mode.kind === "add" && !isDefault;
   const owner = isDefault ? "" : mode.kind === "replace" ? (mode.owner ?? "") : name.trim().toLowerCase();
@@ -649,9 +706,15 @@ function GitHubTokenForm({ mode, overview, action, onDone, onCancel }: {
   const endpoint = isDefault ? "/github" : "/github/owner";
   const query = isDefault ? "" : `?owner=${encodeURIComponent(owner)}`;
   const replacing = mode.kind === "replace";
+  useEffect(() => {
+    if (!focusOnMount) return;
+    formRef.current?.scrollIntoView({ block: "nearest" });
+    (ownerInputRef.current ?? tokenInputRef.current)?.focus();
+  }, [focusOnMount]);
   return (
     <form
-      className="flex flex-col gap-6 rounded-xl border p-4 sm:p-5"
+      ref={formRef}
+      className={inline ? "flex w-full flex-col gap-4" : "flex flex-col gap-6 rounded-xl border p-4 sm:p-5"}
       onSubmit={(event) => {
         event.preventDefault();
         if (duplicate) return;
@@ -689,9 +752,9 @@ function GitHubTokenForm({ mode, overview, action, onDone, onCancel }: {
       {addingOwner && (
         <Field>
           <FieldLabel htmlFor="github-owner">Organization or username</FieldLabel>
-          <Input id="github-owner" disabled={action.busy} placeholder="octo-org" required maxLength={39} value={name} onChange={(event) => setName(event.target.value)} />
+          <Input ref={ownerInputRef} id="github-owner" disabled={action.busy} placeholder="octo-org" required maxLength={39} value={name} onChange={(event) => setName(event.target.value)} />
           {duplicate ? (
-            <FieldError>This owner is already listed above. Use Replace on its row to update the token.</FieldError>
+            <FieldError>This owner is already connected. Use Replace on its row to update the token.</FieldError>
           ) : (
             <FieldDescription>
               Use the owner in owner/repository and select the same resource owner on GitHub. Every VM receives all connected tokens.
@@ -703,7 +766,7 @@ function GitHubTokenForm({ mode, overview, action, onDone, onCancel }: {
         <FieldLabel htmlFor="github-token">
           {replacing ? `Replace token for ${isDefault ? "Default" : owner}` : "Personal access token"}
         </FieldLabel>
-        <Input id="github-token" disabled={action.busy} className="h-9" type="password" autoComplete="off" value={token} onChange={(event) => setToken(event.target.value)} placeholder="github_pat_..." />
+        <Input ref={tokenInputRef} id="github-token" disabled={action.busy} className="h-9" type="password" autoComplete="off" value={token} onChange={(event) => setToken(event.target.value)} placeholder="github_pat_..." />
         <FieldDescription>
           {isDefault ? githubTokenHint : "Grant Contents access to the repositories you need. Private repositories may require organization approval."}
         </FieldDescription>

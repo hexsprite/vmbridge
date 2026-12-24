@@ -11,7 +11,7 @@ import type { DocsGroup } from "@/components/DocsNav";
 import { DocsAside, DocsContents, DocsSection, sectionNumbers } from "@/components/DocsPage";
 import { Topology } from "@/components/Topology";
 import { copy } from "@/lib/copy";
-import { commands, deployToCloudflare, deployToRailway, github, install, instaboxSignUpUrl, providers, vmLatency } from "@/lib/data";
+import { agent37PricingUrl, commands, deployToCloudflare, deployToRailway, github, install, instaboxSignUpUrl, providers, vmLatency } from "@/lib/data";
 import { agentPrompt } from "@/lib/prompt";
 import { openGraph, site } from "@/lib/site";
 import { cloudflareButton, innerPad, primaryButton, railShell, railwayButton, secondaryButton } from "@/lib/styles";
@@ -137,7 +137,7 @@ export default function Docs() {
                 items={[
                   "Repositories share VMs. A repository goes on a VM that has room, and VM Bridge makes a new VM only when none does. A busy repository spreads over up to 4 VMs.",
                   "A VM sleeps after it has been idle for a set time, and wakes when you send a message or an OpenCode prompt.",
-                  "Several providers at once: Instabox (recommended), boxd, Daytona, Boat, Railway, E2B, Freestyle, Superserve, Kubi, Vast.ai, Agent37 and bead. Pick one per repository, or let new VMs use the default.",
+                  "Several providers at once: Instabox (recommended), Agent37 (cheapest), boxd, Daytona, Boat, Railway, E2B, Freestyle, Superserve, Kubi, Vast.ai, microsandbox, Cubicle and bead. Pick one per repository, or let new VMs use the default.",
                   "Everything is set up from a web dashboard behind one password: provider keys, GitHub, agent sign-ins and device pairing.",
                   "T3 Code needs no changes. To the app, VM Bridge looks like a single T3 server.",
                   "vb opencode opens OpenCode in your terminal while the agent works in its own worktree on a VM.",
@@ -151,7 +151,11 @@ export default function Docs() {
                 <a href={instaboxSignUpUrl} target="_blank" rel="noreferrer" className="text-foreground underline underline-offset-4">
                   Instabox
                 </a>
-                ), and T3 Code on the devices you want to
+                , and{" "}
+                <a href={agent37PricingUrl} target="_blank" rel="noreferrer" className="text-foreground underline underline-offset-4">
+                  Agent37
+                </a>{" "}
+                is the cheapest), and T3 Code on the devices you want to
                 pair, or OpenCode 2 on the computers you run <Code>vb opencode</Code> from. One command installs the server, the dashboard and the
                 command line, as one file in <Code>~/.local/bin</Code> with <Code>vb</Code> as a short name:
               </p>
@@ -378,6 +382,7 @@ bun run compile        # dist/vmbridge
                       <div className="flex items-center gap-2 font-medium text-foreground">
                         {p.name}
                         {p.id === "instabox" && <span className="rounded-full bg-muted px-2 py-0.5 text-xs font-normal">Recommended</span>}
+                        {p.id === "agent37" && <span className="rounded-full bg-muted px-2 py-0.5 text-xs font-normal">Cheapest</span>}
                       </div>
                       <div>{p.sizes.join(" · ")}</div>
                       <div className="text-faint">Default size: {p.defaultSize}</div>
@@ -385,6 +390,11 @@ bun run compile        # dist/vmbridge
                       {p.id === "instabox" && (
                         <a href={instaboxSignUpUrl} target="_blank" rel="noreferrer" className={`${secondaryButton} mt-3 h-8`}>
                           Sign up for Instabox
+                        </a>
+                      )}
+                      {p.id === "agent37" && (
+                        <a href={agent37PricingUrl} target="_blank" rel="noreferrer" className={`${secondaryButton} mt-3 h-8`}>
+                          See Agent37 pricing
                         </a>
                       )}
                     </div>
@@ -424,11 +434,25 @@ bun run compile        # dist/vmbridge
                     it over SSH, so it needs the <Code>ssh</Code> command and does not run on Cloudflare Workers.
                   </>,
                   <>
-                    <strong>Agent37</strong> saves memory when a VM sleeps, so T3 keeps running through a wake. Its preview address carries your
+                    <strong>Agent37</strong> is the cheapest, with the lowest hourly price at every size it offers (
+                    <a href={agent37PricingUrl} target="_blank" rel="noreferrer" className="text-foreground underline underline-offset-4">
+                      pricing
+                    </a>
+                    ). It saves memory when a VM sleeps, so T3 keeps running through a wake. Its preview address carries your
                     API key in a header that Agent37 removes before the request reaches the VM.
                   </>,
                   <>
-                    <strong>Superserve</strong> and <strong>Kubi</strong> have one machine size. Some sizes need a paid plan: 8 and 16 vCPU on <strong>Boat</strong>, anything above 4 vCPU, 8 GB on <strong>Freestyle</strong>, and any size but 4 vCPU, 8 GB on <strong>Instabox</strong>. The provider refuses a size the plan does not allow.
+                    <strong>microsandbox</strong> runs microVMs on Shared or Performance compute with configurable NVMe root disks and disk snapshots.
+                    Sleep stops the VM (keeping its disk) and wake starts it again; commands and files go over the guest-agent WebSocket relay so it
+                    runs on Cloudflare Workers too.
+                  </>,
+                  <>
+                    <strong>Cubicle</strong> saves memory when a VM sleeps, so T3 keeps running through a wake, and a sleeping VM costs nothing. Its
+                    pay-as-you-go plan deletes a VM left asleep for 14 days. Commands go up as files, so they stay out of Cubicle&apos;s
+                    command history.
+                  </>,
+                  <>
+                    <strong>Superserve</strong> and <strong>Kubi</strong> have one machine size. Some sizes need a paid plan: 8 and 16 vCPU on <strong>Boat</strong> and <strong>Cubicle</strong>, anything above 4 vCPU, 8 GB on <strong>Freestyle</strong>, and any size but 4 vCPU, 8 GB on <strong>Instabox</strong>. The provider refuses a size the plan does not allow.
                   </>,
                 ]}
               />

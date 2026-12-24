@@ -252,6 +252,31 @@ describe("costs", () => {
     expect(b!.estimate).toEqual({ amount: 0, partial: true });
   });
 
+  test("microsandbox bills each VM by its recorded compute tier and marks unknown-tier awake time partial", () => {
+    const { store, usage, wake, sleep } = setup();
+    store.insertVm({ id: "msb-perf", provider: "microsandbox", name: "msb-perf", size: "4x8", state: "provisioning", createdAt: 0 });
+    wake("msb-perf", 0);
+    // Performance rate arrives from Driver.machine after wake: 4*0.048 + 8*0.003 + 40*0.0000625 = 0.2185/hr.
+    store.updateVm("msb-perf", { machine: "4 vCPU, 8 GB, Performance", runningHourly: 0.2185, asleepHourly: 0.0025 });
+    usage.sync(minute);
+    sleep("msb-perf", 2 * hour);
+
+    store.insertVm({ id: "msb-unknown", provider: "microsandbox", name: "msb-unknown", size: "4x8", state: "provisioning", createdAt: 0 });
+    wake("msb-unknown", 0);
+    sleep("msb-unknown", hour);
+
+    const report = usage.report(0, 3 * hour, 3 * hour);
+    const perf = report.vms.find((entry) => entry.vmId === "msb-perf")!;
+    expect(perf.sizeLabel).toBe("4 vCPU, 8 GB, Performance");
+    expect(perf.estimate.amount).toBeCloseTo(2 * 0.2185 + 1 * 0.0025, 6);
+    expect(perf.estimate.partial).toBe(false);
+
+    const unknown = report.vms.find((entry) => entry.vmId === "msb-unknown")!;
+    // Unknown awake tier is partial ($0 awake), while asleep disk ($0.0025/hr for 2h) stays exact.
+    expect(unknown.estimate.amount).toBeCloseTo(2 * 0.0025, 6);
+    expect(unknown.estimate.partial).toBe(true);
+  });
+
   test("the report totals every provider in one US dollar figure", () => {
     const { usage, addVm, wake, sleep } = setup();
     addVm("a", "boat");

@@ -206,6 +206,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
   private readonly latest = new Map<ProviderId, string>();
   /** A live file update can succeed or fail independently of the credentials T3 started with. */
   private readonly installed = new WeakMap<Box, string>();
+  /** Live credential writes currently in flight per VM, so sweep retries do not pile up on a stuck VM. */
+  private readonly sharingCredentials = new WeakMap<Box, number>();
   /** VMs whose T3 server could not be restarted for these sign-ins, so the idle sweep stops trying. */
   private readonly unrestartable = new Map<string, string>();
   /** The T3 version VMs should run, as last looked up: the pinned one or npm's latest. */
@@ -952,37 +954,56 @@ export class Fleet extends EventEmitter<FleetEvents> {
   async shareCredentials(retryOnly = false) {
     const awake = this.connected().flatMap((vmId) => {
       const box = this.boxes.get(vmId);
-      if (box && retryOnly) {
+      if (!box) return [];
+      if (retryOnly) {
         const vm = this.store.vm(vmId);
-        if (!vm || this.installed.get(box) === this.latest.get(vm.provider)) return [];
+        if (!vm || this.installed.get(box) === this.latest.get(vm.provider) || (this.sharingCredentials.get(box) ?? 0) > 0) return [];
       }
-      return box ? [{ vmId, box }] : [];
+      return [{ vmId, box }];
     });
-    // A VM's Codex may have refreshed its tokens since VM Bridge last saw them. Keep the newest before overwriting.
-    for (const { vmId, box } of awake) {
-      const current = await readCodexAuth(box);
-      if (current) await this.agents.adoptCodex(current, vmId);
+    if (!awake.length) return;
+    for (const { box } of awake) this.sharingCredentials.set(box, (this.sharingCredentials.get(box) ?? 0) + 1);
+    const released = new WeakSet<Box>();
+    const release = (box: Box) => {
+      if (released.has(box)) return;
+      released.add(box);
+      const remaining = (this.sharingCredentials.get(box) ?? 1) - 1;
+      if (remaining > 0) this.sharingCredentials.set(box, remaining);
+      else this.sharingCredentials.delete(box);
+    };
+    try {
+      // A VM's Codex may have refreshed its tokens since VM Bridge last saw them. Keep the newest before overwriting.
+      for (const { vmId, box } of awake) {
+        const current = await readCodexAuth(box);
+        if (current) await this.agents.adoptCodex(current, vmId);
+      }
+      // One after another, as reading them can refresh the Codex sign-in.
+      const byProvider = new Map<ProviderId, { credentials: VmCredentials; fingerprint: string }>();
+      for (const provider of new Set(awake.flatMap(({ vmId }) => this.store.vm(vmId)?.provider ?? []))) {
+        const credentials = await this.credentials(provider);
+        byProvider.set(provider, { credentials, fingerprint: credentialsFingerprint(credentials, this.store.encryption) });
+      }
+      await Promise.all(
+        awake.map(({ vmId, box }) =>
+          this.exclusive(vmId, async () => {
+            const vm = this.store.vm(vmId);
+            const given = vm && byProvider.get(vm.provider);
+            if (!vm || !given || this.boxes.get(vmId) !== box || !this.backend(vmId) || given.fingerprint !== this.latest.get(vm.provider)) return;
+            // A failed program may already have replaced some files, even if the next edit restores the old settings.
+            this.installed.delete(box);
+            await writeCredentials(box, given.credentials, given.fingerprint);
+            this.installed.set(box, given.fingerprint);
+          })
+            .catch(() => this.traffic.record({ kind: "provider", operation: "write sign-ins", vmId, status: "error" }))
+            .finally(() => {
+              release(box);
+              this.emit("changed");
+            }),
+        ),
+      );
+    } finally {
+      for (const { box } of awake) release(box);
     }
-    // One after another, as reading them can refresh the Codex sign-in.
-    const byProvider = new Map<ProviderId, { credentials: VmCredentials; fingerprint: string }>();
-    for (const provider of new Set(awake.flatMap(({ vmId }) => this.store.vm(vmId)?.provider ?? []))) {
-      const credentials = await this.credentials(provider);
-      byProvider.set(provider, { credentials, fingerprint: credentialsFingerprint(credentials, this.store.encryption) });
-    }
-    await Promise.all(
-      awake.map(({ vmId, box }) =>
-        this.exclusive(vmId, async () => {
-          const vm = this.store.vm(vmId);
-          const given = vm && byProvider.get(vm.provider);
-          if (!vm || !given || this.boxes.get(vmId) !== box || !this.backend(vmId) || given.fingerprint !== this.latest.get(vm.provider)) return;
-          // A failed program may already have replaced some files, even if the next edit restores the old settings.
-          this.installed.delete(box);
-          await writeCredentials(box, given.credentials, given.fingerprint);
-          this.installed.set(box, given.fingerprint);
-        }).catch(() => this.traffic.record({ kind: "provider", operation: "write sign-ins", vmId, status: "error" })),
-      ),
-    );
-    if (awake.length) this.emit("changed");
   }
 
   /**

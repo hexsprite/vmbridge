@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Box } from "../src/providers/index.ts";
-import { prepareVm, setupStamp, t3Port, writeCredentials, type VmCredentials } from "../src/vm/runtime.ts";
+import { prepareVm, setupStamp, startT3, t3Port, writeCredentials, type VmCredentials } from "../src/vm/runtime.ts";
 
 // A curl that logs every URL and answers only GitHub CLI release downloads, with a fake gh of the asked version,
 // and only when GH_DOWNLOADS is set. Everything else fails, as GitHub's API does for anonymous calls from boxd.
@@ -45,8 +45,8 @@ const fakeNpm = [
 let dir: string;
 let t3: ReturnType<typeof Bun.serve>;
 let t3Up: boolean;
-/** Every command run on the fake VM, and its stdin. */
-let runs: { command: string; stdin?: string; stderr: string }[];
+/** Every command run on the fake VM, its stdin and what it printed. */
+let runs: { command: string; stdin?: string; stdout: string; stderr: string }[];
 let env: Record<string, string>;
 
 /** The VM's /workspace, moved into the temporary folder, and T3's port to the fake T3 server. */
@@ -62,9 +62,10 @@ const box = {
     // Not spawnSync: the program calls the fake T3 server, which answers on this event loop.
     const run = Bun.spawn(["bash", "-c", local(command)], { stdin: Buffer.from(stdin), env, stdout: "pipe", stderr: "pipe" });
     const [stdout, stderr, exitCode] = await Promise.all([new Response(run.stdout).text(), new Response(run.stderr).text(), run.exited]);
-    runs.push({ command, stdin: options.stdin, stderr });
+    runs.push({ command, stdin: options.stdin, stdout, stderr });
     return { ok: exitCode === 0, exitCode, stdout, stderr, output: stdout + stderr };
   },
+  files: { read: async (path: string) => readFileSync(local(path), "utf8") },
 } as unknown as Box;
 
 beforeEach(() => {
@@ -243,7 +244,7 @@ describe("VM setup", () => {
     expect(runs).toHaveLength(1);
     // The sign-ins travel on stdin, never in the command line.
     expect(runs[0]!.command).toBe("bash -s");
-    expect(readFileSync(vmFile("git-credentials"), "utf8")).toBe("https://octo:github_pat_secret@github.com\n");
+    expect(readFileSync(vmFile("git-credentials"), "utf8")).toBe("*\tocto\tgithub_pat_secret\n");
     expect(readFileSync(vmFile("env"), "utf8")).toContain("export CLAUDE_CODE_OAUTH_TOKEN='claude-secret'");
     expect(prepared).toEqual({
       codexAuth: null,
@@ -309,8 +310,13 @@ describe("VM setup", () => {
     expect(run("gh search prs --owner acme")).toBe("work");
     expect(run("gh secret list --org acme")).toBe("work");
     expect(run("gh secret list -o acme")).toBe("work");
-    // Fork with upstream set as the default repository (`gh-resolved = base`).
-    run("git remote add upstream https://github.com/acme/app.git && git config remote.upstream.gh-resolved base");
+    // Fork with an upstream remote and no gh-resolved prefers upstream over origin (matching gh).
+    run("git remote add upstream https://github.com/acme/app.git");
+    expect(run("gh pr list")).toBe("work");
+    // Explicit gh-resolved overrides the upstream fallback.
+    run("git config remote.origin.gh-resolved base");
+    expect(run("gh pr list")).toBe("personal");
+    run("git config --unset remote.origin.gh-resolved && git config remote.upstream.gh-resolved base");
     expect(run("gh pr create")).toBe("work");
     run("git config --unset remote.upstream.gh-resolved && git remote remove upstream");
     // Origin URL containing a username selects that owner without matching lookalike hosts.
@@ -330,7 +336,53 @@ describe("VM setup", () => {
     await writeCredentials(box, { github }, "third");
     expect(fill("https://github.com/acme/app")).toContain("password=personal");
     expect(run("gh pr list")).toBe("personal");
+    expect(readFileSync(vmFile("git-credentials"), "utf8")).toBe("*\tocto\tpersonal\n");
+    await writeCredentials(box, {}, "fourth");
     expect(existsSync(vmFile("github-owners"))).toBe(false);
+    expect(existsSync(vmFile("git-credentials"))).toBe(false);
+  });
+
+  test("Git keeps working after every file write when adding or removing owner rules", async () => {
+    const github = { login: "octo", name: "Octo", email: "octo@example.test", token: "personal" };
+    const githubOwners = [{ owner: "acme", login: "octo", token: "work" }];
+    await prepareVm(box, "1.0.0", { github }, "first");
+    const fill = (url: string) =>
+      Bun.spawnSync(["bash", "-c", `. "${vmFile("env")}"; printf 'url=%s\\n\\n' '${url}' | git credential fill`], { env, cwd: dir }).stdout.toString().trim();
+
+    const captureWrites = async (credentials: VmCredentials, fingerprint: string) => {
+      let program = "";
+      const recorder = {
+        run: async (_command: string, options: { stdin?: string } = {}) => {
+          program = options.stdin ?? "";
+          return { ok: true, exitCode: 0, stdout: "", stderr: "", output: "" };
+        },
+      } as unknown as Box;
+      await writeCredentials(recorder, credentials, fingerprint);
+      const writes: { path: string; content: string }[] = [];
+      for (const match of program.matchAll(/put '([^']+)' <<'VMBRIDGE_FILE'\n([A-Za-z0-9+/=\n]*)VMBRIDGE_FILE/g)) {
+        writes.push({ path: match[1]!, content: local(Buffer.from(match[2]!, "base64").toString()) });
+      }
+      return writes;
+    };
+
+    const addWrites = await captureWrites({ github, githubOwners }, "second");
+    const paths = addWrites.map((entry) => entry.path);
+    expect(paths.indexOf("/workspace/.vmbridge/github-owners")).toBeLessThan(paths.indexOf("/workspace/.vmbridge/gitconfig"));
+    expect(paths.indexOf("/workspace/.vmbridge/git-credentials")).toBeLessThan(paths.indexOf("/workspace/.vmbridge/gitconfig"));
+    for (const write of addWrites) {
+      writeFileSync(local(write.path), write.content);
+      expect(fill("https://github.com/octo/app")).toContain("password=personal");
+      expect(fill("https://github.com/acme/app")).toMatch(/password=(personal|work)/);
+    }
+    expect(fill("https://github.com/acme/app")).toContain("password=work");
+
+    const removeWrites = await captureWrites({ github }, "third");
+    for (const write of removeWrites) {
+      writeFileSync(local(write.path), write.content);
+      expect(fill("https://github.com/octo/app")).toContain("password=personal");
+      expect(fill("https://github.com/acme/app")).toMatch(/password=(personal|work)/);
+    }
+    expect(fill("https://github.com/acme/app")).toContain("password=personal");
   });
 
   test("a running agent sees its first owner rule without reloading its environment, and rollback drops the token", async () => {
@@ -404,5 +456,60 @@ exec /bin/mv "$@"
     expect(replaced.codexAuth).toBeNull();
     expect(readFileSync(vmFile("codex/auth.json"), "utf8")).toBe(auth("2026-01-03T00:00:00Z"));
     expect(readdirSync(vmFile("codex"))).toEqual(["auth.json"]);
+  });
+
+  /** What every command printed, with base64 words decoded too, as an encoded secret is still one. */
+  const printed = () =>
+    runs.flatMap(({ stdout, stderr }) => [stdout, stderr, ...`${stdout} ${stderr}`.split(/\s+/).map((word) => Buffer.from(word, "base64").toString())]).join("\n");
+
+  test("a Codex sign-in the VM refreshed is never printed, as a provider may keep what commands print", async () => {
+    const auth = (refreshed: string, token: string) => JSON.stringify({ last_refresh: refreshed, tokens: { refresh_token: token } });
+    await prepareVm(box, "1.0.0", { codexAuthJson: auth("2026-01-01T00:00:00Z", "codex-old") }, "fingerprint");
+    writeFileSync(vmFile("codex/auth.json"), auth("2026-01-02T00:00:00Z", "codex-secret"));
+    const kept = await prepareVm(box, "1.0.0", { codexAuthJson: auth("2026-01-01T00:00:00Z", "codex-old") }, "fingerprint");
+
+    expect(kept.codexAuth).toContain("codex-secret");
+    expect(printed()).not.toContain("codex-secret");
+  });
+
+  test("a damaged Codex sign-in on the VM is replaced, and not quoted in an error", async () => {
+    const ours = JSON.stringify({ last_refresh: "2026-01-01T00:00:00Z", tokens: { refresh_token: "ours" } });
+    await prepareVm(box, "1.0.0", { codexAuthJson: ours }, "fingerprint");
+    writeFileSync(vmFile("codex/auth.json"), '{"tokens":{"refresh_token":"codex-secret"}');
+    const prepared = await prepareVm(box, "1.0.0", { codexAuthJson: ours }, "fingerprint");
+
+    expect(prepared.codexAuth).toBeNull();
+    expect(readFileSync(vmFile("codex/auth.json"), "utf8")).toBe(ours);
+    expect(printed()).not.toContain("codex-secret");
+  });
+
+  test("a newer Codex sign-in that cannot be read fails the setup, as it may be another account's", async () => {
+    const auth = (refreshed: string) => JSON.stringify({ last_refresh: refreshed });
+    await prepareVm(box, "1.0.0", { codexAuthJson: auth("2026-01-01T00:00:00Z") }, "fingerprint");
+    writeFileSync(vmFile("codex/auth.json"), auth("2026-01-02T00:00:00Z"));
+    const unreadable = { ...box, files: { read: async () => Promise.reject(new Error("The download broke off.")) } } as unknown as Box;
+    await expect(prepareVm(unreadable, "1.0.0", { codexAuthJson: auth("2026-01-01T00:00:00Z") }, "fingerprint")).rejects.toThrow("Codex sign-in");
+  });
+
+  test("a new T3 session token is never printed: it comes back in a file only the VM's user can read, then removed", async () => {
+    t3Up = true;
+    await prepareVm(box, "1.0.0", {}, "fingerprint");
+    writeFileSync(join(dir, "bin", "t3"), "#!/bin/sh\necho t3-session-secret\n");
+    const modes: number[] = [];
+    const reading = {
+      ...box,
+      files: {
+        read: async (path: string) => {
+          if (path.includes("/t3-session-")) modes.push(statSync(local(path)).mode & 0o777);
+          return readFileSync(local(path), "utf8");
+        },
+      },
+    } as unknown as Box;
+    const server = await startT3(reading, null);
+
+    expect(server.token).toBe("t3-session-secret");
+    expect(modes).toEqual([0o600]);
+    expect(printed()).not.toContain("t3-session-secret");
+    expect(readdirSync(vmFile("")).filter((name) => name.startsWith("t3-session-"))).toEqual([]);
   });
 });

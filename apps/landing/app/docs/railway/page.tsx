@@ -7,7 +7,7 @@ import type { DocsGroup } from "@/components/DocsNav";
 import { DocsAside, DocsContents, DocsSection, sectionNumbers } from "@/components/DocsPage";
 import { Block, Code, List, Table } from "@/components/Prose";
 import { copy } from "@/lib/copy";
-import { deployToRailway, github, install, instaboxSignUpUrl } from "@/lib/data";
+import { agent37PricingUrl, deployToRailway, github, install, instaboxSignUpUrl } from "@/lib/data";
 import { openGraph } from "@/lib/site";
 import { innerPad, primaryButton, railShell, railwayButton, secondaryButton } from "@/lib/styles";
 
@@ -159,7 +159,11 @@ export default function RailwayGuide() {
                     <a href={instaboxSignUpUrl} target="_blank" rel="noreferrer" className={link}>
                       Instabox
                     </a>
-                    , and{" "}
+                    ,{" "}
+                    <a href={agent37PricingUrl} target="_blank" rel="noreferrer" className={link}>
+                      Agent37
+                    </a>{" "}
+                    is the cheapest, and{" "}
                     <Link href="/docs#providers" className={link}>
                       the others
                     </Link>{" "}

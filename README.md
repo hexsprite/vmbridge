@@ -11,10 +11,13 @@ Docs: [vmbridge.ordinity.com/docs](https://vmbridge.ordinity.com/docs)
 Supported by [Instabox](https://go.instabox.sh/vmbridge), our recommended VM provider.
 [Sign up for Instabox](https://go.instabox.sh/vmbridge) to get started.
 
+On a budget? Agent37 is the cheapest provider VM Bridge supports.
+[See Agent37 pricing](https://www.agent37.com/pricing?ref=vmbridge).
+
 ## Features
 
-- Works with Instabox (recommended), boxd, Daytona, Boat, Railway, E2B, Freestyle, Superserve, Kubi,
-  Vast.ai, Agent37 and bead, several at once.
+- Works with Instabox (recommended), Agent37 (cheapest), boxd, Daytona, Boat, Railway, E2B, Freestyle,
+  Superserve, Kubi, Vast.ai, microsandbox, Cubicle and bead, several at once.
 - VMs sleep when idle and wake when you send a message, so you only pay for what runs.
 - Repositories share VMs with room, and VM Bridge makes a new one only when none has room.
 - One dashboard for providers, GitHub, agent sign-ins, devices and your VMs.

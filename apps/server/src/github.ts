@@ -14,9 +14,15 @@ export function githubOwner(name: string) {
 }
 
 export function saveGitHubOwner(secrets: Secrets, owner: string, entry: Omit<OwnerToken, "owner"> | null) {
-  const others = githubOwners(secrets).filter((item) => item.owner !== owner);
-  if (entry) others.push({ owner, ...entry });
-  secrets.set("github.owners", others.length ? JSON.stringify(others) : null);
+  const owners = githubOwners(secrets);
+  const index = owners.findIndex((item) => item.owner === owner);
+  if (entry) {
+    if (index >= 0) owners[index] = { owner, ...entry };
+    else owners.push({ owner, ...entry });
+  } else if (index >= 0) {
+    owners.splice(index, 1);
+  }
+  secrets.set("github.owners", owners.length ? JSON.stringify(owners) : null);
 }
 
 const repositoryOwner = (repository: string) => repository.split("/")[0]!.toLowerCase();

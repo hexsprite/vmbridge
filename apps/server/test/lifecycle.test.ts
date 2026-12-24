@@ -192,7 +192,12 @@ function setup(skillRoots?: string[]) {
     run: async (command: string, options: { stdin?: string } = {}) => {
       calls.push(command);
       if (command === "bash -s") return runProgram(options.stdin!);
-      if (command.includes("auth session issue")) return ok("token");
+      // The token goes to a file, as a provider may keep what commands print.
+      const session = /auth session issue .* > (\S+)$/.exec(command)?.[1];
+      if (session) {
+        files[session] = "token\n";
+        return ok();
+      }
       if (command.includes("well-known")) return server.running ? ok(JSON.stringify({ orchestrationProtocolVersion: 2 })) : failed;
       if (command.startsWith("rm -f ")) for (const path of command.slice(6).split(" ")) delete files[path];
       if (command.includes(" schedule ||")) return ok(opencode.schedule);
@@ -2185,9 +2190,69 @@ describe("sign-in changes", () => {
 
     box.run = run;
     await hub.sweep();
+    await until(() => files[path] === undefined && !fleet.behind(store.vm(vm.id)!));
     expect(files[path]).toBeUndefined();
     expect(fleet.behind(store.vm(vm.id)!)).toBe(false);
     expect(server.restarts).toBe(0);
+  });
+
+  test("a stuck credential retry neither delays the idle sweep for other VMs nor piles up on the same VM", async () => {
+    const { fleet, hub, driver, box, t3, secrets, store } = idleFleet();
+    const quietProcess = (() => ({ stop: async () => {}, restart: async () => {} })) as unknown as Box["process"];
+    const stuckBox = { ...box, id: "sb-stuck", process: quietProcess };
+    const otherBox = { ...box, id: "sb-other", process: quietProcess };
+    const byId = new Map<string, typeof box>([
+      ["sb-stuck", stuckBox],
+      ["sb-other", otherBox],
+    ]);
+    let next = 0;
+    driver.create = async () => (next++ === 0 ? stuckBox : otherBox);
+    (driver as unknown as Driver).wake = async (vm) => byId.get(vm.sandboxId)!;
+
+    const stuck = await fleet.create();
+    const other = await fleet.create();
+    await fleet.ensure(stuck.id);
+    await fleet.ensure(other.id);
+    t3.state.shell = working;
+    const run = box.run;
+    secrets.set("github.owners", JSON.stringify([{ owner: "acme", account: { login: "octo" }, token: "work-secret" }]));
+    await hub.credentialsChanged();
+
+    stuckBox.run = () => {
+      throw new Error("Provider unavailable");
+    };
+    secrets.set("github.owners", null);
+    await hub.credentialsChanged();
+    expect(fleet.stale(stuck.id)).toBe(false);
+    expect(fleet.behind(store.vm(stuck.id)!)).toBe(true);
+    expect(fleet.behind(store.vm(other.id)!)).toBe(false);
+
+    t3.state.shell = idle;
+    // Keep the stuck VM from sleeping while still letting the other VM idle out.
+    const release = fleet.lease(stuck.id);
+    const hang = gate();
+    let retries = 0;
+    stuckBox.run = (async (command: string, options?: Parameters<typeof box.run>[1]) => {
+      retries++;
+      await hang.promise;
+      return run(command, options);
+    }) as typeof box.run;
+
+    const later = Date.now() + 24 * 60 * 60_000;
+    // The hung retry must not delay sleeping the other VM, and repeated sweeps must not pile up retries.
+    await hub.sweep(later);
+    await until(() => retries === 1);
+    expect(store.vm(other.id)?.state).toBe("sleeping");
+
+    await hub.sweep(later);
+    await hub.sweep(later);
+    await Bun.sleep(10);
+    expect(retries).toBe(1);
+
+    hang.release();
+    await until(() => !fleet.behind(store.vm(stuck.id)!));
+    expect(retries).toBe(1);
+    release();
   });
 
   test("a removed GitHub token leaves the VM at once, even mid-turn", async () => {

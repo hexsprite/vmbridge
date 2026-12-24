@@ -2,7 +2,7 @@ import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
 import type { PullRequest } from "@vmbridge/contracts";
 import { Admin, type AdminDeps } from "../src/admin.ts";
 import { openDatabase } from "../src/bun/sqlite.ts";
-import { fetchGitHubAccount, fetchGitHubRepos, fetchPullRequest, githubTokenFor, GitHubRejected, PullRequests } from "../src/github.ts";
+import { fetchGitHubAccount, fetchGitHubRepos, fetchPullRequest, githubOwners, githubTokenFor, GitHubRejected, PullRequests } from "../src/github.ts";
 import { Secrets, Settings } from "../src/settings.ts";
 import { testEncryption } from "./key.ts";
 
@@ -68,6 +68,14 @@ test("owner tokens stay encrypted, override only that owner and can be checked, 
     expect(githubTokenFor(secrets, "acme/repo")).toBe("work-token");
     expect((await request("PUT", "/owner?owner=ACME", "rotated")).ok).toBe(true);
     expect(githubTokenFor(secrets, "acme/repo")).toBe("rotated");
+    // Checking or replacing an earlier owner keeps the list order intact.
+    expect((await request("PUT", "/owner?owner=beta", "beta-token")).ok).toBe(true);
+    expect(githubOwners(secrets).map((item) => item.owner)).toEqual(["acme", "beta"]);
+    expect((await request("POST", "/owner/check?owner=acme")).ok).toBe(true);
+    expect(githubOwners(secrets).map((item) => item.owner)).toEqual(["acme", "beta"]);
+    expect((await request("PUT", "/owner?owner=acme", "rotated-2")).ok).toBe(true);
+    expect(githubOwners(secrets).map((item) => item.owner)).toEqual(["acme", "beta"]);
+    expect((await request("DELETE", "/owner?owner=beta")).ok).toBe(true);
     expect((await request("DELETE", "/owner?owner=acme")).ok).toBe(true);
     expect(githubTokenFor(secrets, "acme/repo")).toBe("personal");
     expect(secrets.has("github.owners")).toBe(false);

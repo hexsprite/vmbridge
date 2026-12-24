@@ -44,8 +44,8 @@ dashboard. The VMs themselves run at your providers, billed by them.
 
 ## Dependencies for VM Bridge Hosting
 
-- A VM provider account: Instabox (recommended), boxd, Daytona, Boat, Railway, E2B, Freestyle, Superserve, Kubi,
-  Vast.ai or Agent37
+- A VM provider account: Instabox (recommended), [Agent37](https://www.agent37.com/pricing?ref=vmbridge) (cheapest), boxd, Daytona, Boat,
+  Railway, E2B, Freestyle, Superserve, Kubi or Vast.ai
 - T3 Code or OpenCode on your computer
 - Optional: a GitHub account, for private repositories
 
