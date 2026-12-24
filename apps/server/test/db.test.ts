@@ -323,7 +323,7 @@ test("an install with only Kubi has no provider left, and keeps T3's config and 
   expect(report.total).toEqual({ amount: expect.closeTo((2 * 20) / 730), partial: false });
   expect(report.providers).toMatchObject([{ provider: "kubi", awakeMs: hour, asleepMs: hour }]);
   expect(report.vms).toMatchObject([{ vmId: "k", sizeLabel: "4 vCPU, 8 GB", deleted: true }]);
-  const analytics = analyticsReport(store, usage, 0, 10 * hour, "UTC", 10 * hour);
+  const analytics = analyticsReport(store, usage, 0, 10 * hour, "UTC", (_, model) => model, 10 * hour);
   expect(analytics.providers).toMatchObject([{ provider: "kubi", created: 1 }]);
   expect(analytics.days[0]!.providers).toMatchObject([{ provider: "kubi", awakeMs: hour }]);
   expect(analytics.sizes).toMatchObject([{ provider: "kubi", label: "4 vCPU, 8 GB" }]);

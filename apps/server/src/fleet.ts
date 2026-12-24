@@ -1358,7 +1358,12 @@ export class Fleet extends EventEmitter<FleetEvents> {
       if (isTakenBack(error) && !this.reclaimed.has(vmId)) {
         this.reclaimed.add(vmId);
         this.store.recordVmEvent(vm, "reclaim");
-      } else if (isNoCapacity(error) && !isTakenBack(error) && providers[vm.provider].existingMachines && !this.waiting.has(vmId)) this.store.recordVmEvent(vm, "no_capacity");
+      } else if (isNoCapacity(error) && !isTakenBack(error) && !this.waiting.has(vmId)) {
+        const { label, existingMachines } = providers[vm.provider];
+        if (existingMachines) this.store.recordVmEvent(vm, "no_capacity");
+        // Once per wait. The "is up" notice above ends it, under the same tag.
+        this.emit("notice", { tag: vmId, title: `${label} is taking longer to start ${vm.name}`, body: `${label} has no room for it right now. VM Bridge keeps trying.` });
+      }
       // Kept trying by `retryWaiting`. Any other failure ends the wait: a person asks again.
       if (isNoCapacity(error)) this.waiting.set(vmId, { at: Date.now(), tries: this.waiting.get(vmId)?.tries ?? 0, wanted: wake.wanted });
       else this.waiting.delete(vmId);

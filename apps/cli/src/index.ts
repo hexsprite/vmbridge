@@ -31,6 +31,7 @@ Usage:
   vmbridge backup [<file>]                             Save the database and its encryption key in one private file
   vmbridge service install [--host] [--port]           Run VM Bridge in the background at login
   vmbridge service uninstall                           Remove the background service
+  vmbridge menubar                                     Add VM Bridge to the menu bar (macOS)
   vmbridge mcp                                         Serve the VM preparation tool over stdio
   vmbridge links [allow|remove <device>]                List or change who can approve T3 environment links
   vmbridge links prepare [provider] <thread-id> [--create]  Reserve a VM for an active run. Creation may incur charges.
@@ -319,6 +320,8 @@ async function main() {
       return stop();
     case "update":
       return (await import("./update.ts")).update({ check: values.check === true });
+    case "menubar":
+      return (await import("./menubar.ts")).menubar();
     case "backup":
       return (await import("./backup.ts")).backup(subcommand);
     case "mcp":

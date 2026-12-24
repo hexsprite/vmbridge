@@ -54,7 +54,8 @@ function setup() {
     store.updateVm(id, { state: "sleeping" });
     usage.sync(at);
   };
-  const report = (from: number, to: number) => analyticsReport(store, usage, from, to, "UTC", to);
+  const names: Record<string, string> = { "gpt-6.2-sol": "GPT-6.2-Sol", opus: "Claude Opus 5.6", "claude-opus-5-6": "Claude Opus 5.6" };
+  const report = (from: number, to: number) => analyticsReport(store, usage, from, to, "UTC", (_, model) => names[model]!, to);
   return { db, store, usage, addVm, wake, sleep, report };
 }
 
@@ -116,25 +117,26 @@ describe("report", () => {
     sleep("a", monday + hour);
     const turn = (threadId: string, runId: string, at: number, agent: string | null, model: string | null, repo: string | null = "https://github.com/acme/app.git") =>
       store.recordTurn({ threadId, runId, at, vmId: "a", provider: "boat", repo, agent, model });
-    turn("t1", "r1", monday + minute, "codex", "gpt-5.5");
-    turn("t1", "r2", monday + 2 * minute, "codex", "gpt-5.5");
+    turn("t1", "r1", monday + minute, "codex", "gpt-6.2-sol");
+    turn("t1", "r2", monday + 2 * minute, "codex", "gpt-6.2-sol");
     turn("t2", "r1", monday + day, "claudeAgent", "opus");
-    turn("t1", "r3", monday + day + minute, "codex", "gpt-5.5");
+    turn("t2", "r2", monday + day, "claudeAgent", "claude-opus-5-6");
+    turn("t1", "r3", monday + day + minute, "codex", "gpt-6.2-sol");
     turn("t3", "r1", monday + day + 2 * minute, null, null, null);
     // The same run seen again, as on every shell update.
-    turn("t1", "r1", monday + day, "codex", "gpt-5.5");
+    turn("t1", "r1", monday + day, "codex", "gpt-6.2-sol");
 
     const result = report(monday, monday + 2 * day);
     expect(result.days.map(({ threads, turns }) => [threads, turns])).toEqual([
       [1, 2],
-      [3, 3],
+      [3, 4],
     ]);
     expect(result.threads).toBe(3);
-    // Four of the five turns, so four fifths of the VM's hour (see Usage.report).
-    expect(result.repos).toEqual([{ repo: "acme/app", awakeMs: 0.8 * hour, threads: 2, turns: 4 }]);
+    // Five of the six turns, so five sixths of the VM's hour (see Usage.report).
+    expect(result.repos).toEqual([{ repo: "acme/app", awakeMs: (5 / 6) * hour, threads: 2, turns: 5 }]);
     expect(result.agents).toEqual([
-      { agent: "Codex", model: "gpt-5.5", threads: 1, turns: 3 },
-      { agent: "Claude", model: "opus", threads: 1, turns: 1 },
+      { agent: "Codex", model: "GPT-6.2-Sol", threads: 1, turns: 3 },
+      { agent: "Claude", model: "Claude Opus 5.6", threads: 1, turns: 2 },
       { agent: "Unknown", model: null, threads: 1, turns: 1 },
     ]);
   });
@@ -168,6 +170,67 @@ describe("report", () => {
       [{ provider: "boat", count: 1 }, { provider: null, count: 1 }],
     ]);
   });
+});
+
+test("a model keeps the name its agent gave it when a later report leaves it out", async () => {
+  const store = new Store(openDatabase(":memory:"), testEncryption);
+  store.insertVm({ id: "vm1", provider: "boxd", name: "vm1", size: "2x8", state: "ready", createdAt: 0 });
+  const codex = (models: Wire[]) => [{ instanceId: "codex", driver: "codex", enabled: true, models }];
+  let report: (providers: Wire[]) => void = () => {};
+  const backend = {
+    call: async () => ({ environment: { orchestrationProtocolVersion: 2 }, providers: codex([]) }),
+    request: (tag: string, _payload: unknown, handler: (frame: unknown) => void) => {
+      if (tag === "subscribeServerConfig") report = (providers) => handler({ _tag: "Chunk", values: [{ type: "providerStatuses", payload: { providers } }] });
+      return () => {};
+    },
+  } as unknown as Backend;
+  const fleet = Object.assign(new EventEmitter(), { backend: () => backend, touch: () => {} }) as unknown as Fleet;
+  const hub = new Hub(store, new Settings(store.db), fleet, { record: () => {} } as unknown as Traffic, { get: () => null, lastDisk: () => null });
+  await fleet.onConnect("vm1", backend);
+  expect(hub.modelName("codex", "gpt-6.2-sol")).toBe("GPT 6.2 Sol");
+  report(codex([{ slug: "gpt-6.2-sol", name: "GPT-6.2-Sol" }]));
+  expect(hub.modelName("codex", "gpt-6.2-sol")).toBe("GPT-6.2-Sol");
+  report(codex([]));
+  expect(hub.modelName("codex", "gpt-6.2-sol")).toBe("GPT-6.2-Sol");
+});
+
+test("a VM's new settings do not bring back a model name another VM has replaced", async () => {
+  const store = new Store(openDatabase(":memory:"), testEncryption);
+  for (const id of ["vm1", "vm2"]) store.insertVm({ id, provider: "boxd", name: id, size: "2x8", state: "ready", createdAt: 0 });
+  const streams: ((event: Wire) => void)[] = [];
+  const backend = {
+    call: async () => ({ environment: { orchestrationProtocolVersion: 2 } }),
+    request: (tag: string, _payload: unknown, handler: (frame: unknown) => void) => {
+      if (tag === "subscribeServerConfig") streams.push((event) => handler({ _tag: "Chunk", values: [event] }));
+      return () => {};
+    },
+  } as unknown as Backend;
+  const fleet = Object.assign(new EventEmitter(), { backend: () => backend, touch: () => {} }) as unknown as Fleet;
+  const hub = new Hub(store, new Settings(store.db), fleet, { record: () => {} } as unknown as Traffic, { get: () => null, lastDisk: () => null });
+  await fleet.onConnect("vm1", backend);
+  await fleet.onConnect("vm2", backend);
+  const reports = (name: string) => ({ type: "providerStatuses", payload: { providers: [{ instanceId: "codex", driver: "codex", enabled: true, models: [{ slug: "gpt-6.2-sol", name }] }] } });
+  streams[0]!(reports("GPT-6.2 Preview"));
+  streams[1]!(reports("GPT-6.2-Sol"));
+  streams[0]!({ type: "settingsUpdated", payload: { settings: {} } });
+  expect(hub.modelName("codex", "gpt-6.2-sol")).toBe("GPT-6.2-Sol");
+});
+
+test("after a restart, each agent's models have the names of its latest report on any VM", () => {
+  const store = new Store(openDatabase(":memory:"), testEncryption);
+  const config = (claude: [string, string], codex: [string, string]) => ({
+    providers: [
+      { instanceId: "claudeAgent", driver: "claudeAgent", enabled: true, checkedAt: claude[0], models: [{ slug: "claude-opus-5-6", name: claude[1] }] },
+      { instanceId: "codex", driver: "codex", enabled: true, checkedAt: codex[0], models: [{ slug: "gpt-6.2-sol", name: codex[1] }] },
+    ],
+  });
+  for (const id of ["vm1", "vm2"]) store.insertVm({ id, provider: "boxd", name: id, size: "2x8", state: "sleeping", createdAt: 0 });
+  store.saveSnapshot("vm1", "config", config(["2026-12-02T00:00:00Z", "Claude Opus 5.6"], ["2026-12-01T00:00:00Z", "GPT-6.2 Preview"]));
+  store.saveSnapshot("vm2", "config", config(["2026-12-01T00:00:00Z", "Claude Opus Preview"], ["2026-12-03T00:00:00Z", "GPT-6.2-Sol"]));
+  const fleet = new EventEmitter() as unknown as Fleet;
+  const hub = new Hub(store, new Settings(store.db), fleet, { record: () => {} } as unknown as Traffic, { get: () => null, lastDisk: () => null });
+  expect(hub.modelName("claudeAgent", "claude-opus-5-6")).toBe("Claude Opus 5.6");
+  expect(hub.modelName("codex", "gpt-6.2-sol")).toBe("GPT-6.2-Sol");
 });
 
 describe("turns from the shell", () => {

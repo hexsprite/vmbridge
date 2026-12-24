@@ -166,7 +166,7 @@ export const copy = {
   /** The command reference: a static list beside one live terminal. */
   cli: {
     /** 40 */
-    title: "Nine commands",
+    title: "Ten commands",
     /** 150 */
     body: "Run VM Bridge in a terminal or as a login service. It answers on this machine and Tailscale, and on your local network once you turn it on.",
   },
@@ -270,6 +270,7 @@ export const copy = {
       ["vmbridge stop", "stop the bridge"],
       ["vmbridge service install", "run at login"],
       ["vmbridge service uninstall", "drop service"],
+      ["vmbridge menubar", "add to menu bar"],
       ["vmbridge password", "new dashboard password"],
       ["vmbridge update", "install latest release"],
       ["vmbridge opencode", "open OpenCode on a VM"],

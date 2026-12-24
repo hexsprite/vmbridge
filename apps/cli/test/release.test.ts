@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { verifyChecksum } from "../src/update.ts";
+import { verifyChecksum } from "../src/release.ts";
 
 const bytes = new TextEncoder().encode("a VM Bridge build");
 const hash = new Bun.CryptoHasher("sha256").update(bytes).digest("hex");

@@ -1,9 +1,9 @@
 import { constants, copyFileSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import {
-  checksumFor, childEnv, compiled, databasePath, dataDir, inspectDatabase, isNewer, latestVersion, noRoomForCopy, openDatabase, releaseRepo, Settings, version,
-} from "@vmbridge/server";
+import { childEnv, compiled, databasePath, dataDir, inspectDatabase, isNewer, latestVersion, noRoomForCopy, openDatabase, Settings, version } from "@vmbridge/server";
+import { updateMenubar } from "./menubar.ts";
 import { localUrl, restartSignal, runningPid, stopProcess } from "./process.ts";
+import { downloadRelease } from "./release.ts";
 import { service } from "./service.ts";
 import { clearStartError, previousPath, reasonOf, startError, startLimitMs, undoUpdate } from "./undo.ts";
 
@@ -16,21 +16,6 @@ function releaseFile() {
   const translated = process.platform === "darwin" && Bun.spawnSync(["sysctl", "-n", "sysctl.proc_translated"], { env: childEnv() }).stdout.toString().trim() === "1";
   if (translated) arch = "arm64";
   return `vmbridge-${process.platform}-${arch}`;
-}
-
-async function download(url: string) {
-  const response = await fetch(url, { headers: { "user-agent": "vmbridge" }, signal: AbortSignal.timeout(10 * 60_000) });
-  if (!response.ok) throw new Error(`Downloading ${url} failed (${response.status}). Nothing was changed.`);
-  return response;
-}
-
-/** Throws unless SHA256SUMS lists `file` with the SHA-256 of `bytes`. */
-export function verifyChecksum(bytes: Uint8Array, sums: string, file: string) {
-  const expected = checksumFor(sums, file);
-  if (!expected) throw new Error(`The release has no checksum for ${file}. Nothing was changed.`);
-  if (new Bun.CryptoHasher("sha256").update(bytes).digest("hex") !== expected) {
-    throw new Error("The download does not match its checksum. Nothing was changed.");
-  }
 }
 
 const answers = (url: string) =>
@@ -114,15 +99,8 @@ export async function update({ check }: { check: boolean }) {
   if (noRoom) throw new Error(`There is no room for a copy of the database, which an update needs in case it fails: ${noRoom}. Nothing was changed.`);
 
   const file = releaseFile();
-  const base = `https://github.com/${releaseRepo}/releases/download/v${latest}`;
   console.log(`Downloading VM Bridge ${latest} for ${file.replace("vmbridge-", "")}...`);
-  const sums = await (await download(`${base}/SHA256SUMS`)).text();
-  const bytes = new Uint8Array(await (await download(`${base}/${file}`)).arrayBuffer());
-  verifyChecksum(bytes, sums, file);
-  // The checksum comes from the same release, so it only catches a broken download. This catches a swapped one. Loaded
-  // here, since it would slow the start of every other command.
-  const { verifyProvenance } = await import("./provenance.ts");
-  await verifyProvenance(bytes);
+  const bytes = await downloadRelease(latest, file);
 
   // Beside the installed file, so the rename that replaces it is atomic: a running VM Bridge keeps the old file open.
   const target = realpathSync(process.execPath);
@@ -144,6 +122,7 @@ export async function update({ check }: { check: boolean }) {
   }
   console.log(`Updated VM Bridge from ${version} to ${latest}.`);
   await restart(latest, target);
+  await updateMenubar(latest);
 }
 
 /**

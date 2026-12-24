@@ -79,3 +79,4 @@ esac
 echo
 echo "Start it with: vmbridge (or vb)"
 echo "Keep it running in the background with: vmbridge service install"
+if [ "$os" = darwin ]; then echo "Add it to the menu bar with: vmbridge menubar"; fi

@@ -77,6 +77,7 @@ vmbridge update [--check]                         Install the latest release and
 vmbridge backup [<file>]                          Save the database and its key in one private file
 vmbridge service install [--host] [--port]        Run in the background at login
 vmbridge service uninstall                        Remove the background service
+vmbridge menubar                                  Add VM Bridge to the menu bar (macOS)
 vmbridge password                                 Set a new dashboard password
 vmbridge opencode [--branch <name>]               Open OpenCode on a VM, in a new worktree
 vmbridge opencode resume [<id>]                   Open a worktree again, picked from a list
@@ -165,6 +166,26 @@ Three providers are experimental. Each shows under **Accounts** only when VM Bri
 - Your own Linux machines, over SSH: `--enable-ssh-provider`, `VMBRIDGE_ENABLE_SSH_PROVIDER`
 
 See [docs/PROVIDERS.md](docs/PROVIDERS.md).
+
+## Menu bar app
+
+On a Mac, VM Bridge can live in the menu bar: your VMs, sessions, secrets and devices, and notifications when a
+session needs you or a VM has trouble.
+
+```sh
+vmbridge menubar
+```
+
+This puts the app in `~/Applications` and opens it, and `vmbridge update` keeps it up to date. It finds the VM Bridge
+running on the same Mac, and connects to deployments on Cloudflare, Railway or another machine by their address. It
+asks for the dashboard password once and keeps it in the Keychain until you sign out. After an update that changes the
+app, macOS asks whether it may still read that password. Allow it, or type the password in the app again.
+
+While the app is signed in to the VM Bridge on the same Mac, notifications come from the app, and turning them off in
+its settings turns them off. When it is closed, signed out or not allowed to notify, VM Bridge shows them itself.
+
+To build it from source, with [Rust](https://rustup.rs) and Xcode's command line tools, run
+`apps/menubar/bundle.sh --install`.
 
 ## OpenCode connections
 

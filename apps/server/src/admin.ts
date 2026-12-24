@@ -29,7 +29,7 @@ import {
 import { analyticsReport } from "./analytics.ts";
 import { InvalidSignIn, type AgentAuth, type TokenInput } from "./agent-auth/profiles.ts";
 import { accessEvents, browserName, recordAccess } from "./auth/access-log.ts";
-import { InvalidPassword, publicMinLength, TooManyAttempts, type DashboardAuth } from "./auth/dashboard.ts";
+import { InvalidPassword, isLoopback, publicMinLength, TooManyAttempts, type DashboardAuth } from "./auth/dashboard.ts";
 import { testAddress } from "./connection-test.ts";
 import { connectedGitHubRepos, fetchGitHubAccount, fetchRepoFile, githubOwner, githubOwners, githubTokenFor, GitHubRejected, saveGitHubOwner, type PullRequests } from "./github.ts";
 import type { Clients } from "./auth/clients.ts";
@@ -45,7 +45,7 @@ import { openCodePrefix, type OpenCodeGateway } from "./gateway/opencode.ts";
 import { newToken } from "./auth/tokens.ts";
 import { githubName } from "./gateway/repos.ts";
 import { agentKind, agentName } from "./gateway/agents.ts";
-import { str, threadActivity } from "./gateway/types.ts";
+import { str, threadActivity, type Wire } from "./gateway/types.ts";
 import { BoatSignInError, type BoatSignIn } from "./providers/boat-sign-in.ts";
 import { defaultIdleMinutes, hasSize, isProvider, machineLabel, providerEnabled, providers, sizeOf } from "./providers/index.ts";
 import type { Notifications } from "./notifications.ts";
@@ -195,8 +195,15 @@ export class Admin {
   private installError: string | null = null;
   /** Values of environment variables removed in the last seconds, for Undo. In memory alone, and never in a response. */
   private readonly removedEnv = new Map<string, { value: string }>();
+  /** Event streams of the menu bar app on this machine that take care of notices: it shows them, or the user turned them off there. */
+  private notifiers = 0;
 
   constructor(private readonly deps: AdminDeps) {}
+
+  /** The menu bar app takes care of notices on this machine, so VM Bridge must not show them. */
+  get notified() {
+    return this.notifiers > 0;
+  }
 
   async fetch(request: Request, origin: RequestOrigin): Promise<Response> {
     const path = new URL(request.url).pathname.slice("/admin/api".length);
@@ -305,7 +312,14 @@ export class Admin {
       }
       return json({ ok: true }, 202);
     }
-    if (path === "/events" && method === "GET") return this.events(request);
+    if (path === "/events" && method === "GET") {
+      // Only an app on this machine stands in for its notifications: one on another machine shows them there. A proxy on
+      // this machine connects from loopback too, but keeps the name it was asked for.
+      const { hostname, searchParams } = new URL(request.url);
+      const local = isLoopback(address) && ["127.0.0.1", "localhost", "[::1]"].includes(hostname);
+      const notifies = searchParams.get("notifies") === "1" && local;
+      return this.events(request, notifies);
+    }
     if (path === "/traffic" && method === "GET") return json(this.deps.traffic.recent);
     if (path === "/usage" && method === "GET") {
       const { from, to } = timeRange(request);
@@ -337,7 +351,7 @@ export class Admin {
       // Days split at the dashboard's midnights.
       const timeZone = new URL(request.url).searchParams.get("tz") || Intl.DateTimeFormat().resolvedOptions().timeZone;
       try {
-        return json(analyticsReport(store, this.deps.usage, from, to, timeZone));
+        return json(analyticsReport(store, this.deps.usage, from, to, timeZone, (agent, model) => this.deps.hub.modelName(agent, model)));
       } catch (error) {
         if (error instanceof RangeError) throw new BadRequest("Unknown time zone.");
         throw error;
@@ -1153,7 +1167,7 @@ export class Admin {
     const agents = this.deps.agents.list();
     const projects = store.projects();
     const problems = this.deps.traffic.problems();
-    // What T3 lists for each agent, from the VMs' last reports: its name and its models' names.
+    // What T3 lists for each agent, from the VMs' last reports, such as its name.
     const agentReports = new Map(hub.agents().map((report) => [report.instanceId, report]));
     // How long each VM was awake in the last week, for how likely its provider is to take it back.
     const now = Date.now();
@@ -1207,17 +1221,16 @@ export class Admin {
           sleepsAt: idle ? (vm.lastActivityAt ?? vm.createdAt) + idleMinutes * 60_000 : null,
           projects: projects.filter((project) => project.vms.some((entry) => entry.vmId === vm.id)).map((project) => project.id),
           sessions: hub.vmThreads(vm.id).map((thread) => {
-            const selection = thread.modelSelection as { model?: unknown; provider?: unknown } | undefined;
-            const instance = str(thread.providerInstanceId) ?? str(selection?.provider);
+            const selection = thread.modelSelection as Wire | undefined;
+            const instance = str(thread.providerInstanceId) ?? str(selection?.instanceId) ?? str(selection?.provider);
             const report = instance ? agentReports.get(instance) : undefined;
             const driver = report?.driver ?? instance;
-            const slug = str(selection?.model) ?? null;
-            const listed = (report?.models as { slug?: unknown; name?: unknown }[] | undefined)?.find((model) => model.slug === slug);
+            const model = str(selection?.model);
             return {
               threadId: thread.id,
               title: String(thread.title ?? "Untitled"),
               projectId: typeof thread.projectId === "string" ? thread.projectId : null,
-              model: str(listed?.name) ?? slug,
+              model: model ? hub.modelName(instance, model) : null,
               agent: driver ? { kind: agentKind(driver), name: report?.displayName ?? agentName(driver) } : null,
               activity: threadActivity(thread),
               updatedAt: typeof thread.updatedAt === "string" ? thread.updatedAt : null,
@@ -1320,7 +1333,7 @@ export class Admin {
   }
 
   /** Server-sent events: every traffic event, a fresh overview whenever the fleet changes, and notices to show. */
-  private events(request: Request) {
+  private events(request: Request, notifies: boolean) {
     const { traffic, fleet, hub, auth } = this.deps;
     const encoder = new TextEncoder();
     let cleanup = () => {};
@@ -1360,7 +1373,9 @@ export class Admin {
         // The cookie was checked when the stream opened. Stop sending once that session ends.
         const unwatch = auth.watch(request, close);
         sendOverview();
+        if (notifies) this.notifiers++;
         cleanup = () => {
+          if (notifies) this.notifiers--;
           clearTimeout(timer);
           clearInterval(heartbeat);
           unsubscribe();
@@ -1372,6 +1387,7 @@ export class Admin {
         request.signal.addEventListener("abort", close);
       },
       cancel: () => {
+        if (closed) return;
         closed = true;
         cleanup();
       },

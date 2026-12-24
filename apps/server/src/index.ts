@@ -252,7 +252,6 @@ async function serveBridge(options: StartOptions, publicUrl: string | null, dir:
   });
   const { settings, key: encryptionKey, secrets, traffic, skills, fleet, boat, stats, openCodeSessions, usage, budget, facts, hub, linkedTasks, moves, gateway, commands, opencode, ports, auth } = bridge;
   auth.isPublic = () => publicUrl !== null || settings.get("cloudflareTunnel").enabled;
-  if (process.platform === "darwin") fleet.on("notice", notifyMac);
   clearOldThreads(db, settings, bridge.store);
   // Defined before the server starts listening; its listener only opens once the tunnel is on.
   let tunnel: CloudflareTunnel;
@@ -268,6 +267,11 @@ async function serveBridge(options: StartOptions, publicUrl: string | null, dir:
   };
   const admin = new Admin({ ...bridge, version, startedAt: Date.now(), network, passwordSource: null, update });
   gateway.vms = vmRoutes({ ...bridge, overview: () => admin.overview() });
+  if (process.platform === "darwin") {
+    fleet.on("notice", (notice) => {
+      if (!admin.notified) notifyMac(notice);
+    });
+  }
   // A relayed stream's socket carries its viewer; any other is a T3 client's RPC socket, so the casts only drop the viewer case.
   const websocket: WebSocketHandler<Socket> = {
     maxPayloadLength: 16 * 1024 * 1024,
