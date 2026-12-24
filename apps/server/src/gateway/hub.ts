@@ -1963,7 +1963,8 @@ export class Hub extends EventEmitter<HubEvents> {
   /**
    * Sleeps VMs idle longer than their provider's minutes. The VM's own shell decides: a running
    * turn, queued work, a pending approval, or an automation about to run keeps it awake, and so does an agent running
-   * in OpenCode. First, an idle VM still running with older sign-ins restarts T3 to take the new ones.
+   * in OpenCode. An idle VM still running with older sign-ins restarts T3 to take the new ones, and one about to sleep
+   * first moves to a newer T3, as nobody waits for it then.
    */
   async sweep(now = Date.now()) {
     const sleeps: Promise<unknown>[] = [];
@@ -2058,8 +2059,15 @@ export class Hub extends EventEmitter<HubEvents> {
     this.updateForModels(vmId);
     // An update holds the VM awake until it is done.
     if (this.fleet.leased(vmId) || now - (vm.lastActivityAt ?? vm.createdAt) < idleMs) return;
+    let current: Shell | undefined = shell;
+    if (this.fleet.t3Update(vm)) {
+      await this.restartT3(vmId);
+      // Used meanwhile, so it stays awake another idle period. Failed or not, an update never keeps it from sleeping.
+      if (this.store.vm(vmId)?.lastActivityAt !== vm.lastActivityAt) return;
+      current = undefined;
+    }
     this.traffic.record({ kind: "system", operation: `Idle ${minutes} min, sleeping VM`, vmId });
-    await this.sleepVm(vmId, shell);
+    await this.sleepVm(vmId, current);
   }
 
   /**
@@ -2096,10 +2104,15 @@ export class Hub extends EventEmitter<HubEvents> {
   /** Restarts T3 on an idle VM running with older sign-ins. Returns whether it tried. */
   private async updateCredentials(vmId: string, shell: Shell) {
     if (!this.fleet.stale(vmId) || hasLiveWork(shell) || this.fleet.leased(vmId)) return false;
-    await this.fleet
+    await this.restartT3(vmId);
+    return true;
+  }
+
+  /** Restarts T3 on a VM with the current sign-ins and T3 version (see `Fleet.restart`), unless an agent works there. */
+  private restartT3(vmId: string) {
+    return this.fleet
       .restart(vmId, async (live) => !hasLiveWork(await live.json<Shell>("/api/orchestration/shell")) && !(await this.fleet.openCodeBusy(vmId)))
       .catch(() => {});
-    return true;
   }
 
   /**

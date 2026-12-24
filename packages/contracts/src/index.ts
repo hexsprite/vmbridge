@@ -424,7 +424,7 @@ export interface VmInfo {
   t3Version: string | null;
   /** T3 on the VM has not started with the current sign-ins and environment variables yet. */
   updatePending: boolean;
-  /** The T3 version the VM moves to once nothing runs on it, or when it wakes. Null when it runs the current one. */
+  /** The T3 version the VM moves to just before it next sleeps. Null when it runs the current one. */
   t3Update: { version: string; installing: boolean } | null;
   /** The latest resource reading while the VM is awake. */
   stats: VmStats | null;

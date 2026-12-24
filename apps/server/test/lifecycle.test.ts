@@ -124,8 +124,8 @@ function setup(skillRoots?: string[]) {
   /** The VM's files, and its T3 server: whether it runs and the env file it started with, as agents inherit it. */
   const files: Record<string, string> = {};
   const server = { running: false, env: "", starts: 0, restarts: 0, failRestart: false };
-  /** The T3 version setup installed last, how often setup ran for a new one, and whether installing fails. */
-  const t3Install = { version: "", installs: 0, fail: false };
+  /** The T3 version setup installed last, how often setup ran for a new one, whether installing fails, and the protocol each version speaks. */
+  const t3Install = { version: "", installs: 0, fail: false, speaks: (_version: string) => 2 };
   /**
    * What OpenCode's server on the VM says about its agents, or another probe `answer`, and how often VM Bridge stopped
    * it. With `failStop`, stopping it fails.
@@ -155,6 +155,7 @@ function setup(skillRoots?: string[]) {
     files[startedPath] = /^VMBRIDGE_CREDENTIALS=(.*)$/m.exec(server.env)?.[1] ?? "";
     files[startedVersionPath] = t3Install.version;
   };
+  const descriptor = () => JSON.stringify({ orchestrationProtocolVersion: t3Install.speaks(files[startedVersionPath] ?? "") });
   /** Does what a program `prepareVm` or `writeCredentials` sends does to the files, and reports as `prepareVm` reads it. */
   const runProgram = async (program: string) => {
     if (program.includes("Starting OpenCode") || program.includes("opencode/server.log")) {
@@ -185,7 +186,7 @@ function setup(skillRoots?: string[]) {
     }
     const report = [
       files["/workspace/.vmbridge/skills.json"] !== undefined && `skills ${btoa(files["/workspace/.vmbridge/skills.json"])}`,
-      server.running && `t3 ${btoa(JSON.stringify({ orchestrationProtocolVersion: 2 }))}`,
+      server.running && `t3 ${btoa(descriptor())}`,
       files[startedPath] !== undefined && `started ${files[startedPath]}`,
       files[startedVersionPath] !== undefined && `version ${files[startedVersionPath]}`,
     ];
@@ -202,7 +203,7 @@ function setup(skillRoots?: string[]) {
         files[session] = "token\n";
         return ok();
       }
-      if (command.includes("well-known")) return server.running ? ok(JSON.stringify({ orchestrationProtocolVersion: 2 })) : failed;
+      if (command.includes("well-known")) return server.running ? ok(descriptor()) : failed;
       if (command.startsWith("rm -f ")) for (const path of command.slice(6).split(" ")) delete files[path];
       if (command.includes(" schedule ||")) return ok(opencode.schedule);
       if (command.includes("/api/session/active")) {
@@ -2535,6 +2536,7 @@ describe("idle sleep", () => {
 });
 
 describe("T3 updates", () => {
+  const later = () => Date.now() + 24 * 60 * 60_000;
   const working: Shell = { threads: [{ id: "t1", status: "running" }] };
   const idle: Shell = { threads: [{ id: "t1", status: "idle" }] };
 
@@ -2548,66 +2550,104 @@ describe("T3 updates", () => {
     return { ...context, vm, before };
   }
 
-  test("an idle VM installs the new T3 beside the running one, then restarts into it", async () => {
-    const { fleet, hub, store, server, t3Install, vm, before } = await awakeBehind();
+  test("an idle VM moves to the new T3 once its idle time is up, just before it sleeps, and wakes on it at once", async () => {
+    const { fleet, hub, store, server, events, order, t3Install, vm, before } = await awakeBehind();
     expect(fleet.t3Update(store.vm(vm.id)!)).toEqual({ version: "1.0.1", installing: false });
 
-    await hub.sweep();
-    expect(t3Install).toMatchObject({ version: "1.0.1", installs: 2 });
-    expect(server.restarts).toBe(1);
-    expect(store.vm(vm.id)).toMatchObject({ t3Version: "1.0.1", state: "ready" });
-    expect(fleet.t3Update(store.vm(vm.id)!)).toBeNull();
-    expect(fleet.backend(vm.id)).not.toBe(before);
-
-    await hub.sweep();
-    expect(server.restarts).toBe(1);
-  });
-
-  test("a VM with a thread running updates only once the thread stops", async () => {
-    const { fleet, hub, store, server, t3, t3Install, vm, before } = await awakeBehind();
-    t3.state.shell = working;
+    // Its user may be about to write the next message.
     await hub.sweep();
     expect([t3Install.installs, server.restarts]).toEqual([1, 0]);
     expect(fleet.backend(vm.id)).toBe(before);
 
-    t3.state.shell = idle;
-    await hub.sweep();
-    expect(server.restarts).toBe(1);
-    expect(store.vm(vm.id)?.t3Version).toBe("1.0.1");
+    await hub.sweep(later());
+    expect(t3Install).toMatchObject({ version: "1.0.1", installs: 2 });
+    expect(order.at(-1)).toBe("restart");
+    expect(events).toEqual(["create", "wake", "sleep"]);
+    expect(store.vm(vm.id)).toMatchObject({ t3Version: "1.0.1", state: "sleeping" });
+    expect(fleet.t3Update(store.vm(vm.id)!)).toBeNull();
+
+    await fleet.ensure(vm.id);
+    expect([t3Install.installs, server.starts, server.restarts]).toEqual([2, 1, 1]);
   });
 
-  test("a thread that starts while the new T3 installs holds the restart until it stops", async () => {
-    const { hub, store, server, t3, t3Install, vm } = await awakeBehind();
+  test("a VM with a thread running neither updates nor sleeps", async () => {
+    const { fleet, hub, server, events, t3, t3Install, vm, before } = await awakeBehind();
+    t3.state.shell = working;
+    await hub.sweep(later());
+    expect([t3Install.installs, server.restarts]).toEqual([1, 0]);
+    expect(fleet.backend(vm.id)).toBe(before);
+    expect(events).not.toContain("sleep");
+  });
+
+  test("a thread that starts while the new T3 installs stops the restart and the sleep", async () => {
+    const { hub, store, server, events, t3, t3Install, vm } = await awakeBehind();
     const answer = t3.state;
     let reads = 0;
     // Idle when the sweep and the update look first, busy once the install is done.
     const shell = () => (++reads > 2 ? working : idle);
     Object.defineProperty(answer, "shell", { get: shell, configurable: true });
-    await hub.sweep();
+    await hub.sweep(later());
     expect([t3Install.version, server.restarts]).toEqual(["1.0.1", 0]);
-    expect(store.vm(vm.id)?.t3Version).toBe("1.0.0");
+    expect(store.vm(vm.id)).toMatchObject({ t3Version: "1.0.0", state: "ready" });
+    expect(events).not.toContain("sleep");
 
     Object.defineProperty(answer, "shell", { value: idle, writable: true, configurable: true });
-    await hub.sweep();
+    await hub.sweep(later());
     // Installed already, so it only restarts.
     expect([t3Install.installs, server.restarts]).toEqual([2, 1]);
-    expect(store.vm(vm.id)?.t3Version).toBe("1.0.1");
+    expect(store.vm(vm.id)).toMatchObject({ t3Version: "1.0.1", state: "sleeping" });
   });
 
-  test("a failed install leaves the old T3 serving, and is not tried on every sweep", async () => {
-    const { fleet, hub, store, server, t3Install, recorded, vm, before } = await awakeBehind();
+  test("a VM used while it updates stays awake for another idle period", async () => {
+    const { fleet, hub, store, box, events, vm } = await awakeBehind();
+    const run = box.run.bind(box);
+    box.run = (async (command: string, options?: { stdin?: string }) => {
+      // As a device opening one of its threads.
+      if (options?.stdin?.includes("setup.sh")) fleet.touch(vm.id, Date.now() + 1);
+      return run(command, options);
+    }) as typeof box.run;
+    await hub.sweep(later());
+    expect(store.vm(vm.id)).toMatchObject({ t3Version: "1.0.1", state: "ready" });
+    expect(events).not.toContain("sleep");
+  });
+
+  test("a failed install does not keep the VM awake, nor is it tried before every sleep", async () => {
+    const { fleet, hub, store, server, recorded, t3Install, vm } = await awakeBehind();
     t3Install.fail = true;
-    await hub.sweep();
-    await hub.sweep();
+    for (let i = 0; i < 2; i++) {
+      await hub.sweep(later());
+      expect(store.vm(vm.id)).toMatchObject({ t3Version: "1.0.0", state: "sleeping" });
+      await fleet.ensure(vm.id);
+    }
     expect(server.restarts).toBe(0);
-    expect(fleet.backend(vm.id)).toBe(before);
-    expect(store.vm(vm.id)).toMatchObject({ t3Version: "1.0.0", state: "ready" });
     expect(recorded.filter((event) => event.operation === "install T3 1.0.1")).toHaveLength(1);
     expect(fleet.t3Update(store.vm(vm.id)!)).toBeNull();
   });
 
-  test.each(["pause", "stop"])("a VM that sleeps by %s starts the new T3 when it wakes", async (style) => {
-    const { fleet, driver, events, store, server, settings } = idleFleet();
+  test("a new T3 that does not come up leaves the VM to sleep, and to wake on the T3 it had", async () => {
+    const { fleet, hub, store, server, events, t3Install, vm } = await awakeBehind();
+    fleet.onConnect = async () => {
+      if (t3Install.version === "1.0.1") throw new Error("T3 sent something unexpected.");
+    };
+    await hub.sweep(later());
+    expect(store.vm(vm.id)?.state).toBe("error");
+    await hub.sweep(later());
+    expect(store.vm(vm.id)?.state).toBe("sleeping");
+    expect(events).toEqual(["create", "wake", "sleep"]);
+
+    await Bun.sleep(2);
+    await fleet.ensure(vm.id);
+    expect(store.vm(vm.id)).toMatchObject({ t3Version: "1.0.0", state: "ready" });
+    const { restarts } = server;
+    await hub.sweep(later());
+    expect(store.vm(vm.id)?.state).toBe("sleeping");
+    expect(server.restarts).toBe(restarts);
+  });
+
+  /** A VM asleep on T3 1.0.0, after the version VMs should run moved to 1.0.1. */
+  async function asleepBehind(style = "pause") {
+    const context = idleFleet();
+    const { fleet, driver, events, server, settings } = context;
     if (style === "stop") {
       driver.sleep = async () => {
         events.push("sleep");
@@ -2620,11 +2660,39 @@ describe("T3 updates", () => {
     await fleet.sleep(vm.id);
     settings.set("t3Version", "1.0.1");
     await fleet.checkT3();
+    await Bun.sleep(2);
+    return { ...context, vm };
+  }
+
+  test.each(["pause", "stop"])("a VM that sleeps by %s wakes on the T3 it has, and updates before it next sleeps", async (style) => {
+    const { fleet, hub, store, server, t3Install, vm } = await asleepBehind(style);
+    await fleet.ensure(vm.id);
+    expect(store.vm(vm.id)?.t3Version).toBe("1.0.0");
+    expect([t3Install.installs, server.starts, server.restarts]).toEqual([1, style === "pause" ? 1 : 2, 0]);
     expect(fleet.t3Update(store.vm(vm.id)!)).toEqual({ version: "1.0.1", installing: false });
 
+    await hub.sweep(later());
+    expect(store.vm(vm.id)).toMatchObject({ t3Version: "1.0.1", state: "sleeping" });
+  });
+
+  test.each(["pause", "stop"])("a T3 too old for this VM Bridge to talk to updates as its VM wakes (%s)", async (style) => {
+    const { fleet, store, t3Install, vm } = await asleepBehind(style);
+    t3Install.speaks = (version) => (version === "1.0.0" ? 1 : 2);
     await fleet.ensure(vm.id);
-    expect(store.vm(vm.id)?.t3Version).toBe("1.0.1");
-    expect([server.starts, server.restarts]).toEqual(style === "pause" ? [1, 1] : [2, 0]);
+    expect(store.vm(vm.id)).toMatchObject({ t3Version: "1.0.1", state: "ready" });
+    expect(t3Install.installs).toBe(2);
+  });
+
+  test("a T3 too old for this VM Bridge is left alone on a VM that kept running, where agents may work", async () => {
+    const { fleet, newFleet, settings, store, server, t3Install } = idleFleet();
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    settings.set("t3Version", "1.0.1");
+    t3Install.speaks = (version) => (version === "1.0.0" ? 1 : 2);
+    fleet.close();
+    await expect(newFleet().ensure(vm.id)).rejects.toThrow("VM Bridge supports 2.");
+    expect([t3Install.installs, server.restarts]).toEqual([1, 0]);
+    expect(store.vm(vm.id)?.state).toBe("error");
   });
 });
 

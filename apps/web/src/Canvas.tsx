@@ -290,12 +290,7 @@ function VmCard({ data }: NodeProps<VmNode>) {
             Likely to stop
           </span>
         ) : vm.t3Update ? (
-          <span
-            className="text-[13px] text-muted-foreground"
-            title={
-              vm.state === "sleeping" ? `It moves to T3 ${vm.t3Update.version} when it wakes.` : `It moves to T3 ${vm.t3Update.version} once its threads stop.`
-            }
-          >
+          <span className="text-[13px] text-muted-foreground" title={`It moves to T3 ${vm.t3Update.version} just before it next sleeps.`}>
             {vm.t3Update.installing ? "Updating T3" : "T3 update pending"}
           </span>
         ) : vm.updatePending ? (

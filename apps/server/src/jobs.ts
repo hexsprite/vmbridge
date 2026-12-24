@@ -66,7 +66,7 @@ export function bridgeJobs(deps: { hub: Hub; fleet: Fleet; boat: BoatSignIn; sta
       },
     },
     { name: "Codex sign-in refresh", everyMs: 60 * 60_000, run: () => fleet.syncCodexAuth().catch(() => {}) },
-    // A T3 release that turned 3 days old reaches the base snapshots within the hour, and awake VMs once nothing runs on them.
+    // A T3 release that turned 3 days old reaches the base snapshots within the hour, and each VM just before it next sleeps.
     { name: "T3 update check", everyMs: 60 * 60_000, run: () => fleet.checkT3() },
     { name: "model list check", everyMs: 60 * 60_000, run: () => hub.checkModels() },
     // Hourly, so a restart never pushes it far past a day. It refreshes only a connection left unused for a day.

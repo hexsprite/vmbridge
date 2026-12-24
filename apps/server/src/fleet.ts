@@ -619,8 +619,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
 
   /**
    * Hourly, and when the T3 version setting changes: looks the version up again and rebuilds every base snapshot that
-   * does not hold it. New VMs start from the previous snapshot meanwhile, and awake VMs move to it in the idle sweep
-   * once nothing runs on them. When npm cannot be reached, the next check tries again.
+   * does not hold it. New VMs start from the previous snapshot meanwhile, and VMs that ran T3 before move to it in the
+   * idle sweep, just before they sleep. When npm cannot be reached, the next check tries again.
    */
   async checkT3(retry = false) {
     await this.t3Version(true).catch(() => {});
@@ -636,8 +636,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
   }
 
   /**
-   * The T3 version a VM moves to once nothing runs on it, or as it wakes. Null when it runs that one or a newer one
-   * already, never started T3 (it installs the current one as it does), or could not move to it.
+   * The T3 version a VM moves to just before it next sleeps. Null when it runs that one or a newer one already, never
+   * started T3 (it installs the current one as it does), or could not move to it.
    */
   t3Update(vm: VmRow): { version: string; installing: boolean } | null {
     const version = this.t3Target;
@@ -783,16 +783,10 @@ export class Fleet extends EventEmitter<FleetEvents> {
     const started = performance.now();
     const watch = stopwatch("wake", vmId);
     let box: Box | undefined;
-    // Looked up while the VM wakes. Awaited below; until then, a failed lookup must not count as unhandled. A VM that ran
-    // T3 before keeps that version when the npm registry cannot be reached, rather than failing to wake.
-    const version = this.t3Version().then(
-      (current) => (vm.t3Version && this.keepsT3(vm, current) ? vm.t3Version : current),
-      (error: unknown) => {
-        if (vm.t3Version) return vm.t3Version;
-        throw error;
-      },
-    );
-    version.catch(() => {});
+    // Looked up while the VM wakes, and awaited below only by a VM that never ran T3. One that did wakes on the version it
+    // has, as an update takes many seconds: the idle sweep updates it once nobody waits. The lookup tells that sweep.
+    const latest = this.t3Version();
+    latest.catch(() => {});
     try {
       const driver = this.driver(vm.provider);
       this.step(vmId, "provider", `Waiting for ${providers[vm.provider].label}`);
@@ -834,13 +828,23 @@ export class Fleet extends EventEmitter<FleetEvents> {
         watch.lap("delete folder");
       }
       this.fullDisks.delete(vmId);
-      // A T3 server still running from before VM Bridge restarted may be in the middle of a turn: then the idle sweep restarts it later.
-      const backend = await this.withRoom(vmId, box, signal, async () => this.connect(vm, woken, await version, async (preview, descriptor) => {
-        if (wasAsleep || !vm.t3Token) return true;
-        const environmentId = descriptor ? (JSON.parse(descriptor) as { environmentId?: string }).environmentId : undefined;
-        const shell = await new Backend(vmId, preview, vm.t3Token, this.openSocket, environmentId).json<Shell>("/api/orchestration/shell").catch(() => null);
-        return Boolean(shell && !hasLiveWork(shell)) && !(await openCodeBusy(woken).catch(() => true));
-      }, watch, wake));
+      const version = vm.t3Version ?? (await latest);
+      const backend = await this.withRoom(vmId, box, signal, async () => {
+        // A T3 server still running from before VM Bridge restarted may be in the middle of a turn: then the idle sweep restarts it later.
+        const connecting = this.connect(vm, woken, version, async (preview, descriptor) => {
+          if (wasAsleep || !vm.t3Token) return true;
+          const environmentId = descriptor ? (JSON.parse(descriptor) as { environmentId?: string }).environmentId : undefined;
+          const shell = await new Backend(vmId, preview, vm.t3Token, this.openSocket, environmentId).json<Shell>("/api/orchestration/shell").catch(() => null);
+          return Boolean(shell && !hasLiveWork(shell)) && !(await openCodeBusy(woken).catch(() => true));
+        }, watch, wake);
+        return connecting.catch(async (error: unknown) => {
+          // The VM is ready but its T3 is not, such as one too old for this VM Bridge to talk to. Then this wake waits for the
+          // update after all. Not on a reconnect, where agents may be working, and OpenCode may have started one by now.
+          const update = wasAsleep && this.prepared.has(vmId) ? await latest.catch(() => version) : version;
+          if (update === version || this.keepsT3(vm, update)) throw error;
+          return this.connect(vm, woken, update, async () => !(await openCodeBusy(woken).catch(() => true)), watch, wake);
+        });
+      });
       watch.done();
       const steps = this.endSteps(vmId);
       this.touch(vmId);
@@ -1082,11 +1086,10 @@ export class Fleet extends EventEmitter<FleetEvents> {
     return connected;
   }
 
-  /** True when an awake VM's T3 server runs with older sign-ins or variables than VM Bridge now gives out, or an older T3. */
+  /** True when an awake VM's T3 server runs with older sign-ins or variables than VM Bridge now gives out. */
   stale(vmId: string) {
     const vm = this.store.vm(vmId);
-    if (!vm) return false;
-    return Boolean((this.latest && vm.t3Credentials !== this.latest && this.unrestartable.get(vmId) !== this.latest) || this.t3Update(vm));
+    return Boolean(vm && this.latest && vm.t3Credentials !== this.latest && this.unrestartable.get(vmId) !== this.latest);
   }
 
   /** True when a VM, awake or asleep, has yet to start T3 with the current sign-ins and variables. */
@@ -1141,6 +1144,11 @@ export class Fleet extends EventEmitter<FleetEvents> {
         await this.connect(vm, box, version, async () => true);
         this.traffic.record({ kind: "system", operation, vmId, status: "ok", durationMs: Math.round(performance.now() - started) });
       } catch (error) {
+        // It wakes on the T3 it had, and does not try this one again before every sleep.
+        if (version !== vm.t3Version) {
+          this.notUpdated.set(vmId, version);
+          this.store.updateVm(vmId, { t3Version: vm.t3Version });
+        }
         this.setState(vmId, "error", message(error));
         this.traffic.record({ kind: "system", operation, vmId, status: "error" });
         this.emit("offline", vmId);
