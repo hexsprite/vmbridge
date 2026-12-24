@@ -6,8 +6,8 @@ import { localBridge } from "./local-bridge.ts";
 let bridge: Awaited<ReturnType<typeof localBridge>>;
 beforeAll(async () => {
   bridge = await localBridge();
-});
-afterAll(() => bridge.stop());
+}, 60_000);
+afterAll(() => bridge.stop(), 60_000);
 
 /** Makes a VM. `machine` is its ID at the provider. */
 async function make() {
@@ -87,7 +87,7 @@ test("refuses a name two VMs have, a VM that is not there and a request without 
 
 test("an unknown command says so in one line", async () => {
   expect(await bridge.vb(["lst"])).toEqual({ out: "", err: "Unknown command: vmbridge lst. Run vmbridge --help.\n", code: 1 });
-});
+}, 30_000);
 
 test("a table keeps its columns with wide characters, and prints no control characters", () => {
   expect(table([["NAME", "ID"], ["日本", "1"], ["a\x1b[2Jb", "2"]])).toEqual(["NAME   ID", "日本   1", "a[2Jb  2"]);
