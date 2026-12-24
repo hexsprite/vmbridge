@@ -4,7 +4,9 @@
 # Every merge to main is released: once checks pass, the patch version in
 # package.json goes up by one (1.1.14 -> 1.1.15), a "chore: release X.Y.Z"
 # commit and a vX.Y.Z tag are pushed to main, and that tag is built and published
-# in this same run. Pushing a v* tag by hand still releases that tag as is.
+# in this same run. Pushing a v* tag by hand still releases that tag as is, but
+# `vmbridge update` refuses it: it only installs what this workflow built on main
+# (see apps/cli/src/provenance.ts, which also names this file).
 #
 # Repository setup:
 # - Secret VMBRIDGE_BOAT_CLIENT_ID: baked into release builds (may be empty).

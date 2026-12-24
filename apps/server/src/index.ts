@@ -50,6 +50,7 @@ export const dataDir = () => process.env.VMBRIDGE_HOME || join(homedir(), ".vmbr
 export const databasePath = (dir = dataDir()) => join(dir, "main.db");
 /** Running as the compiled release binary, not with Bun from source. Only the binary can update itself. */
 export const compiled = Bun.main.startsWith("/$bunfs/") || Bun.main.startsWith("B:/~BUN/");
+export { githubHeaders } from "./github.ts";
 export { checksumFor, isNewer, latestVersion, releaseRepo } from "./release.ts";
 export { tokenExchange } from "./gateway/http.ts";
 

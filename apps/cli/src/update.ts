@@ -21,18 +21,6 @@ async function download(url: string) {
   return response;
 }
 
-/** Checks the build attestation with the GitHub CLI when it is installed and signed in. Without it the checksum is the check. */
-function verifyAttestation(file: string) {
-  const gh = Bun.which("gh");
-  if (!gh || Bun.spawnSync([gh, "auth", "status"], { env: childEnv() }).exitCode !== 0) return;
-  const result = Bun.spawnSync([gh, "attestation", "verify", file, "--repo", releaseRepo], { env: childEnv() });
-  if (result.exitCode !== 0) {
-    const reason = result.stderr.toString().trim().split("\n").at(-1) || "no details";
-    throw new Error(`The download's build attestation did not verify (${reason}). Nothing was changed.`);
-  }
-  console.log("Build attestation verified.");
-}
-
 /** Throws unless SHA256SUMS lists `file` with the SHA-256 of `bytes`. */
 export function verifyChecksum(bytes: Uint8Array, sums: string, file: string) {
   const expected = checksumFor(sums, file);
@@ -73,13 +61,16 @@ export async function update({ check }: { check: boolean }) {
   const sums = await (await download(`${base}/SHA256SUMS`)).text();
   const bytes = new Uint8Array(await (await download(`${base}/${file}`)).arrayBuffer());
   verifyChecksum(bytes, sums, file);
+  // The checksum comes from the same release, so it only catches a broken download. This catches a swapped one. Loaded
+  // here, since it would slow the start of every other command.
+  const { verifyProvenance } = await import("./provenance.ts");
+  await verifyProvenance(bytes);
 
   // Beside the installed file, so the rename that replaces it is atomic: a running VM Bridge keeps the old file open.
   const target = realpathSync(process.execPath);
   const next = join(dirname(target), `.vmbridge-update-${process.pid}`);
   try {
     writeFileSync(next, bytes, { mode: 0o755 });
-    verifyAttestation(next);
     const reported = Bun.spawnSync([next, "--version"], { env: childEnv() }).stdout.toString().trim();
     if (reported !== latest) throw new Error("The downloaded VM Bridge does not run on this machine. Nothing was changed.");
     renameSync(next, target);

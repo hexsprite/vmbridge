@@ -164,7 +164,8 @@ export default function Docs() {
               </p>
               <Block>{install}</Block>
               <p>
-                Then run <Code>vmbridge</Code> and open the setup link it prints. To update later, run <Code>vmbridge update</Code>.
+                Then run <Code>vmbridge</Code> and open the setup link it prints. To update later, run <Code>vmbridge update</Code>. It
+                only installs programs that GitHub confirms were built by VM Bridge&apos;s own release workflow.
               </p>
               <p>To build from source instead, with Bun 1.4.4 or newer:</p>
               <Block>{`git clone https://github.com/vkpdeveloper/vmbridge

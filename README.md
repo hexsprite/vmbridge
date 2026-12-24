@@ -37,7 +37,8 @@ curl -fsSL https://raw.githubusercontent.com/vkpdeveloper/vmbridge/main/install.
 ```
 
 This installs `vmbridge` (and `vb` as a short name) in `~/.local/bin`. Run `vmbridge update` to
-update.
+update: it only installs programs that GitHub confirms were built by this repository's release workflow
+from `main`.
 
 Or run it on Cloudflare with no machine of your own:
 
