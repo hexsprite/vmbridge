@@ -77,6 +77,7 @@ vmbridge pi [--branch <name>]                     Open Pi on a VM, in a new work
 vmbridge pi resume [<id>]                         Open a worktree again, picked from a list
 vmbridge grok [--branch <name>]                   Open Grok Build on a VM, in a new worktree
 vmbridge grok resume [<id>]                       Open a worktree again, picked from a list
+vmbridge resume [<id>]                            Open any agent's session again, picked from a list
 vmbridge login <pairing link>                     Sign this terminal in to another VM Bridge
 ```
 
@@ -85,7 +86,12 @@ vmbridge login <pairing link>                     Sign this terminal in to anoth
 Your own environment variables, hooks, MCP servers, plugins and permission rules stay on your computer.
 Those the repository sets, as in its `.claude/settings.json`, are part of its files and apply on the VM, so
 open only repositories you trust.
-All four go on working on the VM when your laptop closes, and `resume` opens them again.
+All four go on working on the VM when your laptop closes.
+
+`vb resume` lists every agent's sessions in the repository, with the last prompt, the branch and its pull request. Type
+to search, and Enter opens one in its own agent. Listing wakes no VM. A session you never sent a prompt in is removed
+when you close it, unless its worktree holds work. The others stay until nobody used them for 14 days, and longer while
+they hold work that is not pushed.
 
 Pi uses the OpenCode key from **Accounts**. For another provider, add its key under **Environment variables**, such as
 `OPENROUTER_API_KEY`, or run `/login` in Pi, once on each VM. Pi is installed on a VM the first time you run `vb pi` there.
