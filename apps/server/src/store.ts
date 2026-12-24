@@ -3,6 +3,7 @@ import type { Sql, SqlValue } from "./sql.ts";
 import type { AgentKind, LaunchKind, MoveStep, PastProviderId, ProviderId, SeparateRepo, SpotCapacity, StartStep, Usage, VmPeak, VmSize, VmStart, VmState } from "@vmbridge/contracts";
 import { Encryption, EncryptionKeyError } from "./encryption.ts";
 import type { ScheduledTasks } from "./gateway/types.ts";
+import type { MemorySeen } from "./picker.ts";
 import type { Plaintext } from "./settings.ts";
 
 const dayMs = 86_400_000;
@@ -58,6 +59,8 @@ export interface VmRow {
   distrustedAt: number | null;
   /** Null for a VM any repository may join. */
   own: OwnVm | null;
+  /** Why VM Bridge picked its provider and size. Null: the user or their settings did. */
+  reason: string | null;
 }
 
 /** A move of a VM to another provider (see moves.ts), kept so a restart of VM Bridge can put things right. */
@@ -122,13 +125,18 @@ export interface OpenCodeWorktreeRow {
   lastUsedAt: number;
 }
 
+const monthMs = 30 * dayMs;
+/** How long a project must have been seen before a low memory peak counts. */
+const settledMs = 14 * dayMs;
+const dayOf = (at: number) => new Date(at).toISOString().slice(0, 10);
+
 /** The VM a project's root path and new automations go to. */
 export const primaryVm = (project: ProjectRow): ProjectVm | undefined => project.vms.find((vm) => !vm.distrusted);
 
 const vmColumns = `id, provider, sandbox_id AS sandboxId, name, named, size, state, error, t3_token AS t3Token, opencode_password AS opencodePassword,
   t3_version AS t3Version, t3_credentials AS t3Credentials, skills, checkpoint, created_at AS createdAt, last_activity_at AS lastActivityAt,
   last_connected_at AS lastConnectedAt, last_slept_at AS lastSleptAt, sleep_when_done AS sleepWhenDone, machine, running_hourly AS runningHourly, asleep_hourly AS asleepHourly,
-  spot_capacity AS spotCapacity, own, (SELECT moved_to FROM old_vms WHERE vm_id = vms.id) AS movedTo,
+  spot_capacity AS spotCapacity, own, reason, (SELECT moved_to FROM old_vms WHERE vm_id = vms.id) AS movedTo,
   (SELECT at FROM distrusted_vms WHERE vm_id = vms.id AND trusted_at IS NULL) AS distrustedAt`;
 
 const moveColumns = "vm_id AS vmId, new_vm_id AS newVmId, provider, size, step, note, started_at AS startedAt";
@@ -136,7 +144,7 @@ const moveFields = { newVmId: "new_vm_id", step: "step", note: "note" } as const
 
 /** What belongs to the machine a VM runs on, rather than to the work on it. */
 const machineColumns =
-  "provider, sandbox_id, size, state, error, checkpoint, t3_version, t3_credentials, last_connected_at, last_slept_at, machine, running_hourly, asleep_hourly, spot_capacity";
+  "provider, sandbox_id, size, state, error, checkpoint, t3_version, t3_credentials, last_connected_at, last_slept_at, machine, running_hourly, asleep_hourly, spot_capacity, reason";
 /** Tables whose rows about a VM are about its machine, such as what it cost. */
 const machineHistory = ["vm_usage", "snapshot_usage", "vm_events", "vm_peaks", "errors"];
 
@@ -162,6 +170,8 @@ const vmFields = {
   runningHourly: "running_hourly",
   asleepHourly: "asleep_hourly",
   spotCapacity: "spot_capacity",
+  size: "size",
+  reason: "reason",
 } as const satisfies Partial<Record<keyof VmRow, string>>;
 
 type VmUpdate = Partial<Pick<VmRow, keyof typeof vmFields>>;
@@ -183,7 +193,19 @@ export interface BaseSnapshot {
 const baseFields = { snapshot: "snapshot", stamp: "stamp", createdAt: "created_at", builder: "builder" } as const;
 
 /** `start` is a new VM's first start, `wake` a start from sleep. */
-export type VmEventKind = VmStart["kind"] | `${VmStart["kind"]}_failed` | "sleep" | "delete" | "reclaim" | "no_capacity";
+export type VmEventKind = VmStart["kind"] | `${VmStart["kind"]}_failed` | "sleep" | "sleep_failed" | "delete" | "reclaim" | "no_capacity";
+
+/** The VM an event is about. */
+type VmOfEvent = Pick<VmRow, "id" | "provider" | "size"> & Partial<Pick<VmRow, "machine">>;
+
+/** How a start, wake or sleep went. `failed` is any of them, or a create, that did not work. */
+export interface VmResult {
+  at: number;
+  provider: ProviderId;
+  machine: string | null;
+  kind: "start" | "wake" | "sleep" | "failed";
+  durationMs: number | null;
+}
 
 export interface VmEvent {
   at: number;
@@ -209,7 +231,7 @@ export interface Turn {
 }
 
 /** JSON caches of what each VM's T3 server last reported, kept so sleeping VMs still render. */
-type SnapshotKind = "shell" | "config" | "scheduled_tasks" | "opencode_due";
+type SnapshotKind = "shell" | "config" | "scheduled_tasks" | "opencode_due" | "unfinished_checkpoint";
 
 /** Under Durable Object SQL's 2 MB value limit: a UTF-16 unit takes at most 3 bytes of UTF-8, and sealing adds a third. */
 const projectionPartChars = 480_000;
@@ -323,10 +345,10 @@ export class Store extends EventEmitter<{ openCodeRevoked: [projectId: string] }
     ];
   }
 
-  insertVm(vm: Pick<VmRow, "id" | "provider" | "name" | "size" | "state" | "createdAt"> & { own?: OwnVm | null }) {
+  insertVm(vm: Pick<VmRow, "id" | "provider" | "name" | "size" | "state" | "createdAt"> & Partial<Pick<VmRow, "own" | "machine" | "reason">>) {
     this.db.run(
-      "INSERT INTO vms (id, provider, name, size, state, created_at, own) VALUES (?, ?, ?, ?, ?, ?, ?)",
-      vm.id, vm.provider, vm.name, vm.size, vm.state, vm.createdAt, vm.own ? JSON.stringify(vm.own) : null,
+      "INSERT INTO vms (id, provider, name, size, state, created_at, own, machine, reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      vm.id, vm.provider, vm.name, vm.size, vm.state, vm.createdAt, vm.own ? JSON.stringify(vm.own) : null, vm.machine ?? null, vm.reason ?? null,
     );
   }
 
@@ -891,18 +913,46 @@ export class Store extends EventEmitter<{ openCodeRevoked: [projectId: string] }
     );
   }
 
-  recordVmEvent(vm: Pick<VmRow, "id" | "provider" | "size">, kind: VmEventKind, durationMs: number | null = null, at = Date.now()) {
+  recordVmEvent(vm: VmOfEvent, kind: VmEventKind, durationMs: number | null = null, at = Date.now()) {
     this.db.run(
-      "INSERT INTO vm_events (at, vm_id, provider, size, kind, duration_ms) VALUES (?, ?, ?, ?, ?, ?)",
-      at, vm.id, vm.provider, vm.size, kind, durationMs,
+      "INSERT INTO vm_events (at, vm_id, provider, size, machine, kind, duration_ms) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      at, vm.id, vm.provider, vm.size, vm.machine ?? null, kind, durationMs,
     );
   }
 
+  /** How VMs did in the last month, newest first. */
+  vmResults(now = Date.now()): VmResult[] {
+    return this.db.all<VmResult>(
+      `SELECT at, provider, machine, CASE WHEN error IS NOT NULL OR kind = 'sleep_failed' THEN 'failed' ELSE kind END AS kind, duration_ms AS durationMs FROM vm_events
+         WHERE at >= ? AND kind IN ('start', 'wake', 'sleep', 'create_failed', 'start_failed', 'wake_failed', 'sleep_failed') ORDER BY at DESC, id DESC`,
+      now - monthMs,
+    );
+  }
+
+  /** Notes how much memory a VM uses while only this project's threads work on it. Kept for a month. */
+  recordMemory(projectId: string, bytes: number, now = Date.now()) {
+    const changed = this.db.run(
+      `INSERT INTO project_memory (project_id, day, peak_bytes) VALUES (?, ?, ?)
+         ON CONFLICT (project_id, day) DO UPDATE SET peak_bytes = excluded.peak_bytes WHERE excluded.peak_bytes > peak_bytes`,
+      projectId, dayOf(now), Math.round(bytes),
+    );
+    if (changed) this.db.run("DELETE FROM project_memory WHERE day < ?", dayOf(now - monthMs));
+  }
+
+  /** The most memory the project was seen to use in the last month, or null when it was not seen. */
+  projectMemory(projectId: string, now = Date.now()): MemorySeen | null {
+    const seen = this.db.one<{ peakBytes: number | null; since: string | null }>(
+      "SELECT MAX(peak_bytes) AS peakBytes, MIN(day) AS since FROM project_memory WHERE project_id = ? AND day >= ?",
+      projectId, dayOf(now - monthMs),
+    );
+    return seen?.peakBytes && seen.since ? { peakBytes: seen.peakBytes, settled: seen.since <= dayOf(now - settledMs) } : null;
+  }
+
   /** Records a create, first start or wake, with how long each step took. With an `error`, it failed during the last one. */
-  recordStart(vm: Pick<VmRow, "id" | "provider" | "size">, kind: VmStart["kind"], durationMs: number, steps: StartStep[], error: string | null = null) {
+  recordStart(vm: VmOfEvent, kind: VmStart["kind"], durationMs: number, steps: StartStep[], error: string | null = null) {
     this.db.run(
-      "INSERT INTO vm_events (at, vm_id, provider, size, kind, duration_ms, steps, error) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-      Date.now(), vm.id, vm.provider, vm.size, error === null ? kind : `${kind}_failed`, durationMs, JSON.stringify(steps), error,
+      "INSERT INTO vm_events (at, vm_id, provider, size, machine, kind, duration_ms, steps, error) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      Date.now(), vm.id, vm.provider, vm.size, vm.machine ?? null, error === null ? kind : `${kind}_failed`, durationMs, JSON.stringify(steps), error,
     );
   }
 

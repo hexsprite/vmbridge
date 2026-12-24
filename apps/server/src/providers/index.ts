@@ -13,6 +13,7 @@ import { awsProvider } from "./aws.ts";
 import { beadProvider } from "./bead.ts";
 import { boatProvider } from "./boat.ts";
 import { boxdWeb, boxdWebError, useBoxdWeb, type BoxdWebClient } from "./boxd-web.ts";
+import { computeSdkProvider } from "./computesdk.ts";
 import { cubicleProvider } from "./cubicle.ts";
 import { daytonaProvider } from "./daytona.ts";
 import { dockerProvider } from "./docker.ts";
@@ -418,6 +419,7 @@ export const providers: Record<ProviderId, ProviderDefinition> = {
   aws: awsProvider,
   boat: boatProvider,
   boxd: boxdProvider,
+  computesdk: computeSdkProvider,
   cubicle: cubicleProvider,
   daytona: daytonaProvider,
   docker: dockerProvider,
@@ -462,3 +464,10 @@ export function sizeOf(provider: ProviderId, size: VmSize): VmShape {
 /** A size's label in usage history, whose provider may be gone. */
 export const pastSizeLabel = (provider: PastProviderId, size: VmSize) =>
   isProvider(provider) ? sizeOf(provider, size).label : size.replace(/^(\d+)x(\d+)$/, "$1 vCPU, $2 GB");
+
+/** What a VM runs on: its size, or its own machine where it has one. ComputeSDK's only names the provider behind it. */
+export function machineLabel({ provider, size, machine }: { provider: PastProviderId; size: VmSize; machine: string | null }) {
+  if (machine && provider !== "computesdk") return machine;
+  const label = pastSizeLabel(provider, size);
+  return machine ? `${machine}, ${label}` : label;
+}

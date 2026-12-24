@@ -61,6 +61,16 @@ export interface CreateVm {
   ports: number[];
   /** The only hosts the VM may reach. Only for providers with `limitsInternet`: others would leave it open. */
   hosts?: string[];
+  /** For a router (ComputeSDK), the provider behind it to use, one of `Market.providers`. Absent: the router picks. */
+  at?: string;
+}
+
+/** What a router (ComputeSDK) can offer a new VM now. */
+export interface Market {
+  /** The providers behind it that its settings allow, with their prices in US dollars an hour. */
+  providers: { id: string; name: string; hourly: Partial<Record<VmSize, number>> }[];
+  /** Its newest build test, in seconds, as `buildSeconds` in benchmarks.ts. */
+  builds: Record<string, number | null>;
 }
 
 export interface SleepResult {
@@ -97,6 +107,10 @@ export interface Driver {
   verify(): Promise<void>;
   /** Choices for a `select` field, such as Boat environments. */
   options(field: string): Promise<SelectOption[]>;
+  /** For a router: what new VMs can choose from. */
+  market?(): Promise<Market>;
+  /** Whether a VM it puts to sleep now can wake at another size. Absent: a VM keeps its size. */
+  resizes?(): boolean;
   /** With `from`, starts from a base snapshot `snapshot` made, which fixes the machine size. */
   create(input: CreateVm, from?: string): Promise<Box>;
   /** Saves a VM's disk as a base snapshot new VMs can start from. Absent when the provider cannot. */
@@ -109,11 +123,26 @@ export interface Driver {
   list(labels: Record<string, string>): Promise<SandboxInfo[]>;
   /** Provider state of every sandbox carrying `labels`. Absent IDs no longer exist. */
   states(labels: Record<string, string>): Promise<Map<string, ProviderState>>;
-  sleep(box: Box): Promise<SleepResult>;
+  /**
+   * Puts an awake VM to sleep. A driver that then takes a while to delete the sandbox tells `saved` its checkpoint first,
+   * so that the files are not lost if VM Bridge stops meanwhile. One whose checkpoint takes a while to save tells
+   * `saving` its ID as the save starts, and leaves deleting one that fails to the caller.
+   */
+  sleep(box: Box, saved?: (checkpoint: string) => void, saving?: (checkpoint: string) => void): Promise<SleepResult>;
   /** Wakes a sleeping VM. The returned box can have a new ID when the provider restores from a checkpoint. */
   wake(vm: WakeVm): Promise<Box>;
   /** Extends provider-side auto-stop timers while agents work. */
   keepAlive(box: Box): Promise<void>;
+  /**
+   * Whether the provider soon deletes this awake VM for having run as long as it may, and nothing can extend that. Putting
+   * it to sleep and waking it gives it a new machine with a new limit. Absent: VMs run as long as they like.
+   */
+  ending?(box: Box): Promise<boolean>;
+  /**
+   * Whether programs may still run after a wake from this checkpoint, or from none, where that depends on how the VM
+   * went to sleep (ComputeSDK). Absent: the definition's `features.keepsMemory`.
+   */
+  keepsMemory?(checkpoint: string | null): boolean;
   destroy(sandboxId: string): Promise<void>;
   /** Deletes a checkpoint `sleep` made, or a base snapshot `snapshot` made, once nothing needs it. One already gone is fine. */
   deleteCheckpoint(checkpoint: string): Promise<void>;

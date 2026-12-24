@@ -27,6 +27,8 @@ function setup(ids: string[], read: (vmId: string) => Promise<Shell>) {
     writingCredentials: () => false,
     shareCredentials: async () => {},
     moving: () => null,
+    reserved: () => null,
+    ending: async () => false,
     stale: () => false,
     t3Update: () => null,
     openCodeBusy: async () => false,
@@ -61,6 +63,7 @@ test("a VM that does not answer holds none of the others up, stays connected, an
 
   const sweep = async () => {
     const running = hub.sweep();
+    await Bun.sleep(1);
     give(new Error("It did not answer."));
     await running;
   };

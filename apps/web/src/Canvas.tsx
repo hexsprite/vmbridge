@@ -885,6 +885,7 @@ export function VmDetails({
             </div>
           ))}
         </dl>
+        {vm.reason && <p className="text-[13px] text-muted-foreground">{vm.reason}</p>}
         {canMove(vm) && !vm.move && (
           <Button variant="outline" size="sm" className="self-start" onClick={() => openMove(vm.id)}>
             <HugeiconsIcon icon={ArrowDataTransferHorizontalIcon} data-icon="inline-start" strokeWidth={1.75} />

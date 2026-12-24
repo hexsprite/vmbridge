@@ -31,6 +31,8 @@ export interface SettingValues {
   vmSizes: Partial<Record<ProviderId, VmSize>>;
   /** Minutes each provider's VMs sit idle before they sleep. Missing: `defaultIdleMinutes`. */
   providerIdleMinutes: Partial<Record<ProviderId, number>>;
+  /** VM Bridge picks the provider and size of new VMs (see picker.ts). Off until the user turns it on. */
+  pickVms: boolean;
   /** Exact npm `t3` version for new VMs; null resolves the latest release when a VM is created. */
   t3Version: string | null;
   /** The GitHub account VM Bridge's token belongs to. The token itself is the `github.token` secret. */
@@ -115,6 +117,7 @@ const defaults: { [K in keyof SettingValues]: () => SettingValues[K] } = {
   providerOptions: () => ({}),
   vmSizes: () => ({}),
   providerIdleMinutes: () => ({}),
+  pickVms: () => false,
   t3Version: () => null,
   github: () => null,
   shellSequence: () => 0,

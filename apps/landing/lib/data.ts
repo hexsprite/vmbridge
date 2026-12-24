@@ -1,4 +1,4 @@
-export type ProviderId = "boxd" | "instabox" | "daytona" | "boat" | "railway" | "e2b" | "freestyle" | "superserve" | "vast" | "agent37" | "microsandbox" | "cubicle" | "bead";
+export type ProviderId = "boxd" | "instabox" | "daytona" | "boat" | "railway" | "e2b" | "freestyle" | "superserve" | "vast" | "agent37" | "microsandbox" | "cubicle" | "bead" | "computesdk";
 
 export interface Provider {
   id: ProviderId;
@@ -20,7 +20,7 @@ export interface Provider {
   reach: string;
   safetyNet: string;
   /** Measured on fresh VMs in live runs. Missing when not measured yet. */
-  measured?: { ready: string; wakeSeconds: [number, number]; browseMs: number };
+  measured?: { ready: string; wakeSeconds: [number, number]; browseMs?: number };
 }
 
 /** Instabox is the recommended provider: listed first, with a sign-up link through VM Bridge's referral. */
@@ -223,6 +223,21 @@ export const providers: Provider[] = [
     reach: "Private preview with a token header",
     safetyNet: "Pauses 60 min after start, pushed back while agents work",
   },
+  {
+    id: "computesdk",
+    name: "ComputeSDK",
+    logo: "/providers/computesdk.svg",
+    tile: "#000",
+    inset: "0%",
+    color: "#94a3b8",
+    sleep: "Files saved, or pause",
+    wake: "New VM from the saved files, or resume",
+    sizes: ["1 vCPU, 2 GB", "2 vCPU, 4 GB", "4 vCPU, 8 GB", "8 vCPU, 16 GB", "16 vCPU, 32 GB", "32 vCPU, 64 GB"],
+    defaultSize: "4 vCPU, 8 GB",
+    reach: "Public preview URL",
+    safetyNet: "Deleted after the longest run you set, 12 hours by default",
+    measured: { ready: "19 to 22 s", wakeSeconds: [22, 26] },
+  },
 ];
 
 export const github = "https://github.com/vkpdeveloper/vmbridge";
@@ -324,7 +339,7 @@ export const heroScript = cliScripts[0];
 /** Bridge-side calls answer in about a millisecond. */
 export const bridgeLatency = "1 ms";
 
-const measuredMs = providers.flatMap((p) => (p.measured ? [p.measured.browseMs] : []));
+const measuredMs = providers.flatMap((p) => p.measured?.browseMs ?? []);
 
 /** Round trip bounds across the measured providers: "156 to 229 ms". */
 export const vmLatency = `${Math.min(...measuredMs)} to ${Math.max(...measuredMs)} ms`;
@@ -368,7 +383,7 @@ export const faq = [
   {
     question: "Which cloud providers does VM Bridge support?",
     answer:
-      "VM Bridge supports Instabox (recommended), Agent37 (cheapest), boxd, Daytona, Boat, Railway, E2B, Freestyle, Superserve, Vast.ai, microsandbox, Cubicle and bead. You can add several at once, pick a default for new VMs, and send a repository to a given provider.",
+      "VM Bridge supports Instabox (recommended), Agent37 (cheapest), boxd, Daytona, Boat, Railway, E2B, Freestyle, Superserve, Vast.ai, microsandbox, Cubicle, bead and ComputeSDK. You can add several at once, pick a default for new VMs, and send a repository to a given provider.",
   },
   {
     question: "Which coding agents can I use?",

@@ -158,7 +158,7 @@ export class PeerLinks {
     if (!target) {
       settings.set("provisionedLinks", { ...reservations, [key]: "pending" });
       try {
-        target = (await fleet.create({ discardOnError: true, url: project?.url })).id;
+        target = await fleet.createAny(project ?? null, { discardOnError: true, leaving: signal });
       } finally {
         const next = settings.get("provisionedLinks");
         if (target) next[key] = target;

@@ -8,7 +8,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { Field, FieldDescription, FieldError, FieldGroup, FieldLabel } from "@/components/ui/field";
+import { Field, FieldContent, FieldDescription, FieldError, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Item, ItemActions, ItemContent, ItemDescription, ItemGroup, ItemTitle } from "@/components/ui/item";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
@@ -79,6 +79,13 @@ function VmSettings({ overview }: { overview: Overview }) {
               value={form.machineName}
               onChange={(event) => setForm({ ...form, machineName: event.target.value })}
             />
+          </Field>
+          <Field orientation="horizontal">
+            <Switch id="pick-vms" checked={form.pickVms} onCheckedChange={(pickVms) => setForm({ ...form, pickVms })} />
+            <FieldContent>
+              <FieldLabel htmlFor="pick-vms">Pick the VM for me</FieldLabel>
+              <FieldDescription>New VMs go to the provider with the best mix of price and speed, not your default one. Projects that need more memory get a bigger VM, which costs more. Repository rules still win.</FieldDescription>
+            </FieldContent>
           </Field>
           {overview.providers.length > 0 && (
             <Field>

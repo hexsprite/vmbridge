@@ -65,6 +65,7 @@ export function bridgeJobs(deps: { hub: Hub; fleet: Fleet; boat: BoatSignIn; sta
         hub.attachments.sweep();
       },
     },
+    { name: "leftover VMs", everyMs: 60 * 60_000, run: () => fleet.reconcileSleeping() },
     { name: "Codex sign-in refresh", everyMs: 60 * 60_000, run: () => fleet.syncCodexAuth().catch(() => {}) },
     // Tokens from a GitHub App last an hour and are replaced 20 minutes early. Each run asks GitHub only for those due.
     { name: "GitHub App tokens", everyMs: 60_000, run: () => fleet.renewGitHubTokens() },
@@ -81,7 +82,14 @@ export function bridgeJobs(deps: { hub: Hub; fleet: Fleet; boat: BoatSignIn; sta
         }),
     },
     // Often enough for the dashboard's high memory warning; opening a VM's details reads it right away.
-    { name: "VM stats", everyMs: 30_000, run: () => stats.sampleAll().catch(() => {}) },
+    {
+      name: "VM stats",
+      everyMs: 30_000,
+      run: async () => {
+        await stats.sampleAll().catch(() => {});
+        hub.recordMemory();
+      },
+    },
     { name: "OpenCode sessions", everyMs: 15_000, run: () => openCodeSessions.refreshAll().catch(() => {}) },
     // A changed setting, and what is left of the budget, reach agents within a minute.
     { name: "VM facts", everyMs: 60_000, run: () => facts.refresh() },

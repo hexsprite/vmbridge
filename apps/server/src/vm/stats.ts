@@ -1,6 +1,7 @@
 import type { GpuStats, Usage, VmStats } from "@vmbridge/contracts";
 import type { Fleet } from "../fleet.ts";
 import type { Store } from "../store.ts";
+import { needMemoryPath } from "./memory-skill.ts";
 import { checkoutRoot } from "./runtime.ts";
 
 /**
@@ -23,6 +24,7 @@ echo @psi; cat $cg/memory.pressure || cat /proc/pressure/memory
 echo @cpu.max; cat $cg/cpu.max
 echo @nproc; nproc || getconf _NPROCESSORS_ONLN
 echo @df; df -Pk ${checkoutRoot}
+echo @need-memory; [ -e ${needMemoryPath} ] && echo 1
 sleep 1
 cpu 1
 echo @gpu; nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit --format=csv,noheader,nounits
@@ -191,6 +193,7 @@ export class Stats {
         }
         this.store.raisePeak(vmId, stats.memory, stats.cpu?.usage ?? null, stats.at);
         this.fleet.emit("changed");
+        if (sections(result.stdout).has("need-memory")) this.fleet.emit("wantsMemory", vmId);
         return stats;
       })().finally(() => this.reading.delete(vmId));
       this.reading.set(vmId, flight);

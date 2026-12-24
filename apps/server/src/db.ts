@@ -638,6 +638,20 @@ export const migrations = [
   `,
   // The one repository a VM was made for and may hold, as JSON (see `OwnVm`). Null: any may join it.
   `ALTER TABLE vms ADD COLUMN own TEXT;`,
+  // Checkpoints a sleep has not finished, to delete when it is cut short.
+  `ALTER TABLE vm_snapshots ADD COLUMN unfinished_checkpoint TEXT;`,
+  // For picking VMs (see picker.ts): which provider behind ComputeSDK each event was at, why VM Bridge picked a VM,
+  // and the most memory each project was seen to use, by UTC day.
+  `
+  ALTER TABLE vm_events ADD COLUMN machine TEXT;
+  ALTER TABLE vms ADD COLUMN reason TEXT;
+  CREATE TABLE project_memory (
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    day TEXT NOT NULL,
+    peak_bytes INTEGER NOT NULL,
+    PRIMARY KEY (project_id, day)
+  );
+  `,
 ];
 
 /**

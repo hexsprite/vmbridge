@@ -144,8 +144,9 @@ export class Bases {
   }
 
   /**
-   * Deletes replaced snapshots. A provider can refuse while VMs made from one still exist (E2B), so each stays on
-   * record until its delete goes through: on the next build, or once a VM of the provider is deleted.
+   * Deletes snapshots no longer used. A provider can refuse while VMs made from one still exist (E2B) or while it is
+   * still being saved (ComputeSDK), so each stays on record until its delete goes through: on the next start or build,
+   * or once a VM of the provider sleeps or is deleted.
    */
   async sweep(provider: ProviderId) {
     const retired = this.store.retiredSnapshots(provider);

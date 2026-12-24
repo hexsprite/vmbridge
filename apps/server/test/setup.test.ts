@@ -246,7 +246,7 @@ describe("VM setup", () => {
     mkdirSync(vmFile("npm/bin"), { recursive: true });
     writeFileSync(vmFile("npm/bin/claude"), newer, { mode: 0o755 });
     await prepareVm(box, "1.0.0", {}, "fingerprint");
-    expect(log("npm.log").filter((line) => line.includes("claude-code"))).toEqual([]);
+    expect(log("npm.log").filter((line) => line.includes("claude-code@"))).toEqual([]);
     expect(readFileSync(vmFile("npm/bin/claude"), "utf8")).toBe(newer);
   });
 

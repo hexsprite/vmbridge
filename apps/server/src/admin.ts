@@ -47,7 +47,7 @@ import { githubName } from "./gateway/repos.ts";
 import { agentKind, agentName } from "./gateway/agents.ts";
 import { str, threadActivity } from "./gateway/types.ts";
 import { BoatSignInError, type BoatSignIn } from "./providers/boat-sign-in.ts";
-import { defaultIdleMinutes, hasSize, isProvider, providerEnabled, providers, sizeOf } from "./providers/index.ts";
+import { defaultIdleMinutes, hasSize, isProvider, machineLabel, providerEnabled, providers, sizeOf } from "./providers/index.ts";
 import type { Notifications } from "./notifications.ts";
 import { envVars, machineName, repoEnvVars, saveEnvVars, saveRepoEnvVars, type Secrets, type Settings } from "./settings.ts";
 import { InstructionsError, isInstructionName } from "./instructions.ts";
@@ -766,6 +766,12 @@ export class Admin {
         }
         settings.set("providerIdleMinutes", idle);
       }
+      if (input.pickVms !== undefined) {
+        if (typeof input.pickVms !== "boolean") throw new BadRequest("Turn picking VMs on or off.");
+        settings.set("pickVms", input.pickVms);
+        // Agents can ask for more memory only while it is on.
+        void fleet.shareSkills();
+      }
       if (input.t3Version !== undefined) {
         const version = input.t3Version === null ? "" : text(input.t3Version, "The T3 version");
         if (version && !/^\d+\.\d+\.\d+(?:-[\w.]+)?$/.test(version)) throw new BadRequest("Use an exact version, such as 0.1.11.");
@@ -1145,7 +1151,6 @@ export class Admin {
     const defaultProvider = settings.get("defaultProvider");
     const agents = this.deps.agents.list();
     const projects = store.projects();
-    const skills = this.deps.skills.state();
     const problems = this.deps.traffic.problems();
     // What T3 lists for each agent, from the VMs' last reports: its name and its models' names.
     const agentReports = new Map(hub.agents().map((report) => [report.instanceId, report]));
@@ -1187,7 +1192,8 @@ export class Admin {
           // A VM asleep as a checkpoint has no page of its own until it wakes.
           providerPage: (vm.sandboxId && !vm.checkpoint && providers[vm.provider].page?.(vm.sandboxId, settings.get("providerOptions")[vm.provider] ?? {})) || null,
           size: vm.size,
-          sizeLabel: vm.machine ?? sizeOf(vm.provider, vm.size).label,
+          sizeLabel: machineLabel(vm),
+          reason: vm.reason,
           existingMachine: providers[vm.provider].existingMachines === true,
           state: vm.state === "ready" && openCodeWorking ? "busy" : vm.state,
           error: vm.error,
@@ -1224,7 +1230,7 @@ export class Admin {
           t3Update: vm.movedTo ? null : fleet.t3Update(vm),
           stats: vm.state === "ready" || vm.state === "busy" ? this.deps.stats.get(vm.id) : null,
           peak: peaks.get(vm.id) ?? null,
-          skillsPending: !vm.movedTo && this.skillsPending(vm, skills),
+          skillsPending: !vm.movedTo && this.skillsPending(vm, fleet.skillState(vm)),
           problem: problems.vms.get(vm.id) ?? null,
           spotRisk: spotRisk(
             {
@@ -1278,6 +1284,7 @@ export class Admin {
         machineName: settings.get("machineName"),
         vmSizes: settings.get("vmSizes"),
         providerIdleMinutes: settings.get("providerIdleMinutes"),
+        pickVms: settings.get("pickVms"),
         t3Version: settings.get("t3Version"),
         agentFeedback: settings.get("agentFeedback"),
       },

@@ -8,6 +8,7 @@ import aws from "./assets/providers/aws.svg";
 import bead from "./assets/providers/bead.svg";
 import boat from "./assets/providers/boat.svg";
 import boxd from "./assets/providers/boxd.svg";
+import computesdk from "./assets/providers/computesdk.svg";
 import cubicle from "./assets/providers/cubicle.svg";
 import daytona from "./assets/providers/daytona.png";
 import docker from "./assets/providers/docker.svg";
@@ -42,6 +43,7 @@ const providerLogos: Record<string, { src: string; tile: string; inset: string }
   boat: { src: boat, tile: "bg-white", inset: "p-[18%]" },
   boxd: { src: boxd, tile: "bg-black", inset: "p-[24%]" },
   instabox: { src: instabox, tile: "bg-black", inset: "" },
+  computesdk: { src: computesdk, tile: "bg-black", inset: "" },
   cubicle: { src: cubicle, tile: "bg-black", inset: "p-[8%]" },
   microsandbox: { src: microsandbox, tile: "bg-[#111113]", inset: "p-[12%]" },
   railway: { src: railway, tile: "bg-[#13111c]", inset: "p-[20%]" },

@@ -153,3 +153,9 @@ test("a repository's setup script is saved with its rule and listed, and a blank
   expect((await rules(42)).status).toBe(400);
   expect(await rules("x".repeat(64 * 1024 + 1))).toEqual({ status: 400, body: { error: "Keep the setup script under 64 KB." } });
 });
+
+test("picking VMs is off until it is turned on", async () => {
+  expect(await put("/settings", { pickVms: "yes" })).toEqual({ status: 400, body: { error: "Turn picking VMs on or off." } });
+  expect(await put("/settings", {})).toMatchObject({ body: { pickVms: false } });
+  expect(await put("/settings", { pickVms: true })).toMatchObject({ status: 200, body: { pickVms: true } });
+});

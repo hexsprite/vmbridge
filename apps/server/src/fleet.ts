@@ -13,6 +13,7 @@ import {
   type Usage,
   type VmFolder,
   type VmProgress,
+  type VmShape,
   type VmSize,
   type VmStart,
   type VmState,
@@ -20,9 +21,11 @@ import {
 import { defaultIdleMinutes, hasSize, providers, sizeOf, type Box, type Driver } from "./providers/index.ts";
 import { failureText, isNoCapacity, isTakenBack, type CreateVm, type SignIn } from "./providers/types.ts";
 import { median } from "./analytics.ts";
+import { buildSeconds } from "./benchmarks.ts";
 import { BudgetReached } from "./budget.ts";
 import { envVars, repoEnvVars, type Settings, type Secrets } from "./settings.ts";
-import { isFree } from "./pricing.ts";
+import { fit, machineRequest, mixReason, mostGb, projectNeed, rank, type Offer } from "./picker.ts";
+import { hourlyUsd, isFree } from "./pricing.ts";
 import { busyNotice, choose, maxThreadVms, maxVmsPerProject, mayHold, minDiskFree, overflowRetryMs, ownVm, roomiest, ruleFor, type Choice, type VmLoad } from "./placement.ts";
 import { primaryVm, type MoveRow, type OwnVm, type ProjectRow, type Store, type VmRow } from "./store.ts";
 import { isNewer } from "./release.ts";
@@ -88,6 +91,8 @@ type FleetEvents = {
   back: [vmId: string];
   /** The provider takes an awake VM's machine back soon, as AWS does with a spot instance two minutes ahead (see `watchReclaims`). */
   reclaiming: [vmId: string];
+  /** An agent on the VM asked for more memory (see vm/memory-skill.ts). */
+  wantsMemory: [vmId: string];
   /** Something the user should hear about even when they are not looking, shown as a notification. */
   notice: [notice: Notice];
   /** Anything the dashboard shows about the fleet changed. */
@@ -196,6 +201,38 @@ async function agentBusy(box: Box, openCodeSchedule?: Parameters<typeof openCode
   return busy.includes(true);
 }
 
+/** Where a new VM can be created. */
+interface Target {
+  provider: ProviderId;
+  size: VmSize;
+  /** For ComputeSDK: the provider behind it to use, and its name. */
+  at?: { id: string; name: string };
+  /** Why VM Bridge picked it. */
+  reason?: string;
+}
+
+/** Where a project's next VM comes from. */
+interface Plan {
+  /** Where to create one, best first. Each is for when the ones before it fail. */
+  targets: Target[];
+  /** Whether a VM that is already there does as well. */
+  shares: (vm: VmRow) => boolean;
+  /** VM Bridge compared providers for it. */
+  picked: boolean;
+}
+
+/** The machine a message asked for (see `machineRequest`). */
+interface Wish {
+  provider?: ProviderId;
+  /** The name of a provider behind ComputeSDK. */
+  at?: string;
+  memoryGb?: number;
+}
+
+/** How many of the best offers a new VM tries. */
+const bestTries = 3;
+const unmetWish = "The machine you asked for was not available, so this thread runs on a usual one.";
+
 const repoName = (url: string) =>
   new URL(url).pathname.split("/").filter(Boolean).pop()?.replace(/\.git$/, "") || "repository";
 
@@ -249,6 +286,8 @@ interface Wake {
 }
 
 interface PlacementOptions {
+  /** With a VM to fall back to, a failed create leaves no error card behind. */
+  discardOnError?: boolean;
   signal?: AbortSignal;
   /** Aborts once whoever asked has left. Unlike `signal`, it stops only a wake nobody else needs. */
   leaving?: AbortSignal;
@@ -335,6 +374,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
   private readonly failedCreates = new Map<string, { provider: ProviderId; at: number }>();
   /** VMs the provider had no machine for, such as AWS without spot capacity or a full Cubicle, when VM Bridge last tried each, and how often it tried again. */
   private readonly waiting = new Map<string, { at: number; tries: number; wanted: Wanted }>();
+  /** VMs that would not wake at a bigger size, so they keep theirs until VM Bridge restarts. */
+  private readonly notResized = new Set<string>();
   /** VMs whose machine the provider took back, or is about to, recorded once each until the VM connects again. */
   private readonly reclaimed = new Set<string>();
   /** VMs being created, woken or connected to, with their steps so far (see `step`) and how long it usually takes. */
@@ -394,6 +435,9 @@ export class Fleet extends EventEmitter<FleetEvents> {
     memory: null,
     disk: null,
   });
+
+  /** The files of a project, to guess what its builds need before VM Bridge has seen them run. Empty when unknown. */
+  paths: (project: ProjectRow) => Promise<string[]> = async () => [];
 
   /** Why new VMs and wakes on a provider are refused now, such as a spent budget (see `Budget.refusal`). Null: they are not. */
   refusal: (provider: ProviderId) => string | null = () => null;
@@ -622,6 +666,10 @@ export class Fleet extends EventEmitter<FleetEvents> {
       init?: InitScript;
       url?: string;
       thread?: boolean;
+      /** For ComputeSDK: the provider behind it to use, and its name. */
+      at?: Target["at"];
+      /** Why VM Bridge picked its provider and size. */
+      reason?: string;
       deleteAt?: number;
       recorded?: (vmId: string) => void;
     } = {},
@@ -642,7 +690,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
     const driver = this.driver(provider);
     const id = shortId();
     if (choice.deleteAt) this.deleteAt(id, choice.deleteAt);
-    this.store.insertVm({ id, provider, name: autoName(id), size, state: "provisioning", createdAt: Date.now(), own });
+    this.store.insertVm({ id, provider, name: autoName(id), size, state: "provisioning", createdAt: Date.now(), own, machine: choice.at?.name, reason: choice.reason });
     choice.recorded?.(id);
     this.emit("changed");
     return this.make(id, provider, size, driver, choice);
@@ -662,12 +710,14 @@ export class Fleet extends EventEmitter<FleetEvents> {
     const driver = this.driver(vm.provider);
     // From here a VM with this key is the one wanted, not one a failed create left (see `clearFailedCreates`).
     this.failedCreates.delete(vmId);
+    // It is free to pick another provider behind it this time.
+    if (driver.market) this.store.updateVm(vmId, { machine: null, reason: null });
     this.setState(vmId, "provisioning");
     return this.make(vmId, vm.provider, vm.size, driver);
   }
 
   /** Has the provider create the VM of a row that says it is being created. */
-  private make(id: string, provider: ProviderId, size: VmSize, driver: Driver, choice: { discardOnError?: boolean; signal?: AbortSignal; init?: InitScript } = {}): Promise<VmRow> {
+  private make(id: string, provider: ProviderId, size: VmSize, driver: Driver, choice: { discardOnError?: boolean; signal?: AbortSignal; init?: InitScript; at?: Target["at"] } = {}): Promise<VmRow> {
     // Under the VM's lock, so deleting a VM that is still being created waits and then deletes it at the provider too.
     return this.exclusive(id, async () => {
       const started = performance.now();
@@ -676,11 +726,11 @@ export class Fleet extends EventEmitter<FleetEvents> {
       let box: Box;
       let based: boolean;
       try {
-        ({ box, based } = await this.createBox(provider, driver, { key: id, size: sizeOf(provider, size), labels: this.labels(), ports: vmPorts, hosts: this.store.vm(id)?.own?.internet?.hosts, signal: choice.signal }, choice.init));
+        ({ box, based } = await this.createBox(provider, driver, { key: id, size: sizeOf(provider, size), labels: this.labels(), ports: vmPorts, hosts: this.store.vm(id)?.own?.internet?.hosts, signal: choice.signal, at: choice.at?.id }, choice.init));
         watch.lap(based ? "provider create from base snapshot" : "provider create");
       } catch (error) {
         const steps = this.endSteps(id);
-        if (!choice.signal?.aborted) this.store.recordStart({ id, provider, size }, "create", Math.round(performance.now() - started), steps, shortReason(message(error)));
+        if (!choice.signal?.aborted) this.store.recordStart({ id, provider, size, machine: choice.at?.name }, "create", Math.round(performance.now() - started), steps, shortReason(message(error)));
         this.failed("create VM", error, { vmId: id, provider });
         this.failedCreates.set(id, { provider, at: Date.now() });
         void this.clearFailedCreates();
@@ -1200,17 +1250,22 @@ export class Fleet extends EventEmitter<FleetEvents> {
       }
       // Asked for while the VM wakes, so they are there once it takes its sign-ins.
       if (this.githubApps.active) void this.githubTokens(vmId);
+      const { checkpoint } = vm;
+      const wakeAt = (size: VmShape) => driver.wake({ key: vm.id, size, labels: this.labels(), ports: vmPorts, hosts: vm.own?.internet?.hosts, sandboxId, checkpoint });
       wake.wanted.starting = true;
       try {
-        box = await driver.wake({
-          key: vm.id,
-          size: sizeOf(vm.provider, vm.size),
-          labels: this.labels(),
-          ports: vmPorts,
-          hosts: vm.own?.internet?.hosts,
-          sandboxId,
-          checkpoint: vm.checkpoint,
-        });
+        const bigger = await this.wakeSize(vm);
+        if (bigger) {
+          try {
+            box = await wakeAt(bigger);
+            // The reason from its creation has the old size's price, and so have the prices, until `saveMachine` reads the new ones.
+            this.store.updateVm(vmId, { size: bigger.id, runningHourly: null, asleepHourly: null, reason: `Moved up to ${bigger.memoryGb} GB because its project needed more memory.` });
+          } catch (error) {
+            this.failed(`wake VM with ${bigger.memoryGb} GB`, error, { vmId, provider: vm.provider });
+            this.notResized.add(vmId);
+          }
+        }
+        box ??= await wakeAt(sizeOf(vm.provider, vm.size));
       } finally {
         wake.wanted.starting = false;
         this.stopUnwanted(vmId, wake.wanted);
@@ -1219,13 +1274,13 @@ export class Fleet extends EventEmitter<FleetEvents> {
       // Restoring a checkpoint makes a new sandbox. It holds the files now, so the checkpoint can go.
       if (box.id !== vm.sandboxId) {
         this.store.updateVm(vmId, { sandboxId: box.id, checkpoint: null });
-        const { checkpoint } = vm;
         if (checkpoint) {
-          await driver.deleteCheckpoint(checkpoint).catch((error) => {
-            // On record, so the next sweep deletes it instead of it being billed forever.
-            this.store.retireSnapshot(vm.provider, checkpoint);
-            this.failed("delete snapshot", error, { vmId, provider: vm.provider });
-          });
+          // On record until it is deleted, so that the next sweep does it when this fails or VM Bridge stops before.
+          this.store.retireSnapshot(vm.provider, checkpoint);
+          await driver.deleteCheckpoint(checkpoint).then(
+            () => this.store.forgetRetired(vm.provider, checkpoint),
+            (error) => this.failed("delete snapshot", error, { vmId, provider: vm.provider }),
+          );
         }
       }
       signal?.throwIfAborted();
@@ -1233,7 +1288,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       if (vm.own?.internet) await this.checkInternet(vm.provider, driver, box.id, vm.own.internet.hosts);
       this.boxes.set(vmId, box);
       this.saveMachine(vmId, driver, box.id);
-      if (wasAsleep && !providers[vm.provider].features.keepsMemory) this.restarted.add(box);
+      if (wasAsleep && !(driver.keepsMemory?.(vm.checkpoint) ?? providers[vm.provider].features.keepsMemory)) this.restarted.add(box);
       const woken = box;
       const folder = this.deleting.get(vmId);
       if (folder) {
@@ -1266,7 +1321,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       const durationMs = Math.round(performance.now() - started);
       this.traffic.record({ kind: "provider", operation: "wake VM", vmId, status: "ok", durationMs });
       // A reconnect to a VM that kept running is not a start.
-      if (wasAsleep) this.store.recordStart(vm, kind, durationMs, steps);
+      if (wasAsleep) this.store.recordStart(this.store.vm(vmId) ?? vm, kind, durationMs, steps);
       this.reclaimed.delete(vmId);
       if (this.waiting.delete(vmId)) {
         this.emit("back", vmId);
@@ -1699,12 +1754,19 @@ export class Fleet extends EventEmitter<FleetEvents> {
     );
   }
 
+  /** The skills and instructions a VM should have now. */
+  skillState(vm: VmRow) {
+    return this.skills.state({ memory: this.canGrow(vm) });
+  }
+
   /**
    * Brings a VM's skills and instructions up to date.
    * `manifest` is the VM's skills manifest when the caller read it already. Returns whether anything changed on the VM.
    */
   private async syncSkills(vmId: string, box: Box, manifest?: string | null) {
-    const state = this.skills.state();
+    const vm = this.store.vm(vmId);
+    if (!vm) return false;
+    const state = this.skillState(vm);
     const started = performance.now();
     let changed: boolean;
     try {
@@ -1728,7 +1790,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
         this.exclusive(vmId, async () => {
           const box = this.boxes.get(vmId);
           const vm = this.store.vm(vmId);
-          if (!box || !vm || !this.backend(vmId) || vm.skills === this.skills.state().fingerprint) return;
+          if (!box || !vm || !this.backend(vmId) || vm.skills === this.skillState(vm).fingerprint) return;
           await this.syncSkills(vmId, box);
         }).catch(() => {}),
       ),
@@ -1739,8 +1801,30 @@ export class Fleet extends EventEmitter<FleetEvents> {
   private async sleepBox(vmId: string, driver: Driver, box: Box) {
     this.boxes.delete(vmId);
     this.prepared.delete(vmId);
-    const { checkpoint } = await driver.sleep(box);
-    this.store.updateVm(vmId, { checkpoint: checkpoint ?? null, lastSleptAt: Date.now() });
+    try {
+      const { checkpoint } = await driver.sleep(
+        box,
+        (checkpoint) => this.store.updateVm(vmId, { checkpoint, lastSleptAt: Date.now() }),
+        (checkpoint) => {
+          // One saved before it in the same sleep failed.
+          this.retireUnfinished(vmId, driver.id);
+          this.store.saveSnapshot(vmId, "unfinished_checkpoint", checkpoint);
+        },
+      );
+      this.store.updateVm(vmId, { checkpoint: checkpoint ?? null, lastSleptAt: Date.now() });
+    } finally {
+      this.retireUnfinished(vmId, driver.id);
+      void this.bases.sweep(driver.id).catch(() => {});
+    }
+  }
+
+  /** Has the next sweep delete a checkpoint that a failed or cut short sleep began to save, instead of it being billed forever. */
+  private retireUnfinished(vmId: string, provider: ProviderId) {
+    const checkpoint = this.store.snapshot<string>(vmId, "unfinished_checkpoint");
+    if (!checkpoint) return;
+    // Unless it was finished, and the VM sleeps as it.
+    if (checkpoint !== this.store.vm(vmId)?.checkpoint) this.store.retireSnapshot(provider, checkpoint);
+    this.store.saveSnapshot(vmId, "unfinished_checkpoint", null);
   }
 
   /** The T3 connection to an awake VM dropped on its own: reconnect, as nothing else would. */
@@ -1798,8 +1882,9 @@ export class Fleet extends EventEmitter<FleetEvents> {
    * connected and says whether the VM is still idle, and the sleep is also dropped when a request
    * holds the VM meanwhile, or when the connection drops, as work may have started on the VM since: `reconnect` sees to
    * that. Once a sleep goes ahead, new requests wait for it and wake the VM again.
+   * Resolves to whether this call put it to sleep: false when it was dropped, or the VM slept already.
    */
-  sleep(vmId: string, idle?: (backend: Backend) => Promise<boolean>) {
+  sleep(vmId: string, idle?: (backend: Backend) => Promise<boolean>): Promise<boolean> {
     return this.exclusive(vmId, async () => {
       // One the user does not trust stops all the same, as its move ends (see `Moves.dismiss`).
       if (this.store.vm(vmId)?.distrustedAt === null) this.checkMoving(vmId);
@@ -1812,7 +1897,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       const vm = this.store.vm(vmId);
       const backend = this.backends.get(vmId);
       // A checkpoint means the sandbox is already gone, such as after a failed wake put the VM back to sleep.
-      if (!vm?.sandboxId || vm.checkpoint || vm.state === "sleeping" || vm.state === "gone") return;
+      if (!vm?.sandboxId || vm.checkpoint || vm.state === "sleeping" || vm.state === "gone") return false;
       const started = performance.now();
       const driver = this.driver(vm.provider);
       const connecting = this.boxes.get(vmId) ?? driver.connect(vm.sandboxId);
@@ -1821,9 +1906,9 @@ export class Fleet extends EventEmitter<FleetEvents> {
         if (vm.distrustedAt !== null) this.setState(vmId, "error", message(error));
         throw error;
       });
-      if (idle && !(backend?.open && (await idle(backend)) && backend.open)) return;
+      if (idle && !(backend?.open && (await idle(backend)) && backend.open)) return false;
       // Nothing may wait between this check and taking the backend away, or new work could start on a closing socket.
-      if (idle && this.leased(vmId)) return;
+      if (idle && this.leased(vmId)) return false;
       this.reclaimed.delete(vmId);
       this.backends.delete(vmId);
       // Not ready from here, so a wake asked for while the sleep finishes waits for it and wakes the VM again.
@@ -1844,9 +1929,11 @@ export class Fleet extends EventEmitter<FleetEvents> {
         const durationMs = Math.round(performance.now() - started);
         this.traffic.record({ kind: "provider", operation: "sleep VM", vmId, provider: vm.provider, status: "ok", durationMs });
         this.store.recordVmEvent(vm, "sleep", durationMs);
+        return true;
       } catch (error) {
         this.setState(vmId, "error", message(error));
         this.failed("sleep VM", error, { vmId, provider: vm.provider });
+        this.store.recordVmEvent(vm, "sleep_failed");
         throw error;
       }
     });
@@ -2327,6 +2414,13 @@ export class Fleet extends EventEmitter<FleetEvents> {
     if (vm && box) await this.driver(vm.provider).keepAlive(box);
   }
 
+  /** Whether the provider is about to delete an awake VM for having run as long as it may (see `Driver.ending`). */
+  async ending(vmId: string) {
+    const vm = this.store.vm(vmId);
+    const box = this.boxes.get(vmId);
+    return Boolean(vm && box && (await this.driver(vm.provider).ending?.(box).catch(() => false)));
+  }
+
   /**
    * Deletes the VM at the provider. Its projects keep their other VMs, or get a new one next time. With `ready`, only when
    * that says so, asked with the VM still connected, and no request holds the VM. Returns whether it went ahead.
@@ -2430,6 +2524,13 @@ export class Fleet extends EventEmitter<FleetEvents> {
     return provider && { provider, size: rule?.size && hasSize(provider, rule.size) ? rule.size : this.defaultSize(provider) };
   }
 
+  /** What the repository's rule asks for that can be had now. */
+  private rule(url: string): { provider?: ProviderId; size?: VmSize } {
+    const rule = this.ruleFor(url);
+    const provider = rule?.provider && this.settings.get("providers").includes(rule.provider) && !this.settingUp(rule.provider) ? rule.provider : undefined;
+    return { provider, size: rule?.size ?? undefined };
+  }
+
   /** Provider and size for a new VM holding this repository: its rule, else the defaults. */
   placement(url: string): { provider: ProviderId; size: VmSize } {
     const rule = this.ruleFor(url);
@@ -2441,6 +2542,206 @@ export class Fleet extends EventEmitter<FleetEvents> {
     return { provider, size };
   }
 
+  /** A VM of exactly this provider and size, new or shared. */
+  private exactly(target: Target): Plan {
+    // A VM on the user's own machine has no size to match: it is whatever the machine is.
+    const anySize = providers[target.provider].existingMachines;
+    return { targets: [target], picked: false, shares: (vm) => vm.provider === target.provider && (anySize || vm.size === target.size) };
+  }
+
+  /**
+   * Where a new VM goes. With "Pick the VM for me" on, every added provider is compared (see picker.ts), and with
+   * ComputeSDK every one behind it. What the message asked for wins over the repository's rule, which wins over the
+   * pick. The user's own machines (AWS) are used only when one of those names them: VM Bridge learns their price as they start.
+   * Nor does it pick between the user's own computers and the clouds (see `standIns`), or a provider that cannot keep to the
+   * repository's rule.
+   */
+  private async plan(project: ProjectRow | null, wish: Wish = {}): Promise<Plan> {
+    const usual = () => {
+      if (project) return this.placement(project.url);
+      const provider = this.available();
+      return { provider, size: this.defaultSize(provider) };
+    };
+    if (!this.settings.get("pickVms")) return this.exactly(usual());
+    const rule = project ? this.rule(project.url) : {};
+    const named = wish.provider ?? rule.provider;
+    if (named && providers[named].existingMachines) return this.exactly({ provider: named, size: this.defaultSize(named) });
+
+    const kept = ownVm(this.settings.get("repoRules"), project?.url);
+    const like = named ?? this.settings.get("defaultProvider");
+    const allowed = (named ? [named] : this.settings.get("providers")).filter(
+      (provider) =>
+        !providers[provider].existingMachines && !this.settingUp(provider) && (!like || isFree(provider) === isFree(like)) && !this.cannotKeep(provider, kept),
+    );
+    const ruled = !wish.memoryGb && allowed.some((provider) => hasSize(provider, rule.size ?? "")) ? rule.size : undefined;
+    const need = project && !ruled && !wish.memoryGb ? await this.need(project) : projectNeed(null, []);
+    const wanted = (provider: ProviderId, sizes: VmShape[]) => {
+      if (wish.memoryGb) return sizes.find((size) => size.memoryGb >= wish.memoryGb!);
+      if (ruled) return sizes.find((size) => size.id === ruled);
+      return fit(sizes, sizeOf(provider, this.defaultSize(provider)), need);
+    };
+
+    const offers: Offer[] = [];
+    let builds = buildSeconds;
+    let router: ProviderId | undefined;
+    for (const provider of allowed) {
+      const { sizes } = providers[provider];
+      const driver = this.driver(provider);
+      if (!driver.market) {
+        const size = wanted(provider, sizes);
+        const price = size && hourlyUsd(provider, size, this.settings.get("providerOptions")[provider]);
+        if (price) offers.push({ provider, size, runningHourly: price.running, asleepHourly: price.asleep });
+        continue;
+      }
+      router = provider;
+      const market = await driver.market().catch((error: unknown) => this.failed("read prices", error, { provider }));
+      if (!market) continue;
+      builds = { ...builds, ...market.builds };
+      for (const { id, name, hourly } of market.providers) {
+        if (wish.at && wish.at !== name) continue;
+        const size = wanted(provider, sizes.filter((entry) => hourly[entry.id] !== undefined));
+        // Its VMs sleep as files, which cost next to nothing.
+        if (size) offers.push({ provider, at: { id, name }, size, runningHourly: hourly[size.id]!, asleepHourly: 0 });
+      }
+    }
+
+    const ranked = rank(offers, need.minGb, this.store.vmResults(), builds);
+    const best = ranked.slice(0, bestTries);
+    // One account can be the problem, such as one out of credit: then another provider's best is worth a try.
+    const other = ranked.find((offer) => !best.some(({ provider }) => provider === offer.provider));
+    const asked = wish.provider || wish.at || wish.memoryGb;
+    const targets: Target[] = [...best, ...(other ? [other] : [])].map((offer, place) => {
+      const resized = !ruled && offer.size.id !== this.defaultSize(offer.provider);
+      const why = asked ? "You asked for this machine." : [mixReason(offer, place, offers.length), resized && need.why].filter(Boolean).join(" ");
+      return { provider: offer.provider, size: offer.size.id, at: offer.at, reason: why || undefined };
+    });
+    // Last, whatever the router picks itself. Also when its prices could not be read.
+    const size = router && !other && !wish.at && wanted(router, providers[router].sizes);
+    if (router && size) targets.push({ provider: router, size: size.id });
+    if (!targets.length) {
+      if (asked) throw new Error("None of your providers has the machine this message asks for.");
+      // Only the user's own machines, or every provider is still setting up.
+      return this.exactly(usual());
+    }
+    // What the project needs, or as much of it as a new VM would have.
+    const neededGb = Math.min(need.minGb, ranked[0]?.size.memoryGb ?? 0);
+    return {
+      targets,
+      picked: true,
+      shares: (vm) => {
+        if (!allowed.includes(vm.provider) || (wish.at && vm.machine !== wish.at)) return false;
+        if (ruled) return vm.size === ruled;
+        const least = wanted(vm.provider, providers[vm.provider].sizes);
+        return Boolean(least && sizeOf(vm.provider, vm.size).memoryGb >= Math.max(least.memoryGb, neededGb));
+      },
+    };
+  }
+
+  /** The memory a project needs. Its files are only looked at until it was seen running. */
+  private async need(project: ProjectRow) {
+    const seen = this.store.projectMemory(project.id);
+    return projectNeed(seen, seen ? [] : await this.paths(project).catch(() => []));
+  }
+
+  /** The machine a message asks for, when VM Bridge picks VMs. */
+  private async wish(text: string | undefined): Promise<Wish | null> {
+    if (!text || !this.settings.get("pickVms")) return null;
+    const names = new Map<string, Wish>();
+    for (const provider of this.settings.get("providers")) {
+      const market = await this.driver(provider).market?.().catch(() => null);
+      for (const { name } of market?.providers ?? []) names.set(name, { provider, at: name });
+    }
+    // After those behind ComputeSDK, so the user's own account at a provider comes first.
+    for (const provider of this.settings.get("providers")) names.set(providers[provider].label, { provider });
+    const request = machineRequest(text, [...names.keys()]);
+    return request && { ...names.get(request.name ?? ""), memoryGb: request.memoryGb };
+  }
+
+  /**
+   * The bigger size a sleeping VM should wake at, when its projects were seen to need more memory than it has. Never a
+   * smaller one, and none for a VM a repository rule sizes.
+   */
+  private async wakeSize(vm: VmRow): Promise<VmShape | null> {
+    if (!vm.checkpoint || !this.canGrow(vm) ) return null;
+    const current = sizeOf(vm.provider, vm.size);
+    const minGb = Math.max(0, ...this.projectsOn(vm.id).map((project) => projectNeed(this.store.projectMemory(project.id), []).minGb));
+    if (minGb <= current.memoryGb) return null;
+    const market = await this.driver(vm.provider).market?.().catch(() => null);
+    const hourly = market?.providers.find(({ name }) => name === vm.machine)?.hourly;
+    const size = hourly && fit(providers[vm.provider].sizes.filter((entry) => hourly[entry.id] !== undefined), current, { minGb, halve: false, why: null });
+    return size && size.memoryGb > current.memoryGb ? size : null;
+  }
+
+  private projectsOn(vmId: string) {
+    return this.store.projects().filter((project) => project.vms.some((entry) => entry.vmId === vmId));
+  }
+
+  /** Whether a VM can get more memory by sleeping and waking (see `wakeSize`), which its agents may ask for. */
+  canGrow(vm: VmRow) {
+    if (!this.settings.get("pickVms") || !this.settings.get("providers").includes(vm.provider)) return false;
+    if (this.notResized.has(vm.id) || sizeOf(vm.provider, vm.size).memoryGb >= mostGb || !this.driver(vm.provider).resizes?.()) return false;
+    return !this.projectsOn(vm.id).some((project) => this.rule(project.url).size);
+  }
+
+  /**
+   * Creates a VM at the first picked target that works, and returns its ID. All but the last must also wake, so that a
+   * provider whose VMs do not come up is left for the next one. The last is left for the caller to wake, unless the caller
+   * has another way out (`discardOnError`): then no broken VM may be left behind.
+   */
+  private async createFirst(project: ProjectRow | null, targets: Target[], progress: (detail: string) => void, options: PlacementOptions, made: Pick<NewVm, "init" | "thread"> = {}): Promise<string> {
+    const { signal, leaving, detail, forOpenCode } = options;
+    const create = async (target: Target, discardOnError?: boolean) => {
+      progress(`Creating a VM on ${target.at?.name ?? providers[target.provider].label}`);
+      return (await this.create({ ...target, ...made, url: project?.url, signal, discardOnError })).id;
+    };
+    const last = options.discardOnError ? undefined : targets.at(-1);
+    const tried = last ? targets.slice(0, -1) : targets;
+    // Every wake needs T3's version, which npm has, so without it no provider is to blame.
+    if (tried.length) await this.t3Version();
+    let failure: unknown;
+    for (const target of tried) {
+      let vmId: string | undefined;
+      try {
+        vmId = await create(target, true);
+        // No other repository joins it before the caller has set it up (see `mayShare`).
+        if (project && made.init) this.settingUpFor.set(vmId, project.id);
+        // Register our interest before publishing progress, which can synchronously cancel this wake.
+        const waking = forOpenCode ? this.machine(vmId, detail) : this.ensureTelling(vmId, detail, signal);
+        progress(this.wakeStep(vmId));
+        await waking;
+        return vmId;
+      } catch (error) {
+        if (vmId) this.settingUpFor.delete(vmId);
+        signal?.throwIfAborted();
+        leaving?.throwIfAborted();
+        if (error instanceof BudgetReached) throw error;
+        failure = error;
+        // Made a moment ago and never up, so it holds nothing. Unless something else already waits for it.
+        if (vmId && !this.leased(vmId) && !this.projectsOn(vmId).length) await this.discard(vmId, target.provider);
+        this.traffic.record({ kind: "system", operation: `${target.at?.name ?? providers[target.provider].label} could not start a VM, trying the next choice`, status: "error" });
+      }
+    }
+    if (!last) throw failure;
+    return create(last);
+  }
+
+  /** Deletes a VM that never worked. One the provider would not delete now is tried again later (see `deleteExpired`). */
+  private async discard(vmId: string, provider: ProviderId) {
+    await this.destroy(vmId).catch((error: unknown) => {
+      this.failed("delete VM", error, { vmId, provider });
+      this.deleteAt(vmId, Date.now() + deleteAgainMs);
+    });
+  }
+
+  /** Creates a VM outside of placing a project: on the default provider, or when VM Bridge picks, the best one for the project. */
+  async createAny(project: ProjectRow | null = null, options: PlacementOptions = {}) {
+    if (this.settings.get("pickVms")) {
+      const plan = await this.plan(project);
+      if (plan.picked) return this.createFirst(project, plan.targets, () => {}, options);
+    }
+    return (await this.create({ url: project?.url, discardOnError: options.discardOnError, signal: options.signal })).id;
+  }
+
   /** A VM to read T3's configuration from when none is cached: any existing VM, or a new one. Concurrent callers share one. */
   any(): Promise<string> {
     const added = this.settings.get("providers");
@@ -2448,7 +2749,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
     const awake = vms.find((vm) => this.backend(vm.id));
     if (awake) return Promise.resolve(awake.id);
     this.bootstrapping ??= (async () => {
-      const vmId = vms[0]?.id ?? (await this.create()).id;
+      const vmId = vms[0]?.id ?? (await this.createAny());
       await this.ensure(vmId);
       return vmId;
     })().finally(() => (this.bootstrapping = undefined));
@@ -2487,15 +2788,27 @@ export class Fleet extends EventEmitter<FleetEvents> {
     options: PlacementOptions & {
       /** Only these VMs, as when the thread starts from a branch only they have, unless none of them can take it. */
       only?: ReadonlySet<string>;
+      /** The thread's first message, which can ask for a machine. Read here only, never kept. */
+      message?: string;
       placed: (vmId: string) => void;
       progress: (detail: string) => void;
     },
   ): Promise<ThreadPlacement> {
-    const { only, placed, progress, forOpenCode, signal, leaving } = options;
+    const { only, message: text, placed, progress, forOpenCode, signal, leaving } = options;
     return this.exclusive(`project:${projectId}`, async () => {
       let moved: string | null = null;
       const onMoved = (notice: string) => void (moved = notice);
-      const primary = await this.placePrimary(projectId, progress, { ...options, onMoved });
+      // A thread that starts from a branch only some VMs have goes there, whatever it asks for.
+      let wish = only ? null : await this.wish(text);
+      let unmet: string | null = null;
+      const primary = await this.placePrimary(projectId, progress, { ...options, onMoved, discardOnError: wish !== null }, wish).catch((error: unknown) => {
+        signal?.throwIfAborted();
+        leaving?.throwIfAborted();
+        if (!wish || error instanceof BudgetReached) throw error;
+        wish = null;
+        unmet = unmetWish;
+        return this.placePrimary(projectId, progress, { ...options, onMoved });
+      });
       // VMs that failed to wake or set up during this placement.
       const failed = new Set<string>();
       for (;;) {
@@ -2503,21 +2816,30 @@ export class Fleet extends EventEmitter<FleetEvents> {
         // A wake stopped because the launch left is no failed VM to replace with another.
         leaving?.throwIfAborted();
         const project = this.project(projectId);
-        const choice = this.threadChoice(project, failed, only, forOpenCode);
+        const wished = wish && (await this.plan(project, wish).catch(() => null));
+        const choice = this.threadChoice(project, failed, only, forOpenCode, wished);
+        if (wish && (!wished || !choice)) {
+          wish = null;
+          unmet = unmetWish;
+          continue;
+        }
         if (!choice) throw new Error("None of this project's VMs could start, and VM Bridge could not add one.");
         if (choice.kind === "create") {
           let vmId: string | undefined;
           try {
-            vmId = await this.addVm(project, progress, { ...this.placement(project.url), thread: choice.thread, discardOnError: true }, { signal, onMoved });
+            vmId = await this.addVm(project, progress, wished ?? (await this.plan(project)), { ...options, onMoved, discardOnError: true }, choice.thread);
             await this.setUp(vmId, projectId, progress, options).finally(() => this.settingUpFor.delete(vmId!));
             signal?.throwIfAborted();
             this.overflowFailedAt.delete(projectId);
             placed(vmId);
-            return { vmId, notice: moved };
+            return { vmId, notice: unmet ?? moved };
           } catch (error) {
             signal?.throwIfAborted();
             leaving?.throwIfAborted();
-            this.overflowFailedAt.set(projectId, Date.now());
+            if (wish && !(error instanceof BudgetReached)) {
+              wish = null;
+              unmet = unmetWish;
+            } else this.overflowFailedAt.set(projectId, Date.now());
             if (vmId) failed.add(vmId);
             this.traffic.record({ kind: "system", operation: `add a VM for ${project.title}: ${message(error)}`, vmId, status: "error" });
             continue;
@@ -2539,7 +2861,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
         signal?.throwIfAborted();
         placed(vmId);
         const shared = choice.thread ? "VM Bridge could not add a VM for this thread, so it shares one." : moved;
-        return { vmId, notice: choice.room ? shared : busyNotice(choice.load) };
+        return { vmId, notice: unmet ?? (choice.room ? shared : busyNotice(choice.load)) };
       }
     });
   }
@@ -2547,9 +2869,10 @@ export class Fleet extends EventEmitter<FleetEvents> {
   /**
    * Where `placeThread` puts a new thread now: one of the project's VMs (`failed` left out), or a new one. VMs of another
    * provider or size than the repository's rule names now get no new threads, unless no VM like that can be added. Those
-   * the repository may not go on now, as once it is kept separate, never do.
+   * the repository may not go on now, as once it is kept separate, never do. With `wished`, the thread asked for a machine,
+   * and only VMs that are one count, whatever the rule names.
    */
-  private threadChoice(project: ProjectRow, failed: ReadonlySet<string>, only?: ReadonlySet<string>, forOpenCode = false): (Choice & { thread: boolean }) | null {
+  private threadChoice(project: ProjectRow, failed: ReadonlySet<string>, only?: ReadonlySet<string>, forOpenCode = false, wished?: Plan | null): (Choice & { thread: boolean }) | null {
     const all = project.vms.flatMap(({ vmId }) => {
       const vm = this.store.vm(vmId);
       return vm && vm.state !== "gone" && vm.distrustedAt === null && this.mayHold(project.url, vm) ? [vm] : [];
@@ -2561,17 +2884,20 @@ export class Fleet extends EventEmitter<FleetEvents> {
     if (only && project.vms.some(({ vmId }) => only.has(vmId)) && !all.some((vm) => only.has(vm.id))) {
       throw new Error("This branch is only on a VM this repository no longer uses for new threads. Push it there first.");
     }
-    const target = this.newVmTarget(project.url);
-    const retryAt = (this.overflowFailedAt.get(project.id) ?? -Infinity) + overflowRetryMs;
-    const mayAdd = target !== null && Date.now() >= retryAt && !this.full(target.provider);
+    const rule = this.ruleFor(project.url);
+    const target = wished ? wished.targets[0]! : this.newVmTarget(project.url);
+    const retryAt = wished ? -Infinity : (this.overflowFailedAt.get(project.id) ?? -Infinity) + overflowRetryMs;
+    // Picking VMs looks past the default provider, whose machines may all be in use, unless the rule names it.
+    const full = !wished && target !== null && (!this.settings.get("pickVms") || rule?.provider === target.provider) && this.full(target.provider);
+    const mayAdd = target !== null && Date.now() >= retryAt && !full;
     // The user's own machines are not made new for anything.
-    const thread = !forOpenCode && this.ruleFor(project.url)?.vmPerThread === true && !(target && providers[target.provider].existingMachines);
+    const thread = !forOpenCode && rule?.vmPerThread === true && !(target && providers[target.provider].existingMachines);
     const shared = all.filter((vm) => !vm.own?.thread);
     if (thread && mayAdd && all.length - shared.length < maxThreadVms) return { kind: "create", thread };
-    const suited = target ? shared.filter((vm) => this.suits(project.url, vm, target)) : shared;
-    const canCreate = !thread && mayAdd && suited.length < maxVmsPerProject;
+    const suited = wished ? shared.filter(wished.shares) : target ? shared.filter((vm) => this.suits(project.url, vm, target)) : shared;
+    const canCreate = !thread && mayAdd && (wished ? shared : suited).length < maxVmsPerProject;
     const candidates = usable(suited);
-    return chosen(choose((candidates.length || canCreate ? candidates : usable(shared)).map(this.load), canCreate), thread);
+    return chosen(choose((candidates.length || canCreate || wished ? candidates : usable(shared)).map(this.load), canCreate), thread);
   }
 
   /** `placement`, or null while no provider can take a new VM. */
@@ -2604,8 +2930,9 @@ export class Fleet extends EventEmitter<FleetEvents> {
     if (!primary.checkoutPath) return primary.vmId;
     const choice = this.threadChoice(project, new Set());
     if (choice?.kind === "use") return choice.load.vmId;
-    const target = choice && !choice.thread && this.newVmTarget(project.url);
-    return (target && this.sharedVm(project, target)) || null;
+    // Where it goes when VM Bridge picks takes a look at every provider, and its first message may ask for a machine.
+    const target = choice && !choice.thread && !this.settings.get("pickVms") && this.newVmTarget(project.url);
+    return (target && this.sharedVm(project, this.exactly(target).shares)) || null;
   }
 
   /**
@@ -2615,7 +2942,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
    */
   createEarly(projectId: string) {
     const project = this.store.project(projectId);
-    if (!project || !this.home(project)?.checkoutPath || this.nextThreadVm(projectId)) return;
+    if (!project || this.settings.get("pickVms") || !this.home(project)?.checkoutPath || this.nextThreadVm(projectId)) return;
     if (ownVm(this.settings.get("repoRules"), project.url) || this.initScript(project.url)) return;
     const choice = this.threadChoice(project, new Set());
     const target = this.newVmTarget(project.url);
@@ -2643,13 +2970,13 @@ export class Fleet extends EventEmitter<FleetEvents> {
     return project;
   }
 
-  private async placePrimary(projectId: string, progress: (detail: string) => void, options: PlacementOptions): Promise<string> {
+  private async placePrimary(projectId: string, progress: (detail: string) => void, options: PlacementOptions, wish?: Wish | null): Promise<string> {
     const { signal, leaving } = options;
     signal?.throwIfAborted();
     leaving?.throwIfAborted();
     const project = this.project(projectId);
     const primary = this.home(project);
-    const vmId = primary?.vmId ?? (await this.addVm(project, progress, this.placement(project.url), options));
+    const vmId = primary?.vmId ?? (await this.addVm(project, progress, await this.plan(project, wish ?? {}), options));
     if (primary?.checkoutPath) options.onCommit?.();
     else await this.setUp(vmId, projectId, progress, options).finally(() => this.settingUpFor.delete(vmId));
     // Its folder, terminals and new automations follow to the VM its rule keeps it on now.
@@ -2661,33 +2988,34 @@ export class Fleet extends EventEmitter<FleetEvents> {
   }
 
   /**
-   * Gives a project another VM: one of the provider and size it asks for that has room (see `roomiest`), whichever
-   * repositories it already holds, else a new one. Repositories share VMs so a VM's memory and CPUs are not left idle.
+   * Gives a project another VM: one its plan shares that has room (see `roomiest`), whichever repositories it already
+   * holds, else a new one. Repositories share VMs so a VM's memory and CPUs are not left idle.
    * One with a setup script keeps its VMs to itself (see `mayShare`), as two scripts may want different versions of a tool.
    * When the provider is down or full, the next one gets the project (see `alternatives`). When no new VM can be made at
    * all, or every AWS instance picked is in use, it shares one of the provider's VMs anyway. One that needs VMs of its own
    * (see `ownVm`) never shares: it fails instead. One for a single `thread` is always new.
    */
-  private async addVm(
-    project: ProjectRow,
-    progress: (detail: string) => void,
-    target: { provider: ProviderId; size: VmSize; thread?: boolean; discardOnError?: boolean },
-    { signal, onMoved }: Pick<PlacementOptions, "signal" | "onMoved">,
-  ): Promise<string> {
+  private async addVm(project: ProjectRow, progress: (detail: string) => void, plan: Plan, options: PlacementOptions, thread = false): Promise<string> {
+    const { signal, onMoved } = options;
     await this.refreshInitFile(project.url);
     signal?.throwIfAborted();
     const init = this.initScript(project.url) ?? undefined;
-    const candidates = target.thread ? [] : this.shareable(project, target);
+    const target = plan.targets[0]!;
+    const candidates = thread ? [] : this.shareable(project, plan.shares);
     const loads = candidates.map(this.load);
-    let vmId = target.thread ? undefined : this.sharedVm(project, target);
+    let vmId = thread ? undefined : this.sharedVm(project, plan.shares);
     // Every machine picked is in use: share the least busy VM rather than ask for one that cannot start.
     const busy = choose(loads, false);
     if (!vmId && busy?.kind === "use" && this.full(target.provider)) vmId = busy.load.vmId;
     if (!vmId) {
-      const alternatives = this.alternatives(project.url, target.provider).map((other) => ({ ...other, init, thread: target.thread }));
+      // A plan that was picked has its own next choices.
+      const alternatives = plan.picked ? [] : this.alternatives(project.url, target.provider).map((other) => ({ ...other, init, thread }));
+      // With a VM or provider to fall back to, a failed create leaves no error card behind.
+      const discardOnError = options.discardOnError || loads.length > 0 || alternatives.length > 0;
       try {
-        // With a VM or provider to fall back to, a failed create leaves no error card behind.
-        vmId = await this.createFor(project, { ...target, init }, progress, signal, target.discardOnError || loads.length > 0 || alternatives.length > 0);
+        vmId = plan.picked
+          ? await this.createFirst(project, plan.targets, progress, { ...options, discardOnError }, { init, thread })
+          : await this.createFor(project, { ...target, init, thread }, progress, signal, discardOnError);
       } catch (error) {
         signal?.throwIfAborted();
         if (downOrFull(error)) vmId = await this.addElsewhere(project, progress, alternatives, signal);
@@ -2714,13 +3042,11 @@ export class Fleet extends EventEmitter<FleetEvents> {
     return vmId;
   }
 
-  /** The VMs of this provider and size the project could share: usable, and not its own already. */
-  private shareable(project: ProjectRow, target: { provider: ProviderId; size: VmSize }) {
+  /** The VMs the project could share: ones its plan allows that are usable, and not its own already. */
+  private shareable(project: ProjectRow, shares: Plan["shares"]) {
     return this.store.vms().filter(
       (vm) =>
-        vm.provider === target.provider &&
-        // A VM on the user's own machine has no size to match: it is whatever the machine is.
-        (providers[target.provider].existingMachines || vm.size === target.size) &&
+        shares(vm) &&
         vm.state !== "gone" &&
         vm.state !== "error" &&
         vm.distrustedAt === null &&
@@ -2734,8 +3060,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
   }
 
   /** The one of those with room that the project joins by choice. */
-  private sharedVm(project: ProjectRow, target: { provider: ProviderId; size: VmSize }) {
-    return roomiest(this.shareable(project, target).filter((vm) => this.mayShare(project, vm.id)).map(this.load))?.vmId;
+  private sharedVm(project: ProjectRow, shares: Plan["shares"]) {
+    return roomiest(this.shareable(project, shares).filter((vm) => this.mayShare(project, vm.id)).map(this.load))?.vmId;
   }
 
   private async createFor(project: ProjectRow, target: NewVm, progress: (detail: string) => void, signal: AbortSignal | undefined, discardOnError: boolean) {
@@ -2749,7 +3075,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
   /** A VM on the first of `alternatives` with one to share or that can create one. Undefined when none can. */
   private async addElsewhere(project: ProjectRow, progress: (detail: string) => void, alternatives: NewVm[], signal?: AbortSignal) {
     for (const target of alternatives) {
-      const shared = target.thread ? undefined : this.sharedVm(project, target);
+      const shared = target.thread ? undefined : this.sharedVm(project, this.exactly(target).shares);
       if (shared) {
         progress(`Using ${this.store.vm(shared)?.name}`);
         return shared;
@@ -3315,6 +3641,12 @@ ${makeWorktreeProgram(checkout, name, branch, base)}`,
     return flight;
   }
 
+  /** `reconcile` for providers whose VMs sleep as checkpoints, so that a sandbox a sleep failed to delete is not billed for long. */
+  async reconcileSleeping() {
+    const asleep = this.store.vms().filter((vm) => vm.checkpoint);
+    await Promise.all([...new Set(asleep.map((vm) => vm.provider))].map((provider) => this.reconcile(provider)));
+  }
+
   private async findUntracked(provider: ProviderId) {
     const driver = this.driver(provider);
     const labels = this.labels();
@@ -3324,8 +3656,9 @@ ${makeWorktreeProgram(checkout, name, branch, base)}`,
       if (sandbox.labels.vmbridge !== labels.vmbridge || !sandbox.key) continue;
       const owner = vmKey.exec(sandbox.key)?.[1];
       if (!owner && !buildKey.test(sandbox.key)) continue;
-      // Read now, not before listing, so a create or wake that finished meanwhile counts.
-      if (this.store.vms().some((vm) => vm.sandboxId === sandbox.id)) continue;
+      // Read now, not before listing, so a create or wake that finished meanwhile counts. A VM asleep as a checkpoint has
+      // no sandbox: one still there is what its sleep failed to delete, and is billed.
+      if (this.store.vms().some((vm) => vm.sandboxId === sandbox.id && !vm.checkpoint)) continue;
       if (owner && this.locks.has(owner)) continue;
       if (!owner && (this.bases.running(provider) || this.store.builders(provider).some((base) => base.builder === sandbox.id))) continue;
       try {
@@ -3361,6 +3694,7 @@ ${makeWorktreeProgram(checkout, name, branch, base)}`,
     this.prepareBases();
     void this.prepareRepos().catch(() => {});
     void this.bases.reap().catch(() => {});
+    for (const vm of this.store.vms()) this.retireUnfinished(vm.id, vm.provider);
     for (const provider of used) {
       void this.reconcile(provider);
       void this.bases.sweep(provider).catch(() => {});
@@ -3370,7 +3704,22 @@ ${makeWorktreeProgram(checkout, name, branch, base)}`,
       // A VM that failed while awake may still run. Connected, the idle sweep can put it to sleep.
       const awake = ["ready", "busy", "starting"].includes(vm.state) || (vm.state === "error" && mayBeAwake(vm));
       if (awake) void this.ensure(vm.id).catch(() => {});
+      else if (vm.state === "sleeping" && mayBeAwake(vm) && !this.reserved(vm.id)) void this.resumeCutShort(vm).catch(() => {});
     }
+  }
+
+  /**
+   * A stop of VM Bridge cut this VM's sleep short. It reconnects unless the provider says it sleeps, so that the idle
+   * sweep can put it to sleep: left running, it is billed, and ComputeSDK would delete it with its files.
+   */
+  private async resumeCutShort({ id, provider, sandboxId, lastConnectedAt }: VmRow) {
+    const states = await this.driver(provider).states(this.labels()).catch(() => undefined);
+    const state = states?.get(sandboxId!);
+    const vm = this.store.vm(id);
+    // Woken or deleted meanwhile, or woken and put back to sleep, which the answer is too old to tell anything about.
+    if (this.closed || vm?.state !== "sleeping" || vm.sandboxId !== sandboxId || vm.lastConnectedAt !== lastConnectedAt || !mayBeAwake(vm)) return;
+    if (state === "paused" || state === "stopped") this.store.updateVm(id, { lastSleptAt: Date.now() });
+    else await this.ensure(id);
   }
 
   /** The sign-ins a VM is limited to, when it is of a repository kept separate: its rule's, or once it has none, those it was made with. */

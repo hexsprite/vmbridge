@@ -20,6 +20,8 @@ export interface SdkDriverOptions {
   /** A provider instance for one size, when the size is fixed per instance (Railway) or per template (E2B). `from`: see `Driver.create`. */
   sized?: (size: VmShape, from?: string) => Provider | Promise<Provider>;
   sleep: SleepStyle;
+  /** A snapshot holds files only, so a VM started from one still needs its size (ComputeSDK). */
+  sizeOnRestore?: boolean;
   /** Extra create options, such as a provider idle timeout used as a safety net. */
   create?: Partial<CreateOptions>;
   /** Lists sleeping sandboxes the SDK listing leaves out (boxd). */
@@ -69,7 +71,7 @@ export function sdkDriver(options: SdkDriverOptions): Driver {
       key: from ? `${input.key}-${Date.now().toString(36)}` : input.key,
       // Providers whose image fixes the machine (Freestyle, Superserve) refuse any size, and a snapshot fixes it too.
       size:
-        from || sized || !provider.capabilities.has("size")
+        (from && !options.sizeOnRestore) || sized || !provider.capabilities.has("size")
           ? undefined
           : { cpu: input.size.vcpus, memoryMb: input.size.memoryGb * 1024, diskGb: input.size.diskGb },
       labels: input.labels,

@@ -24,6 +24,7 @@ const vm = (over: Partial<VmInfo>): VmInfo => ({
   providerPage: null,
   size: "4x8",
   sizeLabel: "4 vCPU, 8 GB",
+  reason: null,
   existingMachine: false,
   state: "ready",
   error: null,

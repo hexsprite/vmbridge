@@ -5,7 +5,7 @@ export { portableGrokSettings } from "./grok-settings.ts";
 export { portablePiSettings, themesNamed } from "./pi-settings.ts";
 export { isCtrl, notTyped } from "./terminal-keys.ts";
 
-export const providerIds = ["agent37", "aws", "boat", "boxd", "cubicle", "daytona", "docker", "e2b", "freestyle", "instabox", "microsandbox", "railway", "ssh", "superserve", "vast", "bead"] as const;
+export const providerIds = ["agent37", "aws", "boat", "boxd", "computesdk", "cubicle", "daytona", "docker", "e2b", "freestyle", "instabox", "microsandbox", "railway", "ssh", "superserve", "vast", "bead"] as const;
 export type ProviderId = (typeof providerIds)[number];
 
 /** A provider's ID in usage history, which outlives support for it: it can be one no longer in `providerIds`. */
@@ -49,6 +49,10 @@ export interface ProviderField {
   multiple?: boolean;
   /** Used only without a sign-in: hidden and ignored while the provider's account is connected. */
   keyOnly?: boolean;
+  /** Fine without a look, so the dashboard keeps it behind a button. */
+  advanced?: boolean;
+  /** With `multiple`: the choice shown for picking none. */
+  noneLabel?: string;
 }
 
 /** What releasing a VM on a machine the user already has does to it. The dashboard and `vb rm` ask with these words. */
@@ -68,7 +72,7 @@ export type SleepMode = "pause" | "stop" | "checkpoint";
 
 export interface ProviderFeatures {
   sleep: SleepMode;
-  /** VM disk and agent sessions survive sleep. */
+  /** The whole VM disk survives sleep, not only repositories, the home folder and agent sessions. */
   keepsDisk: boolean;
   /** Memory and running processes survive sleep. */
   keepsMemory: boolean;
@@ -521,8 +525,13 @@ export interface VmInfo {
   /** The VM's own page at its provider, where VM Bridge knows its address. */
   providerPage: string | null;
   size: VmSize;
-  /** The size, or the VM's own machine where it has one, such as "t3.large, spot". */
+  /**
+   * The size, after the provider behind ComputeSDK where there is one, or the machine for the user's own, such as
+   * "t3.large, spot".
+   */
   sizeLabel: string;
+  /** Why VM Bridge picked its provider and size. Null when it did not. */
+  reason: string | null;
   /** It runs on a machine the user already has (AWS): it starts rather than being created, and is freed, not deleted. */
   existingMachine: boolean;
   state: VmState;
@@ -888,6 +897,8 @@ export interface BridgeSettings {
   vmSizes: Partial<Record<ProviderId, VmSize>>;
   /** Minutes each provider's VMs sit idle before they sleep. Missing: the provider's default. */
   providerIdleMinutes: Partial<Record<ProviderId, number>>;
+  /** VM Bridge picks the provider and size of new VMs. Repository rules still win. */
+  pickVms: boolean;
   t3Version: string | null;
   /** Set in T3 on every VM. */
   agentFeedback: AgentFeedbackMode;

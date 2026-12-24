@@ -33,6 +33,11 @@ function insertVm(db: BunSql, vm: { id: string; provider: string; name: string; 
   db.run("INSERT INTO vms (id, provider, name, size, state, created_at) VALUES (?, ?, ?, ?, ?, 0)", vm.id, vm.provider, vm.name, vm.size, vm.state);
 }
 
+/** An event as every version so far has it. */
+function insertEvent(db: BunSql, vm: { id: string; provider: string; size: string }, kind: string, durationMs: number | null = null, at = 0) {
+  db.run("INSERT INTO vm_events (at, vm_id, provider, size, kind, duration_ms) VALUES (?, ?, ?, ?, ?, ?)", at, vm.id, vm.provider, vm.size, kind, durationMs);
+}
+
 // placement.test.ts covers a database from before some migrations, which then run.
 test("migrations an older version applied by PRAGMA user_version are recorded, not run again", () => {
   const dir = mkdtempSync(join(tmpdir(), "vmbridge-db-"));
@@ -155,7 +160,7 @@ test("the move to each provider's own sizes keeps every VM's machine, and one ba
   const store = new Store(db, testEncryption);
   insertVm(db, { id: "a", provider: "boxd", name: "a", size: "large", state: "ready" });
   insertVm(db, { id: "b", provider: "freestyle", name: "b", size: "small", state: "ready" });
-  store.recordVmEvent({ id: "a", provider: "boxd", size: "large" }, "create");
+  insertEvent(db, { id: "a", provider: "boxd", size: "large" }, "create");
   const base = "INSERT INTO base_snapshots (provider, size, snapshot, created_at, builder) VALUES (?, ?, ?, ?, ?)";
   db.run(base, "boxd", "medium", "boxd-base", 1, null);
   // Freestyle's three sizes were one machine: the newest snapshot stays, and an older one is deleted at Freestyle.
@@ -179,8 +184,8 @@ test("starts from before their steps were kept still show, without steps", () =>
   const db = openBefore("ALTER TABLE vm_events ADD COLUMN steps");
   const store = new Store(db, testEncryption);
   const vm = { id: "a", provider: "boxd", size: "2x8" } as const;
-  store.recordVmEvent(vm, "wake", 5000, 1);
-  store.recordVmEvent(vm, "sleep", 500, 2);
+  insertEvent(db, vm, "wake", 5000, 1);
+  insertEvent(db, vm, "sleep", 500, 2);
   migrate(db);
   store.recordStart(vm, "wake", 7000, [{ name: "Waiting for boxd", part: "provider", ms: 7000 }], "No room.");
   expect(store.starts("a")).toEqual([

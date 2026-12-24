@@ -494,7 +494,7 @@ export const installOpenCodeCli = `if ! ${cliReady}; then
     command -v flock >/dev/null && flock 9
     ${cliReady} && exit 0
     ${openCodeCli} --version 2>/dev/null | grep -qxF "opencode v${openCodeCliVersion}" ||
-      npm install -g --prefix ${openCodeDir}/cli --cache ${openCodeDir}/npm-cache --no-audit --no-fund --loglevel=error @opencode/cli@${openCodeCliVersion} >&2 || exit 1
+      npm install -g --prefix ${openCodeDir}/cli --cache ${openCodeDir}/npm-cache --allow-scripts=@opencode/cli --no-audit --no-fund --loglevel=error @opencode/cli@${openCodeCliVersion} >&2 || exit 1
     printf %s ${openCodeCliVersion} > ${checkedCli}
     rm -rf ${openCodeDir}/npm-cache
   ) 9>${openCodeDir}/cli.lock
@@ -572,7 +572,10 @@ setsid nohup bash -c ${quote(installOpenCodeCli)} > ${openCodeDir}/install.log 2
 # version pinned here, as after an update from T3, stays. T3 goes first, on its own: its npm launcher downloads T3's
 # runtime on first use, which takes about as long as installing the agent CLIs, so that download runs beside their npm
 # install rather than during a request.
-npm_install() { npm install -g --prefix "$root/npm" --cache ${npmCache} --no-audit --no-fund --loglevel=error "$@"; }
+# From version 12 on, npm skips install scripts it is not told to allow, and Claude Code's puts its binary in place. bash
+# remembers where it found a command: without the hash -r, an image's own broken one (Orble's codex) would be tried again
+# after installing ours.
+npm_install() { npm install -g --prefix "$root/npm" --cache ${npmCache} --allow-scripts=@anthropic-ai/claude-code --no-audit --no-fund --loglevel=error "$@" && hash -r; }
 installed="$(node -p "require('$root/npm/lib/node_modules/t3/package.json').version" 2>/dev/null || true)"
 [ "$installed" = "$version" ] || npm_install "t3@$version"
 # Tried twice: the launcher does not resume a download cut off partway, and the second try starts it over.
@@ -601,7 +604,8 @@ rm -rf ${npmCache}
 wait "$t3_pid"
 [ -z "\${gh_pid:-}" ] || wait "$gh_pid"
 
-git config --global --get-all include.path | grep -Fxq "$root/gitconfig" || git config --global --add include.path "$root/gitconfig"
+# Appended, as \`git config\` replaces the file, which fails where it is a mount of its own (CodeSandbox).
+git config --global --get-all include.path | grep -Fxq "$root/gitconfig" || printf '\\n[include]\\n\\tpath = %s\\n' "$root/gitconfig" >> "\${GIT_CONFIG_GLOBAL:-$HOME/.gitconfig}"
 
 # Shells opened on the VM, such as over SSH, get what T3 and its agents get. Shells under T3 already have it, as their
 # turn started with it, so a change waiting for a busy VM does not reach a turn halfway.
@@ -805,7 +809,7 @@ export function credentialsFingerprint(credentials: VmCredentials, encryption: E
 }
 
 /** Installs the OpenCode CLI unless the VM has it. Its output goes to stderr, as stdout is for reports. */
-const installOpenCode = `command -v opencode >/dev/null || { npm install -g --prefix ${root}/npm --cache ${npmCache} --no-audit --no-fund --loglevel=error ${agentPackage("opencode-ai")} >&2 && rm -rf ${npmCache}; }`;
+const installOpenCode = `command -v opencode >/dev/null || { npm install -g --prefix ${root}/npm --cache ${npmCache} --allow-scripts=opencode-ai --no-audit --no-fund --loglevel=error ${agentPackage("opencode-ai")} >&2 && rm -rf ${npmCache}; }`;
 
 /**
  * Writes a file atomically, creating its folder, from base64 on stdin. Its temporary file gets a new name every time:

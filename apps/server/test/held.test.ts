@@ -640,6 +640,8 @@ describe("agent updates", () => {
         connected: () => [...backends.keys()],
         leased: () => state.leases > 0,
         idleMinutes: () => 5,
+        reserved: () => null,
+        ending: async () => false,
         lease: () => (state.leases++, () => state.leases--),
         ensure: async () => backend,
         stale: () => false,

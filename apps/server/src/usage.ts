@@ -3,7 +3,7 @@ import { providerIds, type Estimate, type HoursElsewhere, type PastProviderId, t
 import { githubName } from "./gateway/repos.ts";
 import { mayBeAwake } from "./fleet.ts";
 import { asleepDiskOnly, comparable, cost, estimate, pricing } from "./pricing.ts";
-import { hasSize, pastSizeLabel } from "./providers/index.ts";
+import { hasSize, machineLabel } from "./providers/index.ts";
 import type { Store, VmRow } from "./store.ts";
 
 /**
@@ -247,6 +247,8 @@ export class Usage {
       vm.name = interval.name;
       // The latest machine, as an AWS VM can claim another instance after its first is released.
       vm.machine = interval.machine ?? vm.machine;
+      // And the latest size, as a VM can wake with more memory (see Fleet.wakeSize).
+      vm.size = interval.size;
       const asleep = interval.state === "asleep";
       vm.estimates.push(intervalCost(interval, asleep ? 0 : length, asleep ? length : 0));
       if (asleep) vm.asleepMs += length;
@@ -257,7 +259,7 @@ export class Usage {
     const vmUsage = [...vms].map(([vmId, { estimates, repos: _, ...vm }]) => ({
       vmId,
       ...vm,
-      sizeLabel: vm.machine ?? pastSizeLabel(vm.provider, vm.size),
+      sizeLabel: machineLabel(vm),
       deleted: !this.store.vm(vmId),
       estimate: combine(estimates),
     }));

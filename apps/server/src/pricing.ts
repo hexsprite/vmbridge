@@ -78,6 +78,18 @@ const published: Record<ProviderId, Published> = {
     plans: "Pay as you go. $5 credit to start and $25 more when a card is added. Up to 100 VMs.",
     caveat: "boxd bills only busy vCPUs and memory in use, so the estimate is the most it could cost. An account billed in euros pays €0.039 per vCPU and €0.012 per GiB an hour.",
   },
+  computesdk: {
+    source: "https://www.computesdk.com/pricing",
+    asOf: "2026-12-24",
+    // Each provider behind it has its own price, which each VM reports.
+    running: null,
+    asleep: null,
+    storageGibMonth: 0.05,
+    sleeping: "A VM saved as files costs only its storage. A paused VM costs its provider's pause price, and ComputeSDK deletes it after 7 days.",
+    snapshots: "$0.05 per GiB a month.",
+    plans: "Prepaid credit, with a 5% fee when you buy it.",
+    caveat: "ComputeSDK sets aside the price of the longest run you allow for each VM, and gives back what is not used.",
+  },
   cubicle: {
     source: "https://cubicle.sh/pricing",
     asOf: "2026-12-24",
@@ -214,8 +226,7 @@ const published: Record<ProviderId, Published> = {
   },
 };
 
-function runningHourly(provider: ProviderId, size: VmShape) {
-  const { running } = published[provider];
+function runningHourly(provider: ProviderId, size: VmShape, running = published[provider].running) {
   if (running === null) return null;
   if ("perSize" in running) return running.perSize[size.id] ?? null;
   return size.vcpus * running.vcpuHour + size.memoryGb * running.gibHour + (running.diskGibHour ?? 0) * (size.diskGb ?? 0);
@@ -251,6 +262,17 @@ export function priceIs(provider: ProviderId): ProviderInfo["priceIs"] {
 /** Whether a provider's VMs cost nothing, as on the user's own computer. A spent budget does not hold those back. */
 export const isFree = (provider: ProviderId) =>
   providers[provider].sizes.every((size) => runningHourly(provider, size) === 0 && asleepHourly(provider, size) === 0);
+
+/**
+ * US dollars an hour, awake and asleep, or null when the provider does not publish what a running VM costs. An
+ * unknown price asleep counts as nothing: where providers publish one, it is a small part of running. `options` are
+ * the provider's settings.
+ */
+export function hourlyUsd(provider: ProviderId, size: VmShape, options: Record<string, string> = {}) {
+  const dedicated = provider === "microsandbox" && options.computeType === "performance";
+  const running = runningHourly(provider, size, dedicated ? microsandboxRates.performance : undefined);
+  return running === null ? null : { running, asleep: asleepHourly(provider, size) ?? 0 };
+}
 
 export function pricing(provider: ProviderId): ProviderPricing {
   const { running, asleep, billsUse, ...rest } = published[provider];
