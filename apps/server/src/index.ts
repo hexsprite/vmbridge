@@ -27,6 +27,7 @@ import { mcpUpPrefix } from "./gateway/mcp-upstream.ts";
 import { previewUploadBytes, previewUploadPath } from "./gateway/preview.ts";
 import { uploadPrefix } from "./gateway/attachments.ts";
 import { isT3Path, type SocketData } from "./gateway/http.ts";
+import { endServiceWorker, withoutOpenCodeFiles } from "./gateway/opencode-pages.ts";
 import { matchOpenCodeRequest } from "./gateway/opencode.ts";
 import { Listeners } from "./bun/listeners.ts";
 import { publicOrigin, wantedHosts } from "./bun/network.ts";
@@ -222,6 +223,8 @@ export async function start(options: StartOptions = {}) {
       },
       fetch(request, server) {
         if (stopping) return new Response("VM Bridge is stopping", { status: 503, headers: { "retry-after": "1" } });
+        const ended = endServiceWorker(request, opencode.domain);
+        if (ended) return ended;
         const repeated = opencode.repeat(request);
         if (repeated) {
           server.timeout(request, 100);
@@ -267,7 +270,10 @@ export async function start(options: StartOptions = {}) {
         // Before the dashboard's files, which would otherwise answer for any path.
         if (isWatchPath(path)) return watch.fetch(request, relay);
         // The dashboard lives under /dashboard, a path T3 clients never request, and its files at the root.
-        if (dashboard.fetch && (request.method === "GET" || request.method === "HEAD")) return dashboard.fetch(request);
+        if (dashboard.fetch && (request.method === "GET" || request.method === "HEAD")) {
+          const response = dashboard.fetch(request);
+          return path.startsWith("/dashboard") ? response.then((page) => withoutOpenCodeFiles(request, page)) : response;
+        }
         return new Response("Not found", { status: 404 });
       },
       websocket,

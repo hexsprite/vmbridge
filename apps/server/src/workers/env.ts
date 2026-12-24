@@ -1,5 +1,5 @@
 import { base64Key, keyBytes, keyVariable, minPassphraseLength } from "../encryption.ts";
-import { securityHeaders } from "../security-headers.ts";
+import { escapeHtml, htmlPage } from "../html-page.ts";
 
 /** The Worker's bindings, as wrangler.jsonc and the Deploy to Cloudflare screen set them. */
 export interface Env {
@@ -32,39 +32,18 @@ export function secretProblems(env: Env): string[] {
   return problems;
 }
 
-const escape = (text: string) => text.replace(/[&<>"]/g, (char) => `&#${char.charCodeAt(0)};`);
-
 /** The only page a Worker serves until its secrets are set. Nothing on it is secret, and no API answers meanwhile. */
 export function setupPage(problems: string[]): Response {
-  const items = problems.map((problem) => `<li>${escape(problem)}</li>`).join("");
-  const html = `<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>VM Bridge needs setup</title>
-<style>
-  :root { color-scheme: light dark; --bg: #ffffff; --fg: #18181b; --muted: #52525b; --code: #f4f4f5; }
-  @media (prefers-color-scheme: dark) { :root { --bg: #111113; --fg: #f4f4f5; --muted: #a1a1aa; --code: #27272a; } }
-  body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif; }
-  main { max-width: 640px; margin: 0 auto; padding: 48px 16px; }
-  h1 { font-size: 24px; margin: 0 0 16px; }
-  p, li { color: var(--muted); }
-  code { background: var(--code); border-radius: 4px; padding: 1px 5px; font-size: 14px; }
-</style>
-</head>
-<body>
-<main>
-<h1>VM Bridge needs setup</h1>
-<ul>${items}</ul>
+  const items = problems.map((problem) => `<li>${escapeHtml(problem)}</li>`).join("");
+  return htmlPage(
+    503,
+    "VM Bridge needs setup",
+    `<ul>${items}</ul>
 <p>In the Cloudflare dashboard, open this Worker, then <strong>Settings</strong>, <strong>Variables and Secrets</strong>, and set these secrets:</p>
 <ul>
 <li><code>${passwordVariable}</code>: the dashboard password, at least ${minPasswordLength} characters.</li>
 <li><code>${keyVariable}</code>: encrypts your saved keys and sign-ins. Use the output of <code>openssl rand -base64 32</code>, or a passphrase of at least ${minPassphraseLength} characters. Keep a copy: without it, saved keys cannot be read.</li>
 </ul>
-<p>Then reload this page.</p>
-</main>
-</body>
-</html>`;
-  return new Response(html, { status: 503, headers: { ...securityHeaders, "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
+<p>Then reload this page.</p>`,
+  );
 }

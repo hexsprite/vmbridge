@@ -72,7 +72,8 @@ Object, so nothing has to be set up again.
 ## Differences from Bun
 
 - One address: the Worker's `workers.dev` address, or a custom domain you add to the Worker. No
-  local network, Tailscale or tunnel settings.
+  local network, Tailscale or tunnel settings. To open OpenCode in a browser, set
+  `VMBRIDGE_OPENCODE_DOMAIN` (see [OpenCode connections](../README.md#opencode-connections)).
 - No setup link. The password comes from the secret.
 - `vb opencode` has no machine to sign itself in on, so run `vb login` once on each computer with a
   pairing link from **Devices**.

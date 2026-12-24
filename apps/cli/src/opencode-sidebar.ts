@@ -96,13 +96,14 @@ function serve(target, port) {
       }
       const headers = new Headers(request.headers)
       headers.delete("host")
+      headers.set("x-vmbridge-sidebar", "1")
       const body = request.method === "GET" || request.method === "HEAD" ? undefined : request.body
       return fetch(to, { method: request.method, headers, body, duplex: "half", redirect: "manual" })
         .catch(() => new Response("VM Bridge did not answer.", { status: 502 }))
     },
     websocket: {
       open(socket) {
-        const upstream = new WebSocket(socket.data.to, { headers: socket.data.protocols ? { "x-vmbridge-protocols": socket.data.protocols } : {} })
+        const upstream = new WebSocket(socket.data.to, { headers: { "x-vmbridge-sidebar": "1", ...(socket.data.protocols ? { "x-vmbridge-protocols": socket.data.protocols } : {}) } })
         upstream.binaryType = "arraybuffer"
         socket.data.upstream = upstream
         socket.data.early = []

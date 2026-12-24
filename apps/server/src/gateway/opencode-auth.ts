@@ -76,13 +76,23 @@ export function openCodeDomain(domain?: string) {
   return host;
 }
 
+export const projectLabel = (id: string) => `oc-${digest(id).toString("hex").slice(0, 24)}`;
+
 export function projectHost(id: string, domain: string) {
   const host = openCodeDomain(domain);
   if (!host) throw new Error("Invalid OpenCode domain");
-  return `oc-${digest(id).toString("hex").slice(0, 24)}.${host}`;
+  return `${projectLabel(id)}.${host}`;
 }
 
+/** Whether `url` is a project's own address: on the domain, or on this machine, where browsers open any name under localhost. */
 export function dedicatedHost(url: URL, domain?: string) {
-  const host = openCodeDomain(domain);
-  return !!host && /^oc-[a-f0-9]{24}\.(.+)$/.exec(url.hostname)?.[1] === host;
+  const parent = /^oc-[a-f0-9]{24}\.(.+)$/.exec(url.hostname)?.[1];
+  return !!parent && (parent === "localhost" || parent === openCodeDomain(domain));
+}
+
+/** The project's own address for a browser that asked at `url`, or null when it has none that browser can open. */
+export function projectOrigin(id: string, url: URL, domain?: string) {
+  if (openCodeDomain(domain)) return `https://${projectHost(id, domain!)}`;
+  if (!["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)) return null;
+  return `${url.protocol}//${projectLabel(id)}.localhost${url.port && `:${url.port}`}`;
 }

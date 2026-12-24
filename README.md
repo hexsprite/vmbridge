@@ -85,11 +85,16 @@ Opening `/auth/connect/<code>` in a browser signs it in. An API client receives 
 Changing the project password revokes those sessions. Projects on one VM share the same OpenCode
 server and filesystem. The project and worktree select the default directory.
 
-On a shared hostname, the browser opens one project at a time at `/`. The dashboard stays at
-`/dashboard`. For separate browser sessions, service workers and machine links that drop the project
-path, set `VMBRIDGE_OPENCODE_DOMAIN` to a bare domain such as `oc.example.com` in the server
-environment or Worker variables. Route `*.oc.example.com` to the bridge with wildcard DNS and TLS,
-preserving the hostname and WebSocket upgrades. Use the new project addresses in the dashboard.
+In a browser, each project's OpenCode opens at its own address, apart from the dashboard. The
+OpenCode app and `vb opencode` work with any of VM Bridge's addresses.
+
+- On the computer that runs VM Bridge, open the project's `localhost` or `127.0.0.1` address and
+  follow the link to its own, `http://oc-<id>.localhost:3774`. Safari can open it on macOS 26 or
+  later.
+- Anywhere else, such as your local network, Tailscale, a tunnel, Railway or Cloudflare Workers, set
+  `VMBRIDGE_OPENCODE_DOMAIN` to a bare domain such as `oc.example.com` in the server environment or
+  Worker variables. Route `*.oc.example.com` to the bridge with wildcard DNS and TLS, preserving the
+  hostname and WebSocket upgrades. Use the new project addresses in the dashboard.
 
 The bridge checks for active sessions, jobs and shells before idle sleep. It wakes the VM ahead of
 scheduled OpenCode automations when the budget allows. Active event triggers keep the VM awake.

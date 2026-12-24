@@ -4,7 +4,7 @@ import { openDatabase } from "../src/bun/sqlite.ts";
 import { openSocket } from "../src/bun/socket.ts";
 import type { Fleet } from "../src/fleet.ts";
 import { matchOpenCodeRequest, OpenCodeGateway, promptText } from "../src/gateway/opencode.ts";
-import { issueSession, projectHost, sessionSeconds } from "../src/gateway/opencode-auth.ts";
+import { issueSession, projectHost, projectLabel, sessionSeconds } from "../src/gateway/opencode-auth.ts";
 import { Store } from "../src/store.ts";
 import { Traffic } from "../src/traffic.ts";
 import { OpenCodeServer } from "../src/vm/opencode.ts";
@@ -18,6 +18,17 @@ const previewToken = "preview-token-77ab";
 const previewHeader = "preview-header-31cd";
 const secrets = [vmPassword, previewToken, previewHeader, "127.0.0.1"];
 
+/** Headers that a browser applies to the whole address an answer came from. */
+const addressHeaders = {
+  "clear-site-data": '"cookies"',
+  "service-worker-allowed": "/",
+  "strict-transport-security": "max-age=600",
+  "alt-svc": 'h3=":1"',
+  nel: "{}",
+  "report-to": "{}",
+};
+const sidebar = { "x-vmbridge-sidebar": "1" };
+
 /** What the VM's OpenCode was asked. */
 let asked: { path: string; headers: Headers }[] = [];
 let upstreamStatus = 200;
@@ -30,6 +41,9 @@ const vm = Bun.serve({
     asked.push({ path: url.pathname + url.search, headers: request.headers });
     if (url.pathname === "/api/info" && url.searchParams.has("probe")) {
       return Response.json({ version: openCodeCliVersion, pid: 123, urls: [url.origin] });
+    }
+    if (url.pathname === "/api/page") {
+      return new Response("<title>VM page</title>", { status: upstreamStatus, headers: { "content-type": "text/html", ...addressHeaders } });
     }
     if (url.pathname === "/api/pty/1/connect-token") {
       return Response.json({ data: { ticket: "pty-ticket", expires_in: 60 }, extra: "kept" }, { status: 201 });
@@ -289,26 +303,94 @@ describe("OpenCode gateway", () => {
   test("relays a dev server's port with the preview's credentials, passing its own cookies both ways", async () => {
     const { gateway } = setup();
     const response = await send(gateway, `/opencode/p1/w/vm1/ab12cd34/vmbridge/port/5173/src/main.ts?v=1&auth_token=${btoa(`opencode:${projectPassword}`)}`, {
-      headers: { authorization: "Bearer app-token", cookie: "theme=dark; vmb_opencode=session; vmbridge_session=dashboard" },
+      headers: { ...sidebar, authorization: "Bearer app-token", cookie: "theme=dark; vmb_opencode=session; vmbridge_session=dashboard" },
     });
     expect(response.status).toBe(200);
     expect(response.headers.get("set-cookie")).toBe(`session=${vmPassword}`);
+    // The sidebar serves it at the dev server's own address, where it runs as it would without VM Bridge.
+    expect(response.headers.has("content-security-policy")).toBe(false);
     const [request] = asked;
     expect(request!.path).toBe(`/src/main.ts?v=1&preview_token=${previewToken}`);
     expect(request!.headers.get("x-preview")).toBe(previewHeader);
     expect(request!.headers.get("cookie")).toBe("theme=dark");
     expect(request!.headers.get("authorization")).toBe("Bearer app-token");
-    await send(gateway, "/opencode/p1/w/vm1/ab12cd34/vmbridge/port/5173/", { headers: { authorization: basic(projectPassword) } });
+    expect(request!.headers.has("x-vmbridge-sidebar")).toBe(false);
+    await send(gateway, "/opencode/p1/w/vm1/ab12cd34/vmbridge/port/5173/", { headers: { ...sidebar, authorization: basic(projectPassword) } });
     expect(asked[1]!.headers.get("authorization")).toBeNull();
 
-    expect((await send(gateway, "/opencode/p1/w/vm1/ab12cd34/vmbridge/port/5173")).status).toBe(401);
-    expect((await send(gateway, "/opencode/p1/vmbridge/port/5173/", { headers: { authorization: basic(projectPassword) } })).status).toBe(404);
+    expect((await send(gateway, "/opencode/p1/w/vm1/ab12cd34/vmbridge/port/5173", { headers: sidebar })).status).toBe(401);
+    expect((await send(gateway, "/opencode/p1/vmbridge/port/5173/", { headers: { ...sidebar, authorization: basic(projectPassword) } })).status).toBe(404);
     expect(asked).toHaveLength(2);
+  });
+
+  test("a dev server opens in a browser only through the sidebar or at its project's own address", async () => {
+    const { gateway } = setup();
+    const path = "/opencode/p1/w/vm1/ab12cd34/vmbridge/port/5173/";
+    const headers = { authorization: basic(projectPassword), accept: "text/html" };
+    for (const method of ["GET", "OPTIONS"]) {
+      const refused = await send(gateway, path, { method, headers: { ...headers, "access-control-request-headers": "x-vmbridge-sidebar" } });
+      expect(refused.status).toBe(403);
+      expect(refused.headers.has("access-control-allow-origin")).toBe(false);
+    }
+    expect(asked).toEqual([]);
+    const own = await gateway.fetch(new Request(`http://${projectLabel("p1")}.localhost:3774${path}`, { headers }), noUpgrade);
+    expect(own?.status).toBe(200);
+    expect(asked).toHaveLength(1);
+  });
+
+  test("a VM's answers on the dashboard's address open apart from it, and set nothing for it", async () => {
+    const { gateway, fleet, store } = setup();
+    store.setCheckout("p1", "vm1", "/workspace/p1");
+    const running = await fleet.opencode("vm1");
+    fleet.readyOpenCode = () => running;
+    const headers = { authorization: basic(projectPassword) };
+    const isolated = (response: Response) => {
+      expect(response.headers.get("content-security-policy")).toContain("sandbox");
+      expect(response.headers.get("content-security-policy")).not.toContain("allow-same-origin");
+      for (const name of ["set-cookie", ...Object.keys(addressHeaders)]) expect({ name, set: response.headers.has(name) }).toEqual({ name, set: false });
+    };
+    for (const path of ["/api/page", "/opencode/p1/api/page", "/api/info", "/api/session"]) isolated(await send(gateway, path, { headers }));
+    isolated((await gateway.repeat(new Request("http://bridge.test/api/page", { headers })))!);
+    upstreamStatus = 500;
+    isolated(await send(gateway, "/api/page", { headers }));
+    upstreamStatus = 200;
+    // A file's link holds a ticket, so it opens without a password.
+    await send(gateway, "/opencode/p1/api/experimental/machine/file/ticket", { method: "POST", headers });
+    const file = await send(gateway, "/api/experimental/machine/file/read?ticket=file-ticket");
+    expect(file.status).toBe(200);
+    isolated(file);
+
+    const own = await gateway.fetch(new Request(`http://${projectLabel("p1")}.localhost:3774/api/page`, { headers }), noUpgrade);
+    expect(own?.headers.has("content-security-policy")).toBe(false);
+  });
+
+  test("the dashboard's address never asks the VM for OpenCode's web app, and names the project's own address instead", async () => {
+    const { gateway } = setup();
+    const html = { accept: "text/html", authorization: basic(projectPassword) };
+    const open = (url: string, from = gateway) => from.fetch(new Request(url, { headers: html }), noUpgrade) as Promise<Response>;
+    const label = projectLabel("p1");
+    for (const [url, own] of [
+      ["http://localhost:3774/opencode/p1", `http://${label}.localhost:3774/opencode/p1`],
+      ["http://127.0.0.1:3774/opencode/p1/w/vm1/ab12cd34?auth_token=x", `http://${label}.localhost:3774/opencode/p1/w/vm1/ab12cd34"`],
+    ] as const) {
+      const page = await open(url);
+      expect(page.status).toBe(403);
+      expect(await page.text()).toContain(`href="${own}`);
+    }
+    expect(await (await open("https://bridge.test/opencode/p1", setup({ domain: "oc.example" }).gateway)).text()).toContain(`href="https://${label}.oc.example/opencode/p1"`);
+    const without = await (await open("https://bridge.test/opencode/p1")).text();
+    expect(without).toContain("VMBRIDGE_OPENCODE_DOMAIN");
+    expect(without).not.toContain(label);
+    // The app's files, asked for by a page left open from before.
+    for (const path of ["/opencode/p1/assets/app.js", "/opencode/p1/registerSW.js"]) {
+      expect((await send(gateway, path, { headers: { authorization: basic(projectPassword) } })).status).toBe(404);
+    }
+    expect(asked).toEqual([]);
   });
 
   test("answers a dev server's port on a sleeping VM without waking it", async () => {
     const { gateway, calls } = setup({ awake: false });
-    const response = await send(gateway, "/opencode/p1/w/vm1/ab12cd34/vmbridge/port/5173/", { headers: { authorization: basic(projectPassword) } });
+    const response = await send(gateway, "/opencode/p1/w/vm1/ab12cd34/vmbridge/port/5173/", { headers: { ...sidebar, authorization: basic(projectPassword) } });
     expect(response.status).toBe(503);
     expect(calls.wake).toBe(0);
     expect(asked).toEqual([]);
@@ -361,10 +443,11 @@ describe("OpenCode gateway", () => {
     expect(setup({ domain: "Bücher.Example." }).gateway.domain).toBe("xn--bcher-kva.example");
   });
 
-  test("a stale OpenCode cookie does not claim T3 session discovery", () => {
+  test("an OpenCode cookie from before claims nothing on the dashboard's address", () => {
     const session = new Request("https://bridge.test/api/auth/session", { headers: { cookie: "vmb_opencode=stale" } });
-    expect(matchOpenCodeRequest(session)).toBeNull();
-    expect(matchOpenCodeRequest(new Request("https://bridge.test/api/session", { headers: session.headers }))).not.toBeNull();
+    for (const path of ["/", "/assets/app.js", "/registerSW.js", "/api/auth/session", "/api/session"]) {
+      expect(matchOpenCodeRequest(new Request("https://bridge.test" + path, { headers: session.headers }))).toBeNull();
+    }
     const host = projectHost("p1", "oc.example");
     expect(matchOpenCodeRequest(new Request(`https://${host}/api/auth/session`, { headers: session.headers }), "oc.example")).not.toBeNull();
   });
@@ -996,29 +1079,41 @@ describe("OpenCode gateway", () => {
     expect((await send(gateway, "/api/info", { headers: { authorization: basic(token + "x") } })).status).toBe(401);
   });
 
-  test("the stock browser redeems once, loads assets and uses a revocable same-origin cookie", async () => {
-    const { gateway, store } = setup();
-    const pair = await send(gateway, "/opencode/p1/api/pair", { method: "POST", headers: { authorization: basic(projectPassword) } });
+  test.each([
+    ["on this machine", "http://localhost:3774", `http://${projectLabel("p1")}.localhost:3774`, ""],
+    ["on a domain", "https://bridge.test", `https://${projectLabel("p1")}.oc.example`, "oc.example"],
+  ])("a browser redeems a pairing link once at the project's own address, %s, and gets a revocable cookie there", async (_where, shared, own, domain) => {
+    const { gateway, store } = setup({ domain });
+    const open = (url: string, init: RequestInit = {}) => gateway.fetch(new Request(url, init), noUpgrade) as Promise<Response>;
+    const pair = await open(shared + "/opencode/p1/api/pair", { method: "POST", headers: { authorization: basic(projectPassword) } });
     const { code, expires_in } = (await pair.json()) as { code: string; expires_in: number };
     expect(expires_in).toBe(300);
     const link = "/auth/connect/" + code;
-    const redirect = await send(gateway, link, { headers: { accept: "text/html" } });
+    // The dashboard's address points there and leaves the code unused.
+    const pointer = await open(shared + link, { headers: { accept: "text/html" } });
+    expect(pointer.headers.has("set-cookie")).toBe(false);
+    expect(await pointer.text()).toContain(`href="${own}${link}"`);
+    const redirect = await open(own + link, { headers: { accept: "text/html" } });
     expect(redirect.status).toBe(302);
     expect(redirect.headers.get("location")).toBe("/");
     const setCookie = redirect.headers.get("set-cookie")!;
     expect(setCookie).toContain("HttpOnly");
     expect(setCookie).not.toContain(projectPassword);
     const cookie = setCookie.split(";")[0]!;
-    expect((await send(gateway, link)).status).toBe(401);
+    expect((await open(own + link)).status).toBe(401);
     for (const path of ["/", "/_assets/app.js", "/assets/Inter.ttf", "/api/info"]) {
-      expect(matchOpenCodeRequest(new Request("http://bridge.test" + path, { headers: { cookie } }))).not.toBeNull();
-      expect((await send(gateway, path, { headers: { cookie } })).status).toBe(200);
+      expect(matchOpenCodeRequest(new Request(own + path, { headers: { cookie } }), domain)).not.toBeNull();
+      expect((await open(own + path, { headers: { cookie } })).status).toBe(200);
     }
     expect(asked.every(({ headers }) => !headers.has("cookie"))).toBe(true);
-    expect((await send(gateway, "/api/info", { headers: { cookie, origin: "https://other.test" } })).status).toBe(403);
-    expect((await send(gateway, "/api/info", { headers: { cookie, origin: "https://app.opencode.ai" } })).status).toBe(401);
+    // The app opens only at the root, so the project's path leads there, signed in or not.
+    expect((await open(own + "/opencode/p1", { headers: { accept: "text/html" } })).status).toBe(401);
+    expect((await open(own + "/opencode/p1", { headers: { cookie, accept: "text/html" } })).headers.get("location")).toBe("/");
+    expect((await open(shared + "/opencode/p1/api/info", { headers: { cookie } })).status).toBe(401);
+    expect((await open(own + "/api/info", { headers: { cookie, origin: "https://other.test" } })).status).toBe(403);
+    expect((await open(own + "/api/info", { headers: { cookie, origin: "https://app.opencode.ai" } })).status).toBe(401);
     store.setOpenCodePassword("p1", "changed");
-    expect((await send(gateway, "/api/info", { headers: { cookie } })).status).toBe(401);
+    expect((await open(own + "/api/info", { headers: { cookie } })).status).toBe(401);
   });
 
   test("custom Basic usernames still work on project URLs without claiming shared root requests", async () => {

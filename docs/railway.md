@@ -31,7 +31,7 @@ For OpenCode, [install VM Bridge](../README.md#install) on each computer too, wh
 
 Two variables are optional:
 
-- `VMBRIDGE_OPENCODE_DOMAIN`: a wildcard domain that gives each project its own OpenCode address. See
+- `VMBRIDGE_OPENCODE_DOMAIN`: a wildcard domain that gives each project its own OpenCode address, which OpenCode needs in a browser. See
   [OpenCode connections](../README.md#opencode-connections).
 - `VMBRIDGE_ENABLE_AWS_PROVIDER`: set it to `1` to use AWS, which is experimental. See [PROVIDERS.md](PROVIDERS.md).
 
