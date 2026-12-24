@@ -14,6 +14,10 @@ pub const ALL: &[Scene] = &[
         live(state);
         state.vm = Some("vm1".into());
     }),
+    ("waking", |state| {
+        live(state);
+        state.servers[0].wake("vm2");
+    }),
     ("vm-asleep", |state| {
         live(state);
         state.vm = Some("vm3".into());

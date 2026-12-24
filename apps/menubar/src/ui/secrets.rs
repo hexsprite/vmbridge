@@ -3,6 +3,7 @@ use serde_json::json;
 
 use super::icons;
 use super::kit::{self, Look, MONO, SMALL, badge, button, field, icon_button, say};
+use super::moves;
 use crate::format::{count, elapsed};
 use crate::model::{AgentProfile, Overview, Provider};
 use crate::state::{Call, Confirm, State};
@@ -38,7 +39,7 @@ fn variables(state: &State, overview: &Overview) -> El {
 
 fn variable(state: &State, name: &str) -> El {
     let (change, remove) = (name.to_owned(), name.to_owned());
-    row()
+    moves::joins(row())
         .key(format!("env-{name}"))
         .h(40.0)
         .pl(12.0)
@@ -85,7 +86,7 @@ fn form(state: &State, changing: Option<&str>) -> El {
         .justify_end()
         .child(button("env-cancel", "Cancel", None, Look::Ghost, true, |state: &mut State| state.close_env_form()))
         .child(button("env-save", "Save", None, Look::Primary, named && !state.busy(), |state: &mut State| state.save_env()));
-    col().padding(12.0).gap(8.0).fill(kit::muted().alpha(0.5)).child(name).child(value).child(buttons)
+    moves::joins(col()).key("env-form").padding(12.0).gap(8.0).fill(kit::muted().alpha(0.5)).child(name).child(value).child(buttons)
 }
 
 /// The sign-ins agents use on every VM, by agent as in the dashboard. Each agent uses one at a time.

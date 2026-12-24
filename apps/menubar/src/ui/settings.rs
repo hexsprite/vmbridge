@@ -4,6 +4,7 @@ use serde_json::json;
 
 use super::icons;
 use super::kit::{self, BODY, Look, NUMBERS, SMALL, button, field, glyph, icon_button, say, setting, switch};
+use super::moves;
 use crate::format::{money, percent};
 use crate::model::{Budget, BudgetLevel, Overview};
 use crate::state::{Call, Menu, State};
@@ -31,7 +32,7 @@ fn vms(state: &State, overview: &Overview) -> El {
     let minutes = row()
         .items_center()
         .child(step("idle-less", &icons::MINUS, "Sleep sooner", less))
-        .child(row().w(52.0).center().child(say(format!("{idle} min"), NUMBERS, kit::foreground())))
+        .child(row().w(52.0).center().child(moves::rolling("idle", &format!("{idle} min"), NUMBERS, kit::foreground())))
         .child(step("idle-more", &icons::ADD, "Sleep later", more));
     let mut lines = vec![setting("Sleep after idle", None, minutes)];
     if let Some(provider) = overview.providers.iter().find(|provider| provider.is_default) {
@@ -74,13 +75,14 @@ fn budget(state: &State, budget: &Budget) -> El {
         .child(say("Spent this month (estimate)", SMALL, kit::muted_text()))
         .child(spacer())
         .children(share.map(|share| say(percent(share), NUMBERS, kit::muted_text())));
-    let head = col().gap(4.0).child(label).child(say(amount, kit::TITLE, kit::foreground()));
+    let head =
+        col().gap(4.0).child(label).child(moves::rolling("budget-spent", &amount, kit::TITLE.features("'tnum' 1"), kit::foreground()));
     let bar = share.map(|share| {
         el().h(4.0)
             .w_full()
             .radius(2.0)
             .fill(kit::accent())
-            .child(el().h(4.0).w_frac((share as f32).clamp(0.0, 1.0)).radius(2.0).fill(color))
+            .child(moves::fill(el().h(4.0).w_frac((share as f32).clamp(0.0, 1.0)).radius(2.0).fill(color)))
     });
     let hint = if budget.monthly_usd.is_some() { "New monthly budget, empty for none" } else { "Monthly budget in dollars" };
     let form = row()

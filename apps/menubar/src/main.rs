@@ -40,7 +40,14 @@ fn main() {
         fonts: FONTS,
         families: ("Mona Sans", "Fragment Mono"),
         setup: Some(|state, waker| state.load_logos(waker)),
-        poll: Some(|state, _, _| state.expire(now_ms())),
+        poll: Some(|state, _, tx| {
+            let gone = state.expire(now_ms());
+            if gone {
+                // Time caused it, not the user, and Rune would drop the message at once.
+                tx.animated();
+            }
+            gone
+        }),
         on_key: Some(on_key),
         #[cfg(debug_assertions)]
         scenes: scenes::ALL,

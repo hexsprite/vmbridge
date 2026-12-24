@@ -4,6 +4,7 @@ use ureq::http::Method;
 
 use super::icons;
 use super::kit::{self, BODY, Look, MONO, SMALL, STRONG, TITLE, button, glyph, icon_button, say};
+use super::moves;
 use super::sessions::session_row;
 use crate::format::{ago, count, gigabytes, list as listed, money};
 use crate::model::{Gpu, Overview, Project, Stats, Traffic, Vm, VmState};
@@ -16,23 +17,31 @@ pub fn create(provider: Option<&str>) -> Call {
 pub fn list(state: &State, overview: &Overview, now: i64) -> El {
     let awake = overview.vms.iter().filter(|vm| vm.state.awake()).count();
     let summary = if overview.vms.is_empty() { "No VMs".into() } else { format!("{awake} of {} awake", count(overview.vms.len(), "VM")) };
-    let spent = format!("{} this month", money(overview.budget.spent.amount, overview.budget.spent.partial));
+    let spent = row()
+        .child(moves::rolling(
+            "spent",
+            &money(overview.budget.spent.amount, overview.budget.spent.partial),
+            kit::NUMBERS,
+            kit::muted_text(),
+        ))
+        .child(say(" this month", SMALL, kit::muted_text()));
     let several = overview.providers.len() > 1;
     let ready = overview.providers.iter().any(|provider| provider.setup.state != "building");
     let new = button("new-vm", "New VM", Some(&icons::ADD), Look::Outline, ready && !state.busy(), move |state: &mut State| {
         if several { state.menu = Some(Menu::NewVm) } else { state.call(create(None)) }
     });
-    let head = row()
-        .items_center()
-        .child(col().gap(1.0).child(say(summary, STRONG, kit::foreground())).child(say(spent, SMALL, kit::muted_text())))
-        .child(spacer())
-        .child(new);
+    let head =
+        row().items_center().child(col().gap(1.0).child(say(summary, STRONG, kit::foreground())).child(spent)).child(spacer()).child(new);
     if overview.vms.is_empty() {
         return col().gap(12.0).child(head).child(kit::empty("VMs appear when work starts"));
     }
     let mut vms: Vec<&Vm> = overview.vms.iter().collect();
     vms.sort_by_key(|vm| (rank(vm), std::cmp::Reverse(vm.last_activity_at)));
-    col().gap(12.0).child(head).child(col().gap(8.0).children(vms.into_iter().map(|vm| card(state, overview, vm, now))))
+    col().gap(12.0).child(head).child(
+        col()
+            .gap(8.0)
+            .children(vms.into_iter().enumerate().map(|(index, vm)| moves::arrive(card(state, overview, vm, now), index, state.came))),
+    )
 }
 
 /// What runs or needs a look comes first.
@@ -53,7 +62,25 @@ fn projects<'a>(overview: &'a Overview, vm: &'a Vm) -> impl Iterator<Item = &'a 
 
 fn status(vm: &Vm) -> El {
     let (label, dot, color) = kit::vm_state(vm.state, vm.existing_machine);
-    row().gap(8.0).items_center().child(kit::dot(dot)).child(say(label, BODY, color))
+    let words = moves::swap(&format!("state-{}", vm.id), label, BODY, color);
+    row().gap(8.0).items_center().child(kit::dot(dot)).child(words)
+}
+
+fn name(vm: &Vm, style: rune::tok::TextStyle) -> El {
+    // As wide as its words, or it would stretch while it flies between its card and its page.
+    row()
+        .matched(format!("vm-name-{}", vm.id))
+        .matched_crop()
+        // Room for the page's larger type while it still has the card's width.
+        .pr(14.0)
+        .self_start()
+        .max_w_full()
+        .min_w(0.0)
+        .child(say(&*vm.name, style, kit::foreground()).truncate())
+}
+
+fn logo(state: &State, vm: &Vm, size: f32) -> El {
+    kit::logo(state, &vm.provider, size).matched(format!("vm-logo-{}", vm.id))
 }
 
 /// A VM as the dashboard's canvas draws it.
@@ -65,7 +92,7 @@ fn card(state: &State, overview: &Overview, vm: &Vm, now: i64) -> El {
             .items_center()
             .label(count(sessions, "session"))
             .child(glyph(&icons::MESSAGE, 14.0, kit::faint()))
-            .child(say(sessions.to_string(), SMALL, kit::muted_text()));
+            .child(moves::rolling(&format!("sessions-{}", vm.id), &sessions.to_string(), kit::NUMBERS, kit::muted_text()));
         row().gap(10.0).items_center().child(kit::agents(state, vm.all_sessions().map(|session| session.app))).child(total)
     });
     let top = row()
@@ -74,15 +101,8 @@ fn card(state: &State, overview: &Overview, vm: &Vm, now: i64) -> El {
         .pb(12.0)
         .gap(12.0)
         .items_center()
-        .child(kit::logo(state, &vm.provider, 36.0))
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(1.0)
-                .child(say(&*vm.name, STRONG, kit::foreground()).truncate())
-                .child(say(&*vm.size_label, SMALL, kit::muted_text()).truncate()),
-        )
+        .child(logo(state, vm, 36.0))
+        .child(col().grow(1.0).min_w(0.0).gap(1.0).child(name(vm, STRONG)).child(say(&*vm.size_label, SMALL, kit::muted_text()).truncate()))
         .children(held);
 
     let held: Vec<&Project> = projects(overview, vm).collect();
@@ -125,11 +145,15 @@ fn card(state: &State, overview: &Overview, vm: &Vm, now: i64) -> El {
         .focus_ring(2.0, 0.0, kit::primary().alpha(0.5))
         .cursor(Cursor::Pointer)
         .hover_fill(kit::muted())
+        .press_scale(0.985)
         .opacity(if vm.state == VmState::Sleeping { 0.6 } else { 1.0 })
+        // Slowly, as it falls asleep.
+        .opacity_motion(rune::tok::motion::DRIFT)
         .on_press(move |state: &mut State| state.show_vm(id.clone()))
         .child(top)
         .child(middle)
-        .child(bottom);
+        .child(bottom)
+        .children(state.server().woke(&vm.id).map(moves::sheen));
     if vm.state.settling() { card.border(1.0, kit::primary().alpha(0.6)).border_dash(4.0, 4.0) } else { card.border(1.0, kit::line()) }
 }
 
@@ -165,9 +189,9 @@ pub fn details(state: &State, overview: &Overview, vm: &Vm, now: i64) -> El {
         .gap(10.0)
         .items_center()
         .border_sides([1.0, 0.0, 0.0, 0.0], kit::line())
-        .child(icon_button("vm-back", &icons::BACK, "Back", |state: &mut State| state.vm = None))
-        .child(kit::logo(state, &vm.provider, 32.0))
-        .child(col().grow(1.0).min_w(0.0).gap(1.0).child(say(&*vm.name, TITLE, kit::foreground()).truncate()).child(status(vm)));
+        .child(icon_button("vm-back", &icons::BACK, "Back", |state: &mut State| state.close_vm()))
+        .child(logo(state, vm, 32.0))
+        .child(col().grow(1.0).min_w(0.0).gap(1.0).child(name(vm, TITLE)).child(moves::after(status(vm))));
 
     // In the dashboard's order. What VM Bridge last did goes before the sessions, which can be hundreds.
     let mut body = col().gap(20.0).child(facts(vm, now));

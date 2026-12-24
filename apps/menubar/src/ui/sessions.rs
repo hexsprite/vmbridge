@@ -2,6 +2,7 @@ use rune::{Cursor, El, Tx, col, row, spacer};
 
 use super::icons;
 use super::kit::{self, SMALL, SMALL_STRONG, STRONG, glyph, say};
+use super::moves;
 use crate::format::{ended, lasted};
 use crate::model::{Activity, Overview, PullRequest, Session, SessionState};
 use crate::state::{State, Tab};
@@ -14,9 +15,11 @@ pub fn list(state: &State, overview: &Overview, now: i64) -> El {
     sessions.sort_by_key(|session| (rank(session.activity.state), std::cmp::Reverse(session.activity.since)));
     let running = sessions.iter().take_while(|session| rank(session.activity.state) < 2).count();
     let recent = sessions.split_off(running);
-    let group = |title: &str, sessions: &[Session]| {
+    let group = |title: &str, sessions: &[Session], before: usize| {
         (!sessions.is_empty()).then(|| {
-            let rows = sessions.iter().map(|session| session_row(state, overview, session, now, true));
+            let rows = sessions.iter().enumerate();
+            let rows =
+                rows.map(|(index, session)| moves::arrive(session_row(state, overview, session, now, true), before + index, state.came));
             kit::section(title, Some(say(sessions.len().to_string(), SMALL, kit::muted_text())), col().gap(6.0).children(rows))
         })
     };
@@ -24,7 +27,7 @@ pub fn list(state: &State, overview: &Overview, now: i64) -> El {
         return kit::empty("No sessions yet");
     }
     let idle = sessions.is_empty().then(|| kit::empty("Nothing is running"));
-    col().gap(20.0).children(idle).children(group("Running", &sessions)).children(group("Recent", &recent))
+    col().gap(20.0).children(idle).children(group("Running", &sessions, 0)).children(group("Recent", &recent, sessions.len()))
 }
 
 fn rank(state: SessionState) -> u8 {
@@ -75,6 +78,7 @@ pub fn session_row(state: &State, overview: &Overview, session: &Session, now: i
         .focus_ring(2.0, 0.0, kit::primary().alpha(0.5))
         .cursor(Cursor::Pointer)
         .hover_fill(kit::muted())
+        .press_scale(0.985)
         .on_press(move |state: &mut State| {
             state.show_tab(Tab::Vms);
             state.show_vm(vm.clone());

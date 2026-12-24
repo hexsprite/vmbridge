@@ -4,6 +4,7 @@ mod devices;
 mod icons;
 mod kit;
 pub mod logos;
+pub mod moves;
 mod secrets;
 mod sessions;
 mod settings;
@@ -85,7 +86,9 @@ fn back(state: &mut State, tx: &mut Tx) {
         state.close_env_form();
     } else if state.adding {
         state.adding = false;
-    } else if state.vm.take().is_none() {
+    } else if state.vm.is_some() {
+        state.close_vm();
+    } else {
         tx.close_window();
     }
 }
@@ -129,10 +132,13 @@ fn header(state: &State) -> El {
         .pr(10.0)
         .gap(6.0)
         .items_center()
-        .child(mark)
+        .children((state.overview().is_some() && !state.adding).then(|| mark.matched("bridge")))
         .child(switcher)
         .child(spacer())
-        .children((!state.adding).then(|| row().gap(6.0).items_center().child(kit::dot(color)).child(say(words, SMALL, kit::muted_text()))))
+        .children(
+            (!state.adding)
+                .then(|| row().gap(6.0).items_center().child(kit::dot(color)).child(moves::swap("live", words, SMALL, kit::muted_text()))),
+        )
         .child(icon_button("dashboard", &icons::OPEN, "Open dashboard", open_dashboard))
 }
 
@@ -158,7 +164,7 @@ fn tabs(state: &State) -> El {
             .radius(8.0)
             .fill(kit::accent())
             .absolute(current as f32 * width, 0.0)
-            .motion(motion::SNAPPY),
+            .motion(motion::MORPH),
     );
     for (tab, key, label) in TABS {
         let on = tab == state.tab;
@@ -174,6 +180,7 @@ fn tabs(state: &State) -> El {
                 .focusable(true)
                 .focus_ring(2.0, 0.0, kit::primary().alpha(0.5))
                 .cursor(Cursor::Pointer)
+                .press_scale(0.95)
                 .on_press(move |state: &mut State| state.show_tab(tab))
                 .child(say(label, STRONG, if on { kit::foreground() } else { kit::muted_text() })),
         );
@@ -185,7 +192,7 @@ fn page(state: &State, now: i64) -> El {
     let Some(overview) = state.overview() else { return el() };
     let open = state.vm.as_deref().filter(|_| state.tab == Tab::Vms).and_then(|id| overview.vm(id));
     let (key, content) = match (state.tab, open) {
-        (Tab::Vms, Some(vm)) => return vms::details(state, overview, vm, now),
+        (Tab::Vms, Some(vm)) => return moves::page(vms::details(state, overview, vm, now).key(format!("page-{}", vm.id)), state.came),
         (Tab::Vms, None) => ("vms", vms::list(state, overview, now)),
         (Tab::Sessions, _) => ("sessions", sessions::list(state, overview, now)),
         (Tab::Secrets, _) => ("secrets", secrets::view(state, overview, now)),
@@ -194,7 +201,7 @@ fn page(state: &State, now: i64) -> El {
     };
     // Highlights stay on the first page: elsewhere they would push down what someone came for.
     let highlights = (state.tab == Tab::Vms).then(|| highlights(state, now)).flatten();
-    scroller(key, col().gap(20.0).children(highlights).child(content))
+    moves::page(scroller(key, col().gap(20.0).children(highlights).child(content)), state.came)
 }
 
 /// The scrolling body of a page, under the tabs.
@@ -220,7 +227,7 @@ fn highlights(state: &State, now: i64) -> Option<El> {
             .gap(1.0)
             .child(say(&*notice.title, STRONG, kit::foreground()).wrap())
             .child(say(&*notice.body, SMALL, kit::muted_text()).wrap());
-        banner(kit::primary(), format!("notice-{tag}")).child(words).child(icon_button(
+        moves::joins(banner(kit::primary(), format!("notice-{tag}"))).child(words).child(icon_button(
             format!("dismiss-{tag}"),
             &icons::CLOSE,
             "Dismiss",
@@ -244,7 +251,8 @@ fn banner(color: Color, key: String) -> El {
 
 fn highlight(index: usize, line: Highlight) -> El {
     let color = if line.bad { kit::destructive() } else { kit::warning() };
-    banner(color, format!("highlight-{index}"))
+    moves::joins(banner(color, format!("highlight-{index}")))
+        .press_scale(0.985)
         .role("button")
         .focusable(true)
         .cursor(Cursor::Pointer)
@@ -283,7 +291,7 @@ fn menu_card(state: &State, menu: Menu) -> El {
         .on_escape(|state: &mut State, _: &mut Tx| state.menu = None);
     match menu {
         Menu::Servers => {
-            let mut card = card.anchored("servers", Side::Bottom, Align::Start, 4.0);
+            let mut card = moves::menu(card, 0.12).anchored("servers", Side::Bottom, Align::Start, 4.0);
             for (index, server) in state.servers.iter().enumerate() {
                 let color = if server.status == Status::Online { kit::success() } else { kit::faint() };
                 let waiting = server.highlights(now_ms()).len();
@@ -301,7 +309,7 @@ fn menu_card(state: &State, menu: Menu) -> El {
         }
         Menu::NewVm | Menu::DefaultProvider => {
             let (anchor, align) = if menu == Menu::NewVm { ("new-vm", Align::End) } else { ("default-provider", Align::End) };
-            let mut card = card.anchored(anchor, Side::Bottom, align, 4.0);
+            let mut card = moves::menu(card, 0.88).anchored(anchor, Side::Bottom, align, 4.0);
             for provider in state.overview().into_iter().flat_map(|overview| &overview.providers) {
                 let ready = menu == Menu::DefaultProvider || provider.setup.state != "building";
                 let mut entry = item(
@@ -350,13 +358,18 @@ fn confirm_card(title: &str, words: &str, action: &str) -> El {
                 .child(button("confirm-go", action, None, Look::Destructive, true, |state: &mut State| state.confirmed())),
         )
         .modal(true, |state: &mut State| state.confirm = None);
-    el().key("confirm-scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().fill(Color::BLACK.alpha(0.6)).child(card)
+    el().key("confirm-scrim")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .center()
+        .fill(Color::BLACK.alpha(0.6))
+        .child(moves::lands(card, 8.0))
 }
 
 fn toast_card(words: &str, bad: bool) -> El {
     let (image, color) = if bad { (&icons::ALERT, kit::destructive()) } else { (&icons::TICK, kit::success()) };
     let card = row()
-        .key("toast")
+        // Another message comes in as one, instead of changing the words of the last.
+        .key(format!("toast-{words}"))
         .role("status")
         .max_w(360.0)
         .px(12.0)
@@ -369,7 +382,7 @@ fn toast_card(words: &str, bad: bool) -> El {
         .shadow(6.0, 20.0, Color::BLACK.alpha(0.5))
         .child(glyph(image, 15.0, color))
         .child(say(words, SMALL_STRONG, kit::foreground()).shrink().max_lines(3));
-    row().key("toast-place").pin(Some(0.0), None, Some(0.0), Some(14.0)).justify_center().child(card)
+    row().key("toast-place").pin(Some(0.0), None, Some(0.0), Some(14.0)).justify_center().child(moves::lands(card, 18.0))
 }
 
 #[cfg(test)]

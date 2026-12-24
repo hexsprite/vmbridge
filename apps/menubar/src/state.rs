@@ -12,15 +12,18 @@ use crate::alerts::{self, Goes, Highlight, News};
 use crate::client;
 use crate::format::now_ms;
 use crate::link::{Event, Link};
-use crate::model::{Notice, Overview, Pairing, PairingUrl, Traffic};
+use crate::model::{Notice, Overview, Pairing, PairingUrl, Traffic, Vm};
 use crate::saved::Saved;
 use crate::ui::logos;
+use crate::ui::moves::Came;
 
 /// Where VM Bridge listens unless it is started with --port.
 pub const LOCAL: &str = "http://127.0.0.1:3774";
 
 const LOG_LIMIT: usize = 600;
 const TOAST_MS: i64 = 4_000;
+/// How long after waking a VM's card may still draw the light that crosses it.
+const WOKE_MS: i64 = 3_000;
 /// How long a notice stays at the top of the panel when nothing newer replaces it.
 const NOTICE_MS: i64 = 30 * 60_000;
 
@@ -55,6 +58,8 @@ pub struct Server {
     /// VM Bridge's own notices, newest last, with when they came.
     pub notices: Vec<(i64, Notice)>,
     news: News,
+    /// When each VM woke while the app watched, in ms.
+    woke: HashMap<String, i64>,
     /// Signed out here. What its connection still brings from before is dropped.
     leaving: bool,
     sign_outs: u64,
@@ -73,6 +78,7 @@ impl Server {
             log: Vec::new(),
             notices: Vec::new(),
             news: News::default(),
+            woke: HashMap::new(),
             leaving: false,
             sign_outs: 0,
             link: None,
@@ -90,6 +96,16 @@ impl Server {
 
     pub fn local(&self) -> bool {
         self.origin == LOCAL
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn wake(&mut self, vm: &str) {
+        self.woke.insert(vm.into(), now_ms());
+    }
+
+    /// When the VM woke, if that was just now.
+    pub fn woke(&self, vm: &str) -> Option<i64> {
+        self.woke.get(vm).copied().filter(|at| now_ms() - at < WOKE_MS)
     }
 
     pub fn name(&self) -> &str {
@@ -174,6 +190,8 @@ pub struct State {
     pub tab: Tab,
     /// The VM whose details are open.
     pub vm: Option<String>,
+    /// Where the page shown came from, for how it moves in.
+    pub came: Came,
     /// The VM of a clicked notification, to open once the server's next overview has it.
     awaited: Option<String>,
     /// The form that adds a server is open.
@@ -214,6 +232,7 @@ impl State {
             current,
             tab: Tab::default(),
             vm: None,
+            came: Came::default(),
             awaited: None,
             adding: false,
             address_error: None,
@@ -281,6 +300,10 @@ impl State {
             }
             return;
         }
+        // Rune only animates what the user caused, and lands the rest at once. Here a VM waking is worth seeing.
+        if self.open && shown && !matches!(event, Event::Log(_) | Event::Traffic(_)) {
+            tx.animated();
+        }
         let server = &mut self.servers[index];
         match event {
             Event::SignedOut(reason) => {
@@ -310,6 +333,10 @@ impl State {
                 // VM Bridge says why a VM waits in its own words, just before the overview shows it.
                 let explained = |vm: &str| server.notices.iter().any(|(at, said)| said.tag == vm && now - at < 10_000);
                 let news = server.news.since(server.overview.as_ref(), &overview, explained);
+                let slept =
+                    |vm: &Vm| server.overview.as_ref().and_then(|before| before.vm(&vm.id)).is_some_and(|before| !before.state.awake());
+                let woke: Vec<String> = overview.vms.iter().filter(|vm| vm.state.awake() && slept(vm)).map(|vm| vm.id.clone()).collect();
+                server.woke.extend(woke.into_iter().map(|vm| (vm, now)));
                 if shown && self.vm.as_deref().is_some_and(|id| overview.vm(id).is_none()) {
                     self.vm = None;
                 }
@@ -418,6 +445,10 @@ impl State {
     // Moving around.
 
     pub fn show_tab(&mut self, tab: Tab) {
+        self.came = match (tab as i8 - self.tab as i8).signum() {
+            0 => Came::Back,
+            side => Came::Tab(side.into()),
+        };
         self.tab = tab;
         self.vm = None;
         self.awaited = None;
@@ -432,6 +463,12 @@ impl State {
             self.quietly(Call { method: Method::GET, path: format!("/vms/{id}/stats"), body: None, done: None });
         }
         self.vm = Some(id);
+        self.came = Came::Into;
+    }
+
+    pub fn close_vm(&mut self) {
+        self.vm = None;
+        self.came = Came::Back;
     }
 
     pub fn follow(&mut self, highlight: &Highlight) {

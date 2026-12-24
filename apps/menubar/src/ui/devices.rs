@@ -2,6 +2,7 @@ use rune::{El, Tx, col, el, row};
 
 use super::icons;
 use super::kit::{self, BODY, Look, MONO, SMALL, STRONG, button, field, glyph, icon_button, say};
+use super::moves;
 use crate::alerts::failing;
 use crate::format::{ago, clock};
 use crate::model::{Device, Overview, PairingUrl};
@@ -41,7 +42,7 @@ fn line(device: &Device, failing: Option<&str>, now: i64) -> El {
         .child(name)
         .child(say(seen, SMALL, kit::muted_text()).truncate())
         .children(failing.map(|reason| say(format!("Its requests are failing: {reason}"), SMALL, kit::destructive()).max_lines(2)));
-    row()
+    moves::joins(row())
         .key(format!("device-{}", device.id))
         .pl(12.0)
         .pr(8.0)
@@ -85,7 +86,8 @@ fn paired(link: &PairingUrl) -> El {
         state.say("Link copied", false);
     });
     let address = link.url.split('#').next().unwrap_or_default().to_owned();
-    col()
+    moves::joins(col())
+        .key("pairing")
         .padding(12.0)
         .gap(10.0)
         .radius(10.0)

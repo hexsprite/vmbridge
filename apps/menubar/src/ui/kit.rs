@@ -1,10 +1,11 @@
 //! The dashboard's look in Rune: its colors, type and small components (apps/web/src/styles.css and components/ui).
 
 use rune::tok::{TextStyle, motion};
-use rune::{Color, Cursor, El, Icon, Image, SurfaceFit, TextEdit, Tx, col, el, icon, row, spacer, text, text_input};
+use rune::{Color, Cursor, El, Icon, Image, SurfaceFit, TextEdit, Transition, Tx, col, el, icon, row, spacer, text, text_input};
 
 use super::icons;
 use super::logos;
+use super::moves;
 use crate::model::{App, ProjectIcon, SessionAgent, SessionState, VmState};
 use crate::state::State;
 
@@ -88,7 +89,7 @@ pub fn button<M>(
     if !on {
         return button.disabled(true).opacity(0.5);
     }
-    button.focusable(true).cursor(Cursor::Pointer).hover_fill(hover).on_press(press)
+    button.focusable(true).cursor(Cursor::Pointer).hover_fill(hover).press_scale(0.96).on_press(press)
 }
 
 pub fn icon_button<M>(key: impl Into<String>, image: &'static Icon, label: &str, press: impl rune::IntoPressHandler<M>) -> El {
@@ -103,6 +104,7 @@ pub fn icon_button<M>(key: impl Into<String>, image: &'static Icon, label: &str,
         .focus_ring(2.0, 0.0, primary().alpha(0.5))
         .cursor(Cursor::Pointer)
         .hover_fill(accent())
+        .press_scale(0.88)
         .on_press(press)
         .child(glyph(image, 16.0, muted_text()))
 }
@@ -119,7 +121,8 @@ pub fn switch(key: &'static str, label: &str, on: bool, flip: impl Fn(&mut State
         .size(32.0, 18.0)
         .radius(9.0)
         .fill(if on { primary() } else { input_line() })
-        .motion(motion::SNAPPY)
+        .motion(motion::MORPH)
+        .press_scale(0.94)
         .on_press(flip)
         .child(knob)
 }
@@ -205,14 +208,17 @@ pub fn entry(title: impl Into<String>, detail: Option<El>, control: El) -> El {
 pub fn private(state: &State, value: &str) -> El {
     let shown = state.revealed.contains(value);
     let label = if shown { "Hide" } else { "Show" };
-    let words = if shown { value } else { "••••••••" };
+    // Comes into focus, as the dashboard's unblurs.
+    let words = say(if shown { value } else { "••••••••" }, SMALL, muted_text())
+        .key(if shown { "shown" } else { "hidden" })
+        .truncate()
+        .transition(Transition::blur_replace());
     let value = value.to_owned();
-    say(words, SMALL, muted_text())
+    row()
         .role("button")
         .label(label)
         .help(label)
         .shrink()
-        .truncate()
         .radius(4.0)
         .focusable(true)
         .focus_ring(2.0, 1.0, primary().alpha(0.5))
@@ -222,6 +228,7 @@ pub fn private(state: &State, value: &str) -> El {
                 state.revealed.insert(value.clone());
             }
         })
+        .child(words)
 }
 
 pub fn empty(words: &str) -> El {
@@ -248,8 +255,9 @@ pub fn meter(label: &str, value: String, share: f32, high: bool) -> El {
     } else {
         success()
     };
-    let words = row().justify_between().items_center().child(say(label, BODY, muted_text())).child(say(value, MONO, foreground()));
-    let bar = el().h(4.0).w_full().radius(2.0).fill(accent()).child(el().h(4.0).w_frac(share).radius(2.0).fill(color));
+    let value = moves::rolling(&format!("meter-{label}"), &value, MONO, foreground());
+    let words = row().justify_between().items_center().child(say(label, BODY, muted_text())).child(value);
+    let bar = el().h(4.0).w_full().radius(2.0).fill(accent()).child(moves::fill(el().h(4.0).w_frac(share).radius(2.0).fill(color)));
     col().gap(6.0).child(words).child(bar)
 }
 

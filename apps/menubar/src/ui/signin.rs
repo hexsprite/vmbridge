@@ -3,7 +3,7 @@
 use rune::{Color, El, Tx, col, el, row, spacer};
 
 use super::kit::{self, BODY, Look, SMALL, TITLE, button, field, glyph, say};
-use super::{icons, open_dashboard};
+use super::{icons, moves, open_dashboard};
 use crate::client::unencrypted;
 use crate::state::{State, Status};
 
@@ -34,7 +34,8 @@ pub fn view(state: &State) -> El {
 }
 
 fn screen(title: &str, words: Option<&str>) -> El {
-    let mark = el().size(48.0, 48.0).center().radius(13.5).fill(Color::WHITE).child(glyph(&icons::BRIDGE, 48.0, Color::BLACK));
+    let mark =
+        el().size(48.0, 48.0).center().radius(13.5).fill(Color::WHITE).child(glyph(&icons::BRIDGE, 48.0, Color::BLACK)).matched("bridge");
     let words = words.map(|words| say(words, BODY, kit::muted_text()).wrap().align(rune::Align::Center));
     let head = col().gap(6.0).items_center().child(say(title, TITLE, kit::foreground()).wrap().align(rune::Align::Center)).children(words);
     col().gap(20.0).child(row().justify_center().child(mark)).child(head)
@@ -56,7 +57,7 @@ fn password(state: &State, reason: Option<&str>) -> El {
     let mut form = col()
         .gap(10.0)
         .child(input)
-        .children(reason.map(|reason| say(reason, SMALL, kit::destructive()).wrap()))
+        .children(reason.map(|reason| moves::joins(say(reason, SMALL, kit::destructive()).wrap().key("reason"))))
         .child(button("sign-in", label, None, Look::Primary, typed && !state.signing_in, |state: &mut State| state.sign_in()).h(34.0));
     if unencrypted(&server.origin) {
         form = form.child(say("This connection is not encrypted.", SMALL, kit::warning()).align(rune::Align::Center));
@@ -82,7 +83,7 @@ fn address(state: &State, title: &str, words: &str) -> El {
     let mut form = col()
         .gap(10.0)
         .child(input)
-        .children(error.map(|error| say(error, SMALL, kit::destructive()).wrap()))
+        .children(error.map(|error| moves::joins(say(error, SMALL, kit::destructive()).wrap().key("reason"))))
         .child(button("connect", "Connect", None, Look::Primary, typed, |state: &mut State| state.add_server()).h(34.0));
     if state.adding {
         form = form.child(button("adding-cancel", "Cancel", None, Look::Ghost, true, |state: &mut State| state.adding = false));
