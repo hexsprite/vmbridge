@@ -14,6 +14,7 @@ import { Clones } from "../src/gateway/clones.ts";
 import { FileTrees } from "../src/gateway/files.ts";
 import { Hub } from "../src/gateway/hub.ts";
 import { Rpc, type RpcClient } from "../src/gateway/rpc.ts";
+import { projectRoot } from "../src/gateway/paths.ts";
 import { threadStamp } from "../src/gateway/saved.ts";
 import type { Projection, Shell, Wire } from "../src/gateway/types.ts";
 import { SandboxError } from "@opencoredev/sandbox-sdk";
@@ -2264,6 +2265,148 @@ describe("setting up a new VM", () => {
     expect(server.starts).toBe(1);
     expect(events).toEqual(["create", "wake", "sleep"]);
     expect(fleet.machineReady(store.vms()[0]!.id)).toBe(false);
+  });
+});
+
+describe("the branches a clone leaves for later", () => {
+  const url = "https://github.com/acme/app.git";
+
+  /**
+   * A project whose clone brought one branch. The fetch of the rest waits for `rest`, unless the VM stops it. `named`
+   * holds each other thing fetched first, answered with `answer`.
+   */
+  function partly() {
+    const context = idleFleet();
+    const { store, box, fleet, hub, traffic, t3 } = context;
+    store.insertProject({ id: "p1", url, branch: null, title: "app", createdAt: 0 });
+    const state = { rest: gate(), fails: false, rests: 0, answer: "", left: false, named: [] as string[] };
+    const run = box.run.bind(box);
+    box.run = (async (command: string, options?: { stdin?: string; signal?: AbortSignal }) => {
+      const program = options?.stdin ?? command;
+      if (program.includes("git clone")) return (state.left = true), ok("partial\n");
+      if (program.includes("git pack-refs")) {
+        state.rests++;
+        await state.rest.promise;
+        if (state.fails) return failed;
+        return (state.left = false), ok();
+      }
+      const ref = /^ref='(.+)'$/m.exec(program)?.[1];
+      if (ref) return state.named.push(ref), ok(state.answer);
+      const result = await run(command, options);
+      return program.includes("setup.sh") && state.left ? ok(`${result.stdout}\npartial ${btoa("app/.git/vmbridge-partial\n")}`) : result;
+    }) as typeof box.run;
+    const remote = { refs: async () => ({ refs: [{ name: "origin/feat/x" }], nextCursor: null, totalCount: 1 }) };
+    const rpc = new Rpc(hub, new Clones(hub), remote as never, traffic, () => false);
+    const sent = new Map<number, Wire>();
+    const client: RpcClient = { clientId: "device", cancels: new Map(), open: () => true, send: (frame) => void sent.set(Number(frame.requestId ?? frame.id), frame.exit as Wire) };
+    const request = async (id: number, tag: string, payload: Wire) => {
+      await rpc.handle(client, { _tag: "Request", id, tag, payload });
+      return sent.get(id);
+    };
+    const forwarded: string[] = [];
+    t3.state.answer = (tag) => {
+      forwarded.push(tag);
+      return tag.toLowerCase().includes("subscribe") ? open : {};
+    };
+    let id = 0;
+    const launch = (workspaceStrategy: Wire) => request(++id, "orchestration.launchThread", { commandId: `c${id}`, projectId: "p1", threadId: `t-${id}`, workspaceStrategy });
+    return { ...context, state, request, forwarded, launch, launched: () => forwarded.filter((tag) => tag === "orchestration.launchThread").length };
+  }
+
+  test("come in the background, which keeps the VM awake until they are there", async () => {
+    const { fleet, hub, state, events } = partly();
+    const vmId = await fleet.place("p1");
+    expect([state.rests, fleet.partialClone(vmId, "/workspace/app"), fleet.leased(vmId)]).toEqual([1, true, true]);
+    await hub.sweep(Date.now() + 24 * 60 * 60_000);
+    expect(events).not.toContain("sleep");
+    state.rest.release();
+    await until(() => !fleet.leased(vmId));
+    expect(fleet.partialClone(vmId, "/workspace/app")).toBe(false);
+    await hub.sweep(Date.now() + 24 * 60 * 60_000);
+    expect(events).toContain("sleep");
+  });
+
+  test("a thread from one of them has it fetched first, before T3 is asked, and later ones ask for nothing", async () => {
+    const { state, launch, launched } = partly();
+    await launch({ type: "worktree", baseRef: "HEAD" });
+    await until(() => launched() === 1);
+    expect(state.named).toEqual([]);
+    await launch({ type: "worktree", baseRef: "origin/feat/x" });
+    await launch({ type: "worktree", baseRef: "v2", startFromOrigin: true });
+    await until(() => launched() === 3);
+    expect(state.named).toEqual(["origin/feat/x", "v2"]);
+
+    state.answer = "wait";
+    const waiting = launch({ type: "root", branch: "1a2b3c4" });
+    await until(() => state.named.length === 3);
+    await Bun.sleep(10);
+    expect(launched()).toBe(3);
+    state.rest.release();
+    await waiting;
+    await until(() => launched() === 4);
+    await launch({ type: "worktree", baseRef: "origin/feat/y" });
+    expect(state.named).toHaveLength(3);
+  });
+
+  test("a thread that needs them all fails when they cannot be fetched, and works once they can", async () => {
+    const { state, launch, launched, recorded } = partly();
+    state.fails = true;
+    state.answer = "wait";
+    state.rest.release();
+    expect(JSON.stringify(await launch({ type: "worktree", baseRef: "1a2b3c4" }))).toContain("Could not fetch the repository's other branches.");
+    expect([state.rests, launched()]).toEqual([2, 0]);
+    expect(recorded.filter((event) => event.operation === "fetch other branches")).toHaveLength(2);
+    state.fails = false;
+    await launch({ type: "worktree", baseRef: "1a2b3c4" });
+    await until(() => launched() === 1);
+  });
+
+  test("one cut short by a sleep goes on when the VM wakes, and by a restart of VM Bridge when it connects", async () => {
+    const { fleet, newFleet, state } = partly();
+    const vmId = await fleet.place("p1");
+    state.fails = true;
+    state.rest.release();
+    await until(() => !fleet.leased(vmId));
+    await fleet.sleep(vmId);
+    await fleet.ensure(vmId);
+    expect([state.rests, fleet.partialClone(vmId, "/workspace/app")]).toEqual([2, true]);
+    fleet.close();
+
+    state.fails = false;
+    const next = newFleet();
+    await next.ensure(vmId);
+    await until(() => state.rests === 3 && !next.leased(vmId));
+    expect(next.partialClone(vmId, "/workspace/app")).toBe(false);
+    await next.sleep(vmId);
+    await next.ensure(vmId);
+    expect(state.rests).toBe(3);
+  });
+
+  test("the branch list comes from the remote until they are there, then from the VM", async () => {
+    const { fleet, hub, state, request, forwarded } = partly();
+    const vmId = await fleet.place("p1");
+    const list = (id: number) => request(id, "vcs.listRefs", { cwd: projectRoot(hub.store.project("p1")!), limit: 50 });
+    expect(JSON.stringify(await list(101))).toContain("origin/feat/x");
+    expect(forwarded).not.toContain("vcs.listRefs");
+    state.rest.release();
+    await until(() => !fleet.partialClone(vmId, "/workspace/app"));
+    await list(102);
+    await until(() => forwarded.includes("vcs.listRefs"));
+  });
+
+  test("an OpenCode worktree fetches only the branch it starts from", async () => {
+    const { fleet, state, box } = partly();
+    const vmId = await fleet.place("p1");
+    const programs: string[] = [];
+    const run = box.run.bind(box);
+    box.run = (async (command: string, options?: { stdin?: string }) => (programs.push(options?.stdin ?? ""), run(command, options))) as typeof box.run;
+    await fleet.worktree(vmId, "p1", "feat/x");
+    await fleet.worktree(vmId, "p1", null);
+    expect(state.named).toEqual(["origin/feat/x", "origin/HEAD"]);
+    expect(programs.filter((program) => program.includes("git worktree add"))).toHaveLength(2);
+    for (const program of programs.filter((program) => program.includes("git worktree add"))) {
+      expect(program).toContain("[ -e .git/vmbridge-partial ] || git fetch --quiet origin");
+    }
   });
 });
 

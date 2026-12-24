@@ -1648,6 +1648,16 @@ export class Hub extends EventEmitter<HubEvents> {
     return holders;
   }
 
+  /** Fetches the branch, tag or commit a request starts from, when its VM's new checkout lacks it still (see `Fleet.fetchRef`). */
+  async fetchBase(vmId: string, tag: string, payload: Wire) {
+    const strategy = payload.workspaceStrategy as Wire | undefined;
+    const named = tag === "vcs.switchRef" || tag === "vcs.createWorktree" ? payload.refName : strategy?.type === "root" ? strategy.branch : strategy?.baseRef;
+    const ref = str(named);
+    const project = ref ? this.targets(payload).projects[0] : undefined;
+    const path = project?.vms.find((entry) => entry.vmId === vmId)?.checkoutPath;
+    if (ref && path) await this.fleet.fetchRef(vmId, path, ref);
+  }
+
   /** The VMs a new thread starting from `branch` must go to, when only some of the project's VMs have it. */
   private async branchHolders(projectId: string, branch: string | undefined) {
     return branch ? (await this.sparseBranches(projectId)).get(branch) : undefined;

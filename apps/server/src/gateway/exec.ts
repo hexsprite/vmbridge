@@ -207,6 +207,9 @@ export class Commands {
       checkout = await fleet.cloneAside(vmId, remote, signal);
     } else checkout = this.clones.find(remote)?.vms.find((entry) => entry.vmId === vmId)?.checkoutPath;
     if (!checkout) throw new Error("The repository was removed from the VM meanwhile.");
+    // The command may use any branch or tag.
+    await fleet.wholeClone(vmId, checkout);
+    signal.throwIfAborted();
     send({ step: "Making a checkout" });
     const { name, path, base } = await fleet.worktreeOf(vmId, checkout, branch);
     if (base !== branch) send({ notice: branch ? `origin has no branch ${branch}, so this runs on ${base}.` : `This repository is on no branch here, so this runs on ${base}.` });

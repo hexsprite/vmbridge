@@ -41,7 +41,7 @@ import {
   type WorktreeState,
 } from "./vm/opencode.ts";
 import { syncSkills } from "./vm/skills.ts";
-import { checkoutRoot, clearCaches, cloneProgram, credentialsFingerprint, prepareVm, quote, readCodexAuth, root, runProgram, resolveT3Version, startT3, t3Port, writeCodexAuth, writeCredentials, type VmCredentials } from "./vm/runtime.ts";
+import { checkoutRoot, clearCaches, cloneProgram, credentialsFingerprint, fetchRefProgram, fetchRestProgram, partialClone, prepareVm, quote, readCodexAuth, resolveT3Version, root, runProgram, startT3, t3Port, writeCodexAuth, writeCredentials, type VmCredentials } from "./vm/runtime.ts";
 
 type FleetEvents = {
   /** The VM can serve OpenCode, even if T3 has not connected yet. */
@@ -166,8 +166,8 @@ interface Wake {
   promise: Promise<Backend>;
   /** The VM has its tools and sign-ins, so a repository can be cloned while its skills go over and T3 starts. */
   cloneable: PromiseWithResolvers<void>;
-  /** Clones running beside the wake. */
-  clones: Set<Promise<void>>;
+  /** Clones, and fetches of what they left out, running beside the wake. */
+  clones: Set<Promise<unknown>>;
   /** Aborted when the wake fails, which stops its clones before the VM goes back to sleep. */
   failed: AbortController;
   /** OpenCode can use the VM before T3 starts. */
@@ -222,6 +222,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
   private readonly placing = new Map<string, Promise<string>>();
   private readonly locks = new Map<string, Promise<unknown>>();
   private readonly leases = new Map<string, number>();
+  /** Checkouts still without their repository's other branches, by `vmId:path`, with whether the last fetch got them. */
+  private readonly partial = new Map<string, Promise<boolean>>();
   /** Checkout folders picked for a clone not recorded yet, as `vmId:path` (see `reserveCheckout`). */
   private readonly checkoutsInFlight = new Set<string>();
   private readonly drivers = new Map<ProviderId, { signature: string; driver: Driver }>();
@@ -1032,6 +1034,9 @@ export class Fleet extends EventEmitter<FleetEvents> {
     if (codexAuth) this.codexGiven.set(box, codexAuth);
     signal?.throwIfAborted();
     wake?.cloneable.resolve();
+    // The VM knows best which of its checkouts still lack branches.
+    for (const key of this.partial.keys()) if (key.startsWith(`${vm.id}:`)) this.partial.delete(key);
+    for (const path of setup.partialClones) void this.fetchRest(vm.id, path, wake);
     // Before T3 starts, so no agent on a woken VM runs with old skills: T3 goes on by itself with turns a stop cut short
     // and with automations that are due. Where it never ran it has none, so there it starts beside them, below.
     const firstStart = vm.lastConnectedAt === null;
@@ -1928,6 +1933,9 @@ export class Fleet extends EventEmitter<FleetEvents> {
       if (!this.project(projectId).vms.some((entry) => entry.vmId === vmId)) this.store.addProjectVm(projectId, vmId);
       await this.setUp(vmId, projectId, () => {});
     });
+    // A thread moving here can build on any branch.
+    const path = this.project(projectId).vms.find((entry) => entry.vmId === vmId)?.checkoutPath;
+    if (path) await this.wholeClone(vmId, path);
   }
 
   /**
@@ -1970,7 +1978,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       const stops = [signal, wake?.failed.signal].filter((stop) => stop !== undefined);
       const cloning = this.clone(vmId, project, checkoutPath, stops.length ? AbortSignal.any(stops) : undefined);
       wake?.clones.add(cloning);
-      await cloning;
+      if (await cloning) void this.fetchRest(vmId, checkoutPath, wake);
       signal?.throwIfAborted();
       if (waking) {
         progress("Registering the project with T3");
@@ -2055,6 +2063,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
     const named = base ? `git rev-parse --verify --quiet ${quote(`refs/remotes/origin/${base}`)} >/dev/null && base=${quote(base)}` : "";
     const release = this.lease(vmId);
     try {
+      await this.fetchRef(vmId, checkout, `origin/${base ?? "HEAD"}`);
       // Several can be made at once. Of two fetches git fails the one that finds a branch already moved, and again it
       // works. Neither may note in the repository's config what its branch follows, as only one could write there.
       const used = await runProgram(
@@ -2062,7 +2071,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
         `. ${checkoutRoot}/.vmbridge/env
 cd ${quote(checkout)}
 export GIT_TERMINAL_PROMPT=0
-git fetch --quiet origin 2>/dev/null || git fetch --quiet origin
+[ -e ${partialClone} ] || git fetch --quiet origin 2>/dev/null || git fetch --quiet origin
 base=""
 ${named}
 [ -n "$base" ] || base="$(git symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's|^origin/||')"
@@ -2232,11 +2241,63 @@ printf '%s' "$base"`,
   /** Clones a repository onto a VM without adding it to the project's VMs, so no thread is placed there. Answers its folder. */
   async cloneAside(vmId: string, url: string, signal?: AbortSignal) {
     const path = `${checkoutRoot}/${repoName(url)}`;
-    await this.clone(vmId, { url, branch: null }, path, signal);
+    if (await this.clone(vmId, { url, branch: null }, path, signal)) void this.fetchRest(vmId, path);
     return path;
   }
 
-  /** Clones the project into `path` (see `cloneProgram`). */
+  /** Whether a checkout still lacks its repository's other branches. */
+  partialClone(vmId: string, path: string) {
+    return this.partial.has(`${vmId}:${path}`);
+  }
+
+  /**
+   * Fetches the branches and tags a clone left out, in the background, keeping the VM awake until it is done. One that
+   * fails is on record, and tried again by `wholeClone`, or as the VM next connects. Answers whether it worked.
+   */
+  private fetchRest(vmId: string, path: string, wake?: Wake) {
+    const key = `${vmId}:${path}`;
+    const box = this.boxes.get(vmId);
+    if (!box) return Promise.resolve(false);
+    const failed = wake?.failed.signal;
+    const release = this.lease(vmId, { touch: false });
+    failed?.addEventListener("abort", release, { once: true });
+    const fetching = runProgram(box, `. ${root}/env\n${fetchRestProgram(path)}`, "Fetching the other branches", 10 * 60_000, failed)
+      .then(
+        () => {
+          this.partial.delete(key);
+          return true;
+        },
+        (error: unknown) => {
+          if (!failed?.aborted) this.failed("fetch other branches", error, { vmId, provider: this.store.vm(vmId)?.provider });
+          return false;
+        },
+      )
+      .finally(release);
+    this.partial.set(key, fetching);
+    wake?.clones.add(fetching);
+    return fetching;
+  }
+
+  /** Waits until a checkout has every branch of its repository, for what cannot tell which one it needs. */
+  async wholeClone(vmId: string, path: string) {
+    const rest = this.partial.get(`${vmId}:${path}`);
+    if (!rest || (await rest) || (await this.fetchRest(vmId, path))) return;
+    throw new Error("Could not fetch the repository's other branches. Try again.");
+  }
+
+  /**
+   * Makes sure a checkout whose other branches are still on their way has `ref`, the branch, tag or commit a thread
+   * starts from, by fetching it first. T3 would start the thread from the default branch without it.
+   */
+  async fetchRef(vmId: string, path: string, ref: string) {
+    const box = this.boxes.get(vmId);
+    // What the clone checked out is there.
+    if (!box || !this.partialClone(vmId, path) || ref === "HEAD") return;
+    const answer = await runProgram(box, `. ${root}/env\n${fetchRefProgram(path, ref)}`, `Fetching ${ref}`, 10 * 60_000);
+    if (answer.trim() === "wait") await this.wholeClone(vmId, path);
+  }
+
+  /** Clones the project into `path` (see `cloneProgram`). Answers whether its other branches are still to fetch. */
   private async clone(vmId: string, project: Pick<ProjectRow, "url" | "branch">, path: string, signal?: AbortSignal) {
     signal?.throwIfAborted();
     const box = this.boxes.get(vmId);
@@ -2246,7 +2307,7 @@ printf '%s' "$base"`,
     try {
       const result = await box.run(command, { timeoutMs: 10 * 60_000, signal });
       signal?.throwIfAborted();
-      if (result.ok) return;
+      if (result.ok) return result.stdout.trim() === "partial";
       const output = result.stderr.slice(-400);
       if (/not found|could not read|authentication|403|404/i.test(output)) {
         throw new Error("The VM could not read this repository. Check GitHub access in the VM Bridge dashboard.");

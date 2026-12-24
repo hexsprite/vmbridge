@@ -15,6 +15,9 @@ export const checkoutRoot = "/workspace";
 /** `value` as one word for any POSIX shell, whatever it holds. A shell word cannot hold a NUL byte. */
 export const quote = (value: string) => `'${value.replaceAll("'", `'\\''`)}'`;
 
+/** In a checkout that still lacks its repository's other branches and tags (see `fetchRestProgram`). */
+export const partialClone = ".git/vmbridge-partial";
+
 /**
  * Kills a command that is still running, with everything it started. `tag` is a name of its own in the command's line,
  * and the command must lead its process group, as GNU `timeout` does, so the negative PID reaches its children.
@@ -27,6 +30,10 @@ export function killTagged(tag: string) {
 }
 
 /**
+ * Clones one branch, `branch` or the default one, with its whole history: a repository's other branches can take longer
+ * than everything else a new thread waits for. Prints "partial" when `fetchRestProgram` has yet to fetch those. Any
+ * `git fetch` gets them too, as the clone is set to fetch every branch.
+ *
  * Each attempt has its own staging folder. Rename instead of moving into a directory a late attempt
  * may have created meanwhile. Exits 3 when `path` holds another repository.
  */
@@ -37,8 +44,54 @@ else
   staging=${quote(staging)}
   mkdir -m 700 -- "$staging"
   trap 'rm -rf "$staging"' EXIT
-  GIT_TERMINAL_PROMPT=0 git clone ${branch ? `--branch ${quote(branch)} ` : ""}-- ${quote(url)} "$staging/repository"
+  GIT_TERMINAL_PROMPT=0 git clone --single-branch ${branch ? `--branch ${quote(branch)} ` : ""}-- ${quote(url)} "$staging/repository"
+  git -C "$staging/repository" config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'
+  touch "$staging/repository/${partialClone}"
   node -e 'require("node:fs").renameSync(process.argv[1], process.argv[2])' "$staging/repository" ${quote(path)}
+fi
+[ ! -e ${quote(`${path}/${partialClone}`)} ] || echo partial`;
+}
+
+/**
+ * Fetches every branch and tag a clone left out, and notes origin's default branch, as a whole clone does. It waits for
+ * a run still going from before VM Bridge restarted. Agents may be working, so it makes way for them and leaves alone
+ * FETCH_HEAD, which a `git pull` reads. The second try is for an older git without that option, and for a branch that
+ * someone else fetched at the same moment, which fails the first.
+ */
+export function fetchRestProgram(path: string) {
+  return `cd ${quote(path)}
+exec 9<.git
+! command -v flock >/dev/null || flock 9
+[ -e ${partialClone} ] || exit 0
+export GIT_TERMINAL_PROMPT=0
+nice git fetch --quiet --tags --no-write-fetch-head origin || nice git fetch --quiet --tags origin
+git symbolic-ref --quiet refs/remotes/origin/HEAD >/dev/null || git remote set-head origin --auto >/dev/null 2>&1 || true
+git pack-refs --all
+rm -f ${partialClone}`;
+}
+
+/**
+ * Fetches `ref`, a branch, tag or whole commit ID, into a checkout that lacks it. Prints "wait" when only having every
+ * branch can tell what it is, such as a shortened commit ID, and nothing once there is no more to fetch for it.
+ */
+export function fetchRefProgram(path: string, ref: string) {
+  return `cd ${quote(path)}
+ref=${quote(ref)}
+has() { git rev-parse --verify --quiet "$1^{commit}" >/dev/null; }
+! has "$ref" || exit 0
+export GIT_TERMINAL_PROMPT=0
+name="\${ref#refs/remotes/}"
+name="\${name#origin/}"
+name="\${name#refs/heads/}"
+name="\${name#refs/tags/}"
+found="$(git ls-remote origin "refs/heads/$name" "refs/tags/$name" | cut -f2)"
+# A fetch that loses the race for the same ref to the one of every branch fails, but then the ref is there.
+if grep -qxF "refs/heads/$name" <<< "$found"; then
+  git fetch --quiet --no-tags origin "+refs/heads/$name:refs/remotes/origin/$name" || has "refs/remotes/origin/$name"
+elif grep -qxF "refs/tags/$name" <<< "$found"; then
+  git fetch --quiet --no-tags origin "refs/tags/$name:refs/tags/$name" || has "refs/tags/$name"
+elif [[ "$ref" == origin/HEAD || ( "$ref" != origin/* && "$ref" != refs/* ) ]]; then
+  { [[ "$ref" =~ ^[0-9a-f]{40}$ ]] && git fetch --quiet --no-tags origin "$ref" 2>/dev/null; } || echo wait
 fi`;
 }
 
@@ -593,6 +646,8 @@ export interface PreparedVm {
   codexAuth: string | null;
   /** The VM's skills manifest, or null when it has none. */
   skillsManifest: string | null;
+  /** Checkouts whose other branches were still being fetched when something, such as a sleep, stopped that. */
+  partialClones: string[];
   t3: T3Status;
 }
 
@@ -636,6 +691,7 @@ export async function prepareVm(box: Box, t3Version: string, credentials: VmCred
   }
   lines.push(
     `[ ! -f ${root}/skills.json ] || echo "skills $(base64 < ${root}/skills.json | tr -d '\\n')"`,
+    `partial="$(cd ${checkoutRoot} && ls -d */${partialClone} 2>/dev/null | base64 | tr -d '\\n' || true)"; [ -z "$partial" ] || echo "partial $partial"`,
     `if answer="$(node -e ${quote(probeScript)})"; then echo "t3 $(printf '%s' "$answer" | base64 | tr -d '\\n')"; fi`,
     `[ ! -f ${startedCredentialsPath} ] || echo "started $(cat ${startedCredentialsPath})"`,
     `[ ! -f ${startedVersionPath} ] || echo "version $(cat ${startedVersionPath})"`,
@@ -656,6 +712,7 @@ export async function prepareVm(box: Box, t3Version: string, credentials: VmCred
   return {
     codexAuth,
     skillsManifest: decoded("skills"),
+    partialClones: (decoded("partial") ?? "").split("\n").filter(Boolean).map((marker) => `${checkoutRoot}/${marker.slice(0, -partialClone.length - 1)}`),
     t3: { descriptor: decoded("t3"), credentials: report.get("started") ?? null, version: report.get("version") ?? null },
   };
 }

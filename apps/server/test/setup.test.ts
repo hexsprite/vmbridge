@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Box } from "../src/providers/index.ts";
 import agents from "../src/vm/agents/package.json" with { type: "json" };
-import { clearCaches, prepareBase, prepareVm, removeOldT3, settledRelease, setupStamp, startT3, t3Port, type VmCredentials } from "../src/vm/runtime.ts";
+import { clearCaches, partialClone, prepareBase, prepareVm, removeOldT3, settledRelease, setupStamp, startT3, t3Port, type VmCredentials } from "../src/vm/runtime.ts";
 
 // A curl that logs every URL and answers only GitHub CLI release downloads, with a fake gh of the asked version,
 // and only when GH_DOWNLOADS is set, and nodejs.org from the folder NODE_DIST. Everything else fails, as GitHub's API
@@ -297,6 +297,9 @@ describe("VM setup", () => {
     writeFileSync(vmFile("t3/credentials"), "fingerprint");
     writeFileSync(vmFile("t3/version"), "1.0.0\n");
     writeFileSync(vmFile("skills.json"), '{"fingerprint":"f1","skills":{}}');
+    // A whole checkout, and one whose other branches were still being fetched.
+    for (const name of ["web", "app"]) mkdirSync(join(dir, name, ".git"), { recursive: true });
+    writeFileSync(join(dir, "app", partialClone), "");
     runs = [];
 
     const prepared = await prepareVm(box, "1.0.0", credentials, "fingerprint");
@@ -308,6 +311,7 @@ describe("VM setup", () => {
     expect(prepared).toEqual({
       codexAuth: null,
       skillsManifest: '{"fingerprint":"f1","skills":{}}',
+      partialClones: ["/workspace/app"],
       t3: { descriptor: '{"orchestrationProtocolVersion":2}', credentials: "fingerprint", version: "1.0.0" },
     });
   });

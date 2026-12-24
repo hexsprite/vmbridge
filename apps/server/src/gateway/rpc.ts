@@ -743,7 +743,9 @@ export class Rpc {
     const project = projectForPath(cwd, this.hub.projects());
     if (project) {
       const primary = primaryVm(project);
-      if (primary?.checkoutPath && this.hub.fleet.backend(primary.vmId)) return undefined;
+      // While its other branches are still being fetched, only the remote can list them.
+      const listing = call.tag === "vcs.listRefs" && primary?.checkoutPath && this.hub.fleet.partialClone(primary.vmId, primary.checkoutPath);
+      if (primary?.checkoutPath && this.hub.fleet.backend(primary.vmId) && !listing) return undefined;
       return { project, cwd, branch: project.branch };
     }
     const vmId = vmForPath(cwd);
@@ -1795,6 +1797,8 @@ export class Rpc {
       progress("Preparing the workspace");
       let outgoing = routed.payload;
       if (mutating) {
+        await this.hub.fetchBase(vmId, tag, payload);
+        check();
         outgoing = await this.hub.attachments.handOver(routed.payload, vmId, backend, signal);
         check();
         await this.hub.afterHeld(vmId, payload, signal);
