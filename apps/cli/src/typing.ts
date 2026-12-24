@@ -3,8 +3,8 @@
 // The VM's output goes to the terminal as it is. A copy of its screen is kept here (the terminal cannot be asked what it
 // shows), and the predicted text is drawn over the input line. Before any more output it is taken off again, so the app,
 // which only sends what changed, always draws on the screen it expects. What is special about each app is in `TerminalApp`.
-import { Terminal, type IBufferCell } from "@xterm/headless";
-import { blank, lookOf, nextColors, written, type Look } from "./cells.ts";
+import type { IBufferCell, Terminal } from "@xterm/headless";
+import { blank, lookOf, nextColors, screenOf, written, type Look } from "./cells.ts";
 import { claudeApp } from "./claude.ts";
 import { edit, keysOf, plain, type Line } from "./line-edit.ts";
 import { Selecting, settledMs } from "./selecting.ts";
@@ -111,7 +111,7 @@ export class Typing {
     copy: (sequence: string) => void = () => {},
     private readonly app: TerminalApp = claudeApp,
   ) {
-    this.screen = new Terminal({ ...size, allowProposedApi: true, scrollback: 0 });
+    this.screen = screenOf(size);
     this.selecting = new Selecting(this.screen, app);
     this.unknown();
     this.screen.parser.registerOscHandler(52, (data) => {

@@ -1,5 +1,6 @@
 import { expect, spyOn, test } from "bun:test";
-import { Terminal } from "@xterm/headless";
+import type { Terminal } from "@xterm/headless";
+import { screenOf } from "../src/cells.ts";
 import { TerminalModes } from "../src/terminal-modes.ts";
 import { Typing } from "../src/typing.ts";
 
@@ -21,8 +22,8 @@ function look(terminal: Terminal) {
  * does. `answer` is the VM taking all keys sent so far after a round trip, then drawing `output`.
  */
 function setup({ prompt = "❯\u00a0", roundTrip = 60 } = {}) {
-  const user = new Terminal({ ...size, allowProposedApi: true, scrollback: 0 });
-  const vm = new Terminal({ ...size, allowProposedApi: true, scrollback: 0 });
+  const user = screenOf(size);
+  const vm = screenOf(size);
   let written = "";
   const typing = new Typing(size, (text) => {
     written += text;
@@ -243,7 +244,7 @@ test("while the VM is away letters show though it never drew one, and after the 
 });
 
 test.each([30, 24, 60])("a window that becomes %d columns wide while the VM is away loses nothing on it", async (cols) => {
-  const user = new Terminal({ ...size, allowProposedApi: true, scrollback: 0 });
+  const user = screenOf(size);
   const typing = new Typing(size, (text) => user.write(text));
   // All of it in order, however the lines are wrapped.
   const shown = async () => {

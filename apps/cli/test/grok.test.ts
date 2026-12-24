@@ -2,8 +2,8 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Terminal } from "@xterm/headless";
-import { lookOf } from "../src/cells.ts";
+import type { Terminal } from "@xterm/headless";
+import { lookOf, screenOf } from "../src/cells.ts";
 import { grok, grokApp } from "../src/grok.ts";
 import { TerminalModes } from "../src/terminal-modes.ts";
 import { Typing } from "../src/typing.ts";
@@ -17,8 +17,8 @@ const mouse = (button: number, x: number, y: number, end = "M") => `\x1b[<${butt
  * `answer` is Grok taking all of them and drawing.
  */
 async function open(...started: string[]) {
-  const user = new Terminal({ ...size, allowProposedApi: true, scrollback: 0 });
-  const vm = new Terminal({ ...size, allowProposedApi: true, scrollback: 0 });
+  const user = screenOf(size);
+  const vm = screenOf(size);
   const typing = new Typing(size, (text) => user.write(text), undefined, grokApp);
   let sent = 0;
   let taken = 0;
@@ -173,6 +173,16 @@ test("a selection is marked at once as Grok marks it: only text, with its colors
   const { rows } = await it.look();
   expect(early.rows.slice(0, 10)).toEqual(rows.slice(0, 10));
   expect(early.rows[3]!.slice(7, 10).map(({ text }) => text)).toEqual(["l", "o", " "]);
+});
+
+test("only the text is marked when it has wide and accented letters, not the time beside it", async () => {
+  const [text, time] = ["\x1b[38;2;200;200;200m", "\x1b[38;2;108;108;108m"];
+  const it = await open(usual.started, usual.answered, `\x1b[4;5H\x1b[48;2;20;20;20m\x1b[K${text}${"漢".repeat(8)} e\u0301h${time}  10:22 PM\x1b[0m`);
+  await it.typing.pointed(mouse(0, 4, 3));
+  await it.typing.pointed(mouse(32, 20, 4));
+  const marked = (await it.look()).rows[3]!.flatMap(({ background }, x) => (background === ";48;2;20;20;20" ? [] : [x]));
+  // Eight letters of two columns, a space and two of one.
+  expect(marked).toEqual(Array.from({ length: 19 }, (_, x) => 4 + x));
 });
 
 test("nothing is marked early when the drag starts beside the text or in the input", async () => {

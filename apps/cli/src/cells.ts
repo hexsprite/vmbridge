@@ -1,5 +1,6 @@
 // How the cells of the VM's screen look, and how they are written to this terminal.
-import type { IBufferCell, Terminal } from "@xterm/headless";
+import { Unicode11Addon } from "@xterm/addon-unicode11";
+import { Terminal, type IBufferCell } from "@xterm/headless";
 
 /** The colors are the codes that switch them on, empty for the terminal's own. */
 export interface Look {
@@ -31,6 +32,14 @@ function styleOf(cell: Omit<IBufferCell, "getChars" | "getCode" | "getWidth">) {
     color: cell.isFgRGB() ? `;38;2;${rgb(cell.getFgColor())}` : cell.isFgPalette() ? `;38;5;${cell.getFgColor()}` : "",
     background: cell.isBgRGB() ? `;48;2;${rgb(cell.getBgColor())}` : cell.isBgPalette() ? `;48;5;${cell.getBgColor()}` : "",
   };
+}
+
+/** A screen in memory. Emoji take two columns on it, as they do for the agents and in today's terminals. */
+export function screenOf(size: { cols: number; rows: number }) {
+  const screen = new Terminal({ ...size, allowProposedApi: true, scrollback: 0 });
+  screen.loadAddon(new Unicode11Addon());
+  screen.unicode.activeVersion = "11";
+  return screen;
 }
 
 export const lookOf = (cell: IBufferCell): Look => ({ text: cell.getChars() || " ", width: cell.getWidth(), ...styleOf(cell) });

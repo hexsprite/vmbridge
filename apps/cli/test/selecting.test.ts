@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { Terminal } from "@xterm/headless";
+import { screenOf } from "../src/cells.ts";
 import { Typing } from "../src/typing.ts";
 
 const size = { cols: 20, rows: 6 };
@@ -10,7 +10,7 @@ const mouse = (button: number, x: number, y: number, end = "M") => `\x1b[<${butt
 
 /** The user's terminal in front of Claude Code's screen, with `#` for marked cells. */
 async function setup() {
-  const user = new Terminal({ ...size, allowProposedApi: true, scrollback: 0 });
+  const user = screenOf(size);
   const typing = new Typing(size, (output) => user.write(output));
   await typing.output(`\x1b[?1049h\x1b[?1003h\x1b[?1006h\x1b[H${text.join("\r\n")}`);
   const flush = () => new Promise<void>((resolve) => user.write("", resolve));
@@ -62,6 +62,17 @@ test("marks up to the pointer at once, over several lines and without the margin
   // The mark of the first selection is gone too.
   expect(await rows()).toEqual(["● Fi################", "  ##################", "  ##################", "  #####ast line"]);
   expect(await cursor()).toEqual([15, 3]);
+});
+
+test("text behind an emoji is marked in its place, and left to Claude Code where terminals differ in the emoji's width", async () => {
+  const it = await afterFirst();
+  await it.typing.output("\x1b[H\x1b[K● ✅ go now\r\n\x1b[K  ⚠️ go now\x1b[4;1H");
+  await it.typing.pointed(mouse(0, 6, 1));
+  await it.typing.pointed(mouse(32, 3, 4));
+  // An emoji's second column shows as a space here.
+  expect(await it.rows()).toEqual([`● ✅  ${"#".repeat(15)}`, "  ⚠️ go now", "  ##################", "  #he last line"]);
+  await it.typing.stop();
+  expect(await it.rows()).toEqual(["● ✅  go now", "  ⚠️ go now", "", "  the last line"]);
 });
 
 test("follows the pointer back past where it began, also over what Claude Code marked", async () => {

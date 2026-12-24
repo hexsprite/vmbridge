@@ -30,6 +30,15 @@ interface Drag {
 /** The two colors of a cell, the other way round. */
 const swapped = (look: Look): Look => ({ ...look, color: look.background.replace(";48", ";38"), background: look.color.replace(";38", ";48") });
 
+/**
+ * Whether the cells of a row are where the user's terminal has them. Terminals differ in how wide some emoji are, such
+ * as a warning sign or a family, and what is drawn behind one of those would land beside its place.
+ */
+function isSure(row: Look[]) {
+  const cells = row.filter(({ width }) => width);
+  return Bun.stringWidth(cells.map(({ text }) => text).join("")) === cells.reduce((columns, { width }) => columns + width, 0);
+}
+
 const isBefore = (a: Point, b: Point) => a.y < b.y || (a.y === b.y && a.x < b.x);
 
 export class Selecting {
@@ -37,6 +46,8 @@ export class Selecting {
   private pressed = { x: -1, y: -1, at: -Infinity };
   /** The screen at the last press, without marks. */
   private before: Look[][] = [];
+  /** Where the text starts and ends in each of its rows, for an app that marks only text. */
+  private texts: { start: number; end: number }[] = [];
   /** Cells the last selection marked, until the VM's screen shows that the press took them off. */
   private stale: Point[] = [];
   /** What a mark changes in a cell. Null until the app drew one. */
@@ -85,6 +96,7 @@ export class Selecting {
         return last[y]![x]!;
       });
     });
+    this.texts = this.app.marksText ? this.before.map((row) => this.textIn(row)) : [];
     // Apps only select on a screen of their own. Elsewhere the terminal does. One without a margin can have a scroll bar at the right.
     const active = point.y < end && (this.app.marksText ? this.isText(point) : this.app.margin || point.x < this.screen.cols - 1);
     const selects = !again && active && this.screen.buffer.active.type === "alternate" && this.screen.modes.mouseTrackingMode !== "none";
@@ -98,13 +110,15 @@ export class Selecting {
   }
 
   /** Where the text of a row starts and ends that `marksText` finds in it. */
-  private textIn(y: number) {
-    const [, before = "", text = ""] = this.app.marksText?.exec(this.before[y]!.map((look) => look.text).join("")) ?? [];
+  private textIn(row: Look[]) {
+    // With one letter for each column, so places in it are columns.
+    const letters = row.map(({ text, width }) => (width === 1 && text.length === 1 ? text : "x")).join("");
+    const [, before = "", text = ""] = this.app.marksText?.exec(letters) ?? [];
     return { start: before.length, end: before.length + text.length };
   }
 
   private isText({ x, y }: Point) {
-    const { start, end } = this.textIn(y);
+    const { start, end } = this.texts[y]!;
     return x >= start && x < end;
   }
 
@@ -120,6 +134,7 @@ export class Selecting {
     this.drag = null;
     this.drawn = [];
     this.before = [];
+    this.texts = [];
     this.stale = [];
   }
 
@@ -133,7 +148,7 @@ export class Selecting {
   /** Marks what the VM's screen has not marked yet, and unmarks what the pointer has left. */
   update() {
     const { drag, before } = this;
-    if (!drag || performance.now() - drag.movedAt >= settledMs) return "";
+    if (!drag || performance.now() - drag.movedAt >= settledMs || !isSure(this.row(this.screen.buffer.active.cursorY))) return "";
     const [first, last] = isBefore(drag.to, drag.from) ? [drag.to, drag.from] : [drag.from, drag.to];
     const isInside = (point: Point) => !isBefore(point, first) && !isBefore(last, point);
 
@@ -145,7 +160,7 @@ export class Selecting {
         this.drag = null;
         return "";
       }
-      cells.push(...row.map((look, x) => ({ x, y, look })));
+      if (isSure(row)) cells.push(...row.map((look, x) => ({ x, y, look })));
     }
 
     const { buffer } = this.screen;

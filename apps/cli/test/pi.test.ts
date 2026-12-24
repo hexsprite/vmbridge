@@ -2,7 +2,8 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Terminal } from "@xterm/headless";
+import type { Terminal } from "@xterm/headless";
+import { screenOf } from "../src/cells.ts";
 import { pi, piApp } from "../src/pi.ts";
 import { Typing } from "../src/typing.ts";
 import { padded, plain, regular } from "./pi-screens.ts";
@@ -15,8 +16,8 @@ const mouse = (button: number, x: number, y: number, end = "M") => `\x1b[<${butt
  * `answer` is Pi taking all of them and drawing.
  */
 async function open(...started: string[]) {
-  const user = new Terminal({ ...size, allowProposedApi: true, scrollback: 0 });
-  const vm = new Terminal({ ...size, allowProposedApi: true, scrollback: 0 });
+  const user = screenOf(size);
+  const vm = screenOf(size);
   const typing = new Typing(size, (text) => user.write(text), undefined, piApp);
   let sent = 0;
   let taken = 0;
