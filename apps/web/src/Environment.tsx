@@ -2,7 +2,7 @@ import { useRef, useState, type ClipboardEvent } from "react";
 import { toast } from "sonner";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { Add01Icon, Cancel01Icon, Delete02Icon, PencilEdit02Icon } from "@hugeicons/core-free-icons";
-import type { Overview } from "@vmbridge/contracts";
+import { envUndoMs, type Overview } from "@vmbridge/contracts";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { FieldError } from "@/components/ui/field";
@@ -33,8 +33,23 @@ export function Environment({ overview }: { overview: Overview }) {
   const exists = overview.env.includes(key);
   const pending = overview.vms.filter((vm) => vm.updatePending).length;
 
+  // The server still has the value for a moment, so undoing never brings it here.
+  const undo = (target: string) =>
+    void api(`/env/${encodeURIComponent(target)}/undo`, { body: {} }).then(
+      () => toast.success(`${target} is back.`),
+      (error: Error) => toast.error(error.message),
+    );
+
   const remove = (target: string) =>
-    void action.run(() => api(`/env/${encodeURIComponent(target)}`, { method: "DELETE" })).then((ok) => ok && toast.success(`${target} removed. If it was a secret, revoke it at its source too.`));
+    void action.run(() => api(`/env/${encodeURIComponent(target)}`, { method: "DELETE" })).then((ok) => {
+      if (!ok) return;
+      const shown = toast.success(`${target} removed. If it was a secret, revoke it at its source too.`, {
+        duration: Infinity,
+        action: { label: "Undo", onClick: () => undo(target) },
+      });
+      // A toast's own duration stops counting under the pointer, and the server's does not.
+      setTimeout(() => toast.dismiss(shown), envUndoMs);
+    });
 
   // Pasting `.env` text turns each `NAME=value` line into a draft to review before saving.
   const pasteMany = (event: ClipboardEvent, field: "name" | "value") => {

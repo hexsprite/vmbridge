@@ -1,6 +1,7 @@
 import {
   agentFeedbackModes,
   agentKinds,
+  envUndoMs,
   machineNameMaxLength,
   notificationKinds,
   providerIds,
@@ -153,6 +154,8 @@ export class Admin {
   /** The dashboard's install of a new release is running. A second Update click while it runs does nothing. */
   private installing = false;
   private installError: string | null = null;
+  /** Values of environment variables removed in the last seconds, for Undo. In memory alone, and never in a response. */
+  private readonly removedEnv = new Map<string, { value: string }>();
 
   constructor(private readonly deps: AdminDeps) {}
 
@@ -480,6 +483,7 @@ export class Admin {
         added[name] = value as string;
       }
       saveEnvVars(secrets, { ...envVars(secrets), ...added });
+      for (const name of Object.keys(added)) this.removedEnv.delete(name);
       fleet.emit("changed");
       void hub.credentialsChanged().catch(() => {});
       return json(Object.keys(envVars(secrets)));
@@ -497,9 +501,17 @@ export class Admin {
         const invalid = envValueProblem(value);
         if (invalid) throw new BadRequest(invalid);
         saveEnvVars(secrets, { ...envVars(secrets), [name]: value });
+        this.removedEnv.delete(name);
       } else if (!action && method === "DELETE") {
-        const { [name]: _removed, ...rest } = envVars(secrets);
+        const saved = envVars(secrets);
+        const { [name]: value, ...rest } = saved;
         saveEnvVars(secrets, rest);
+        if (Object.hasOwn(saved, name)) this.holdRemovedEnv(name, value!);
+      } else if (action === "undo" && method === "POST") {
+        const removed = this.removedEnv.get(name);
+        if (!removed) throw new BadRequest(`It is too late to undo. Add ${name} again if you need it.`);
+        saveEnvVars(secrets, { ...envVars(secrets), [name]: removed.value });
+        this.removedEnv.delete(name);
       } else return json({ error: "Not found." }, 404);
       fleet.emit("changed");
       void hub.credentialsChanged().catch(() => {});
@@ -721,6 +733,16 @@ export class Admin {
     }
 
     return json({ error: "Not found." }, 404);
+  }
+
+  /** Keeps a removed variable's value until Undo ends, and a little longer so an Undo at the last moment still arrives. */
+  private holdRemovedEnv(name: string, value: string) {
+    const removed = { value };
+    this.removedEnv.set(name, removed);
+    setTimeout(() => {
+      // Removed again since, it has its own time.
+      if (this.removedEnv.get(name) === removed) this.removedEnv.delete(name);
+    }, envUndoMs + 2_000).unref?.();
   }
 
   private providerInfo(id: ProviderId, problems = this.deps.traffic.problems()): ProviderInfo {
