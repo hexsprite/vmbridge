@@ -19,7 +19,7 @@ pub fn list(state: &State, overview: &Overview, now: i64) -> El {
     let spent = format!("{} this month", money(overview.budget.spent.amount, overview.budget.spent.partial));
     let several = overview.providers.len() > 1;
     let ready = overview.providers.iter().any(|provider| provider.setup.state != "building");
-    let new = button("new-vm", "New VM", Some(&icons::ADD), Look::Outline, ready && !state.busy, move |state: &mut State| {
+    let new = button("new-vm", "New VM", Some(&icons::ADD), Look::Outline, ready && !state.busy(), move |state: &mut State| {
         if several { state.menu = Some(Menu::NewVm) } else { state.call(create(None)) }
     });
     let head = row()
@@ -212,11 +212,11 @@ fn watch(state: &State, vm: &Vm, url: Option<&str>) -> El {
                 .child(icon_button("watch-open", &icons::OPEN, "Watch", move |_: &mut State, tx: &mut rune::Tx| {
                     let _ = tx.open_url(&link);
                 }))
-                .child(button("watch-off", "Turn off", None, Look::Ghost, !state.busy, move |state: &mut State| {
+                .child(button("watch-off", "Turn off", None, Look::Ghost, !state.busy(), move |state: &mut State| {
                     state.call(Call::delete(path.clone()));
                 }))
         }
-        None => button("watch-on", "Turn on", None, Look::Outline, !state.busy, move |state: &mut State| {
+        None => button("watch-on", "Turn on", None, Look::Outline, !state.busy(), move |state: &mut State| {
             state.call(Call::post(path.clone(), json!({})));
         }),
     };
@@ -252,7 +252,7 @@ fn sentence(words: &str) -> String {
 }
 
 fn actions(state: &State, overview: &Overview, vm: &Vm) -> El {
-    let free = !state.busy;
+    let free = !state.busy();
     let mut bar = row().padding(12.0).gap(8.0).border_sides([1.0, 0.0, 0.0, 0.0], kit::line());
     if vm.state.awake() || vm.state == VmState::Error {
         let path = format!("/vms/{}/sleep", vm.id);

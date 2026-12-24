@@ -99,7 +99,7 @@ fn budget(state: &State, budget: &Budget) -> El {
             .grow(1.0)
             .min_w(0.0),
         )
-        .child(button("budget-save", "Save", None, Look::Outline, !state.busy, |state: &mut State| state.save_budget()).h(34.0));
+        .child(button("budget-save", "Save", None, Look::Outline, !state.busy(), |state: &mut State| state.save_budget()).h(34.0));
     let top = col().padding(12.0).gap(10.0).child(head).children(bar).child(form);
     let stop = budget.stop_at_limit;
     let mut lines = vec![top];
@@ -132,7 +132,7 @@ fn bridge(state: &State, overview: &Overview) -> El {
     if let Some(update) = &overview.bridge.update {
         let title = if update.installing { format!("Updating to {}", update.version) } else { format!("{} is available", update.version) };
         let control = if update.how == "dashboard" && !update.installing {
-            button("update", "Update", None, Look::Primary, !state.busy, |state: &mut State| state.call(Call::post("/update", json!({}))))
+            button("update", "Update", None, Look::Primary, !state.busy(), |state: &mut State| state.call(Call::post("/update", json!({}))))
         } else if update.installing {
             el()
         } else {

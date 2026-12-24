@@ -29,6 +29,9 @@ impl fmt::Display for Failure {
 
 type Answer<T> = Result<T, Failure>;
 
+/// How long the rest of an answer may take once it has started.
+const BODY: Duration = Duration::from_secs(60);
+
 pub struct Client {
     agent: Agent,
     /// Such as `https://vmbridge.example.com`, without a trailing slash.
@@ -39,15 +42,17 @@ pub struct Client {
 
 impl Client {
     pub fn new(origin: &str) -> Self {
-        Self { agent: Self::connections(), origin: origin.to_owned(), cookie: Mutex::default() }
+        Self { agent: Self::connections(Some(BODY)), origin: origin.to_owned(), cookie: Mutex::default() }
     }
 
     /// Connections of their own, such as for an event stream, which `Agent::shutdown` then ends without touching others.
-    pub fn connections() -> Agent {
+    /// `body` is how long an answer may take to arrive after its start. An event stream has no such limit.
+    pub fn connections(body: Option<Duration>) -> Agent {
         let config = Agent::config_builder()
             .timeout_connect(Some(Duration::from_secs(10)))
             // Putting a VM to sleep answers once it sleeps.
             .timeout_recv_response(Some(Duration::from_secs(90)))
+            .timeout_recv_body(body)
             .http_status_as_error(false)
             // A redirect could carry the password to another host.
             .max_redirects(0)
@@ -194,6 +199,11 @@ pub fn unencrypted(origin: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::mpsc::channel;
+    use std::time::Instant;
+
     use super::*;
 
     #[test]
@@ -225,6 +235,23 @@ mod tests {
         for (origin, expected) in cases {
             assert_eq!(name(origin), expected);
         }
+    }
+
+    #[test]
+    fn an_answer_that_stalls_halfway_fails() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let (_open, held) = channel::<()>();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0; 4096]);
+            stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\n{").unwrap();
+            let _ = held.recv();
+        });
+        let client = Client { agent: Client::connections(Some(Duration::from_millis(100))), ..Client::new(&origin) };
+        let started = Instant::now();
+        assert!(matches!(client.get::<Value>("/overview"), Err(Failure::Unreachable(_))));
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[test]

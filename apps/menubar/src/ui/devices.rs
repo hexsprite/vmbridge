@@ -69,7 +69,7 @@ fn pair(state: &State) -> El {
                     |state, _| state.pair(),
                 );
                 row().gap(8.0).items_center().child(name.grow(1.0).min_w(0.0)).child(
-                    button("pair", "Create link", None, Look::Primary, named && !state.busy, |state: &mut State| state.pair()).h(34.0),
+                    button("pair", "Create link", None, Look::Primary, named && !state.busy(), |state: &mut State| state.pair()).h(34.0),
                 )
             }
         };

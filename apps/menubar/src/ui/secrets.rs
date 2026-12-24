@@ -54,7 +54,7 @@ fn variable(state: &State, name: &str) -> El {
                 call: Call::delete(format!("/env/{remove}")),
             });
         }))
-        .opacity(if state.busy { 0.7 } else { 1.0 })
+        .opacity(if state.busy() { 0.7 } else { 1.0 })
 }
 
 fn form(state: &State, changing: Option<&str>) -> El {
@@ -79,7 +79,7 @@ fn form(state: &State, changing: Option<&str>) -> El {
         .gap(8.0)
         .justify_end()
         .child(button("env-cancel", "Cancel", None, Look::Ghost, true, |state: &mut State| state.close_env_form()))
-        .child(button("env-save", "Save", None, Look::Primary, named && !state.busy, |state: &mut State| state.save_env()));
+        .child(button("env-save", "Save", None, Look::Primary, named && !state.busy(), |state: &mut State| state.save_env()));
     col().padding(12.0).gap(8.0).fill(kit::muted().alpha(0.5)).child(name).child(value).child(buttons)
 }
 
@@ -93,7 +93,7 @@ fn agents(state: &State, overview: &Overview) -> Option<El> {
             badge("In use", kit::success())
         } else {
             let path = format!("/agents/{}/use", profile.id);
-            button(format!("use-{}", profile.id), "Use", None, Look::Outline, !state.busy, move |state: &mut State| {
+            button(format!("use-{}", profile.id), "Use", None, Look::Outline, !state.busy(), move |state: &mut State| {
                 state.call(Call::post(path.clone(), json!({})));
             })
         };

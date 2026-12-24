@@ -171,6 +171,8 @@ pub struct State {
     pub tab: Tab,
     /// The VM whose details are open.
     pub vm: Option<String>,
+    /// The VM of a clicked notification, to open once the server's next overview has it.
+    awaited: Option<String>,
     /// The form that adds a server is open.
     pub adding: bool,
     pub address_error: Option<String>,
@@ -178,7 +180,8 @@ pub struct State {
     pub env_form: Option<Option<String>>,
     pub fields: Fields,
     pub signing_in: bool,
-    pub busy: bool,
+    /// Requests that have not been answered yet.
+    pending: usize,
     pub menu: Option<Menu>,
     pub confirm: Option<Confirm>,
     pub toast: Option<Toast>,
@@ -206,12 +209,13 @@ impl State {
             current,
             tab: Tab::default(),
             vm: None,
+            awaited: None,
             adding: false,
             address_error: None,
             env_form: None,
             fields: Fields { password: TextEdit::default().secure(), env_value: TextEdit::default().secure(), ..Fields::default() },
             signing_in: false,
-            busy: false,
+            pending: 0,
             menu: None,
             confirm: None,
             toast: None,
@@ -306,6 +310,12 @@ impl State {
                 for notice in news {
                     self.notify(index, &notice);
                 }
+                if shown
+                    && let Some(vm) = self.awaited.take()
+                    && self.overview().is_some_and(|overview| overview.vm(&vm).is_some())
+                {
+                    self.show_vm(vm);
+                }
             }
             Event::Log(log) => server.log = log,
             Event::Traffic(event) => {
@@ -397,6 +407,7 @@ impl State {
     pub fn show_tab(&mut self, tab: Tab) {
         self.tab = tab;
         self.vm = None;
+        self.awaited = None;
         self.menu = None;
         self.env_form = None;
     }
@@ -429,6 +440,9 @@ impl State {
             self.show_server(index);
             if self.overview().is_some_and(|overview| overview.vm(vm).is_some()) {
                 self.show_vm(vm.to_owned());
+            } else {
+                // The click may have started the app, which knows no VMs yet.
+                self.awaited = Some(vm.to_owned());
             }
         }
     }
@@ -537,6 +551,10 @@ impl State {
         self.toast = Some(Toast { text: text.into(), bad, until: now_ms() + TOAST_MS });
     }
 
+    pub fn busy(&self) -> bool {
+        self.pending > 0
+    }
+
     pub fn call(&mut self, call: Call) {
         self.request(call, |_, _| {});
     }
@@ -552,14 +570,14 @@ impl State {
     /// another server is shown.
     fn request(&mut self, call: Call, then: impl FnOnce(&mut State, Value) + Send + 'static) {
         let (Some(app), Some(link)) = (self.app.clone(), self.server().link.clone()) else { return };
-        self.busy = true;
+        self.pending += 1;
         let id = self.server().id;
         std::thread::spawn(move || {
             let answer = link.client.call(call.method, &call.path, call.body);
             // The event stream brings the change too, but not through every proxy.
             link.refresh();
             app.update(move |state, _| {
-                state.busy = false;
+                state.pending -= 1;
                 if state.server().id != id {
                     return;
                 }
@@ -579,13 +597,23 @@ impl State {
     pub fn save_env(&mut self) {
         let Some(changing) = &self.env_form else { return };
         let name = changing.clone().unwrap_or_else(|| self.fields.env_name.text.trim().to_owned());
-        if name.is_empty() || self.busy {
+        if name.is_empty() || self.busy() {
             return;
         }
         let value = self.fields.env_value.text.clone();
         // One request for any name, so the name never has to be part of an address.
         let call = Call::put("/env", json!({ "vars": { &name: value } })).done(format!("{name} saved"));
-        self.request(call, |state, _| state.close_env_form());
+        let sent = self.env_draft();
+        self.request(call, move |state, _| {
+            if state.env_draft() == sent {
+                state.close_env_form();
+            }
+        });
+    }
+
+    /// The open form and what is typed in it. Another one may be open by the time a save is answered.
+    fn env_draft(&self) -> (Option<Option<String>>, String, String) {
+        (self.env_form.clone(), self.fields.env_name.text.clone(), self.fields.env_value.text.clone())
     }
 
     pub fn open_env_form(&mut self, name: Option<String>) {
@@ -603,27 +631,31 @@ impl State {
     pub fn pair(&mut self) {
         let name = self.fields.device.text.trim().to_owned();
         // Enter pressed twice must not make two links.
-        if name.is_empty() || self.busy {
+        if name.is_empty() || self.busy() {
             return;
         }
-        self.request(Call::post("/pairing", json!({ "name": name, "manageLinks": true })), |state, value| {
-            state.fields.device.clear();
+        let sent = self.fields.device.text.clone();
+        self.request(Call::post("/pairing", json!({ "name": name, "manageLinks": true })), move |state, value| {
+            clear_sent(&mut state.fields.device, &sent);
             state.pairing = serde_json::from_value::<Pairing>(value).ok().and_then(best_address);
         });
     }
 
     pub fn save_budget(&mut self) {
-        if self.busy {
+        if self.busy() {
             return;
         }
-        let typed = self.fields.budget.text.trim().trim_start_matches('$').to_owned();
+        let sent = self.fields.budget.text.clone();
+        let typed = sent.trim().trim_start_matches('$').to_owned();
         let monthly = if typed.is_empty() {
             Value::Null
         } else {
             typed.parse::<f64>().ok().filter(|usd| usd.is_finite()).map_or(Value::String(typed), |usd| json!(usd))
         };
         let said = if monthly.is_null() { "Budget removed" } else { "Budget saved" };
-        self.request(Call::put("/budget", json!({ "monthlyUsd": monthly })).done(said), |state, _| state.fields.budget.clear());
+        self.request(Call::put("/budget", json!({ "monthlyUsd": monthly })).done(said), move |state, _| {
+            clear_sent(&mut state.fields.budget, &sent);
+        });
     }
 
     pub fn confirmed(&mut self) {
@@ -642,8 +674,55 @@ impl State {
     }
 }
 
+/// Clears a field once its text is saved, unless something else was typed since.
+fn clear_sent(field: &mut TextEdit, sent: &str) {
+    if field.text == sent {
+        field.clear();
+    }
+}
+
 /// The address most devices can reach, as the dashboard orders them.
 fn best_address(pairing: Pairing) -> Option<PairingUrl> {
     const REACH: [&str; 8] = ["public", "cloudflare", "worker", "tailscale-https", "tailscale-dns", "tailscale", "lan", "local"];
     pairing.urls.into_iter().min_by_key(|url| REACH.iter().position(|kind| *kind == url.kind).unwrap_or(REACH.len()))
+}
+
+#[cfg(test)]
+mod tests {
+    use rune::{Env, Runtime};
+
+    use super::*;
+    use crate::ui;
+
+    #[test]
+    fn a_notification_opens_its_vm_once_the_server_has_answered() {
+        let mut panel = Runtime::new(State::new(None), ui::view, ui::SIZE, Env::new(true, 2.0));
+        let overview = || {
+            let overview = json!({ "vms": [{ "id": "vm1", "name": "fern", "state": "ready" }] });
+            Event::Overview(Box::new(serde_json::from_value(overview).unwrap()))
+        };
+        panel.update(|state, _| state.show_notice(LOCAL, "vm1"));
+        assert_eq!(panel.state.vm, None);
+        panel.update(move |state, tx| state.receive(state.servers[0].id, overview(), tx));
+        assert_eq!(panel.state.vm.as_deref(), Some("vm1"));
+
+        // Someone who has moved on since stays where they are.
+        panel.update(|state, _| {
+            state.servers[0].overview = None;
+            state.show_notice(LOCAL, "vm1");
+            state.show_tab(Tab::Settings);
+        });
+        panel.update(move |state, tx| state.receive(state.servers[0].id, overview(), tx));
+        assert_eq!(panel.state.vm, None);
+    }
+
+    #[test]
+    fn a_saved_field_keeps_what_was_typed_since() {
+        let mut field = TextEdit::default();
+        field.text = "laptop".into();
+        clear_sent(&mut field, "lap");
+        assert_eq!(field.text, "laptop");
+        clear_sent(&mut field, "laptop");
+        assert_eq!(field.text, "");
+    }
 }

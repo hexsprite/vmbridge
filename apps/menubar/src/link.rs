@@ -300,7 +300,7 @@ impl Worker {
         self.stream += 1;
         let stream = self.stream;
         let (client, messages, notifies) = (self.client.clone(), self.messages.clone(), self.notifies);
-        let agent = Client::connections();
+        let agent = Client::connections(None);
         let reading = agent.clone();
         thread::spawn(move || {
             let _ = client.events(&reading, notifies, |line| messages.send(Message::Line(stream, line)).is_ok());
