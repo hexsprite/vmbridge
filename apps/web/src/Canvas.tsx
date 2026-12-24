@@ -1,4 +1,4 @@
-import { createContext, useContext, type ReactNode, useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { createContext, useContext, type CSSProperties, type ReactNode, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   Background,
   BackgroundVariant,
@@ -55,6 +55,7 @@ import { cn } from "@/lib/utils";
 import { ago, api, useTick } from "./api.ts";
 import { Logo, ProjectIcon, ProviderLogo } from "./brand.tsx";
 import { CopyButton } from "./CopyButton.tsx";
+import { Rolling, Swap, useChanges, useList, usePresence } from "./motion.tsx";
 import { ConnectOpenCode } from "./OpenCode.tsx";
 import { AgentAvatar, OpenCodeSessionItem, T3SessionItem } from "./SessionRow.tsx";
 
@@ -77,17 +78,21 @@ const riskLevels = { low: "Low", medium: "Medium", high: "High" } as const;
 const vmState = (vm: VmInfo) => (vm.state === "provisioning" && vm.existingMachine ? vmStates.starting : vmStates[vm.state]);
 
 type Flow = {
-  /** Requests passed in the last few seconds: dots travel along it. */
+  /** Requests passed in the last few seconds: light travels along it. */
   flowing: boolean;
-  /** The VM is working, drawn highlighted. Without requests, nothing moves: dots would repaint for the whole turn. */
+  /** The VM is working, drawn highlighted. Without requests, nothing moves: light would repaint for the whole turn. */
   busy?: boolean;
   /** Both ends are up; drawn solid instead of dashed. */
   live: boolean;
 };
 
-type DeviceNode = Node<{ client: ClientInfo }, "device">;
+/** Cards land one after the other: devices, the bridge, then VMs. In ms. */
+const landing = { device: (index: number) => Math.min(index, 6) * 45, bridge: 120, vm: (index: number) => 300 + Math.min(index, 6) * 55 };
+const delay = (ms: number) => ({ "--delay": `${ms}ms` }) as CSSProperties;
+
+type DeviceNode = Node<{ client: ClientInfo; index: number }, "device">;
 type BridgeNode = Node<{ overview: Overview }, "bridge">;
-type VmNode = Node<{ vm: VmInfo; projects: ProjectInfo[]; selected: boolean }, "vm">;
+type VmNode = Node<{ vm: VmInfo; projects: ProjectInfo[]; selected: boolean; index: number; leaving: boolean }, "vm">;
 type EmptyNode = Node<{ label: string }, "empty">;
 type FlowEdge = Edge<Flow, "flow">;
 
@@ -114,17 +119,17 @@ const stackedHandle = { left: 20 };
 
 function Status({ dot, text, label }: { dot: string; text: string; label: string }) {
   return (
-    <span className={cn("flex items-center gap-2 text-[13px]", text)}>
-      <span className={cn("size-2 rounded-full", dot)} />
-      {label}
+    <span className={cn("flex items-center gap-2 text-[13px] transition-colors duration-300", text)}>
+      <span className={cn("size-2 rounded-full transition-colors duration-300", dot)} />
+      <Swap on={label}>{label}</Swap>
     </span>
   );
 }
 
 function DeviceCard({ data }: NodeProps<DeviceNode>) {
-  const { client } = data;
+  const { client, index } = data;
   return (
-    <div className="flex w-64 items-center gap-3 rounded-xl border bg-card p-3.5">
+    <div className="node-in flex w-64 items-center gap-3 rounded-xl border bg-card p-3.5" style={delay(landing.device(index))}>
       <span className="grid size-9 place-items-center rounded-lg bg-muted text-muted-foreground">
         <HugeiconsIcon icon={LaptopIcon} className="size-5" strokeWidth={1.75} />
       </span>
@@ -148,7 +153,7 @@ function BridgeCard({ data }: NodeProps<BridgeNode>) {
   const { overview } = data;
   const stacked = useContext(Stacked);
   return (
-    <div className="w-72 rounded-xl border border-primary/40 bg-card shadow-[0_0_0_4px_color-mix(in_oklab,var(--primary)_10%,transparent)]">
+    <div style={delay(landing.bridge)} className="node-in w-72 rounded-xl border border-primary/40 bg-card shadow-[0_0_0_4px_color-mix(in_oklab,var(--primary)_10%,transparent)]">
       <Handle type="target" position={stacked ? Position.Top : Position.Left} style={stacked ? stackedHandle : undefined} isConnectable={false} className={hidden} />
       <div className="flex items-center gap-3 p-3.5">
         <Logo className="size-9" />
@@ -246,8 +251,10 @@ function AgentStack({ agents }: { agents: SessionAgent[] }) {
 }
 
 function VmCard({ data }: NodeProps<VmNode>) {
-  const { vm, projects, selected } = data;
+  const { vm, projects, selected, index, leaving } = data;
   const state = vmState(vm);
+  const awake = vm.state === "ready" || vm.state === "busy";
+  const turns = useChanges(awake);
   const settling = vm.state === "provisioning" || vm.state === "starting";
   // Three rows at most, so every card keeps the height the layout spaces them by.
   const shown = projects.length > 3 ? projects.slice(0, 2) : projects;
@@ -255,12 +262,21 @@ function VmCard({ data }: NodeProps<VmNode>) {
   const agents = [...vm.sessions.flatMap((session) => (session.agent ? [session.agent] : [])), ...vm.openCodeSessions.map((): SessionAgent => ({ kind: "opencode", name: "OpenCode" }))];
   return (
     <div
+      style={delay(landing.vm(index))}
       className={cn(
-        "w-[300px] cursor-pointer rounded-xl border bg-card transition-[border-color,opacity]",
+        // Slow to dim, as it falls asleep, but quick to show it is picked.
+        "relative w-[300px] cursor-pointer rounded-xl border bg-card [transition:opacity_700ms,border-color_200ms,box-shadow_200ms]",
+        leaving ? "node-out" : "node-in",
         selected ? "border-primary ring-1 ring-primary" : settling ? "border-dashed border-primary/60" : "hover:border-input",
         vm.state === "sleeping" && !selected && "opacity-60",
       )}
     >
+      {awake && turns > 0 && (
+        <span key={turns} aria-hidden className="pointer-events-none absolute inset-0 rounded-xl">
+          <span className="wake-ring" />
+          <span className="wake-sheen" />
+        </span>
+      )}
       <Handle type="target" position={Position.Left} isConnectable={false} className={hidden} />
       <div className="flex items-center gap-3 p-3.5">
         <ProviderLogo id={vm.provider} className="size-9 rounded-lg" />
@@ -273,7 +289,7 @@ function VmCard({ data }: NodeProps<VmNode>) {
             <AgentStack agents={agents} />
             <span className="flex items-center gap-1.5" title={`${sessionCount} ${sessionCount === 1 ? "session" : "sessions"}`}>
               <HugeiconsIcon icon={Message01Icon} className="size-3.5 text-faint" strokeWidth={1.75} />
-              {sessionCount}
+              <Rolling>{sessionCount}</Rolling>
             </span>
           </span>
         )}
@@ -342,31 +358,39 @@ function EmptyCard({ data }: NodeProps<EmptyNode>) {
   );
 }
 
-const reducedMotion = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+/** Two layers of light, a bright core in a soft glow. */
+const lights = [
+  { strokeWidth: 7, strokeOpacity: 0.22 },
+  { strokeWidth: 2, strokeOpacity: 1 },
+];
 
-/** A connection. While requests pass, dots travel along it in the direction the requests go. */
+/**
+ * A connection, which draws itself from the bridge outwards. While requests pass, light travels along it the way they go,
+ * and once more when its VM wakes or its device connects.
+ */
 function FlowEdgeView({ id, sourceX, sourceY, targetX, targetY, sourcePosition, targetPosition, data }: EdgeProps<FlowEdge>) {
   const [path] = getBezierPath({ sourceX, sourceY, targetX, targetY, sourcePosition, targetPosition });
   const { flowing = false, busy = false, live = false } = data ?? {};
-  const dots = flowing && !reducedMotion ? 2 : 0;
   const highlighted = flowing || busy;
-  const seconds = 1.6;
+  const turns = useChanges(live);
+  const solid = live || highlighted;
   return (
     <>
-      <BaseEdge
-        id={id}
-        path={path}
-        style={{
-          stroke: highlighted ? "color-mix(in oklab, var(--primary) 55%, transparent)" : live ? "#3a3a3a" : "#262626",
-          strokeWidth: highlighted ? 1.75 : 1.25,
-          strokeDasharray: live || highlighted ? undefined : "5 5",
-        }}
-      />
-      {Array.from({ length: dots }, (_, index) => (
-        <circle key={index} r="3" fill="var(--primary)">
-          <animateMotion dur={`${seconds}s`} begin={`${(index * seconds) / dots}s`} repeatCount="indefinite" path={path} />
-        </circle>
-      ))}
+      <g key={solid ? "solid" : "dashed"} className={solid ? undefined : "wire-in"}>
+        <BaseEdge
+          id={id}
+          path={path}
+          pathLength={solid ? 1 : undefined}
+          className={cn("wire", solid && "wire-draw")}
+          style={{
+            stroke: highlighted ? "color-mix(in oklab, var(--primary) 55%, transparent)" : live ? "#3a3a3a" : "#262626",
+            strokeWidth: highlighted ? 1.75 : 1.25,
+            strokeDasharray: solid ? undefined : "5 5",
+          }}
+        />
+      </g>
+      {flowing && [0, 0.75].flatMap((later) => lights.map((light) => <path key={`${later}-${light.strokeWidth}`} d={path} pathLength={1} className="light" style={{ ...light, animationDelay: `${later}s` }} />))}
+      {live && turns > 0 && lights.map((light) => <path key={`${turns}-${light.strokeWidth}`} d={path} pathLength={1} className="light light-once" style={light} />)}
     </>
   );
 }
@@ -381,25 +405,29 @@ function column(count: number, height: number, gap: number) {
 
 const controlIcon = "size-[18px]";
 
-/** Zoom controls, and a re-fit whenever cards come or go. */
-function Controls({ fitKey }: { fitKey: string }) {
+/** Zoom controls, and a re-fit whenever cards come or go. Not before `measured`: without the cards' heights it cuts some off. */
+function Controls({ fitKey, measured }: { fitKey: string; measured: boolean }) {
   const flow = useReactFlow();
   const stacked = useContext(Stacked);
   const width = useViewportStore((state) => state.width);
   // Stacked, the column is fitted to the width and shown from the top, below the New VM button.
   // Fitting its whole height would shrink the cards past reading.
-  const fit = () =>
+  const fit = (duration = 450) =>
     void (stacked
-      ? flow.setViewport({ x: 16, y: 72, zoom: Math.min(1, (width - 32) / stackedWidth) }, { duration: 300 })
-      : flow.fitView({ padding: 0.25, maxZoom: 1, duration: 300 }));
+      ? flow.setViewport({ x: 16, y: 72, zoom: Math.min(1, (width - 32) / stackedWidth) }, { duration })
+      : flow.fitView({ padding: "48px", maxZoom: 1, duration }));
+  const fitted = useRef(false);
   useEffect(() => {
-    const timer = setTimeout(fit, 50);
+    if (!measured) return;
+    // In place at first, as the cards are still landing. Later ones glide.
+    const timer = setTimeout(() => fit(fitted.current ? undefined : 0), fitted.current ? 50 : 0);
+    fitted.current = true;
     return () => clearTimeout(timer);
-  }, [fitKey, width]);
+  }, [fitKey, width, measured]);
   const controls = [
     { label: "Zoom in", icon: ZoomInIcon, run: () => void flow.zoomIn({ duration: 200 }) },
     { label: "Zoom out", icon: ZoomOutIcon, run: () => void flow.zoomOut({ duration: 200 }) },
-    { label: "Fit to screen", icon: CenterFocusIcon, run: fit },
+    { label: "Fit to screen", icon: CenterFocusIcon, run: () => fit() },
   ];
   return (
     <Panel position="bottom-left" className="!m-4">
@@ -419,6 +447,35 @@ function Controls({ fitKey }: { fitKey: string }) {
   );
 }
 
+/** What the details panel takes on the right, with a gap. */
+const panelWidth = 436;
+/** The panel's own curve, so both arrive together. */
+const glide = { duration: 420, ease: (time: number) => 1 - (1 - time) ** 4 };
+
+/**
+ * Moves the graph aside while the details panel would cover the picked VM's card, and back once it closes. On phones the
+ * panel takes the lower part, so the card goes to the top, below the New VM button.
+ */
+function MakeRoom({ selected }: { selected: string | null }) {
+  const flow = useReactFlow();
+  const stacked = useContext(Stacked);
+  const width = useViewportStore((state) => state.width);
+  const moved = useRef({ x: 0, y: 0 });
+  useEffect(() => {
+    const { x, y, zoom } = flow.getViewport();
+    const card = selected ? flow.getInternalNode(selected) : undefined;
+    let by = { x: -moved.current.x, y: -moved.current.y };
+    if (card) {
+      const { positionAbsolute: at } = card.internals;
+      by = stacked ? { x: 0, y: y + at.y * zoom - 64 } : { x: Math.max(0, x + (at.x + (card.measured.width ?? 0)) * zoom - (width - panelWidth)), y: 0 };
+    }
+    if (!by.x && !by.y) return;
+    moved.current = { x: moved.current.x + by.x, y: moved.current.y + by.y };
+    void flow.setViewport({ x: x - by.x, y: y - by.y, zoom }, glide);
+  }, [selected, width, stacked]);
+  return null;
+}
+
 export function Canvas({ overview, traffic, onPair }: { overview: Overview; traffic: TrafficEvent[]; onPair: () => void }) {
   // Moves on as each request leaves the flow window, so the dots stop, rather than every second.
   const [flowClock, setFlowClock] = useState(Date.now);
@@ -435,6 +492,21 @@ export function Canvas({ overview, traffic, onPair }: { overview: Overview; traf
   // Looked up on each render, so the warning names a repository that joined the VM while the dialog was open.
   const deleting = overview.vms.find((entry) => entry.id === deletingId) ?? null;
   const vm = overview.vms.find((entry) => entry.id === selected) ?? null;
+  const details = usePresence(vm, 200);
+  // A deleted VM's card stays while it shrinks away.
+  const fleet = useList(overview.vms, (entry) => entry.id, 260);
+  const [settled, setSettled] = useState(false);
+  useEffect(() => {
+    const timer = setTimeout(() => setSettled(true), 900);
+    return () => clearTimeout(timer);
+  }, []);
+  // Dialogs and menus take their own Escape first.
+  useEffect(() => {
+    if (!selected) return;
+    const onKey = (event: KeyboardEvent) => event.key === "Escape" && !event.defaultPrevented && setSelected(null);
+    addEventListener("keydown", onKey);
+    return () => removeEventListener("keydown", onKey);
+  }, [selected]);
   const narrow = useNarrow();
   // The nodes are rebuilt on every change. Without their measured sizes React Flow hides each card until it
   // measures it again, which waits for a paint; a window on another desktop gets none and stays blank.
@@ -453,10 +525,10 @@ export function Canvas({ overview, traffic, onPair }: { overview: Overview; traf
     // The bridge is taller while it says "No provider yet", so it is placed by its measured height.
     const bridgeHeight = sizes.bridge?.height ?? 66;
     const devicePosition = (index: number) => (narrow ? { x: 48, y: index * 84 } : { x: 0, y: column(deviceCount, 68, 20)(index) });
-    const vmPosition = (index: number) => (narrow ? { x: 48, y: bridgeTop + bridgeHeight + 40 + index * 236 } : { x: 780, y: column(Math.max(overview.vms.length, 1), 190, 28)(index) });
+    const vmPosition = (index: number) => (narrow ? { x: 48, y: bridgeTop + bridgeHeight + 40 + index * 236 } : { x: 780, y: column(Math.max(fleet.length, 1), 190, 28)(index) });
     if (clients.length === 0) nodes.push({ id: "empty-devices", type: "empty", position: devicePosition(0), data: { label: "Pair a device to start" } });
     clients.forEach((client, index) => {
-      nodes.push({ id: `device-${client.id}`, type: "device", position: devicePosition(index), data: { client } });
+      nodes.push({ id: `device-${client.id}`, type: "device", position: devicePosition(index), data: { client, index } });
       edges.push({
         id: `edge-${client.id}`,
         source: `device-${client.id}`,
@@ -466,7 +538,7 @@ export function Canvas({ overview, traffic, onPair }: { overview: Overview; traf
       });
     });
     nodes.push({ id: "bridge", type: "bridge", position: narrow ? { x: 0, y: bridgeTop } : { x: 380, y: -bridgeHeight / 2 }, data: { overview } });
-    if (overview.vms.length === 0) {
+    if (fleet.length === 0) {
       const position = vmPosition(0);
       nodes.push({ id: "empty-vms", type: "empty", position: narrow ? position : { ...position, y: position.y + 60 }, data: { label: "VMs appear when work starts" } });
     }
@@ -475,12 +547,13 @@ export function Canvas({ overview, traffic, onPair }: { overview: Overview; traf
       const index = overview.projects.findIndex((project) => project.vmIds.includes(vm.id));
       return index < 0 ? [Infinity, 0] : [index, overview.projects[index]!.vmIds.indexOf(vm.id)];
     };
-    const vms = overview.vms.map((vm) => ({ vm, rank: rank(vm) })).sort((a, b) => a.rank[0]! - b.rank[0]! || a.rank[1]! - b.rank[1]!);
-    vms.forEach(({ vm: entry }, index) => {
+    const vms = fleet.map(({ item: vm, leaving }) => ({ vm, leaving, rank: rank(vm) })).sort((a, b) => a.rank[0]! - b.rank[0]! || a.rank[1]! - b.rank[1]!);
+    vms.forEach(({ vm: entry, leaving }, index) => {
       const projects = overview.projects.filter((project) => entry.projects.includes(project.id));
       const live = entry.state === "ready" || entry.state === "busy";
       const traffic = flow((event) => event.vmId === entry.id);
-      nodes.push({ id: entry.id, type: "vm", position: vmPosition(index), data: { vm: entry, projects, selected: entry.id === selected } });
+      nodes.push({ id: entry.id, type: "vm", position: vmPosition(index), data: { vm: entry, projects, selected: entry.id === selected, index, leaving } });
+      if (leaving) return;
       edges.push({
         id: `edge-vm-${entry.id}`,
         source: "bridge",
@@ -490,10 +563,10 @@ export function Canvas({ overview, traffic, onPair }: { overview: Overview; traf
       });
     });
     return { nodes: nodes.map((node) => ({ ...node, measured: sizes[node.id] })), edges };
-  }, [overview, traffic, flowClock, selected, narrow, sizes]);
+  }, [overview, fleet, traffic, flowClock, selected, narrow, sizes]);
 
   return (
-    <div className="relative h-full">
+    <div className={cn("relative h-full overflow-hidden", settled && "canvas-settled")}>
       <CanvasMenu overview={overview} target={overview.vms.find((entry) => entry.id === menuTarget) ?? null} onDetails={setSelected} onPair={onPair} onDelete={(target) => setDeletingId(target.id)}>
         <Stacked.Provider value={narrow}>
           <ReactFlow
@@ -509,7 +582,7 @@ export function Canvas({ overview, traffic, onPair }: { overview: Overview; traf
             nodesConnectable={false}
             zoomOnDoubleClick={false}
             fitView
-            fitViewOptions={{ padding: 0.25, maxZoom: 1 }}
+            fitViewOptions={{ padding: "48px", maxZoom: 1 }}
             minZoom={0.3}
             maxZoom={1.5}
             onNodeClick={(_, node) => {
@@ -523,14 +596,26 @@ export function Canvas({ overview, traffic, onPair }: { overview: Overview; traf
             onEdgeContextMenu={() => setMenuTarget(null)}
           >
             <Background variant={BackgroundVariant.Dots} gap={20} size={1.2} />
-            <Controls fitKey={`${nodes.length}-${narrow}`} />
+            <MakeRoom selected={vm ? vm.id : null} />
+            <Controls fitKey={`${nodes.length}-${narrow}`} measured={nodes.every((node) => node.measured)} />
             <Panel position="top-right" className="!m-4 flex flex-col items-end gap-2">
               <NewVm overview={overview} />
             </Panel>
           </ReactFlow>
         </Stacked.Provider>
       </CanvasMenu>
-      {vm && <VmDetails key={vm.id} vm={vm} overview={overview} onClose={() => setSelected(null)} />}
+      {details.shown && (
+        // One panel for every VM: picking another changes what is in it, and the panel stays.
+        <aside
+          inert={details.leaving}
+          className={cn(
+            details.leaving ? "panel-out" : "panel-in",
+            "absolute inset-x-2 bottom-2 z-10 flex max-h-[65%] flex-col rounded-xl border bg-card shadow-2xl shadow-black sm:inset-x-auto sm:top-3 sm:right-3 sm:bottom-3 sm:max-h-none sm:w-[400px]",
+          )}
+        >
+          <VmDetails key={details.shown.id} vm={details.shown} overview={overview} onClose={() => setSelected(null)} />
+        </aside>
+      )}
       <AlertDialog open={Boolean(deleting)} onOpenChange={(open) => !open && setDeletingId(null)}>
         <AlertDialogContent>
           <AlertDialogHeader>
@@ -675,6 +760,7 @@ function NewVm({ overview }: { overview: Overview }) {
   const chosen = ready.find((entry) => entry.id === provider) ?? ready[0];
   // A size picked on another provider is not one of this one's.
   const size = chosen?.sizes.some((entry) => entry.id === picked) ? picked : chosen && (overview.settings.vmSizes[chosen.id] ?? chosen.defaultSize);
+  const picker = usePresence(picking && chosen ? chosen : null, 140);
   const make = (body: object) => void create.run(() => api("/vms", { body })).then((ok) => ok && setPicking(false));
   const blocked = !overview.setup.provider ? "Add a provider first" : ready.length ? undefined : "Setting up the provider";
   return (
@@ -690,8 +776,8 @@ function NewVm({ overview }: { overview: Overview }) {
         <HugeiconsIcon icon={Add01Icon} data-icon="inline-start" strokeWidth={2} />
         New VM
       </Button>
-      {picking && chosen && (
-        <div className="flex w-64 flex-col gap-4 rounded-xl border bg-card p-3.5 shadow-sm">
+      {picker.shown && chosen && (
+        <div inert={picker.leaving} className={cn(picker.leaving ? "pop-out" : "pop-open", "flex w-64 origin-top-right flex-col gap-4 rounded-xl border bg-card p-3.5 shadow-sm")}>
           {overview.providers.length > 1 && (
             <Field>
               <FieldLabel htmlFor="new-vm-provider">Provider</FieldLabel>
@@ -738,7 +824,7 @@ function NewVm({ overview }: { overview: Overview }) {
           </div>
         </div>
       )}
-      {create.error && <p className="max-w-64 text-right text-xs text-destructive">{create.error}</p>}
+      {create.error && <p className="rise max-w-64 text-right text-xs text-destructive">{create.error}</p>}
     </>
   );
 }
@@ -755,10 +841,12 @@ function Meter({ label, value, share, high }: { label: string; value: string; sh
     <div className="flex flex-col gap-1.5">
       <div className="flex items-baseline justify-between gap-6 text-[13px]">
         <span className="text-muted-foreground">{label}</span>
-        <span className="truncate font-mono text-xs leading-5">{value}</span>
+        <span className="truncate font-mono text-xs leading-5">
+          <Rolling>{value}</Rolling>
+        </span>
       </div>
       <div className="h-1 overflow-hidden rounded-full bg-accent">
-        <div className={cn("h-full rounded-full", color)} style={{ width: `${Math.min(100, Math.max(0, share * 100))}%` }} />
+        <div className={cn("fill h-full rounded-full", color)} style={{ transform: `translateX(${Math.min(100, Math.max(0, share * 100)) - 100}%)` }} />
       </div>
     </div>
   );
@@ -888,7 +976,7 @@ function VmDetails({ vm, overview, onClose }: { vm: VmInfo; overview: Overview; 
   }, [vm.id, awake]);
 
   return (
-    <aside className="absolute inset-x-2 bottom-2 z-10 flex max-h-[65%] flex-col rounded-xl border bg-card shadow-2xl shadow-black sm:inset-x-auto sm:top-3 sm:right-3 sm:bottom-3 sm:max-h-none sm:w-[400px]">
+    <>
       <header className="flex items-center gap-3 p-4">
         <ProviderLogo id={vm.provider} className="size-9 rounded-lg" />
         <div className="min-w-0 flex-1">
@@ -900,7 +988,7 @@ function VmDetails({ vm, overview, onClose }: { vm: VmInfo; overview: Overview; 
         </Button>
       </header>
       <Separator />
-      <div className="flex min-h-0 flex-1 flex-col gap-6 overflow-y-auto p-4">
+      <div className="stagger flex min-h-0 flex-1 flex-col gap-6 overflow-y-auto p-4">
         <dl className="grid grid-cols-[auto_1fr] gap-x-6 gap-y-2 text-[13px]">
           {rows.map(([label, value]) => (
             <div key={label} className="contents">
@@ -991,8 +1079,8 @@ function VmDetails({ vm, overview, onClose }: { vm: VmInfo; overview: Overview; 
             </AlertDialogContent>
           </AlertDialog>
         </div>
-        {action.error && <p className="text-xs text-destructive">{action.error}</p>}
+        {action.error && <p className="rise text-xs text-destructive">{action.error}</p>}
       </footer>
-    </aside>
+    </>
   );
 }

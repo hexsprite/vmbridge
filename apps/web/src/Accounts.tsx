@@ -15,7 +15,9 @@ import { useAction } from "@/hooks/use-action";
 import { cn } from "@/lib/utils";
 import { ago, api, elapsed, useTick } from "./api.ts";
 import { AgentLogo, ProviderLogo } from "./brand.tsx";
+import { ConfirmButton } from "./ConfirmButton.tsx";
 import { CopyButton } from "./CopyButton.tsx";
+import { Row, useList } from "./motion.tsx";
 import { Page, Section, type Tab } from "./Page.tsx";
 import { Private } from "./Private.tsx";
 
@@ -509,9 +511,9 @@ function ProviderForm({ provider, onSaved }: { provider: ProviderInfo; onSaved: 
             </Button>
           )}
           {provider.added && (
-            <Button type="button" variant="ghost" size="lg" className="h-9 px-4 text-destructive" disabled={save.busy} onClick={() => void remove()}>
+            <ConfirmButton ask={`Remove ${provider.label}?`} variant="ghost" size="lg" className="h-9 px-4 text-destructive" disabled={save.busy} onConfirm={() => void remove()}>
               Remove
-            </Button>
+            </ConfirmButton>
           )}
           <Button asChild variant="link" className="ml-auto text-muted-foreground">
             <a href={provider.website} target="_blank" rel="noreferrer">
@@ -545,19 +547,20 @@ function GitHub({ account }: { account: GitHubAccount | null }) {
               <Button variant="outline" size="sm" disabled={action.busy} onClick={() => void action.run(() => api("/github/check", { body: {} }))}>
                 Check again
               </Button>
-              <Button
+              <ConfirmButton
+                ask="Disconnect?"
                 variant="ghost"
                 size="sm"
                 className="text-destructive"
                 disabled={action.busy}
-                onClick={() =>
+                onConfirm={() =>
                   void action
                     .run(() => api("/github", { method: "DELETE" }))
                     .then((ok) => ok && toast.success("GitHub disconnected. Sleeping VMs drop the token when they wake. Revoke it on GitHub too."))
                 }
               >
                 Disconnect
-              </Button>
+              </ConfirmButton>
             </ItemActions>
           </Item>
           <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-6 gap-y-2 text-sm">
@@ -633,6 +636,7 @@ function Agents({ profiles }: { profiles: AgentProfile[] }) {
 export function AgentSection({ agent, profiles, collapsed }: { agent: AgentKind; profiles: AgentProfile[]; collapsed?: boolean }) {
   const [adding, setAdding] = useState(false);
   const action = useAction();
+  const rows = useList(profiles, (profile) => profile.id);
   const open = adding || (!collapsed && profiles.length === 0);
   const done = () => setAdding(false);
   const cancel = collapsed || profiles.length ? done : undefined;
@@ -648,50 +652,56 @@ export function AgentSection({ agent, profiles, collapsed }: { agent: AgentKind;
         )
       }
     >
-      {profiles.map((profile) => (
-        <Item key={profile.id} variant="outline">
-          <ItemContent>
-            <ItemTitle>{profile.name}</ItemTitle>
-            <ItemDescription className={profile.error ? "text-destructive" : undefined}>
-              {profile.error ?? (
-                <>
-                  {methodNames[profile.method]}
-                  {profile.detail && (
+      {rows.map((row) => {
+        const profile = row.item;
+        return (
+          <Row key={row.id} row={row}>
+            <Item variant="outline">
+              <ItemContent>
+                <ItemTitle>{profile.name}</ItemTitle>
+                <ItemDescription className={profile.error ? "text-destructive" : undefined}>
+                  {profile.error ?? (
                     <>
-                      , <Private>{profile.detail}</Private>
+                      {methodNames[profile.method]}
+                      {profile.detail && (
+                        <>
+                          , <Private>{profile.detail}</Private>
+                        </>
+                      )}
                     </>
                   )}
-                </>
-              )}
-            </ItemDescription>
-          </ItemContent>
-          <ItemActions>
-            {profile.inUse ? (
-              <Badge variant="secondary">In use</Badge>
-            ) : (
-              <Button variant="outline" size="sm" disabled={action.busy} onClick={() => void action.run(() => api(`/agents/${profile.id}/use`, { body: {} }))}>
-                Use
-              </Button>
-            )}
-            <Button
-              variant="ghost"
-              size="sm"
-              className="text-destructive"
-              disabled={action.busy}
-              onClick={() =>
-                void action
-                  .run(() => api(`/agents/${profile.id}`, { method: "DELETE" }))
-                  .then((ok) => ok && toast.success(`${profile.name} removed. Sleeping VMs drop it when they wake. Revoke it at its source too.`))
-              }
-            >
-              Remove
-            </Button>
-          </ItemActions>
-        </Item>
-      ))}
+                </ItemDescription>
+              </ItemContent>
+              <ItemActions>
+                {profile.inUse ? (
+                  <Badge variant="secondary">In use</Badge>
+                ) : (
+                  <Button variant="outline" size="sm" disabled={action.busy} onClick={() => void action.run(() => api(`/agents/${profile.id}/use`, { body: {} }))}>
+                    Use
+                  </Button>
+                )}
+                <ConfirmButton
+                  ask="Remove?"
+                  variant="ghost"
+                  size="sm"
+                  className="text-destructive"
+                  disabled={action.busy}
+                  onConfirm={() =>
+                    void action
+                      .run(() => api(`/agents/${profile.id}`, { method: "DELETE" }))
+                      .then((ok) => ok && toast.success(`${profile.name} removed. Sleeping VMs drop it when they wake. Revoke it at its source too.`))
+                  }
+                >
+                  Remove
+                </ConfirmButton>
+              </ItemActions>
+            </Item>
+          </Row>
+        );
+      })}
       {action.error && <FieldError>{action.error}</FieldError>}
       {open && (
-        <div className="animate-in duration-300 fade-in slide-in-from-top-1 motion-reduce:animate-none">
+        <div className="rise">
           {agent === "codex" && <CodexForm onDone={done} onCancel={cancel} />}
           {agent === "claude" && <ClaudeForm onDone={done} onCancel={cancel} />}
           {agent === "opencode" && <OpenCodeForm onDone={done} onCancel={cancel} />}

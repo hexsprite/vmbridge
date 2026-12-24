@@ -8,6 +8,7 @@ import { cn } from "@/lib/utils";
 import { api, useTick } from "./api.ts";
 import { AgentLogo, ProviderLogo } from "./brand.tsx";
 import { Bars, days, hours, money, rangeStart, Rows, Tile, type Range } from "./Costs.tsx";
+import { usePresence } from "./motion.tsx";
 import { Section } from "./Page.tsx";
 
 /** One fixed color per provider, so a provider keeps its color in every chart and range. */
@@ -295,7 +296,8 @@ function DayChart({ days, series, format, detail }: { days: AnalyticsDay[]; seri
   const [hovered, setHovered] = useState<number | null>(null);
   const totals = days.map((day) => series.reduce((total, entry) => total + entry.value(day), 0));
   const max = Math.max(...totals);
-  const shown = hovered === null ? null : days[hovered];
+  const tip = usePresence(hovered, 180);
+  const shown = tip.shown === null ? null : days[tip.shown];
   // Labels at the ends, and the middle when there is room.
   const ticks = days.length > 6 ? [0, Math.floor((days.length - 1) / 2), days.length - 1] : days.map((_, index) => index);
 
@@ -321,17 +323,20 @@ function DayChart({ days, series, format, detail }: { days: AnalyticsDay[]; seri
               key={day.start}
               type="button"
               aria-label={`${dayLabel(day.start)}: ${format(totals[index]!)}`}
-              className={cn("flex h-full min-w-0 flex-1 flex-col-reverse gap-[2px] overflow-hidden rounded-t-[4px] outline-none", hovered === index && "bg-muted/60")}
+              className={cn("h-full min-w-0 flex-1 overflow-hidden rounded-t-[4px] transition-[background-color,opacity] outline-none", hovered === index ? "bg-muted/60" : hovered !== null && "opacity-45")}
               onPointerEnter={() => setHovered(index)}
               onFocus={() => setHovered(index)}
               onBlur={() => setHovered(null)}
               onClick={() => setHovered(index)}
             >
-              {series.map((entry) => {
-                const value = entry.value(day);
-                if (!value || !max) return null;
-                return <span key={entry.key} className="w-full shrink-0 last:rounded-t-[4px]" style={{ height: `${(value / max) * 100}%`, background: entry.color, minHeight: 2 }} />;
-              })}
+              {/* The days grow one after the other, all of them within a third of a second. */}
+              <span className="grow-up flex h-full flex-col-reverse gap-[2px]" style={{ animationDelay: `${(index / days.length) * 320}ms` }}>
+                {series.map((entry) => {
+                  const value = entry.value(day);
+                  if (!value || !max) return null;
+                  return <span key={entry.key} className="w-full shrink-0 transition-[height] duration-500 last:rounded-t-[4px]" style={{ height: `${(value / max) * 100}%`, background: entry.color, minHeight: 2 }} />;
+                })}
+              </span>
             </button>
           ))}
         </div>
@@ -352,13 +357,17 @@ function DayChart({ days, series, format, detail }: { days: AnalyticsDay[]; seri
             </span>
           ))}
         </div>
-        {shown && hovered !== null && (
+        {shown && tip.shown !== null && (
+          // Beside the day, gliding from one to the next.
           <div
-            className="pointer-events-none absolute top-0 z-10 flex min-w-36 flex-col gap-1 rounded-md border bg-popover px-3 py-2 text-xs shadow-md"
+            className={cn(
+              "pointer-events-none absolute top-0 z-10 flex min-w-36 flex-col gap-1 rounded-md border bg-popover px-3 py-2 text-xs shadow-md transition-[left,translate,opacity] duration-220 motion-reduce:transition-none starting:opacity-0",
+              tip.leaving && "opacity-0",
+            )}
             style={
-              hovered < days.length / 2
-                ? { left: `${((hovered + 1) / days.length) * 100}%`, marginLeft: 4 }
-                : { right: `${((days.length - hovered) / days.length) * 100}%`, marginRight: 4 }
+              tip.shown < days.length / 2
+                ? { left: `${((tip.shown + 1) / days.length) * 100}%`, translate: "4px" }
+                : { left: `${(tip.shown / days.length) * 100}%`, translate: "calc(-100% - 4px)" }
             }
           >
             <span className="font-medium">{dayLabel(shown.start)}</span>

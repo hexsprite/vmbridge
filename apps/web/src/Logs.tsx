@@ -87,7 +87,7 @@ function Histogram({ events, now }: { events: TrafficEvent[]; now: number }) {
               <TooltipTrigger asChild>
                 <div className="flex h-full flex-1 flex-col justify-end">
                   {total > 0 ? (
-                    <div className="flex flex-col overflow-hidden rounded-[2px]" style={{ height: `${Math.max(8, (total / peak) * 100)}%` }}>
+                    <div className="flex flex-col overflow-hidden rounded-[2px] transition-[height] duration-300" style={{ height: `${Math.max(8, (total / peak) * 100)}%` }}>
                       {bucket.error > 0 && <div className="bg-destructive" style={{ flex: bucket.error }} />}
                       {bucket.ok > 0 && <div className="bg-primary/60" style={{ flex: bucket.ok }} />}
                     </div>

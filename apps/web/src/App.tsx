@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { flushSync } from "react-dom";
 import { parseAsString, parseAsStringLiteral, useQueryStates } from "nuqs";
 import { HugeiconsIcon, type IconSvgElement } from "@hugeicons/react";
@@ -17,6 +17,7 @@ import { Accounts } from "./Accounts.tsx";
 import { Canvas } from "./Canvas.tsx";
 import { BudgetBanner } from "./Budget.tsx";
 import { Logs } from "./Logs.tsx";
+import { Reveal, shake, Swap, transition } from "./motion.tsx";
 import { boxStyle, NavIndicator, useSlidingNav } from "./nav.tsx";
 import { Onboarding } from "./Onboarding.tsx";
 import { Settings, type SettingsTab } from "./Settings.tsx";
@@ -78,8 +79,8 @@ export function App() {
   return (
     <TooltipProvider delayDuration={300}>
       {auth && screen === "onboarding" && <Onboarding hasPassword={auth.hasPassword} onChanged={refresh} />}
-      {screen === "dashboard" && <Dashboard onLoggedOut={() => void refresh()} />}
-      {screen === "login" && <Login onLoggedIn={() => void refresh()} />}
+      {screen === "dashboard" && <Dashboard onLoggedOut={() => transition(refresh)} />}
+      {screen === "login" && <Login onLoggedIn={() => transition(refresh)} />}
       <Toaster position="bottom-right" />
     </TooltipProvider>
   );
@@ -91,20 +92,21 @@ const unencrypted = location.protocol === "http:" && !/^(localhost|127(\.\d+){3}
 function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
   const [key, setKey] = useState("");
   const action = useAction();
+  const fields = useRef<HTMLDivElement>(null);
   return (
     <main className="grid min-h-full place-items-center px-4">
       <form
         className="flex w-full max-w-sm flex-col gap-8"
         onSubmit={(event) => {
           event.preventDefault();
-          void action.run(() => api("/login", { body: { key } })).then((ok) => ok && onLoggedIn());
+          void action.run(() => api("/login", { body: { key } })).then((ok) => (ok ? onLoggedIn() : shake(fields.current)));
         }}
       >
         <div className="flex flex-col items-center gap-4">
-          <Logo className="size-12" />
+          <Logo className="size-12 [view-transition-name:logo]" />
           <h1 className="text-xl font-semibold tracking-tight">VM Bridge</h1>
         </div>
-        <FieldGroup>
+        <FieldGroup ref={fields}>
           <Field data-invalid={Boolean(action.error)}>
             <FieldLabel htmlFor="key">Password</FieldLabel>
             <Input id="key" type="password" className="h-10" autoFocus autoComplete="current-password" value={key} onChange={(event) => setKey(event.target.value)} />
@@ -134,17 +136,19 @@ function Dashboard({ onLoggedOut }: { onLoggedOut: () => void }) {
   return (
     <div className="flex h-full flex-col">
       <header className="flex h-12 shrink-0 items-center gap-3 px-3 sm:px-4">
-        <Logo className="size-7" />
+        <Logo className="size-7 [view-transition-name:logo]" />
         <span className="text-lg text-faint">/</span>
         <nav className="flex min-w-0 items-center gap-2 text-sm">
-          <span className="truncate font-medium">{current.label}</span>
+          <Swap on={view} className="truncate font-medium">
+            {current.label}
+          </Swap>
         </nav>
-        <div className={cn("ml-auto flex items-center gap-2 text-xs", online ? "text-muted-foreground" : "text-warning")}>
-          <span className={cn("size-2 rounded-full", online ? "bg-success" : "bg-warning")} />
-          {online ? "Live" : "Reconnecting"}
+        <div className={cn("ml-auto flex items-center gap-2 text-xs transition-colors", online ? "text-muted-foreground" : "text-warning")}>
+          <span className={cn("size-2 rounded-full transition-colors", online ? "bg-success" : "bg-warning")} />
+          <Swap on={online}>{online ? "Live" : "Reconnecting"}</Swap>
         </div>
       </header>
-      {overview && <BudgetBanner budget={overview.budget} onView={() => go({ view: "usage", tab: "costs" })} />}
+      <Reveal>{overview && overview.budget.level !== "ok" && <BudgetBanner budget={overview.budget} onView={() => go({ view: "usage", tab: "costs" })} />}</Reveal>
 
       <div className="flex min-h-0 flex-1 flex-col sm:flex-row">
         <Sidebar
@@ -154,41 +158,65 @@ function Dashboard({ onLoggedOut }: { onLoggedOut: () => void }) {
           onLogOut={() => void api("/logout", { body: {} }).finally(onLoggedOut)}
         />
 
-        <div className="mx-2 flex min-h-0 min-w-0 flex-1 flex-col gap-2 sm:mr-3 sm:mb-3 sm:ml-0">
-          {trouble && (
-            <div role="status" className="flex items-center gap-3 rounded-xl border border-warning/40 bg-warning/10 px-3 py-2 text-sm">
-              <span className="min-w-0 flex-1">
-                T3 Code reached VM Bridge {trouble.reads} times since {sinceText(trouble.since, now)} but could not connect.
-              </span>
-              <Button variant="outline" size="sm" onClick={() => go({ view: "settings", tab: "addresses" })}>
-                Test connection
-              </Button>
-            </div>
-          )}
-          {failing.length > 0 && !(view === "settings" && tab === "devices") && (
-            <div role="status" className="flex items-center gap-3 rounded-xl border border-warning/40 bg-warning/10 px-3 py-2 text-sm">
-              <span className="min-w-0 flex-1">
-                {failing.map((client) => (
-                  <span key={client.id} className="block break-words">
-                    {client.name}'s requests are failing: {client.reason}.
-                  </span>
-                ))}
-              </span>
-              <Button variant="outline" size="sm" onClick={() => go({ view: "settings", tab: "devices" })}>
-                Devices
-              </Button>
-            </div>
-          )}
+        <div className="mx-2 flex min-h-0 min-w-0 flex-1 flex-col sm:mr-3 sm:mb-3 sm:ml-0">
+          <Reveal>
+            {trouble && (
+              <div role="status" className="mb-2 flex items-center gap-3 rounded-xl border border-warning/40 bg-warning/10 px-3 py-2 text-sm">
+                <span className="min-w-0 flex-1">
+                  T3 Code reached VM Bridge {trouble.reads} times since {sinceText(trouble.since, now)} but could not connect.
+                </span>
+                <Button variant="outline" size="sm" onClick={() => go({ view: "settings", tab: "addresses" })}>
+                  Test connection
+                </Button>
+              </div>
+            )}
+          </Reveal>
+          <Reveal>
+            {failing.length > 0 && !(view === "settings" && tab === "devices") && (
+              <div role="status" className="mb-2 flex items-center gap-3 rounded-xl border border-warning/40 bg-warning/10 px-3 py-2 text-sm">
+                <span className="min-w-0 flex-1">
+                  {failing.map((client) => (
+                    <span key={client.id} className="block break-words">
+                      {client.name}'s requests are failing: {client.reason}.
+                    </span>
+                  ))}
+                </span>
+                <Button variant="outline" size="sm" onClick={() => go({ view: "settings", tab: "devices" })}>
+                  Devices
+                </Button>
+              </div>
+            )}
+          </Reveal>
           <main className="relative min-h-0 flex-1 overflow-hidden rounded-xl border bg-background [view-transition-name:panel]">
-            {overview && view === "canvas" && <Canvas overview={overview} traffic={traffic} onPair={() => go({ view: "settings", tab: "devices" })} />}
-            {overview && view === "logs" && <Logs overview={overview} traffic={traffic} />}
-            {overview && view === "usage" && <Usage overview={overview} />}
-            {overview && view === "accounts" && <Accounts overview={overview} />}
-            {overview && view === "skills" && <Skills overview={overview} />}
-            {overview && view === "settings" && <Settings overview={overview} traffic={traffic} onLoggedOut={onLoggedOut} />}
+            {overview && (
+              <Arrive key={view} view={view}>
+                {view === "canvas" && <Canvas overview={overview} traffic={traffic} onPair={() => go({ view: "settings", tab: "devices" })} />}
+                {view === "logs" && <Logs overview={overview} traffic={traffic} />}
+                {view === "usage" && <Usage overview={overview} />}
+                {view === "accounts" && <Accounts overview={overview} />}
+                {view === "skills" && <Skills overview={overview} />}
+                {view === "settings" && <Settings overview={overview} traffic={traffic} onLoggedOut={onLoggedOut} />}
+              </Arrive>
+            )}
           </main>
         </div>
       </div>
+    </div>
+  );
+}
+
+let lastView: View | undefined;
+
+/** A view, coming in from the side of the rail it was picked on. The canvas has an entrance of its own. */
+function Arrive({ view, children }: { view: View; children: ReactNode }) {
+  const [shift] = useState(() => {
+    const at = (id: View) => views.findIndex((entry) => entry.id === id);
+    return !lastView || view === "canvas" ? 0 : Math.sign(at(view) - at(lastView)) * 14;
+  });
+  useEffect(() => void (lastView = view), [view]);
+  return (
+    <div className="arrive h-full" style={{ "--shift-y": `${shift}px` } as CSSProperties}>
+      {children}
     </div>
   );
 }

@@ -1,9 +1,10 @@
 import { useState } from "react";
 import { HugeiconsIcon } from "@hugeicons/react";
-import { Copy01Icon, Tick02Icon } from "@hugeicons/core-free-icons";
+import { Copy01Icon } from "@hugeicons/core-free-icons";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { copyText } from "@/lib/clipboard";
+import { cn } from "@/lib/utils";
 
 export function CopyButton({ value, label = "Copy", icon = Copy01Icon }: { value: string; label?: string; icon?: typeof Copy01Icon }) {
   const [hovered, setHovered] = useState(false);
@@ -22,11 +23,12 @@ export function CopyButton({ value, label = "Copy", icon = Copy01Icon }: { value
             setTimeout(() => setResult(null), 1500);
           }}
         >
-          <HugeiconsIcon
-            icon={result === "Copied" ? Tick02Icon : icon}
-            strokeWidth={1.75}
-            className={result === "Copied" ? "text-success" : undefined}
-          />
+          <span className="grid place-items-center *:col-start-1 *:row-start-1">
+            <HugeiconsIcon icon={icon} strokeWidth={1.75} className={cn("transition-[opacity,scale] duration-200", result === "Copied" && "scale-50 opacity-0")} />
+            <svg aria-hidden viewBox="0 0 24 24" data-done={result === "Copied"} className="text-success" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M5 14L8.5 17.5L19 6.5" pathLength={1} className="tick" />
+            </svg>
+          </span>
         </Button>
       </TooltipTrigger>
       <TooltipContent>{result ?? label}</TooltipContent>

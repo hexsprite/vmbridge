@@ -12,6 +12,8 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { useAction } from "@/hooks/use-action";
 import { parseEnvPaste } from "@/lib/env-paste";
 import { api } from "./api.ts";
+import { ConfirmButton } from "./ConfirmButton.tsx";
+import { Row, useList } from "./motion.tsx";
 import { Section } from "./Page.tsx";
 
 /** A pasted variable waiting to be saved. */
@@ -32,6 +34,7 @@ export function Environment({ overview }: { overview: Overview }) {
   const key = name.trim();
   const exists = overview.env.includes(key);
   const pending = overview.vms.filter((vm) => vm.updatePending).length;
+  const saved = useList(overview.env, (entry) => entry);
 
   const remove = (target: string) =>
     void action.run(() => api(`/env/${encodeURIComponent(target)}`, { method: "DELETE" })).then((ok) => ok && toast.success(`${target} removed. If it was a secret, revoke it at its source too.`));
@@ -65,48 +68,49 @@ export function Environment({ overview }: { overview: Overview }) {
     <Section title="Environment variables" actions={overview.env.length > 0 && <Badge variant="secondary">{overview.env.length}</Badge>}>
       <div className="flex flex-col gap-3">
         <div className="divide-y overflow-hidden rounded-xl border bg-card">
-          {overview.env.map((entry) => (
-            <div key={entry} className="flex items-center gap-3 py-2 pr-2 pl-3.5">
-              <code className="min-w-0 flex-1 truncate font-mono text-sm">{entry}</code>
-              <span className="text-sm tracking-widest text-faint select-none">••••••</span>
-              <div className="flex">
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <Button
-                      variant="ghost"
-                      size="icon-sm"
-                      aria-label={`Change ${entry}`}
-                      className="text-muted-foreground"
-                      disabled={action.busy || drafts.length > 0}
-                      onClick={() => {
-                        setName(entry);
-                        setValue("");
-                        valueInput.current?.focus();
-                      }}
-                    >
-                      <HugeiconsIcon icon={PencilEdit02Icon} strokeWidth={1.75} />
-                    </Button>
-                  </TooltipTrigger>
-                  <TooltipContent>Change</TooltipContent>
-                </Tooltip>
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <Button
+          {saved.map((row) => {
+            const entry = row.item;
+            return (
+              <Row key={row.id} row={row}>
+                <div className="flex items-center gap-3 py-2 pr-2 pl-3.5">
+                  <code className="min-w-0 flex-1 truncate font-mono text-sm">{entry}</code>
+                  <span className="text-sm tracking-widest text-faint select-none">••••••</span>
+                  <div className="flex">
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <Button
+                          variant="ghost"
+                          size="icon-sm"
+                          aria-label={`Change ${entry}`}
+                          className="text-muted-foreground"
+                          disabled={action.busy || drafts.length > 0}
+                          onClick={() => {
+                            setName(entry);
+                            setValue("");
+                            valueInput.current?.focus();
+                          }}
+                        >
+                          <HugeiconsIcon icon={PencilEdit02Icon} strokeWidth={1.75} />
+                        </Button>
+                      </TooltipTrigger>
+                      <TooltipContent>Change</TooltipContent>
+                    </Tooltip>
+                    <ConfirmButton
+                      ask="Remove?"
                       variant="ghost"
                       size="icon-sm"
                       aria-label={`Remove ${entry}`}
                       className="text-muted-foreground hover:text-destructive"
                       disabled={action.busy}
-                      onClick={() => remove(entry)}
+                      onConfirm={() => remove(entry)}
                     >
                       <HugeiconsIcon icon={Delete02Icon} strokeWidth={1.75} />
-                    </Button>
-                  </TooltipTrigger>
-                  <TooltipContent>Remove</TooltipContent>
-                </Tooltip>
-              </div>
-            </div>
-          ))}
+                    </ConfirmButton>
+                  </div>
+                </div>
+              </Row>
+            );
+          })}
           {drafts.length > 0 ? (
             <div className="divide-y bg-muted/30">
               {drafts.map((draft) => (
