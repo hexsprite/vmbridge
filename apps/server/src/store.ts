@@ -1,6 +1,6 @@
 import { EventEmitter } from "node:events";
-import type { Sql } from "./sql.ts";
-import type { PastProviderId, ProviderId, SpotCapacity, StartStep, Usage, VmPeak, VmSize, VmStart, VmState } from "@vmbridge/contracts";
+import type { Sql, SqlValue } from "./sql.ts";
+import type { MoveStep, PastProviderId, ProviderId, SpotCapacity, StartStep, Usage, VmPeak, VmSize, VmStart, VmState } from "@vmbridge/contracts";
 import { Encryption, EncryptionKeyError } from "./encryption.ts";
 import type { ScheduledTasks } from "./gateway/types.ts";
 import type { Plaintext } from "./settings.ts";
@@ -40,6 +40,20 @@ export interface VmRow {
   asleepHourly: number | null;
   /** For VMs on spot machines, the provider's spot capacity for the machine (see `MachineInfo.spotCapacity`). */
   spotCapacity: SpotCapacity | null;
+  /** Left behind by a move to another provider (see moves.ts): the VM that has its work now. */
+  movedTo: string | null;
+}
+
+/** A move of a VM to another provider (see moves.ts), kept so a restart of VM Bridge can put things right. */
+export interface MoveRow {
+  vmId: string;
+  /** The VM being filled. Null before it exists, and once its machine became the moving VM's. */
+  newVmId: string | null;
+  provider: ProviderId;
+  size: VmSize;
+  step: MoveStep;
+  note: string | null;
+  startedAt: number;
 }
 
 /** A VM as its row holds it: the spot capacity as JSON, and a yes or no as 1 or 0. */
@@ -83,7 +97,16 @@ export const primaryVm = (project: ProjectRow): ProjectVm | undefined => project
 const vmColumns = `id, provider, sandbox_id AS sandboxId, name, named, size, state, error, t3_token AS t3Token, opencode_password AS opencodePassword,
   t3_version AS t3Version, t3_credentials AS t3Credentials, skills, checkpoint, created_at AS createdAt, last_activity_at AS lastActivityAt,
   last_connected_at AS lastConnectedAt, last_slept_at AS lastSleptAt, sleep_when_done AS sleepWhenDone, machine, running_hourly AS runningHourly, asleep_hourly AS asleepHourly,
-  spot_capacity AS spotCapacity`;
+  spot_capacity AS spotCapacity, (SELECT moved_to FROM old_vms WHERE vm_id = vms.id) AS movedTo`;
+
+const moveColumns = "vm_id AS vmId, new_vm_id AS newVmId, provider, size, step, note, started_at AS startedAt";
+const moveFields = { newVmId: "new_vm_id", step: "step", note: "note" } as const;
+
+/** What belongs to the machine a VM runs on, rather than to the work on it. */
+const machineColumns =
+  "provider, sandbox_id, size, state, error, checkpoint, t3_version, t3_credentials, last_connected_at, last_slept_at, machine, running_hourly, asleep_hourly, spot_capacity";
+/** Tables whose rows about a VM are about its machine, such as what it cost. */
+const machineHistory = ["vm_usage", "snapshot_usage", "vm_events", "vm_peaks", "errors"];
 
 const projectColumns = `id, url, branch, title, created_at AS createdAt`;
 
@@ -338,6 +361,57 @@ export class Store extends EventEmitter<{ openCodeRevoked: [projectId: string] }
     this.db.run("DELETE FROM vms WHERE id = ?", id);
     this.projectCache = null;
     for (const { projectId } of projects) this.revokeOpenCode(projectId);
+  }
+
+  move(vmId: string): MoveRow | null {
+    return this.db.one<MoveRow>(`SELECT ${moveColumns} FROM vm_moves WHERE vm_id = ?`, vmId) ?? null;
+  }
+
+  moves(): MoveRow[] {
+    return this.db.all<MoveRow>(`SELECT ${moveColumns} FROM vm_moves`);
+  }
+
+  /** The move a VM is part of, as the one moving or as the one being filled. */
+  moveWith(vmId: string): MoveRow | null {
+    return this.db.one<MoveRow>(`SELECT ${moveColumns} FROM vm_moves WHERE vm_id = ?1 OR new_vm_id = ?1`, vmId) ?? null;
+  }
+
+  /** Starts a VM's move over, forgetting how its last one ended. */
+  insertMove(move: Pick<MoveRow, "vmId" | "provider" | "size" | "step">) {
+    this.db.run(
+      "INSERT OR REPLACE INTO vm_moves (vm_id, provider, size, step, started_at) VALUES (?, ?, ?, ?, ?)",
+      move.vmId, move.provider, move.size, move.step, Date.now(),
+    );
+  }
+
+  updateMove(vmId: string, update: Partial<Pick<MoveRow, keyof typeof moveFields>>) {
+    const { sql, values } = assignments(moveFields, update);
+    this.db.run(`UPDATE vm_moves SET ${sql} WHERE vm_id = ?`, ...values, vmId);
+  }
+
+  /** Marks a VM as left behind: its work is on `movedTo`. Once that VM is deleted, this is the only copy, and usable again. */
+  leaveVm(id: string, movedTo: string) {
+    this.db.run("INSERT OR REPLACE INTO old_vms (vm_id, moved_to) VALUES (?, ?)", id, movedTo);
+  }
+
+  deleteMove(vmId: string) {
+    this.db.run("DELETE FROM vm_moves WHERE vm_id = ?", vmId);
+  }
+
+  /**
+   * Exchanges the machines two VMs run on, with what those cost so far. Everything about the work stays: name, projects,
+   * threads, held messages, T3's token and OpenCode's password. `record` runs in the same transaction.
+   */
+  swapMachines(a: string, b: string, record: () => void) {
+    this.db.transaction(() => {
+      const machine = (id: string) => Object.values(this.db.one<Record<string, SqlValue>>(`SELECT ${machineColumns} FROM vms WHERE id = ?`, id)!);
+      const [ofA, ofB] = [machine(a), machine(b)];
+      const assigned = machineColumns.split(", ").map((column) => `${column} = ?`).join(", ");
+      this.db.run(`UPDATE vms SET ${assigned} WHERE id = ?`, ...ofB, a);
+      this.db.run(`UPDATE vms SET ${assigned} WHERE id = ?`, ...ofA, b);
+      for (const table of machineHistory) this.db.run(`UPDATE ${table} SET vm_id = CASE vm_id WHEN ?1 THEN ?2 ELSE ?1 END WHERE vm_id IN (?1, ?2)`, a, b);
+      record();
+    });
   }
 
   private projectIndex() {

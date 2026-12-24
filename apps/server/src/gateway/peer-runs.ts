@@ -92,7 +92,7 @@ export async function prepareRunRequest(hub: Hub, clientId: string, request: Req
   const authorized = () => hub.managesLinks(clientId);
   if (!authorized()) return Response.json({ error: "This device cannot manage links." }, { status: 403 });
   if (request.method === "GET") {
-    const machines = hub.store.vms().filter((vm) => vm.state !== "gone")
+    const machines = hub.store.vms().filter((vm) => vm.state !== "gone" && !vm.movedTo)
       .map(({ id, name, provider, state }) => ({ id, name, provider, state }));
     return Response.json({ providers: hub.settings.get("providers"), machines });
   }

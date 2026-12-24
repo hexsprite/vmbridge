@@ -51,6 +51,7 @@ import type { Notifications } from "./notifications.ts";
 import { envVars, machineName, saveEnvVars, type Secrets, type Settings } from "./settings.ts";
 import { InstructionsError, isInstructionName } from "./instructions.ts";
 import { SkillError, type Skills } from "./skills.ts";
+import { MoveRefused, type Moves } from "./moves.ts";
 import type { Store, VmRow } from "./store.ts";
 import type { Traffic } from "./traffic.ts";
 import { hoursElsewhere, type Usage } from "./usage.ts";
@@ -97,6 +98,7 @@ export interface AdminDeps {
   fleet: Fleet;
   boat: BoatSignIn;
   hub: Hub;
+  moves: Moves;
   traffic: Traffic;
   clients: Clients;
   auth: DashboardAuth;
@@ -218,6 +220,7 @@ export class Admin {
       return await this.route(request, path, address);
     } catch (error) {
       if (error instanceof TooManyAttempts) return json({ error: error.message }, 429);
+      if (error instanceof MoveRefused) return json({ error: error.message }, 409);
       if (error instanceof BadRequest || error instanceof InvalidPassword || error instanceof InvalidSignIn || error instanceof GitHubRejected || error instanceof SkillError || error instanceof InstructionsError || error instanceof FolderNotListed) return json({ error: error.message }, 400);
       return json({ error: message(error) }, 500);
     }
@@ -870,6 +873,17 @@ export class Admin {
         void fleet.deleteFolder(id, path).catch(() => {});
         return json({ ok: true });
       }
+      if (action === "move" && method === "POST") {
+        const { provider, size } = await body(request);
+        if (!isProvider(provider)) throw new BadRequest("Unknown provider.");
+        if (size !== undefined && typeof size !== "string") throw new BadRequest("Pick a size.");
+        await this.deps.moves.start(id, { provider, size });
+        return json({ ok: true });
+      }
+      if (action === "move" && method === "DELETE") {
+        await this.deps.moves.dismiss(id);
+        return json({ ok: true });
+      }
       if (!action && method === "DELETE") {
         await hub.deleteVm(id);
         return json({ ok: true });
@@ -1113,6 +1127,8 @@ export class Admin {
           cost: { ...(costs.get(vm.id) ?? { hourly: null, diskOnly: false }), month: month.get(vm.id) ?? { amount: 0, partial: false } },
           progress: fleet.progress(vm.id),
           fullDisk: fleet.fullDisk(vm.id),
+          move: this.deps.moves.status(vm.id),
+          movedTo: vm.movedTo && (store.vmLabel(vm.movedTo)?.name ?? null),
         };
       });
     return {

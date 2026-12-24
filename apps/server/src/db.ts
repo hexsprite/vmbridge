@@ -578,6 +578,23 @@ export const migrations = [
   ALTER TABLE clients ADD COLUMN access TEXT NOT NULL DEFAULT 'full';
   ALTER TABLE clients ADD COLUMN projects TEXT;
   `,
+  // VMs moving to another provider (see moves.ts). `new_vm_id` is the VM being filled, until its machine becomes the moving
+  // VM's. `old_vms` has the VMs left with an old machine, which nothing may wake while the VM that has their work exists.
+  `
+  CREATE TABLE IF NOT EXISTS vm_moves (
+    vm_id TEXT PRIMARY KEY REFERENCES vms(id) ON DELETE CASCADE,
+    new_vm_id TEXT REFERENCES vms(id) ON DELETE SET NULL,
+    provider TEXT NOT NULL,
+    size TEXT NOT NULL,
+    step TEXT NOT NULL,
+    note TEXT,
+    started_at INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS old_vms (
+    vm_id TEXT PRIMARY KEY REFERENCES vms(id) ON DELETE CASCADE,
+    moved_to TEXT NOT NULL REFERENCES vms(id) ON DELETE CASCADE
+  );
+  `,
 ];
 
 /**

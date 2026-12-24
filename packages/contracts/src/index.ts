@@ -328,6 +328,22 @@ export interface ClientInfo {
 
 export type VmState = "provisioning" | "starting" | "ready" | "busy" | "sleeping" | "error" | "gone";
 
+/**
+ * How far moving a VM to another provider is. Up to `waiting` the VM is in use as before. From `switching` on it runs on
+ * its new machine. `failed` and `done` stay, with a note, until dismissed.
+ */
+export type MoveStep = "preparing" | "waiting" | "stopping" | "copying" | "checking" | "switching" | "failed" | "done";
+
+export interface VmMove {
+  provider: ProviderId;
+  providerLabel: string;
+  step: MoveStep;
+  /** Bytes read so far of those to copy, while copying. */
+  copied: { bytes: number; total: number } | null;
+  /** Why it failed, or what is left to do after it. */
+  note: string | null;
+}
+
 /** The agent running a session: the name T3 shows, and which logo it has, when VM Bridge knows it. */
 export interface SessionAgent {
   kind: AgentKind | null;
@@ -470,6 +486,10 @@ export interface VmInfo {
   progress: VmProgress | null;
   /** The largest folders that can be deleted, when a full disk kept the VM from waking. */
   fullDisk: VmFolder[] | null;
+  /** The move to another provider this VM is in, or its last one while there is something to say about it. */
+  move: VmMove | null;
+  /** This is the old VM a move left asleep: the name of the VM that has its work now. It only waits to be deleted. */
+  movedTo: string | null;
 }
 
 /** What a VM costs, estimated in US dollars as the Usage page does. */

@@ -256,7 +256,7 @@ async function serveBridge(options: StartOptions, publicUrl: string | null, dir:
       if (!migrated) markMigrated();
     },
   });
-  const { settings, key: encryptionKey, secrets, traffic, skills, fleet, boat, stats, openCodeSessions, usage, budget, facts, hub, gateway, commands, opencode, ports, auth } = bridge;
+  const { settings, key: encryptionKey, secrets, traffic, skills, fleet, boat, stats, openCodeSessions, usage, budget, facts, hub, moves, gateway, commands, opencode, ports, auth } = bridge;
   auth.isPublic = () => publicUrl !== null || settings.get("cloudflareTunnel").enabled;
   if (process.platform === "darwin") fleet.on("notice", notifyMac);
   clearOldThreads(db, settings, bridge.store);
@@ -437,6 +437,7 @@ async function serveBridge(options: StartOptions, publicUrl: string | null, dir:
   // connection. Workers' first alarm already runs every job.
   void boat.keepFresh().catch(() => {});
   void fleet.resume();
+  void moves.resume();
   // Accounts saved by older versions lack the details the dashboard shows.
   const githubToken = secrets.get("github.token");
   if (githubToken && !settings.get("github")?.checkedAt) {
@@ -468,7 +469,7 @@ async function serveBridge(options: StartOptions, publicUrl: string | null, dir:
       await Promise.all([tunnel.stop(), listeners.stop(), dashboard.stop()]);
       // Some providers have no idle timeout of their own: a VM left awake here would run until VM Bridge starts again.
       // On a restart that is moments away, and the next one's idle sweep puts them to sleep as usual.
-      if (!restarting) await hub.sleepIdle(15_000);
+      if (!restarting) await Promise.all([hub.sleepIdle(15_000), moves.stop(15_000)]);
       hub.close();
       fleet.close();
       usage.close();

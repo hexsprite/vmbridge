@@ -47,6 +47,8 @@ const vm = (over: Partial<VmInfo>): VmInfo => ({
   spotRisk: null,
   progress: null,
   fullDisk: null,
+  move: null,
+  movedTo: null,
   cost: { hourly: 0.036, diskOnly: false, month: { amount: 1, partial: false } },
   ...over,
 });

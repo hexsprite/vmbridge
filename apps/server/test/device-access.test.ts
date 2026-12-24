@@ -426,6 +426,9 @@ describe("HTTP routes", () => {
       ["POST", "/api/vmbridge/vms/vm1/sleep", ["full", "ci"], {}],
       ["DELETE", "/api/vmbridge/vms/vm1", ["full", "ci"]],
       ["POST", "/api/vmbridge/exec", ["full", "ci"], {}],
+      // Moving a VM to another provider is the dashboard's alone.
+      ["POST", "/api/vmbridge/vms/vm1/move", ["full"], { provider: "e2b" }],
+      ["DELETE", "/api/vmbridge/vms/vm1/move", ["full"]],
       // `vb cp`, `vb port` and what `vb shell` lists.
       ["POST", "/api/vmbridge/copies/vm1/upload", ["full", "ci"], {}],
       ["GET", "/api/vmbridge/copies/vm1/part?path=/workspace/x", ["full", "ci"]],

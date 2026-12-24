@@ -9,7 +9,7 @@ import { BudgetReached } from "./budget.ts";
 import { envVars, type Settings, type Secrets } from "./settings.ts";
 import { isFree } from "./pricing.ts";
 import { busyNotice, choose, maxVmsPerProject, minDiskFree, overflowRetryMs, roomiest, type VmLoad } from "./placement.ts";
-import { primaryVm, type ProjectRow, type Store, type VmRow } from "./store.ts";
+import { primaryVm, type MoveRow, type ProjectRow, type Store, type VmRow } from "./store.ts";
 import { isNewer } from "./release.ts";
 import { sleep, type OpenSocket } from "./runtime.ts";
 import { shortReason, type Traffic } from "./traffic.ts";
@@ -487,19 +487,28 @@ export class Fleet extends EventEmitter<FleetEvents> {
       .sort((a, b) => Number(b === preferred) - Number(a === preferred));
   }
 
-  /** Creates a VM, on the default provider and size unless told otherwise. It is not started or connected yet. */
-  async create(choice: { provider?: ProviderId; size?: VmSize; discardOnError?: boolean; signal?: AbortSignal; deleteAt?: number } = {}): Promise<VmRow> {
-    choice.signal?.throwIfAborted();
-    const provider = choice.provider ?? this.available();
+  /** The size a new VM would get. Throws why there can be none of it now. */
+  checkCreate(provider: ProviderId, size = this.defaultSize(provider)): VmSize {
     this.refuse(provider);
     if (!this.settings.get("providers").includes(provider)) throw new Error(`Add ${providers[provider].label} in Accounts first.`);
     if (this.settingUp(provider)) throw new SettingUp(provider);
-    const size = choice.size ?? this.defaultSize(provider);
     if (!hasSize(provider, size)) throw new Error(`${providers[provider].label} has no ${size} size.`);
+    return size;
+  }
+
+  /**
+   * Creates a VM, on the default provider and size unless told otherwise. It is not started or connected yet. `recorded`
+   * gets its ID before the provider is asked for it.
+   */
+  async create(choice: { provider?: ProviderId; size?: VmSize; discardOnError?: boolean; signal?: AbortSignal; deleteAt?: number; recorded?: (vmId: string) => void } = {}): Promise<VmRow> {
+    choice.signal?.throwIfAborted();
+    const provider = choice.provider ?? this.available();
+    const size = this.checkCreate(provider, choice.size);
     const driver = this.driver(provider);
     const id = shortId();
     if (choice.deleteAt) this.deleteAt(id, choice.deleteAt);
     this.store.insertVm({ id, provider, name: autoName(id), size, state: "provisioning", createdAt: Date.now() });
+    choice.recorded?.(id);
     this.emit("changed");
     return this.make(id, provider, size, driver, choice);
   }
@@ -715,6 +724,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
     if (signal?.aborted) return Promise.reject(signal.reason);
     const ready = this.backend(vmId);
     if (ready) return Promise.resolve(ready);
+    const reserved = this.reserved(vmId);
+    if (reserved) return Promise.reject(new Error(reserved));
     let wake = this.connecting.get(vmId);
     if (!wake || wake.controller?.signal.aborted) {
       // A new arrival during cancellation waits for cleanup under the VM lock, then starts fresh.
@@ -825,6 +836,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
     // A wake waits for a VM that is still being created.
     const creating = this.store.vmState(vmId) === "provisioning" && this.locks.has(vmId);
     if (this.backend(vmId) || creating) return;
+    const reserved = this.reserved(vmId);
+    if (reserved) throw new Error(reserved);
     const { vm, wasAsleep } = this.wakeable(vmId);
     if (wasAsleep) this.refuse(vm.provider);
   }
@@ -1413,6 +1426,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
    */
   sleep(vmId: string, idle?: (backend: Backend) => Promise<boolean>) {
     return this.exclusive(vmId, async () => {
+      this.checkMoving(vmId);
       // Put to sleep, it no longer waits for a machine. The idle sweep leaves waiting VMs alone (see `waitingForMachine`).
       this.waiting.delete(vmId);
       this.reclaimed.delete(vmId);
@@ -1453,6 +1467,83 @@ export class Fleet extends EventEmitter<FleetEvents> {
     });
   }
 
+  /**
+   * Why nothing may start on a VM now: it is moving to another provider, a move is filling it, or a move left it behind
+   * (see moves.ts). Null when something may.
+   */
+  reserved(vmId: string): string | null {
+    const move = this.store.moveWith(vmId);
+    const name = this.store.vmLabel(vmId)?.name;
+    if (move?.newVmId === vmId) return `${name} holds an unfinished copy of another VM.`;
+    if (move && ["stopping", "copying", "checking"].includes(move.step)) return `${name} is moving to ${providers[move.provider].label}. Try again once it is there.`;
+    return this.store.vm(vmId)?.movedTo ? `${name} moved to another provider. This old VM stays asleep until you delete it.` : null;
+  }
+
+  /** The running move a VM is part of: neither of its VMs may sleep or go until it ends. */
+  moving(vmId: string): MoveRow | null {
+    const move = this.store.moveWith(vmId);
+    return move && !["switching", "failed", "done"].includes(move.step) ? move : null;
+  }
+
+  /** Throws while a VM is part of a running move. */
+  checkMoving(vmId: string) {
+    const move = this.moving(vmId);
+    if (move) throw new Error(`${this.store.vmLabel(move.vmId)?.name} is moving to ${providers[move.provider].label}. Cancel the move first.`);
+  }
+
+  /**
+   * Installs on a machine what `vm` needs to go on there, and gives it the current sign-ins, without starting T3. It gets
+   * the T3 the VM would move to before its next sleep, as nobody uses it during a move either.
+   */
+  async install(box: Box, vm: VmRow, signal?: AbortSignal) {
+    const version = this.t3Update(vm)?.version ?? vm.t3Version ?? (await this.t3Version());
+    const credentials = await this.credentials();
+    await prepareVm(box, version, credentials, credentialsFingerprint(credentials, this.store.encryption), signal);
+  }
+
+  /** Hands the machine of a new VM to the move that fills it. From here it counts as awake, for its cost and the idle sweep. */
+  fill(vmId: string): Box {
+    const vm = this.store.vm(vmId);
+    const box = this.boxes.get(vmId);
+    if (!vm || !box) throw new Error(`VM ${vmId} was not created.`);
+    this.boxes.delete(vmId);
+    this.store.updateVm(vmId, { lastConnectedAt: Date.now() });
+    this.saveMachine(vmId, this.driver(vm.provider), box.id);
+    this.emit("changed");
+    return box;
+  }
+
+  /**
+   * Hands the machine of an awake VM to its move. `idle` runs as for `sleep`, and `taken` in the same moment as the
+   * connection goes, so nothing starts there in between. Null when something runs on it.
+   */
+  detach(vmId: string, idle: (backend: Backend) => Promise<boolean>, taken: () => void): Promise<Box | null> {
+    return this.exclusive(vmId, async () => {
+      const backend = this.backend(vmId);
+      const box = this.boxes.get(vmId);
+      if (!backend || !box || !(await idle(backend)) || this.leased(vmId) || this.backend(vmId) !== backend) return null;
+      taken();
+      this.backends.delete(vmId);
+      this.boxes.delete(vmId);
+      this.prepared.delete(vmId);
+      // Not asleep, so streams wait for the VM and messages for it are held (see `Hub.holdsMessage`).
+      this.setState(vmId, "starting");
+      await backend.close();
+      this.emit("offline", vmId);
+      return box;
+    });
+  }
+
+  /** Puts a VM on the machine its move filled, and that VM on the old machine, with `record` in the same transaction. */
+  swapMachines(vmId: string, newVmId: string, record: () => void) {
+    this.store.swapMachines(vmId, newVmId, record);
+    for (const id of [vmId, newVmId]) {
+      this.unrestartable.delete(id);
+      this.notUpdated.delete(id);
+    }
+    this.emit("changed");
+  }
+
   /** Whether the VM waits for its provider to have a machine for it, which `watchMachines` keeps trying. */
   waitingForMachine(vmId: string) {
     return this.waiting.has(vmId);
@@ -1482,7 +1573,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
    */
   async watchMachines(now = Date.now()) {
     // Only providers whose machines VM Bridge does not own can start without it.
-    const watched = this.store.vms().filter((vm) => providers[vm.provider].existingMachines && !providers[vm.provider].staysOn && (this.waiting.has(vm.id) || vm.state === "sleeping"));
+    const watched = this.store.vms().filter((vm) => providers[vm.provider].existingMachines && !providers[vm.provider].staysOn && !vm.movedTo && (this.waiting.has(vm.id) || vm.state === "sleeping"));
     const running = new Set<string>();
     for (const provider of new Set(watched.map((vm) => vm.provider))) {
       const states = await this.driver(provider)
@@ -1518,6 +1609,13 @@ export class Fleet extends EventEmitter<FleetEvents> {
       // Read again: a wake, sleep or delete may have started or finished meanwhile.
       for (const vm of unconnected()) {
         if (vm.provider !== provider || !vm.sandboxId || states.get(vm.sandboxId) !== "running") continue;
+        if (vm.movedTo) {
+          // Left behind by a move, so nothing may use it. Its provider woke it, or never put it to sleep.
+          this.traffic.record({ kind: "system", operation: "Old VM runs, putting it back to sleep", vmId: vm.id, provider });
+          this.setState(vm.id, "starting");
+          void this.sleep(vm.id).catch(() => {});
+          continue;
+        }
         this.traffic.record({ kind: "system", operation: "VM runs without a connection, connecting", vmId: vm.id, provider });
         // Should connecting fail, the idle sweep gives it a whole idle period from now, but only once.
         if (vm.state !== "error" || !mayBeAwake(vm)) this.touch(vm.id);
@@ -1540,6 +1638,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
   private mayRunUnseen(vm: VmRow, now: number) {
     // A checkpoint means its sandbox is gone.
     if (this.closed || !vm.sandboxId || vm.checkpoint || vm.state === "gone") return false;
+    // Its move looks after it.
+    if (!vm.movedTo && this.reserved(vm.id)) return false;
     if (this.backend(vm.id) || this.locks.has(vm.id) || this.connecting.has(vm.id) || this.reconnecting.has(vm.id)) return false;
     // `retryWaiting` and `watchMachines` look after these.
     if (this.waiting.has(vm.id) || (vm.state === "sleeping" && providers[vm.provider].existingMachines)) return false;
@@ -1728,6 +1828,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
     return this.exclusive(vmId, async () => {
       const vm = this.store.vm(vmId);
       if (!vm) return;
+      this.checkMoving(vmId);
       this.backends.get(vmId)?.close();
       this.backends.delete(vmId);
       this.boxes.delete(vmId);
@@ -1803,7 +1904,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
   /** A VM to read T3's configuration from when none is cached: any existing VM, or a new one. Concurrent callers share one. */
   any(): Promise<string> {
     const added = this.settings.get("providers");
-    const vms = this.store.vms().filter((vm) => added.includes(vm.provider) && vm.state !== "gone" && vm.sandboxId && !this.temporary(vm.id));
+    const vms = this.store.vms().filter((vm) => added.includes(vm.provider) && vm.state !== "gone" && vm.sandboxId && !this.temporary(vm.id) && !this.reserved(vm.id));
     const awake = vms.find((vm) => this.backend(vm.id));
     if (awake) return Promise.resolve(awake.id);
     this.bootstrapping ??= (async () => {
@@ -2033,6 +2134,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
         vm.state !== "error" &&
         vm.sandboxId &&
         !this.temporary(vm.id) &&
+        !this.reserved(vm.id) &&
         !project.vms.some((entry) => entry.vmId === vm.id),
     );
   }

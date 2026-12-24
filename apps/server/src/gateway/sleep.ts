@@ -43,6 +43,7 @@ export async function runningOn({ store, hub, openCodeSessions, commands }: Slee
 export async function sleepUnlessRunning(deps: SleepDeps, vmId: string): Promise<string[]> {
   const { store, hub } = deps;
   const { fleet } = hub;
+  fleet.checkMoving(vmId);
   const other = ["A command or request"];
   const look = async () => {
     const vm = store.vm(vmId);

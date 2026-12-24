@@ -88,6 +88,7 @@ function setup({ tasks = [webhook()], state = "sleeping" as "sleeping" | "ready"
         return () => void control.leases--;
       },
       machineAway: () => false,
+      reserved: () => null,
       refusal: () => control.refusal,
       place: async () => "vm1",
       connected: () => [...backends.keys()],

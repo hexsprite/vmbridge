@@ -1967,12 +1967,14 @@ export class Hub extends EventEmitter<HubEvents> {
 
   /** Puts a VM to sleep because someone asked to, whatever runs on it. */
   async sleepNow(vmId: string) {
+    this.fleet.checkMoving(vmId);
     await this.stopCommands(vmId, "The VM was put to sleep");
     await Promise.all([this.saveBeforeSleep(vmId), this.keepFiles(vmId)]);
     await this.fleet.sleep(vmId);
   }
 
   async deleteVm(vmId: string) {
+    this.fleet.checkMoving(vmId);
     await this.stopCommands(vmId, "The VM was deleted");
     await this.fleet.destroy(vmId);
     this.emit("shell");
@@ -2082,7 +2084,8 @@ export class Hub extends EventEmitter<HubEvents> {
     this.updateForModels(vmId);
     // An update holds the VM awake until it is done. The user may have taken a sleep back while the VM was asked what runs.
     const wanted = () => idle || (done && this.store.vm(vmId)?.sleepWhenDone);
-    if (this.fleet.leased(vmId) || !wanted()) return;
+    // One that is moving neither sleeps nor updates here: its move takes it out of use, and gives it the newer T3.
+    if (this.fleet.leased(vmId) || this.fleet.moving(vmId) || !wanted()) return;
     let current: Shell | undefined = shell;
     if (this.fleet.t3Update(vm)) {
       await this.restartT3(vmId);
@@ -2168,26 +2171,45 @@ export class Hub extends EventEmitter<HubEvents> {
     this.traffic.record({ kind: "system", operation: "Save threads before the VM is taken back", vmId, status, durationMs: Math.round(performance.now() - started) });
   }
 
+  /** Keeps what an idle VM has for while it is away. Answers what its T3 lists now, or null when work started meanwhile. */
+  private async settle(vmId: string, live: Backend, shell: Shell) {
+    await this.keepForAway(vmId, live, shell);
+    // Caching took a while: work may have started on the VM meanwhile.
+    const latest = await live.json<Shell>("/api/orchestration/shell");
+    if (hasLiveWork(latest) || (await this.fleet.openCodeBusy(vmId))) return null;
+    const own = this.owned(vmId, latest);
+    this.reported.set(vmId, own);
+    this.store.saveSnapshot(vmId, "shell", own);
+    this.dropShown(vmId);
+    this.overlay(vmId);
+    return latest;
+  }
+
   /** Puts an idle VM to sleep, saving its changed threads first so they stay readable. */
   private async sleepVm(vmId: string, known?: Shell) {
     const shell = known ?? (await this.fleet.backend(vmId)?.json<Shell>("/api/orchestration/shell").catch(() => null));
     if (!shell || hasLiveWork(shell) || this.fleet.leased(vmId)) return;
-    await this.fleet
-      .sleep(vmId, async (live) => {
-        await this.keepForAway(vmId, live, shell);
-        // Caching took a while: work may have started on the VM meanwhile.
-        const latest = await live.json<Shell>("/api/orchestration/shell");
-        if (hasLiveWork(latest) || (await this.fleet.openCodeBusy(vmId))) return false;
-        const own = this.owned(vmId, latest);
-        this.reported.set(vmId, own);
-        this.store.saveSnapshot(vmId, "shell", own);
-        this.dropShown(vmId);
-        this.overlay(vmId);
-        return true;
-      })
-      .catch(() => {});
+    await this.fleet.sleep(vmId, async (live) => (await this.settle(vmId, live, shell)) !== null).catch(() => {});
     this.bump();
     this.emit("shell");
+  }
+
+  /**
+   * Takes an awake VM out of use for its move to `label` (see moves.ts), as a sleep would, and says so in its threads.
+   * Answers its machine and what T3 listed there last, or null while something runs on it.
+   */
+  async detach(vmId: string, label: string, taken: () => void) {
+    const shell = await this.fleet.backend(vmId)?.json<Shell>("/api/orchestration/shell").catch(() => null);
+    if (!shell || hasLiveWork(shell) || this.fleet.leased(vmId)) return null;
+    let last: Shell | null = null;
+    const box = await this.fleet.detach(vmId, async (live) => (last = await this.settle(vmId, live, shell)) !== null, taken);
+    if (!box || !last) return null;
+    const message = `Moving to ${label}. Messages sent now go out once the VM is there.`;
+    this.wakeNotices.set(vmId, { id: crypto.randomUUID(), startedAt: new Date().toISOString(), message, fromSleep: false, failedAt: null });
+    this.emit("wake", vmId);
+    this.bump();
+    this.emit("shell");
+    return { box, shell: last as Shell };
   }
 
   /** Keeps the files of each worktree on an awake VM for the "@" menu while it sleeps. Bounded, so it never holds a sleep up. */

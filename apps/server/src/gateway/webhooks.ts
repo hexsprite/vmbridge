@@ -176,8 +176,8 @@ export class Webhooks {
     for (let row = this.next(vmId); row; row = this.next(vmId)) {
       if (!this.current(vmId, row)) continue;
       const awake = Boolean(fleet.backend(vmId));
-      // A VM whose machine is away comes back by itself, and a spent budget keeps the rest asleep.
-      if (!awake && (fleet.machineAway(vmId) || (provider && fleet.refusal(provider)) || (this.failedWakes.get(vmId)?.retryAt ?? 0) > Date.now())) return;
+      // A VM whose machine is away, or that is moving, comes back by itself, and a spent budget keeps the rest asleep.
+      if (!awake && (fleet.machineAway(vmId) || fleet.reserved(vmId) || (provider && fleet.refusal(provider)) || (this.failedWakes.get(vmId)?.retryAt ?? 0) > Date.now())) return;
       if (!awake) traffic.record({ kind: "system", operation: "Waking VM for a webhook", vmId });
       const release = fleet.lease(vmId);
       let holdMs = 0;
