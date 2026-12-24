@@ -13,6 +13,8 @@ export interface Call {
   url: URL;
   headers: Headers;
   body: Json;
+  /** The request itself, for a body that is not JSON. */
+  request: Request;
 }
 
 export interface FakeVm {
@@ -36,6 +38,8 @@ export class FakeAccount {
   setupFails = false;
   /** States the next looks at a VM show before its real one, such as `stopping`. Daytona refuses changes until then. */
   readonly passing: string[] = [];
+  /** Answers requests to the daemon in an E2B or bead VM, which otherwise says that everything worked. */
+  guest?: (id: string, call: Call) => Response | Promise<Response>;
   /** E2B's templates, which fix a VM's size. */
   readonly templates = [{ templateID: "tpl-4x4", names: ["team/vmbridge-4cpu-4gb"] }];
 
@@ -56,7 +60,7 @@ export class FakeAccount {
   }
 }
 
-type Route = (account: FakeAccount, call: Call) => Response | Json | Json[] | undefined;
+type Route = (account: FakeAccount, call: Call) => Response | Json | Json[] | Promise<Response>;
 
 const refuse = (status: number, message: string) => Response.json({ message }, { status });
 const missing = () => refuse(404, "It does not exist.");
@@ -64,23 +68,28 @@ const missing = () => refuse(404, "It does not exist.");
 const badKey = (sent: string | null) => refuse(401, `The API key ${sent} is not valid.`);
 const matches = (labels: Json, wanted: Json) => Object.entries(wanted).every(([name, value]) => labels[name] === value);
 
-/** A command that ran and exited 0, as the VM's daemon streams it: Connect frames, each with a flag byte and its length. */
+/** One message of a Connect stream, as the daemon in an E2B or bead VM sends a command's output. The last has flag 2. */
+export function connectFrame(message: Json, flag = 0) {
+  const data = Buffer.from(JSON.stringify(message));
+  const head = Buffer.alloc(5);
+  head.writeUInt8(flag);
+  head.writeUInt32BE(data.length, 1);
+  return Buffer.concat([head, data]);
+}
+
+/** A command that ran and exited 0. */
 function ranCommand() {
-  const frame = (message: Json, flag = 0) => {
-    const data = Buffer.from(JSON.stringify(message));
-    const head = Buffer.alloc(5);
-    head.writeUInt8(flag);
-    head.writeUInt32BE(data.length, 1);
-    return Buffer.concat([head, data]);
-  };
   // bead's driver has every command print its process group first.
   const events = [{ start: { pid: 7 } }, { data: { stdout: btoa("7\n") } }, { end: { exitCode: 0, exited: true, status: "exit status 0" } }];
-  return new Response(Buffer.concat([...events.map((event) => frame({ event })), frame({}, 2)]), { headers: { "content-type": "application/connect+json" } });
+  return new Response(Buffer.concat([...events.map((event) => connectFrame({ event })), connectFrame({}, 2)]), { headers: { "content-type": "application/connect+json" } });
 }
 
 /** E2B's API, which bead's SDK speaks too. Everything that is not on an `api.` host is the VM's own daemon. */
-const e2bRoute: Route = (account, { method, url, headers, body }) => {
+const e2bRoute: Route = (account, call) => {
+  const { method, url, headers, body } = call;
   if (!url.host.startsWith("api.")) {
+    // Such as 49983-<id>.bead.run.
+    if (account.guest) return account.guest(url.host.slice(url.host.indexOf("-") + 1, url.host.indexOf(".")), call);
     if (url.pathname === "/filesystem.Filesystem/Stat") return { entry: { name: "workspace", path: "/workspace", type: "FILE_TYPE_DIRECTORY" } };
     if (url.pathname === "/process.Process/Start") return ranCommand();
     return url.pathname === "/files" ? [] : new Response("{}", { headers: { "content-type": "application/json" } });
@@ -295,10 +304,10 @@ export function fakeProvider(id: FakedProvider) {
   const realFetch = globalThis.fetch;
   globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const request = input instanceof Request ? new Request(input, init) : new Request(String(input), init);
-    const text = await request.text();
-    const call = { method: request.method, url: new URL(request.url), headers: request.headers, body: text.startsWith("{") ? (JSON.parse(text) as Json) : {} };
+    const text = await request.clone().text();
+    const call = { method: request.method, url: new URL(request.url), headers: request.headers, body: text.startsWith("{") ? (JSON.parse(text) as Json) : {}, request };
     account.calls.push(call);
-    const answer = routes[id](account, call);
+    const answer = await routes[id](account, call);
     return answer instanceof Response ? answer : Response.json(answer);
   }) as typeof fetch;
   restores.push(() => void (globalThis.fetch = realFetch));
