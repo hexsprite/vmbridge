@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { providerIds, type ProviderId, type VmSize, type VmUsage } from "@vmbridge/contracts";
 import { openDatabase } from "../src/bun/sqlite.ts";
-import { estimate, pricing } from "../src/pricing.ts";
+import { asleepDiskOnly, estimate, isFree, pricing } from "../src/pricing.ts";
 import { Store } from "../src/store.ts";
 import { hoursElsewhere, Usage } from "../src/usage.ts";
 import { testEncryption } from "./key.ts";
@@ -283,6 +283,15 @@ describe("cost now", () => {
     expect(costOf(usage)).toEqual({ hourly: 0.004, diskOnly: true });
   });
 
+  test("a VM on the user's own computer is free awake and asleep, not billed for its disk", () => {
+    const { store, usage } = setup();
+    store.insertVm({ id: "a", provider: "docker", name: "vm-a", size: "2x4", state: "sleeping", createdAt: 0 });
+    store.updateVm("a", { sandboxId: "box-a" });
+    expect(costOf(usage)).toEqual({ hourly: 0, diskOnly: false });
+    store.updateVm("a", { state: "starting", lastConnectedAt: 2 });
+    expect(costOf(usage)).toEqual({ hourly: 0, diskOnly: false });
+  });
+
   test("a VM that failed to sleep still costs its awake price, and one never created costs nothing", () => {
     const { store, usage, addVm, awake, wake } = setup();
     addVm("a");
@@ -332,7 +341,7 @@ describe("costs", () => {
     // AWS has no price per size: each VM is priced on its own.
     const unpriced = providerIds
       .filter((id) => id !== "aws")
-      .flatMap((provider) => pricing(provider).sizes.filter((price) => !price.runningHourly).map((price) => `${provider} ${price.size}`));
+      .flatMap((provider) => pricing(provider).sizes.filter((price) => price.runningHourly === null).map((price) => `${provider} ${price.size}`));
     expect(unpriced).toEqual([]);
   });
 
@@ -422,10 +431,17 @@ describe("costs", () => {
     expect(costOf("unread")).toEqual({ amount: expect.closeTo(estimate("vast", "4x8", 2 * hour, 10 * hour).amount, 6), partial: true });
   });
 
-  test("Agent37, listed as the cheapest, has the lowest price at every size it offers", () => {
+  test("Agent37, listed as the cheapest cloud, has the lowest price at every size it offers", () => {
+    const others = providerIds.filter((provider) => provider !== "agent37" && !isFree(provider));
     for (const { size, runningHourly } of pricing("agent37").sizes) {
-      for (const provider of providerIds) if (provider !== "agent37") expect(hourly(provider, size) ?? Infinity).toBeGreaterThan(runningHourly!);
+      for (const provider of others) expect(hourly(provider, size) ?? Infinity).toBeGreaterThan(runningHourly!);
     }
+  });
+
+  test("only VMs on the user's own computer are free, and their cost is known to be nothing", () => {
+    expect(providerIds.filter(isFree)).toEqual(["docker"]);
+    expect(estimate("docker", "2x4", 100 * hour, 100 * hour)).toEqual({ amount: 0, partial: false });
+    expect(asleepDiskOnly("docker")).toBe(false);
   });
 
   test("the report totals every provider in one US dollar figure", () => {
@@ -460,6 +476,13 @@ describe("the same hours on another provider", () => {
     });
     // What it costs asleep counts too: Agent37 bills the disk.
     expect(elsewhere([vm("daytona", "4x8", 40, 100)], ["agent37"])!.there).toBeCloseTo(estimate("agent37", "4x8", 40 * hour, 100 * hour).amount, 9);
+  });
+
+  test("never names the user's own computer, which is free and would always win", () => {
+    const vms = [vm("daytona", "4x8", 40, 100)];
+    expect(elsewhere(vms, ["docker"])).toBeNull();
+    expect(elsewhere(vms, ["docker", "instabox"])).toMatchObject({ provider: "instabox" });
+    expect(elsewhere([vm("docker", "4x8", 40, 100)], ["instabox"])).toBeNull();
   });
 
   test("a cost known only in part is compared at the known part, and says so", () => {

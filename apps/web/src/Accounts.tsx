@@ -38,12 +38,13 @@ type AccountsTab = "provider" | "github" | "agents";
 const sleepModes = { pause: "Pauses: memory and disk kept", stop: "Stops: disk kept", checkpoint: "Checkpoints: disk kept, new sandbox on wake" };
 
 /**
- * Listed first, in this order, each with a badge and a link through VM Bridge's referral. "Cheapest" is by hourly price
- * at each size, so check it against apps/server/src/pricing.ts when prices there change.
+ * Listed first, in this order, each with a badge and a link through VM Bridge's referral. "Cheapest cloud" is by hourly
+ * price at each size, so check it against apps/server/src/pricing.ts when prices there change. VMs on the user's own
+ * computer are free, so they are not ranked.
  */
 const featuredProviders: { id: ProviderId; badge: string; note?: string; link: string; url: string }[] = [
   { id: "instabox", badge: "Recommended", note: "Sponsors VM Bridge", link: "Sign up for Instabox", url: "https://go.instabox.sh/vmbridge" },
-  { id: "agent37", badge: "Cheapest", link: "See Agent37 pricing", url: "https://www.agent37.com/pricing?ref=vmbridge" },
+  { id: "agent37", badge: "Cheapest cloud", link: "See Agent37 pricing", url: "https://www.agent37.com/pricing?ref=vmbridge" },
 ];
 const featuredProvider = (id: ProviderId) => featuredProviders.find((entry) => entry.id === id);
 const listRank = (id: ProviderId) => {
@@ -100,7 +101,8 @@ export function ProviderStatus({ provider }: { provider: ProviderInfo }) {
   if (provider.problem) return <span className="text-destructive">Needs attention</span>;
   if (provider.isDefault) return "Default";
   if (provider.added) return "Added";
-  return provider.configured ? "Ready" : "Not set up";
+  // Docker has nothing to fill in, and whether it runs is only known once it is added.
+  return provider.configured && (provider.fields.length > 0 || provider.signIn) ? "Ready" : "Not set up";
 }
 
 /** The size cards compare: the same on every provider that has it. */
@@ -361,7 +363,8 @@ function ChoiceCard({ choice, checked, onChange }: { choice: SelectOption; check
 /** What stays after removing a provider that holds `vms` VMs. */
 function removalWarning(provider: ProviderInfo, vms: number) {
   if (vms === 0) return "You can add it again later.";
-  const stay = `${vms === 1 ? "1 VM stays" : `${vms} VMs stay`} on ${provider.label} and may still cost money.`;
+  const free = provider.sizes.every((size) => size.runningHourly === 0 && size.asleepHourly === 0);
+  const stay = `${vms === 1 ? "1 VM stays" : `${vms} VMs stay`} on ${provider.label}${free ? "" : " and may still cost money"}.`;
   // Without a key of its own, VM Bridge reaches them only through the sign-in, which ends with the provider.
   if (!provider.signIn?.connected || provider.secretsSet.length > 0) return stay;
   return `${stay} VM Bridge signs out of ${provider.label}, so it can no longer put ${vms === 1 ? "it" : "them"} to sleep or delete ${vms === 1 ? "it" : "them"}.`;
@@ -568,7 +571,7 @@ function ProviderForm({ provider, overview, onSaved }: { provider: ProviderInfo;
         )}
         {provider.added && <ProviderSetup provider={provider} busy={save.busy} onRetry={() => void retry()} />}
         {provider.problem && <p className="break-words text-sm text-destructive">{provider.problem}</p>}
-        <FieldGroup>
+        <FieldGroup className={cn(!fields.length && !provider.signIn && "hidden")}>
           {provider.signIn && (
             <Field>
               <FieldLabel>Account</FieldLabel>

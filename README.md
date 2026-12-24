@@ -118,9 +118,13 @@ Data lives in `~/.vmbridge` (set `VMBRIDGE_HOME` to move it).
 encryption key that opens them, so keep it private. There is no restore command yet: VM Bridge deletes VMs
 it does not know, so one started from an old backup would delete the VMs made since.
 
-AWS, which uses EC2 instances you already have, is experimental: it shows under **Accounts** only when
-VM Bridge starts with `--enable-aws-provider` (on `run` or `service install`) or with
-`VMBRIDGE_ENABLE_AWS_PROVIDER=1` set. See [docs/PROVIDERS.md](docs/PROVIDERS.md).
+Two providers are experimental. Each shows under **Accounts** only when VM Bridge starts with its flag (on `run` or
+`service install`) or with its variable set to `1`:
+
+- AWS, on EC2 instances you already have: `--enable-aws-provider`, `VMBRIDGE_ENABLE_AWS_PROVIDER`
+- Docker, on the computer VM Bridge runs on: `--enable-docker-provider`, `VMBRIDGE_ENABLE_DOCKER_PROVIDER`
+
+See [docs/PROVIDERS.md](docs/PROVIDERS.md).
 
 ## OpenCode connections
 

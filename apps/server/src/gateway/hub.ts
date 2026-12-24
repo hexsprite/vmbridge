@@ -6,6 +6,7 @@ import type { Budget } from "../budget.ts";
 import { providers, sizeOf } from "../providers/index.ts";
 import { mayBeAwake, message, type Fleet } from "../fleet.ts";
 import type { VmLoad } from "../placement.ts";
+import { isFree } from "../pricing.ts";
 import type { Settings } from "../settings.ts";
 import { sleep } from "../runtime.ts";
 import { primaryVm, type ProjectRow, type Store, type VmRow } from "../store.ts";
@@ -625,8 +626,8 @@ export class Hub extends EventEmitter<HubEvents> {
     const vmId = threadId ? this.store.threadVm(threadId) : null;
     if (payload.type !== "message.dispatch" || vmId === null || this.fleet.backend(vmId)) return false;
     if (this.fleet.machineAway(vmId)) return true;
-    const state = this.store.vm(vmId)?.state;
-    return (state === "sleeping" || state === "starting") && this.fleet.refusal() === null;
+    const vm = this.store.vm(vmId);
+    return (vm?.state === "sleeping" || vm?.state === "starting") && this.fleet.refusal(vm.provider) === null;
   }
 
   /**
@@ -1779,8 +1780,9 @@ export class Hub extends EventEmitter<HubEvents> {
    */
   prewake(vmId: string, reason: string) {
     // Only asleep: an awake VM needs nothing, a waking one is already on its way, and a failed one waits for a message.
-    if (this.store.vm(vmId)?.state !== "sleeping") return;
-    if (this.budget && !this.budget.allowsEarlyWake()) return;
+    const vm = this.store.vm(vmId);
+    if (vm?.state !== "sleeping") return;
+    if (this.budget && !isFree(vm.provider) && !this.budget.allowsEarlyWake()) return;
     this.traffic.record({ kind: "system", operation: `Waking VM early: ${reason}`, vmId });
     void this.fleet.ensure(vmId).catch(() => {});
   }
@@ -2000,7 +2002,7 @@ export class Hub extends EventEmitter<HubEvents> {
       const wake = vm.state === "sleeping" && (needsOpenCode || due(this.nextRun(vm.id)));
       const retry = vm.state === "error" && !this.fleet.waitingForMachine(vm.id);
       const start = needsOpenCode && (vm.state === "ready" || vm.state === "busy" || retry);
-      if ((wake || start) && !this.budget?.refusal()) {
+      if ((wake || start) && (isFree(vm.provider) || !this.budget?.refusal())) {
         if (vm.state === "sleeping") this.traffic.record({ kind: "system", operation: "Waking VM for an automation", vmId: vm.id });
         // machine starts T3 too, but a slow or failed T3 connection must not block OpenCode.
         if (needsOpenCode) {

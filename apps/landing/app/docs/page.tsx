@@ -578,6 +578,10 @@ bun run compile        # dist/vmbridge
                     command history.
                   </>,
                   <>
+                    <strong>Docker</strong> (experimental) runs VMs as containers on the computer VM Bridge runs on, with no account. Start VM Bridge with{" "}
+                    <Code>--enable-docker-provider</Code> to see it. It needs Docker 25 or later, and does not run on Cloudflare Workers.
+                  </>,
+                  <>
                     <strong>Superserve</strong> has one machine size. Some sizes need a paid plan: 8 and 16 vCPU on <strong>Boat</strong> and <strong>Cubicle</strong>, anything above 4 vCPU, 8 GB on <strong>Freestyle</strong>, and any size but 4 vCPU, 8 GB on <strong>Instabox</strong>. The provider refuses a size the plan does not allow.
                   </>,
                 ]}

@@ -137,6 +137,21 @@ describe("waking a thread's VM before its message", () => {
     expect(woken).toEqual([]);
   });
 
+  test("a spent budget does not hold back a VM that costs nothing", async () => {
+    const { hub, woken } = setup(undefined, { allowsEarlyWake: () => false, notice: () => null, refusal: () => "spent" });
+    const { store } = hub;
+    store.insertVm({ id: "free", provider: "docker", name: "free", size: "2x4", state: "sleeping", createdAt: 0 });
+    for (const id of ["vm1", "free"]) hub.prewake(id, "opened");
+    expect(woken).toEqual(["free"]);
+    // Nor its automations.
+    store.saveSnapshot("vm1", "opencode_due", 1);
+    store.saveSnapshot("free", "opencode_due", 1);
+    const started: string[] = [];
+    Object.assign(hub.fleet, { idleMinutes: () => 5, waitingForMachine: () => false, machine: async (id: string) => started.push(id), opencode: async () => {}, machineReady: () => false });
+    await hub.sweep(Date.now());
+    expect(started).toEqual(["free"]);
+  });
+
   test("a wake past 80% of the budget tells the thread once a month", () => {
     const notices = ["VM Bridge: 85% of this month's $50.00 budget is used.", null];
     const { hub } = setup(undefined, { allowsEarlyWake: () => true, notice: () => notices.shift() ?? null, refusal: () => null });

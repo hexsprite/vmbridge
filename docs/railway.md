@@ -71,7 +71,7 @@ update. T3 Code reconnects on its own.
 - No machine to read skills or `AGENTS.md` from: upload skills and paste `AGENTS.md` and `CLAUDE.md` under
   **Skills**.
 - Visitors all reach VM Bridge through Railway's proxy, so they share one limit on login tries.
-- Vast.ai and AWS work: the image has the `ssh` command they need.
+- Vast.ai and AWS work: the image has the `ssh` command they need. Docker (experimental) does not: there is none in the container.
 
 ## Cost
 

@@ -20,6 +20,7 @@ const prefix = { exact: "", most: "up to ", least: "from " };
 /** Such as "$0.036/h awake, free asleep". Null on a user's own machines (AWS), which have no price by size. */
 export function sizePrice({ runningHourly, asleepHourly }: PricedSize, { priceIs, asleepDiskOnly }: Priced) {
   if (runningHourly === null) return null;
+  if (runningHourly === 0 && asleepHourly === 0) return "Free";
   const awake = `${prefix[priceIs]}${rate(runningHourly)} awake`;
   if (asleepHourly === null) return `${awake}, asleep price unknown`;
   if (asleepHourly === 0) return `${awake}, ${asleepDiskOnly ? "disk only" : "free"} asleep`;

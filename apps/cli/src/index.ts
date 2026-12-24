@@ -61,7 +61,9 @@ A CI job signs in with VMBRIDGE_URL, the address of VM Bridge, and VMBRIDGE_TOKE
 VM Bridge listens on this machine and on Tailscale. Turn on the local network in Settings > Addresses,
 or pass --host (or set VMBRIDGE_HOST) to listen on one address only: --host 0.0.0.0 is every network.
 Behind a proxy that serves VM Bridge on its own address, such as Railway, set VMBRIDGE_PUBLIC_URL to that address.
-Add --enable-aws-provider to run or service install (or set VMBRIDGE_ENABLE_AWS_PROVIDER=1) to use AWS, which is experimental.
+Two providers are experimental. To use one, add its flag to run or service install, or set its variable to 1:
+  --enable-aws-provider      VMBRIDGE_ENABLE_AWS_PROVIDER      EC2 instances you already have
+  --enable-docker-provider   VMBRIDGE_ENABLE_DOCKER_PROVIDER   Docker on this machine
 The password can also come from VMBRIDGE_PASSWORD. Data lives in ${dataDir()}.
 Saved secrets are encrypted with the key in ${join(dataDir(), "encryption.key")}, or VMBRIDGE_ENCRYPTION_KEY (base64) when set.`;
 
@@ -141,17 +143,21 @@ function keyNotice(location: string) {
   console.log("Back it up. Without it, they have to be entered again.");
 }
 
-function serverOptions(values: { host?: string; port?: string; "enable-aws-provider"?: boolean }) {
+const experimentalProviders = ["aws", "docker"] as const;
+type ExperimentalFlag = `enable-${(typeof experimentalProviders)[number]}-provider`;
+const experimentalVariable = (id: string) => `VMBRIDGE_ENABLE_${id.toUpperCase()}_PROVIDER`;
+
+function serverOptions(values: { host?: string; port?: string } & { [flag in ExperimentalFlag]?: boolean }) {
   const port = values.port === undefined ? defaultPort : Number(values.port);
   if (!Number.isInteger(port) || port < 1 || port > 65_535) throw new Error("--port must be a port number.");
   const host = values.host || process.env.VMBRIDGE_HOST || undefined;
-  const awsProvider = values["enable-aws-provider"] === true || process.env.VMBRIDGE_ENABLE_AWS_PROVIDER === "1";
-  return { host, port, awsProvider };
+  const enabled = experimentalProviders.filter((id) => values[`enable-${id}-provider`] || process.env[experimentalVariable(id)] === "1");
+  return { host, port, enabled };
 }
 
-async function run({ awsProvider, ...options }: ReturnType<typeof serverOptions>) {
-  // The server reads only the variable, so the flag and VMBRIDGE_ENABLE_AWS_PROVIDER=1 do the same.
-  if (awsProvider) process.env.VMBRIDGE_ENABLE_AWS_PROVIDER = "1";
+async function run({ enabled, ...options }: ReturnType<typeof serverOptions>) {
+  // The server reads only the variables, so a flag and its variable do the same.
+  for (const id of enabled) process.env[experimentalVariable(id)] = "1";
   const existing = runningPid();
   // The background service is left running: taken over, it would exit for good, and VM Bridge would stop with this
   // terminal. launchd and systemd only start it again after a crash.
@@ -262,6 +268,7 @@ async function main() {
       vm: { type: "string" },
       rm: { type: "boolean" },
       "enable-aws-provider": { type: "boolean" },
+      "enable-docker-provider": { type: "boolean" },
       help: { type: "boolean", short: "h" },
       version: { type: "boolean", short: "v" },
     },

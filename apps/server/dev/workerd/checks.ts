@@ -11,6 +11,7 @@ const fakeValues: Record<ProviderId, Record<string, string>> = {
   boxd: { apiKey: "bxd_fake" },
   cubicle: { apiKey: "cbk_fake" },
   daytona: { apiKey: "dtn_fake" },
+  docker: {},
   e2b: { apiKey: "e2b_fake" },
   freestyle: { apiKey: "fs_fake" },
   instabox: { apiKey: "ib_fake" },
@@ -30,8 +31,9 @@ export interface Result {
 
 function checks() {
   const open = (id: ProviderId) => providers[id].open({ values: fakeValues[id] });
-  // Vast.ai and AWS reach VMs with the `ssh` command, which Workers do not have, so they are not checked here.
-  const verify = Object.keys(providers).filter((id) => id !== "vast" && id !== "aws").map((id) => ({ name: id, call: () => open(id as ProviderId).verify() }));
+  // Not on Workers: Vast.ai and AWS reach VMs with the `ssh` command, and Docker needs a computer.
+  const elsewhere = ["aws", "docker", "vast"];
+  const verify = Object.keys(providers).filter((id) => !elsewhere.includes(id)).map((id) => ({ name: id, call: () => open(id as ProviderId).verify() }));
   return [
     ...verify,
     // Railway's verify uses the SDK adapter's own fetch. These two go through the `railway` package.

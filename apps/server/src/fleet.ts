@@ -7,6 +7,7 @@ import { failureText, isNoCapacity, isTakenBack, type CreateVm, type SignIn } fr
 import { median } from "./analytics.ts";
 import { BudgetReached } from "./budget.ts";
 import { envVars, type Settings, type Secrets } from "./settings.ts";
+import { isFree } from "./pricing.ts";
 import { busyNotice, choose, maxVmsPerProject, minDiskFree, overflowRetryMs, roomiest, type VmLoad } from "./placement.ts";
 import { primaryVm, type ProjectRow, type Store, type VmRow } from "./store.ts";
 import { isNewer } from "./release.ts";
@@ -303,11 +304,11 @@ export class Fleet extends EventEmitter<FleetEvents> {
     disk: null,
   });
 
-  /** Why new VMs and wakes are refused now, such as a spent budget (see `Budget.refusal`). Null: they are not. */
-  refusal: () => string | null = () => null;
+  /** Why new VMs and wakes on a provider are refused now, such as a spent budget (see `Budget.refusal`). Null: they are not. */
+  refusal: (provider: ProviderId) => string | null = () => null;
 
-  private refuse() {
-    const reason = this.refusal();
+  private refuse(provider: ProviderId) {
+    const reason = this.refusal(provider);
     if (reason) throw new BudgetReached(reason);
   }
 
@@ -462,17 +463,35 @@ export class Fleet extends EventEmitter<FleetEvents> {
   private available(): ProviderId {
     const preferred = this.settings.get("defaultProvider");
     if (!preferred) throw new NoProvider();
-    if (!this.settingUp(preferred)) return preferred;
-    const other = this.settings.get("providers").find((provider) => !this.settingUp(provider));
-    if (!other) throw new SettingUp(preferred);
+    return this.ready(preferred);
+  }
+
+  /** `wanted`, or while it sets up, another added provider that is ready. */
+  private ready(wanted: ProviderId): ProviderId {
+    if (!this.settingUp(wanted)) return wanted;
+    const [other] = this.standIns(wanted);
+    if (!other) throw new SettingUp(wanted);
     return other;
+  }
+
+  /**
+   * The other added providers that may take a new VM meant for `provider`: the default one first, then in the order they
+   * were added. The user's own computers and the clouds never stand in for each other. One way would start to cost money
+   * and send code away from those computers, the other would run agents on them, and nobody asked for either.
+   */
+  private standIns(provider: ProviderId): ProviderId[] {
+    const preferred = this.settings.get("defaultProvider");
+    return this.settings
+      .get("providers")
+      .filter((other) => other !== provider && !this.settingUp(other) && isFree(other) === isFree(provider))
+      .sort((a, b) => Number(b === preferred) - Number(a === preferred));
   }
 
   /** Creates a VM, on the default provider and size unless told otherwise. It is not started or connected yet. */
   async create(choice: { provider?: ProviderId; size?: VmSize; discardOnError?: boolean; signal?: AbortSignal; deleteAt?: number } = {}): Promise<VmRow> {
     choice.signal?.throwIfAborted();
-    this.refuse();
     const provider = choice.provider ?? this.available();
+    this.refuse(provider);
     if (!this.settings.get("providers").includes(provider)) throw new Error(`Add ${providers[provider].label} in Accounts first.`);
     if (this.settingUp(provider)) throw new SettingUp(provider);
     const size = choice.size ?? this.defaultSize(provider);
@@ -492,7 +511,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
   async createAgain(vmId: string): Promise<VmRow> {
     const vm = this.store.vm(vmId);
     if (!vm || vm.sandboxId || vm.state !== "error") throw new Error("Only a VM that was never created can be created again.");
-    this.refuse();
+    this.refuse(vm.provider);
     if (!this.settings.get("providers").includes(vm.provider)) throw new Error(`Add ${providers[vm.provider].label} in Accounts first.`);
     if (this.settingUp(vm.provider)) throw new SettingUp(vm.provider);
     const driver = this.driver(vm.provider);
@@ -806,7 +825,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
     // A wake waits for a VM that is still being created.
     const creating = this.store.vmState(vmId) === "provisioning" && this.locks.has(vmId);
     if (this.backend(vmId) || creating) return;
-    if (this.wakeable(vmId).wasAsleep) this.refuse();
+    const { vm, wasAsleep } = this.wakeable(vmId);
+    if (wasAsleep) this.refuse(vm.provider);
   }
 
   private wakeable(vmId: string) {
@@ -835,7 +855,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
     const signal = wake.controller?.signal;
     // A just-created VM is already running. Even a queued cancellation must put it to sleep.
     if (vm.state !== "provisioning") signal?.throwIfAborted();
-    if (wasAsleep) this.refuse();
+    if (wasAsleep) this.refuse(vm.provider);
     this.setState(vmId, "starting");
     this.emit("waking", vmId, wasAsleep);
     const kind = vm.lastConnectedAt === null ? "start" : "wake";
@@ -1756,28 +1776,22 @@ export class Fleet extends EventEmitter<FleetEvents> {
   }
 
   /**
-   * The other added providers a new VM for this repository may go to when `provider` is down or full: the default one
-   * first, then in the order they were added. None when its rule names a provider: that says where its code may go, and
-   * a provider being down does not change it.
+   * Where a new VM for this repository may go when `provider` is down or full (see `standIns`). Nowhere when its rule
+   * names a provider: that says where its code may go, and a provider being down does not change it.
    */
   private alternatives(url: string, provider: ProviderId): { provider: ProviderId; size: VmSize }[] {
-    const added = this.settings.get("providers");
     const rule = this.ruleFor(url);
-    if (rule?.provider && added.includes(rule.provider)) return [];
-    const preferred = this.settings.get("defaultProvider");
-    return added
-      .filter((other) => other !== provider && !this.settingUp(other))
-      .sort((a, b) => Number(b === preferred) - Number(a === preferred))
+    if (rule?.provider && this.settings.get("providers").includes(rule.provider)) return [];
+    return this.standIns(provider)
       .map((other) => ({ provider: other, size: rule?.size && hasSize(other, rule.size) ? rule.size : this.defaultSize(other) }));
   }
 
   /** Provider and size for a new VM holding this repository: its rule, else the defaults. */
   placement(url: string): { provider: ProviderId; size: VmSize } {
     const rule = this.ruleFor(url);
-    // A rule naming a provider that was removed since falls back to the default.
-    // So does one naming a provider still setting up.
-    const ruled = rule?.provider && this.settings.get("providers").includes(rule.provider) && !this.settingUp(rule.provider) ? rule.provider : null;
-    const provider = ruled ?? this.available();
+    // A rule naming a provider that was removed since falls back to the default, and one still setting up to its stand-in.
+    const ruled = rule?.provider && this.settings.get("providers").includes(rule.provider) ? rule.provider : null;
+    const provider = ruled ? this.ready(ruled) : this.available();
     // A rule's size is for its provider, or the default provider when it names none, which can change since.
     const size = rule?.size && hasSize(provider, rule.size) ? rule.size : this.defaultSize(provider);
     return { provider, size };

@@ -18,6 +18,7 @@ const providerColors = {
   boxd: "#d95926",
   cubicle: "#b35b31",
   daytona: "#199e70",
+  docker: "#1d63ed",
   e2b: "#c98500",
   freestyle: "#d55181",
   instabox: "#0ca30c",

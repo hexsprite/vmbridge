@@ -1229,15 +1229,16 @@ export class Rpc {
   private async answerCard(call: Call, card: Card) {
     const { client } = call;
     const vmId = this.hub.store.threadVm(String(call.payload.threadId));
-    const state = vmId ? this.hub.store.vm(vmId)?.state : undefined;
-    if (!vmId || !state || state === "gone") return client.send(tagged(call.id, { _tag: card.error, reason: "not_found" }));
+    const vm = vmId ? this.hub.store.vm(vmId) : undefined;
+    const state = vm?.state;
+    if (!vmId || !vm || state === "gone") return client.send(tagged(call.id, { _tag: card.error, reason: "not_found" }));
     let backend = this.hub.fleet.backend(vmId);
     if (!backend && !card.wakes) {
       if (state === "ready" || state === "busy") throw new Error("This thread's VM is reconnecting. Try again in a moment.");
       return client.send(tagged(call.id, { _tag: card.error, reason: "agent_stopped" }));
     }
     // Not while wakes are refused, such as for a spent budget: the answer then fails with the reason.
-    const early = !backend && (state === "sleeping" || state === "starting") && this.hub.fleet.refusal() === null;
+    const early = !backend && (state === "sleeping" || state === "starting") && this.hub.fleet.refusal(vm.provider) === null;
     if (early) {
       call.forwarded = true;
       this.reply(call, null);

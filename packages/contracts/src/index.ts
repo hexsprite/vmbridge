@@ -1,6 +1,6 @@
 // Types shared by the VM Bridge server and its web dashboard. The admin API returns these shapes.
 
-export const providerIds = ["agent37", "aws", "boat", "boxd", "cubicle", "daytona", "e2b", "freestyle", "instabox", "microsandbox", "railway", "superserve", "vast", "bead"] as const;
+export const providerIds = ["agent37", "aws", "boat", "boxd", "cubicle", "daytona", "docker", "e2b", "freestyle", "instabox", "microsandbox", "railway", "superserve", "vast", "bead"] as const;
 export type ProviderId = (typeof providerIds)[number];
 
 /** A provider's ID in usage history, which outlives support for it: it can be one no longer in `providerIds`. */

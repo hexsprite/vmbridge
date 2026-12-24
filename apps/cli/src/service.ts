@@ -30,7 +30,8 @@ export function serviceAddresses(log: string) {
 interface ServiceOptions {
   host?: string;
   port: number;
-  awsProvider: boolean;
+  /** Experimental providers to turn on. */
+  enabled: string[];
 }
 
 /** The command that runs VM Bridge: the compiled binary itself, or Bun with this script in development. */
@@ -42,7 +43,7 @@ function command(options: ServiceOptions) {
     ...(options.host ? ["--host", options.host] : []),
     "--port",
     String(options.port),
-    ...(options.awsProvider ? ["--enable-aws-provider"] : []),
+    ...options.enabled.map((id) => `--enable-${id}-provider`),
   ];
 }
 

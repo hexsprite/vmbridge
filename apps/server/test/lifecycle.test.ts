@@ -1291,6 +1291,16 @@ describe("a spent budget", () => {
     expect(events).toEqual(["wake"]);
   });
 
+  test("is asked about the VM's own provider, so one whose VMs are free still starts and wakes", async () => {
+    const { fleet } = setup();
+    fleet.onConnect = async () => {};
+    const asked: string[] = [];
+    fleet.refusal = (provider) => (asked.push(provider), provider === "boxd" ? null : reason);
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    expect(asked).toEqual(["boxd", "boxd"]);
+  });
+
   test("never stops a VM already running: it keeps serving, and a dropped connection reconnects", async () => {
     const { fleet, store, t3, events } = setup();
     fleet.reconnectPausesMs = [1, 1, 1];
@@ -1571,6 +1581,35 @@ describe("a provider that is down or full when a new VM is needed", () => {
       throw new SandboxError("Daytona is down too.", { code: "unavailable" });
     };
     await expect(placeThread()).rejects.toThrow("boxd did not answer.");
+  });
+
+  test("the user's own computer and the clouds never stand in for each other, either way", async () => {
+    for (const [first, second] of [["docker", "daytona"], ["boxd", "docker"]] as const) {
+      const { fleet, settings, boxd, daytona, events, placeThread } = twoProviders();
+      settings.set("providers", [first, second]);
+      settings.set("defaultProvider", first);
+      fleet.driver = (id) => (id === second ? daytona : boxd) as unknown as Driver;
+      await expect(placeThread()).rejects.toThrow("boxd did not answer.");
+      expect(events).toEqual(["create on boxd"]);
+    }
+  });
+
+  test("nor while one sets up, where clouds still do", async () => {
+    const { fleet, store, settings, daytona, events, placeThread } = twoProviders();
+    fleet.setup = (provider) => (provider === "daytona" ? { state: "none" } : { state: "building", startedAt: 0 });
+    settings.set("providers", ["docker", "boxd", "daytona"]);
+    settings.set("defaultProvider", "docker");
+    await expect(placeThread()).rejects.toThrow("Docker is still setting up");
+    // A rule that names it says where that code may go.
+    settings.set("defaultProvider", "daytona");
+    settings.set("repoRules", [{ repo: "acme/app", provider: "docker", size: null }]);
+    await expect(placeThread()).rejects.toThrow("Docker is still setting up");
+    expect(events).toEqual([]);
+
+    settings.set("repoRules", []);
+    settings.set("defaultProvider", "boxd");
+    fleet.driver = () => daytona as unknown as Driver;
+    expect(store.vm((await placeThread()).vmId)?.provider).toBe("daytona");
   });
 
   test("a repository rule that names a provider is kept to, and one with only a size is not in the way", async () => {

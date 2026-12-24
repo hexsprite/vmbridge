@@ -1,8 +1,12 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { createServer, type IncomingMessage } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Sandbox as RailwaySandbox, type ExecHandle, type ExecResult, type SandboxCheckpointInfo, type SandboxInfo as RailwayInfo } from "railway";
 import { providers, type Driver } from "../src/providers/index.ts";
 
 /**
- * Fake provider accounts, answering on the global fetch as each provider's API does. The real SDK adapters and packages
+ * Fake provider accounts, answering on the global fetch as each provider's API does, or on a socket for Docker. The real SDK adapters and packages
  * run on top, and refuse an answer that lacks what they need, which keeps these honest.
  */
 
@@ -293,13 +297,160 @@ function fakeRailwayGuest(account: FakeAccount) {
   return () => Object.defineProperties(RailwaySandbox.prototype, { exec: real.exec, files: real.files });
 }
 
-const routes = { bead: e2bRoute, daytona: daytonaRoute, e2b: e2bRoute, freestyle: freestyleRoute, railway: railwayRoute, superserve: superserveRoute };
-export type FakedProvider = keyof typeof routes;
-
 const restores: (() => void)[] = [];
+
+/** One frame of Docker's exec stream: the stream's number, then the length. */
+function dockerFrame(text: string) {
+  const body = Buffer.from(text);
+  const head = Buffer.alloc(8);
+  head[0] = 1;
+  head.writeUInt32BE(body.length, 4);
+  return Buffer.concat([head, body]);
+}
+
+interface PortBinding {
+  HostIp: string;
+  HostPort: string;
+}
+
+/**
+ * Docker Engine's API on a socket that DOCKER_HOST names until `restoreProviders`. It runs nothing: commands are noted
+ * and answered by `run`, as they would otherwise act on the computer the tests run on.
+ */
+export function fakeDocker() {
+  const account = new FakeAccount();
+  const dir = mkdtempSync(join(tmpdir(), "vmbridge-docker-"));
+  const socketPath = join(dir, "docker.sock");
+  const engine = {
+    dir,
+    socketPath,
+    /** Every command run in a container. */
+    commands: [] as string[][],
+    run: (_command: string[], _stdin: string): { stdout?: string; exitCode?: number } => ({}),
+    /** Containers that ended, as when the computer restarted. Their disk is kept. */
+    ended: new Set<string>(),
+    /** The labels of each image. */
+    images: new Map<string, Json>([["node:22-bookworm", {}]]),
+    /** Answers every request with this error, as an old or broken Docker would. */
+    broken: null as { status: number; message: string } | null,
+    start,
+    stop,
+  };
+  const execs = new Map<string, { command: string[]; exitCode: number }>();
+  let server = serve();
+
+  function start() {
+    server = serve();
+  }
+  async function stop() {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  }
+  function serve() {
+    const listening = createServer(async (request, response) => {
+      let text = "";
+      for await (const chunk of request) text += chunk;
+      const [status, body] = answer(request, text ? (JSON.parse(text) as Json) : {});
+      response.statusCode = status;
+      response.end(body === undefined ? undefined : JSON.stringify(body));
+    });
+    listening.on("upgrade", (request, connection) => {
+      const exec = execs.get(/\/exec\/([^/]+)\/start$/.exec(request.url ?? "")?.[1] ?? "")!;
+      connection.write("HTTP/1.1 101 UPGRADED\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n");
+      let stdin = "";
+      connection.on("data", (chunk: Buffer) => (stdin += chunk));
+      connection.on("end", () => {
+        const { stdout = "", exitCode = account.setupFails ? 1 : 0 } = engine.run(exec.command, stdin);
+        exec.exitCode = exitCode;
+        if (stdout) connection.write(dockerFrame(stdout));
+        connection.end();
+      });
+    });
+    return listening.listen(socketPath);
+  }
+
+  const state = (vm: FakeVm) => (engine.ended.has(vm.id) ? "exited" : vm.awake ? "running" : "paused");
+  const steps: Record<string, [from: string, apply: (vm: FakeVm) => void]> = {
+    start: ["exited", (vm) => void (engine.ended.delete(vm.id), (vm.awake = true))],
+    pause: ["running", (vm) => void (vm.awake = false)],
+    unpause: ["paused", (vm) => void (vm.awake = true)],
+    stop: ["running", (vm) => void engine.ended.add(vm.id)],
+  };
+
+  function answer(request: IncomingMessage, body: Json): [status: number, body?: unknown] {
+    const method = request.method ?? "GET";
+    const url = new URL((request.url ?? "").replace(/^\/v[\d.]+/, ""), "http://docker");
+    account.calls.push({ method, url, headers: new Headers(), body, request: new Request(url.href, { method }) });
+    if (engine.broken) return [engine.broken.status, { message: engine.broken.message }];
+    const path = decodeURIComponent(url.pathname);
+    const [, kind, id = "", action = ""] = path.split("/");
+    const none: [number, unknown] = [404, { message: `No such ${kind}: ${id}` }];
+    if (path === "/containers/create") {
+      // A container has its image's labels too, unless it sets them itself.
+      const Labels = { ...engine.images.get(String(body.Image)), ...(body.Labels as Json) };
+      const vm = account.add({ ...body, Labels, Name: url.searchParams.get("name") });
+      engine.ended.add(vm.id);
+      return [201, { Id: vm.id }];
+    }
+    if (path === "/containers/json") {
+      const wanted = Object.fromEntries((JSON.parse(url.searchParams.get("filters")!) as { label: string[] }).label.map((label) => label.split("=")));
+      return [200, [...account.vms.values()].filter((vm) => matches(vm.request.Labels as Json, wanted)).map((vm) => ({ Id: vm.id }))];
+    }
+    if (path === "/commit") {
+      const Id = account.snapshot(`sha256:${crypto.randomUUID()}`);
+      engine.images.set(Id, { ...(account.vms.get(url.searchParams.get("container")!)!.request.Labels as Json), ...(body.Labels as Json) });
+      return [201, { Id }];
+    }
+    if (kind === "exec") return [200, { Running: false, ExitCode: execs.get(id)!.exitCode }];
+    if (kind === "images") {
+      const Labels = engine.images.get(id) ?? (account.snapshots.has(id) ? {} : null);
+      if (!Labels) return none;
+      if (method !== "DELETE") return [200, { Id: id, Os: "linux", Architecture: "amd64", Config: { Labels } }];
+      if ([...account.vms.values()].some((vm) => vm.request.Image === id)) return [409, { message: "conflict: image is being used by a container" }];
+      engine.images.delete(id);
+      account.snapshots.delete(id);
+      return [200, []];
+    }
+    const vm = account.vms.get(id) ?? [...account.vms.values()].find((entry) => entry.request.Name === id);
+    if (!vm) return none;
+    if (method === "DELETE") return account.vms.delete(vm.id), [204];
+    if (action === "exec") {
+      if (state(vm) !== "running") return [409, { message: `Container ${id} is ${state(vm)}` }];
+      const Id = crypto.randomUUID();
+      engine.commands.push(body.Cmd as string[]);
+      execs.set(Id, { command: body.Cmd as string[], exitCode: 0 });
+      return [201, { Id }];
+    }
+    const step = steps[action];
+    if (step) {
+      if (state(vm) !== step[0]) return [409, { message: `Container ${id} is not ${step[0]}` }];
+      step[1](vm);
+      return [204];
+    }
+    const asked = (vm.request.HostConfig as { PortBindings?: Record<string, PortBinding[]> } | undefined)?.PortBindings ?? {};
+    const Ports = Object.fromEntries(Object.entries(asked).map(([port, [bind]], index) => [port, [{ ...bind!, HostPort: String(40_000 + index) }]]));
+    const State = { Running: state(vm) !== "exited", Paused: state(vm) === "paused", StartedAt: vm.createdAt };
+    return [200, { Id: vm.id, Created: vm.createdAt, Config: { Labels: vm.request.Labels }, State, NetworkSettings: { Ports } }];
+  }
+
+  const before = process.env.DOCKER_HOST;
+  process.env.DOCKER_HOST = `unix://${socketPath}`;
+  restores.push(() => {
+    if (before === undefined) delete process.env.DOCKER_HOST;
+    else process.env.DOCKER_HOST = before;
+    void stop();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  // Docker has no key to be wrong.
+  return { account, engine, open: (_key?: string, _latest?: () => Record<string, string>): Driver => providers.docker.open({ values: {} }) };
+}
+
+const routes = { bead: e2bRoute, daytona: daytonaRoute, e2b: e2bRoute, freestyle: freestyleRoute, railway: railwayRoute, superserve: superserveRoute };
+export type FakedProvider = keyof typeof routes | "docker";
 
 /** Points the global fetch at a new, empty account of this provider, until `restoreProviders`. */
 export function fakeProvider(id: FakedProvider) {
+  if (id === "docker") return fakeDocker();
   const account = new FakeAccount();
   const realFetch = globalThis.fetch;
   globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
@@ -313,7 +464,7 @@ export function fakeProvider(id: FakedProvider) {
   restores.push(() => void (globalThis.fetch = realFetch));
   if (id === "railway") restores.push(fakeRailwayGuest(account));
   /** VM Bridge's driver on this account, with the right key unless told otherwise. */
-  const open = (key = account.key, latest?: () => Record<string, string>): Driver =>
+  const open = (key: string = account.key, latest?: () => Record<string, string>): Driver =>
     providers[id].open({ values: id === "railway" ? { token: key, environmentId: "env-1" } : { apiKey: key }, latest });
   return { account, open };
 }

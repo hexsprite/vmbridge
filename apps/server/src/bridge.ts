@@ -21,6 +21,7 @@ import type { PeerRoutes } from "./gateway/peer-links.ts";
 import { Rpc } from "./gateway/rpc.ts";
 import { Notifications } from "./notifications.ts";
 import { Terminals } from "./gateway/terminals.ts";
+import { isFree } from "./pricing.ts";
 import type { OpenSocket } from "./runtime.ts";
 import { Secrets, Settings } from "./settings.ts";
 import { Skills, type Machine } from "./skills.ts";
@@ -74,7 +75,7 @@ export function openBridge(runtime: BridgeRuntime) {
   const branches = new RemoteBranches(() => secrets.get("github.token"), runtime.resolve);
   const files = new FileTrees(db, () => secrets.get("github.token"), branches);
   const budget = new Budget(settings, usage);
-  fleet.refusal = () => budget.refusal();
+  fleet.refusal = (provider) => (isFree(provider) ? null : budget.refusal());
   const facts = new VmFacts(store, budget, fleet);
   const hub = new Hub(store, settings, fleet, traffic, stats, budget, files);
   agents.onChange = () => {

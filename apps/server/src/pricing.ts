@@ -100,6 +100,17 @@ const published: Record<ProviderId, Published> = {
     plans: "$200 free credit, no card. First 5 GiB of disk free.",
     caveat: "The estimate leaves out Daytona's first 5 GiB of free disk.",
   },
+  docker: {
+    source: "https://www.docker.com/pricing/",
+    asOf: "2026-12-24",
+    running: { vcpuHour: 0, gibHour: 0 },
+    asleep: 0,
+    storageGibMonth: 0,
+    sleeping: "Free. A sleeping VM's memory stays in use on your computer.",
+    snapshots: "Free. They take disk space on your computer.",
+    plans: "No account needed. VMs run in Docker on the computer VM Bridge runs on.",
+    caveat: "Docker Engine is free. Docker Desktop needs a paid plan at larger companies.",
+  },
   e2b: {
     source: "https://e2b.dev/pricing",
     asOf: "2026-12-24",
@@ -207,6 +218,7 @@ function asleepHourly(provider: ProviderId, size: VmShape) {
 
 /** Whether a sleeping VM is billed for its disk and nothing else. */
 export function asleepDiskOnly(provider: ProviderId) {
+  if (isFree(provider)) return false;
   const { asleep, storageGibMonth } = published[provider];
   return asleep === 0 ? storageGibMonth !== null : asleep !== null && "diskGibHour" in asleep;
 }
@@ -225,6 +237,10 @@ export function priceIs(provider: ProviderId): ProviderInfo["priceIs"] {
   return published[provider].billsUse ? "most" : "exact";
 }
 
+/** Whether a provider's VMs cost nothing, as on the user's own computer. A spent budget does not hold those back. */
+export const isFree = (provider: ProviderId) =>
+  providers[provider].sizes.every((size) => runningHourly(provider, size) === 0 && asleepHourly(provider, size) === 0);
+
 export function pricing(provider: ProviderId): ProviderPricing {
   const { running, asleep, billsUse, ...rest } = published[provider];
   return {
@@ -237,9 +253,10 @@ export function pricing(provider: ProviderId): ProviderPricing {
 
 /**
  * Whether hours there compare with hours on another provider at the same vCPUs and memory. Not where only the use is
- * billed, as VM Bridge knows just the most it could cost, nor on Vast.ai, whose VMs come with a GPU.
+ * billed, as VM Bridge knows just the most it could cost, nor on Vast.ai, whose VMs come with a GPU. Nor on the user's
+ * own computer: free would always win, and hide which provider is the cheaper one to pay.
  */
-export const comparable = (provider: PastProviderId) => isProvider(provider) && provider !== "vast" && !published[provider].billsUse;
+export const comparable = (provider: PastProviderId) => isProvider(provider) && provider !== "vast" && !published[provider].billsUse && !isFree(provider);
 
 const hourMs = 3_600_000;
 

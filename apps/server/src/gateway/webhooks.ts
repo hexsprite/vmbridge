@@ -108,7 +108,8 @@ export class Webhooks {
     const body = await readBody(request);
     if (!body) return refuse(413, "body_too_large", "larger than 1 MB");
     const { fleet, store } = this.hub;
-    const refusal = fleet.backend(vmId) ? null : fleet.refusal();
+    const vm = store.vm(vmId);
+    const refusal = !vm || fleet.backend(vmId) ? null : fleet.refusal(vm.provider);
     if (refusal) return refuse(503, "unavailable", refusal, { "retry-after": "3600" });
     const waiting = this.db.one<{ hook: number; bytes: number }>(
       "SELECT COUNT(*) FILTER (WHERE vm_id = ? AND task_id = ?) AS hook, COALESCE(SUM(LENGTH(body)), 0) AS bytes FROM webhook_requests",
@@ -170,12 +171,13 @@ export class Webhooks {
   }
 
   private async send(vmId: string) {
-    const { fleet, traffic } = this.hub;
+    const { fleet, store, traffic } = this.hub;
+    const provider = store.vm(vmId)?.provider;
     for (let row = this.next(vmId); row; row = this.next(vmId)) {
       if (!this.current(vmId, row)) continue;
       const awake = Boolean(fleet.backend(vmId));
       // A VM whose machine is away comes back by itself, and a spent budget keeps the rest asleep.
-      if (!awake && (fleet.machineAway(vmId) || fleet.refusal() || (this.failedWakes.get(vmId)?.retryAt ?? 0) > Date.now())) return;
+      if (!awake && (fleet.machineAway(vmId) || (provider && fleet.refusal(provider)) || (this.failedWakes.get(vmId)?.retryAt ?? 0) > Date.now())) return;
       if (!awake) traffic.record({ kind: "system", operation: "Waking VM for a webhook", vmId });
       const release = fleet.lease(vmId);
       let holdMs = 0;

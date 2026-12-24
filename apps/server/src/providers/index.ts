@@ -15,6 +15,7 @@ import { boatProvider } from "./boat.ts";
 import { boxdWeb, boxdWebError, useBoxdWeb, type BoxdWebClient } from "./boxd-web.ts";
 import { cubicleProvider } from "./cubicle.ts";
 import { daytonaProvider } from "./daytona.ts";
+import { dockerProvider } from "./docker.ts";
 import { e2bProvider } from "./e2b.ts";
 import { microsandboxProvider } from "./microsandbox.ts";
 import { vastProvider } from "./vast.ts";
@@ -392,6 +393,7 @@ export const providers: Record<ProviderId, ProviderDefinition> = {
   boxd: boxdProvider,
   cubicle: cubicleProvider,
   daytona: daytonaProvider,
+  docker: dockerProvider,
   e2b: e2bProvider,
   freestyle: freestyleProvider,
   instabox: instaboxProvider,
@@ -407,7 +409,8 @@ export const isProvider = (id: unknown): id is ProviderId => (providerIds as rea
 
 /**
  * Whether a provider can be added: always, unless it is experimental. Those need VM Bridge started with
- * `--enable-<id>-provider` (AWS: `--enable-aws-provider`), which sets this variable, or the variable set by hand.
+ * `--enable-<id>-provider` (such as `--enable-aws-provider`, see apps/cli/src/index.ts), which sets this variable, or
+ * the variable set by hand.
  */
 export const providerEnabled = (provider: ProviderId) => !providers[provider].experimental || process.env[`VMBRIDGE_ENABLE_${provider.toUpperCase()}_PROVIDER`] === "1";
 

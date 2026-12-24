@@ -128,8 +128,8 @@ export async function runLiveChecks(id: string, minutes: number, log: Log) {
   // The checks write to /workspace and delete from it, which on your own machines can hold your work.
   if (existingMachines) throw new Error(`${name} uses machines you already have, so its checks only run against fakes, in bun test.`);
   const file = process.env.VMBRIDGE_PROVIDER_FILE;
-  if (!file) throw new Error(`Set VMBRIDGE_PROVIDER_FILE to a JSON file with ${name}'s settings: ${fields.map((field) => field.key).join(", ")}.`);
-  const driver = open({ values: (await Bun.file(file).json()) as Record<string, string> });
+  if (!file && fields.length > 0) throw new Error(`Set VMBRIDGE_PROVIDER_FILE to a JSON file with ${name}'s settings: ${fields.map((field) => field.key).join(", ")}.`);
+  const driver = open({ values: file ? ((await Bun.file(file).json()) as Record<string, string>) : {} });
   await driver.verify();
 
   const stop = new AbortController();

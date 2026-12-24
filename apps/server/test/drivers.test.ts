@@ -15,11 +15,12 @@ const newVm = (id: FakedProvider, more: Partial<CreateVm> = {}): CreateVm => ({
 
 /**
  * What a new VM of the default size must ask each provider for: its machine, and a limit that stops the VM should
- * VM Bridge be down. Railway has no such limit that keeps the disk.
+ * VM Bridge be down. Railway has no such limit that keeps the disk, and Docker has none.
  */
 const asked: Record<FakedProvider, Record<string, unknown>> = {
   bead: { cpuCount: 4, memoryMB: 8192, timeout: 3600, autoPause: true },
   daytona: { snapshot: "daytona-medium", autoStopInterval: 60, public: false },
+  docker: { Image: "node:22-bookworm", HostConfig: { NanoCpus: 2e9, Memory: 4 * 1024 ** 3 } },
   e2b: { templateID: "tpl-4x4", timeout: 3600, autoPause: true },
   freestyle: { snapshotId: "freestyle/ubuntu", idleTimeoutSeconds: 3600 },
   railway: { resources: { cpu: 2, memoryGB: 4 }, publicDomains: [{ port: 3773 }], environmentId: "env-1" },
@@ -28,8 +29,10 @@ const asked: Record<FakedProvider, Record<string, unknown>> = {
 
 describe.each(Object.keys(asked) as FakedProvider[])("%s", (id) => {
   const checkpoints = providers[id].features.sleep === "checkpoint";
+  // On the user's own computer there is no key and no plan.
+  const account = test.skipIf(id === "docker");
 
-  test("accepts a right key, and refuses a wrong one without showing it", async () => {
+  account("accepts a right key, and refuses a wrong one without showing it", async () => {
     const { open } = fakeProvider(id);
     await open().verify();
     const error = await open("live_wrong_secret").verify().then(() => undefined, (cause: unknown) => cause);
@@ -98,7 +101,7 @@ describe.each(Object.keys(asked) as FakedProvider[])("%s", (id) => {
     expect(account.vms.size).toBe(0);
   });
 
-  test("a full plan is a `quota` error, which stops VM Bridge from trying another way", async () => {
+  account("a full plan is a `quota` error, which stops VM Bridge from trying another way", async () => {
     const { account, open } = fakeProvider(id);
     account.refuseCreate = 429;
     await expect(open().create(newVm(id))).rejects.toMatchObject({ code: "quota" });
@@ -106,7 +109,7 @@ describe.each(Object.keys(asked) as FakedProvider[])("%s", (id) => {
     expect(account.vms.size).toBe(0);
   });
 
-  test("a provider with no machine to give fails the create, and the next one works", async () => {
+  account("a provider with no machine to give fails the create, and the next one works", async () => {
     const { account, open } = fakeProvider(id);
     const driver = open();
     account.refuseCreate = 503;
@@ -134,6 +137,8 @@ describe.each(Object.keys(asked) as FakedProvider[])("%s", (id) => {
 
     const box = await driver.create(newVm(id, { key: "vm-2" }), snapshot);
     expect(JSON.stringify(account.vms.get(box.id)!.request)).toContain(snapshot);
+    // Docker keeps a snapshot while a VM made from it exists.
+    await driver.destroy(box.id);
 
     await driver.deleteCheckpoint(snapshot);
     expect(account.snapshots.size).toBe(0);
@@ -143,7 +148,7 @@ describe.each(Object.keys(asked) as FakedProvider[])("%s", (id) => {
 
 describe("a create sent again", () => {
   // Daytona's own create does not look the key up first.
-  test.each(["bead", "e2b", "freestyle", "railway", "superserve"] as const)("on %s finds the VM the first one made", async (id) => {
+  test.each(["bead", "docker", "e2b", "freestyle", "railway", "superserve"] as const)("on %s finds the VM the first one made", async (id) => {
     const { account, open } = fakeProvider(id);
     const first = await open().create(newVm(id));
     const second = await open().create(newVm(id));
