@@ -24,7 +24,7 @@ import { saveEnvVars, saveRepoEnvVars, Secrets, Settings } from "../src/settings
 import { Skills } from "../src/skills.ts";
 import type { VmLoad } from "../src/placement.ts";
 import { Store } from "../src/store.ts";
-import type { Traffic } from "../src/traffic.ts";
+import { Traffic } from "../src/traffic.ts";
 import { T3Rejected } from "../src/vm/backend.ts";
 import { takeCheckout } from "../src/vm/saved-checkout.ts";
 import { programFiles } from "./vm-program.ts";
@@ -1741,6 +1741,169 @@ function idleFleet() {
   context.fleet.onConnect = async () => {};
   return { ...context, hub };
 }
+
+describe("a VM made for one thread", () => {
+  /** A repository with a rule for a VM per thread, on its shared VM, and what the VMs answer when asked for unsaved work. */
+  async function perThread() {
+    const context = setup();
+    const { store, settings, db, fleet, box, t3 } = context;
+    const traffic = new Traffic(db);
+    const hub = new Hub(store, settings, fleet, traffic, unmeasured);
+    fleet.onConnect = async () => {};
+    settings.set("repoRules", [{ repo: "acme/app", provider: null, size: null, vmPerThread: true }]);
+    store.insertProject({ id: "p1", url: "https://github.com/acme/app.git", branch: null, title: "app", createdAt: 0 });
+    const home = await fleet.place("p1");
+    const unsaved = { answer: "clear", asked: 0, during: () => {} };
+    const run = box.run.bind(box);
+    box.run = (async (command: string, options?: { stdin?: string }) => {
+      if (!options?.stdin?.includes("has changes that are not committed")) return run(command, options);
+      unsaved.asked++;
+      unsaved.during();
+      return unsaved.answer === "fail" ? failed : ok(unsaved.answer);
+    }) as typeof box.run;
+    const launch = (threadId: string, options: { forOpenCode?: boolean; only?: ReadonlySet<string> } = {}) =>
+      fleet.placeThread("p1", { ...options, progress: () => {}, placed: (vmId) => store.setThreadVm(threadId, vmId) });
+    /** The one T3 all the fake VMs share reports the thread, archived or not. */
+    const report = (vmId: string, archived: boolean, thread: Wire = {}) => {
+      const row = { id: "t1", status: "idle", projectId: "p1", ...thread };
+      t3.state.shell = { threads: archived ? [] : [row], archivedThreads: archived ? [row] : [], projects: [] } as Shell;
+      store.setThreadVm("t1", vmId);
+      hub["applyShell"](vmId, { kind: "snapshot", snapshot: t3.state.shell });
+    };
+    const problem = (vmId: string) => traffic.problems().vms.get(vmId);
+    return { ...context, traffic, hub, home, unsaved, launch, report, problem };
+  }
+  const later = () => Date.now() + 24 * 60 * 60_000;
+
+  test("each new thread gets a new one, while OpenCode, automations and a branch's threads do not", async () => {
+    const { store, settings, fleet, home, driver, launch } = await perThread();
+    const first = (await launch("a")).vmId;
+    const second = (await launch("b")).vmId;
+    expect(new Set([home, first, second]).size).toBe(3);
+    expect(store.vm(first)?.own).toEqual({ repo: "acme/app", thread: true });
+    expect(store.vm(home)?.own).toBeNull();
+    expect((await launch("c", { forOpenCode: true })).vmId).toBe(home);
+    expect(await fleet.place("p1")).toBe(home);
+    expect((await launch("d", { only: new Set([first]) })).vmId).toBe(first);
+    // Nothing else goes on one either, even once the rule is off.
+    store.insertProject({ id: "p2", url: "https://github.com/acme/web.git", branch: null, title: "web", createdAt: 0 });
+    await fleet.destroy(home);
+    expect([first, second]).not.toContain(await fleet.place("p2"));
+    settings.set("repoRules", []);
+    expect([first, second]).not.toContain((await launch("e")).vmId);
+    // When none can be added, the thread shares, and says so.
+    settings.set("repoRules", [{ repo: "acme/app", provider: null, size: null, vmPerThread: true }]);
+    driver.create = async () => {
+      throw new SandboxError("Machine limit reached.", { code: "quota" });
+    };
+    const shared = await launch("f");
+    expect([first, second]).not.toContain(shared.vmId);
+    expect(shared.notice).toBe("VM Bridge could not add a VM for this thread, so it shares one.");
+  });
+
+  test("is deleted once its thread is archived, idle and has nothing to lose, and no other VM ever is", async () => {
+    const { store, hub, home, events, unsaved, launch, report } = await perThread();
+    const own = (await launch("t1")).vmId;
+    report(own, false);
+    await hub.sweep();
+    expect(unsaved.asked).toBe(0);
+    report(own, true);
+    // Not before it is idle.
+    await hub.sweep();
+    expect(unsaved.asked).toBe(0);
+    await hub.sweep(later());
+    expect(unsaved.asked).toBe(1);
+    expect(store.vm(own)).toBeNull();
+    expect(events.filter((event) => event.startsWith("destroy"))).toHaveLength(1);
+    expect(store.vm(home)).not.toBeNull();
+  });
+
+  test("stays and says why while anything on it would be lost, or that cannot be told", async () => {
+    const { store, fleet, hub, events, unsaved, launch, report, problem } = await perThread();
+    const own = (await launch("t1")).vmId;
+    report(own, true);
+    unsaved.answer = "app has commits that are not pushed.";
+    await hub.sweep(later());
+    expect(problem(own)).toBe("Not deleted: app has commits that are not pushed.");
+    expect(store.vm(own)?.state).toBe("sleeping");
+    // Not woken again for it, by this VM Bridge or the next.
+    await hub.sweep(later());
+    const restarted = new Hub(store, new Settings(store.db), fleet, new Traffic(store.db), unmeasured);
+    fleet.onConnect = async () => {};
+    await restarted.sweep(later());
+    expect(store.vm(own)?.state).toBe("sleeping");
+    expect(unsaved.asked).toBe(1);
+
+    // Used again, the reason goes. Archived again, it is looked at again.
+    await fleet.ensure(own);
+    report(own, false);
+    await hub.sweep();
+    expect(problem(own)).toBeUndefined();
+    report(own, true);
+    unsaved.answer = "fail";
+    await hub.sweep(later());
+    expect(problem(own)).toStartWith("Not deleted: It could not be checked.");
+    expect(events.filter((event) => event.startsWith("destroy"))).toEqual([]);
+  });
+
+  test("stays for an automation, OpenCode, a linked agent or a task still waited for", async () => {
+    const { store, settings, fleet, hub, unsaved, launch, report, problem } = await perThread();
+    const own = (await launch("t1")).vmId;
+    const checked = async () => {
+      await fleet.ensure(own);
+      report(own, true);
+      await hub.sweep(later());
+      return problem(own);
+    };
+    settings.set("peerRoutes", [{ source: "other", target: own, environmentId: "e", port: 1, bearerHash: "x" }]);
+    expect(await checked()).toBe("Not deleted: Agents on another VM are linked to it.");
+    settings.set("peerRoutes", []);
+    store.updateVm(own, { opencodePassword: "secret" });
+    expect(await checked()).toStartWith("Not deleted: OpenCode was used on it");
+    store.updateVm(own, { opencodePassword: null });
+    await fleet.ensure(own);
+    report(own, true, { pendingBackgroundTasks: [{ id: "task" }] });
+    await hub.sweep(later());
+    expect(unsaved.asked).toBe(0);
+    expect(store.vm(own)).not.toBeNull();
+  });
+
+  test("stays when the thread comes back, or a request takes the VM, while it is being checked", async () => {
+    const { store, fleet, hub, unsaved, launch, report } = await perThread();
+    const own = (await launch("t1")).vmId;
+    report(own, true);
+    unsaved.during = () => report(own, false);
+    await hub.sweep(later());
+    expect(unsaved.asked).toBe(1);
+    expect(store.vm(own)).not.toBeNull();
+
+    await fleet.ensure(own);
+    report(own, true);
+    let release = () => {};
+    unsaved.during = () => void (release = fleet.lease(own));
+    await hub.sweep(later());
+    expect(unsaved.asked).toBe(2);
+    expect(store.vm(own)).not.toBeNull();
+    release();
+  });
+
+  test("archived while it slept, it is woken once to be checked, and a provider that cannot delete it leaves it asleep", async () => {
+    const { store, fleet, hub, driver, unsaved, launch, report, problem } = await perThread();
+    const own = (await launch("t1")).vmId;
+    await fleet.sleep(own);
+    await Bun.sleep(2);
+    report(own, true);
+    driver.destroy = async () => {
+      throw new Error("Try again later.");
+    };
+    await hub.sweep();
+    await until(() => Boolean(fleet.backend(own)));
+    await hub.sweep(later());
+    expect(unsaved.asked).toBe(1);
+    expect(problem(own)).toBe("Not deleted: The provider could not delete it. Try again later.");
+    expect(store.vm(own)?.state).toBe("sleeping");
+  });
+});
 
 describe("idle sleep", () => {
   const later = () => Date.now() + 24 * 60 * 60_000;

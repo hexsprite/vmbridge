@@ -6,10 +6,11 @@ import type { Budget } from "../budget.ts";
 import { providers, sizeOf } from "../providers/index.ts";
 import { mayBeAwake, message, type Fleet } from "../fleet.ts";
 import { mayHold, type VmLoad } from "../placement.ts";
+import { unsavedWork } from "../vm/unsaved.ts";
 import type { Settings } from "../settings.ts";
 import { sleep } from "../runtime.ts";
 import { primaryVm, type ProjectRow, type Store, type VmRow } from "../store.ts";
-import type { Traffic } from "../traffic.ts";
+import { finishedCheck, type Traffic } from "../traffic.ts";
 import { T3Rejected, type Backend, type Frame } from "../vm/backend.ts";
 import type { Stats } from "../vm/stats.ts";
 import { defaultAgents, pendingAgent, presentAgent, type AgentReport } from "./agents.ts";
@@ -29,7 +30,7 @@ import { isPathKey, projectForPath, projectRoot, translate, vmForPath, within, t
 import { repositoryIdentity } from "./repos.ts";
 import { threadStamp } from "./saved.ts";
 import {
-  hasLiveWork,
+  hasLiveWork, isFinished,
   isWorking,
   str,
   threadsOf,
@@ -175,6 +176,11 @@ export class Hub extends EventEmitter<HubEvents> {
   private readonly wokenForUpdate = new Set<string>();
   /** The release `updateForModels` last installed or tried to, by VM and agent instance, so each is tried once. */
   private readonly triedReleases = new Map<string, string>();
+  /**
+   * For each VM made for one thread, whether it was looked at since its thread was archived (see `deleteFinished`), so
+   * none that has to stay is woken for it again.
+   */
+  private readonly looked = new Map<string, boolean>();
   /** Threads a VM reported that belong to another VM, logged once each. */
   private readonly refusedClaims = new Set<string>();
   /** The merged shell as last built, with what it was built from (see `shell`). */
@@ -569,6 +575,7 @@ export class Hub extends EventEmitter<HubEvents> {
     this.scheduledStarts.delete(vmId);
     this.feedbackModes.delete(vmId);
     this.wakeNotices.delete(vmId);
+    this.looked.delete(vmId);
     this.bump();
     this.emit("shell");
     this.emit("scheduledTasks");
@@ -1956,6 +1963,7 @@ export class Hub extends EventEmitter<HubEvents> {
       if (attempt && attempt.at !== openCode) this.scheduledStarts.delete(vm.id);
       const needsOpenCode = openCode !== null && now >= openCode - scheduleLeadMs && (attempt?.at !== openCode || (!attempt.running && attempt.failures < 3));
       const wake = vm.state === "sleeping" && (needsOpenCode || due(this.nextRun(vm.id)));
+      if (vm.own?.thread) this.wakeFinished(vm);
       const retry = vm.state === "error" && !this.fleet.waitingForMachine(vm.id);
       const start = needsOpenCode && (vm.state === "ready" || vm.state === "busy" || retry);
       if ((wake || start) && !this.budget?.refusal()) {
@@ -2011,9 +2019,67 @@ export class Hub extends EventEmitter<HubEvents> {
       this.updateForModels(vmId);
       // An update holds the VM awake until it is done.
       if (this.fleet.leased(vmId) || now - (vm.lastActivityAt ?? vm.createdAt) < idleMs) continue;
+      if (vm.own?.thread && (await this.deleteFinished(vmId, shell))) continue;
       this.traffic.record({ kind: "system", operation: `Idle ${this.settings.get("idleMinutes")} min, sleeping VM`, vmId });
       await this.sleepVm(vmId, shell);
     }
+  }
+
+  /** Wakes a VM made for one thread that was archived while it slept, once, so the sweep can look whether it may go. */
+  private wakeFinished({ id, state }: VmRow) {
+    const kept = () => this.traffic.problems().vms.get(id)?.startsWith("Not deleted") === true;
+    if (!isFinished(this.shells.get(id))) {
+      // In use again: why it stayed no longer matters.
+      if (this.looked.get(id) !== false && kept()) this.traffic.record({ kind: "provider", operation: finishedCheck, vmId: id, status: "ok" });
+      this.looked.set(id, false);
+      return;
+    }
+    if (state !== "sleeping" || this.looked.get(id) || this.budget?.refusal()) return;
+    this.looked.set(id, true);
+    // Looked at before VM Bridge restarted.
+    if (kept()) return;
+    this.traffic.record({ kind: "system", operation: "Waking VM to see whether it can be deleted", vmId: id });
+    void this.fleet.ensure(id).catch(() => {});
+  }
+
+  /**
+   * Deletes an idle VM made for one thread once that thread is archived and nothing on the VM would be lost, which the VM
+   * itself is asked right before. Whenever that is in doubt the VM stays, and its card says why. Returns whether it is gone.
+   */
+  private async deleteFinished(vmId: string, shell: Shell) {
+    if (!isFinished(shell) || this.store.heldCommands(vmId).length) return false;
+    this.looked.set(vmId, true);
+    const found: { reason: string | null; clear: boolean } = { reason: this.tied(vmId), clear: false };
+    const deleted =
+      !found.reason &&
+      (await this.fleet
+        .destroy(vmId, async (live, box) => {
+          found.reason = await unsavedWork(box);
+          if (found.reason) return false;
+          // That took a while: the thread may be back, or a message for it on its way.
+          const latest = await live.json<Shell>("/api/orchestration/shell");
+          found.clear = isFinished(latest) && !hasLiveWork(latest) && !this.store.heldCommands(vmId).length && !this.tied(vmId);
+          return found.clear;
+        })
+        .catch(async (error: unknown) => {
+          found.reason = `${found.clear ? "The provider could not delete it" : "It could not be checked"}. ${message(error)}`;
+          // Its connection was already gone when the provider refused, so nothing else would put it to sleep.
+          if (found.clear) await this.fleet.sleep(vmId).catch(() => {});
+          return false;
+        }));
+    if (deleted) {
+      this.traffic.record({ kind: "system", operation: "Deleted a VM: its thread is archived and its work is pushed", vmId });
+      this.emit("shell");
+    } else if (found.reason) this.traffic.record({ kind: "provider", operation: finishedCheck, vmId, status: "error", reason: found.reason });
+    return deleted;
+  }
+
+  /** Why a VM is still needed although its thread is done, apart from its files. */
+  private tied(vmId: string) {
+    if (this.schedules.get(vmId)?.tasks.length) return "It has an automation.";
+    if (this.store.openCodeVm(vmId)?.opencodePassword) return "OpenCode was used on it, which does not say when it is done.";
+    if (this.settings.get("peerRoutes").some((route) => route.target === vmId)) return "Agents on another VM are linked to it.";
+    return null;
   }
 
   /**

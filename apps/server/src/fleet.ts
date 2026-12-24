@@ -6,8 +6,8 @@ import { hasScreen, hasSize, providers, sizeOf, type Box, type Driver } from "./
 import { isNoCapacity, isTakenBack, type CreateVm, type SignIn } from "./providers/types.ts";
 import { BudgetReached } from "./budget.ts";
 import { envVars, repoEnvVars, type Settings, type Secrets } from "./settings.ts";
-import { busyNotice, choose, maxVmsPerProject, mayHold, overflowRetryMs, ownVm, roomiest, ruleFor, type VmLoad } from "./placement.ts";
-import type { ProjectRow, Store, VmRow } from "./store.ts";
+import { busyNotice, choose, type Choice, maxThreadVms, maxVmsPerProject, mayHold, overflowRetryMs, ownVm, roomiest, ruleFor, type VmLoad } from "./placement.ts";
+import type { OwnVm, ProjectRow, Store, VmRow } from "./store.ts";
 import { sleep, type OpenSocket } from "./runtime.ts";
 import type { Traffic } from "./traffic.ts";
 import { Backend, TokenRejected } from "./vm/backend.ts";
@@ -40,7 +40,7 @@ import {
 } from "./vm/opencode.ts";
 import { takeCheckout } from "./vm/saved-checkout.ts";
 import { syncSkills } from "./vm/skills.ts";
-import { checkoutRoot, cloneProgram, credentialsFingerprint, prepareVm, quote, readCodexAuth, root, runProgram, resolveT3Version, startT3, t3Port, writeCodexAuth, writeCredentials, type VmCredentials } from "./vm/runtime.ts";
+import { checkoutRoot, clonedPath, cloneProgram, credentialsFingerprint, prepareVm, quote, readCodexAuth, root, runProgram, resolveT3Version, startT3, t3Port, writeCodexAuth, writeCredentials, type VmCredentials } from "./vm/runtime.ts";
 
 type FleetEvents = {
   /** The VM can serve OpenCode, even if T3 has not connected yet. */
@@ -141,6 +141,9 @@ export function providerValues(settings: Settings, secrets: Secrets, id: Provide
 
 const repoName = (url: string) =>
   new URL(url).pathname.split("/").filter(Boolean).pop()?.replace(/\.git$/, "") || "repository";
+
+/** A placement choice, and whether the thread was to get a VM of its own. */
+const chosen = (choice: Choice | null, thread: boolean) => choice && { ...choice, thread };
 
 /** Where a new top-level thread went. `notice` is set when that VM had no room for it. */
 export interface ThreadPlacement {
@@ -401,10 +404,10 @@ export class Fleet extends EventEmitter<FleetEvents> {
 
   /**
    * Creates a VM, on the default provider and size unless told otherwise. It is not started or connected yet. `url` is the
-   * repository it is for, which it is kept to when its rule says so.
+   * repository it is for, which it is kept to when its rule says so, or when it is made for one `thread` of it.
    */
   async create(
-    choice: { provider?: ProviderId; size?: VmSize; discardOnError?: boolean; signal?: AbortSignal; init?: InitScript; url?: string } = {},
+    choice: { provider?: ProviderId; size?: VmSize; discardOnError?: boolean; signal?: AbortSignal; init?: InitScript; url?: string; thread?: boolean } = {},
   ): Promise<VmRow> {
     choice.signal?.throwIfAborted();
     this.refuse();
@@ -413,7 +416,9 @@ export class Fleet extends EventEmitter<FleetEvents> {
     if (this.settingUp(provider)) throw new SettingUp(provider);
     const size = choice.size ?? this.defaultSize(provider);
     if (!hasSize(provider, size)) throw new Error(`${providers[provider].label} has no ${size} size.`);
-    const own = ownVm(this.settings.get("repoRules"), choice.url);
+    const repo = choice.thread && choice.url ? githubName(choice.url)?.toLowerCase() : undefined;
+    const kept = ownVm(this.settings.get("repoRules"), choice.url);
+    const own: OwnVm | null = repo ? { repo, ...kept, thread: true } : kept;
     if (own?.separate && providers[provider].existingMachines) {
       throw new Error(`${own.repo} is kept separate, and ${providers[provider].label} machines can hold files of other repositories. Pick another provider for it.`);
     }
@@ -1483,11 +1488,21 @@ export class Fleet extends EventEmitter<FleetEvents> {
     if (vm && box) await this.driver(vm.provider).keepAlive(box);
   }
 
-  /** Deletes the VM at the provider. Its projects keep their other VMs, or get a new one next time. */
-  destroy(vmId: string) {
+  /**
+   * Deletes the VM at the provider. Its projects keep their other VMs, or get a new one next time. With `ready`, only when
+   * that says so, asked with the VM still connected, and no request holds the VM. Returns whether it went ahead.
+   */
+  destroy(vmId: string, ready?: (backend: Backend, box: Box) => Promise<boolean>) {
     return this.exclusive(vmId, async () => {
       const vm = this.store.vm(vmId);
-      if (!vm) return;
+      if (!vm) return true;
+      if (ready) {
+        const backend = this.backend(vmId);
+        const box = this.boxes.get(vmId);
+        if (!backend || !box || !(await ready(backend, box))) return false;
+        // Nothing may wait between this check and taking the backend away, or new work could start on the VM.
+        if (this.leased(vmId) || this.backend(vmId) !== backend) return false;
+      }
       this.backends.get(vmId)?.close();
       this.backends.delete(vmId);
       this.boxes.delete(vmId);
@@ -1505,6 +1520,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       void this.bases.sweep(vm.provider).catch(() => {});
       this.emit("offline", vmId);
       this.emit("changed");
+      return true;
     });
   }
 
@@ -1518,12 +1534,12 @@ export class Fleet extends EventEmitter<FleetEvents> {
 
   /**
    * The VM a project's root folder and new automations go to: its first one, or once its rule keeps it separate, the first
-   * made for it since. Undefined until it has one.
+   * made for it since. Never one made for a single thread. Undefined until it has one.
    */
   home(project: ProjectRow) {
     return project.vms.find(({ vmId }) => {
       const vm = this.store.vm(vmId);
-      return vm && this.mayHold(project.url, vm);
+      return vm && !vm.own?.thread && this.mayHold(project.url, vm);
     });
   }
 
@@ -1582,6 +1598,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
    * The VM a new top-level thread of this project runs on (see `choose`): one of the project's VMs with
    * room, waking it if it sleeps, else another VM of the provider and size new ones get (one with room, or a new one; see
    * `addVm`), else the least loaded one with a notice.
+   * With a rule for a VM per thread, it is always a new one, until none can be added. OpenCode, which never says when its
+   * work is done, shares VMs all the same.
    * Threads already running never move. `placed` runs before the next placement for this project starts,
    * so it can count the thread toward that VM's load before T3 reports it.
    */
@@ -1602,12 +1620,12 @@ export class Fleet extends EventEmitter<FleetEvents> {
       for (;;) {
         signal?.throwIfAborted();
         const project = this.project(projectId);
-        const choice = this.threadChoice(project, failed, only);
+        const choice = this.threadChoice(project, failed, only, forOpenCode);
         if (!choice) throw new Error("None of this project's VMs could start, and VM Bridge could not add one.");
         if (choice.kind === "create") {
           let vmId: string | undefined;
           try {
-            vmId = await this.addVm(project, progress, { ...this.placement(project.url), discardOnError: true }, signal);
+            vmId = await this.addVm(project, progress, { ...this.placement(project.url), thread: choice.thread, discardOnError: true }, signal);
             await this.setUp(vmId, projectId, progress, options).finally(() => this.reserved.delete(vmId!));
             signal?.throwIfAborted();
             this.overflowFailedAt.delete(projectId);
@@ -1636,7 +1654,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
         }
         signal?.throwIfAborted();
         placed(vmId);
-        return { vmId, notice: choice.room ? null : busyNotice(choice.load) };
+        const shared = choice.thread ? "VM Bridge could not add a VM for this thread, so it shares one." : null;
+        return { vmId, notice: choice.room ? shared : busyNotice(choice.load) };
       }
     });
   }
@@ -1646,7 +1665,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
    * provider or size than the repository's rule names now get no new threads, unless no VM like that can be added. Those
    * the repository may not go on now, as once it is kept separate, never do.
    */
-  private threadChoice(project: ProjectRow, failed: ReadonlySet<string>, only?: ReadonlySet<string>) {
+  private threadChoice(project: ProjectRow, failed: ReadonlySet<string>, only?: ReadonlySet<string>, forOpenCode = false): (Choice & { thread: boolean }) | null {
     const all = project.vms.flatMap(({ vmId }) => {
       const vm = this.store.vm(vmId);
       return vm && vm.state !== "gone" && this.mayHold(project.url, vm) ? [vm] : [];
@@ -1654,16 +1673,21 @@ export class Fleet extends EventEmitter<FleetEvents> {
     const usable = (vms: VmRow[]) => vms.filter((vm) => !failed.has(vm.id));
     const holders = only ? usable(all).filter((vm) => only.has(vm.id)) : [];
     // A new VM would not have the branch either.
-    if (holders.length) return choose(holders.map(this.load), false);
+    if (holders.length) return chosen(choose(holders.map(this.load), false), false);
     if (only && project.vms.some(({ vmId }) => only.has(vmId)) && !all.some((vm) => only.has(vm.id))) {
       throw new Error("This branch is only on a VM this repository no longer uses for new threads. Push it there first.");
     }
     const target = this.newVmTarget(project.url);
-    const suited = target ? all.filter((vm) => this.suits(project.url, vm, target)) : all;
     const retryAt = (this.overflowFailedAt.get(project.id) ?? -Infinity) + overflowRetryMs;
-    const canCreate = target !== null && suited.length < maxVmsPerProject && Date.now() >= retryAt && !this.full(target.provider);
+    const mayAdd = target !== null && Date.now() >= retryAt && !this.full(target.provider);
+    // The user's own machines are not made new for anything.
+    const thread = !forOpenCode && this.ruleFor(project.url)?.vmPerThread === true && !(target && providers[target.provider].existingMachines);
+    const shared = all.filter((vm) => !vm.own?.thread);
+    if (thread && mayAdd && all.length - shared.length < maxThreadVms) return { kind: "create", thread };
+    const suited = target ? shared.filter((vm) => this.suits(project.url, vm, target)) : shared;
+    const canCreate = !thread && mayAdd && suited.length < maxVmsPerProject;
     const candidates = usable(suited);
-    return choose((candidates.length || canCreate ? candidates : usable(all)).map(this.load), canCreate);
+    return chosen(choose((candidates.length || canCreate ? candidates : usable(shared)).map(this.load), canCreate), thread);
   }
 
   /** `placement`, or null while no provider can take a new VM. */
@@ -1728,12 +1752,12 @@ export class Fleet extends EventEmitter<FleetEvents> {
    * repositories it already holds, else a new one. Repositories share VMs so a VM's memory and CPUs are not left idle.
    * One with a setup script keeps its VMs to itself (see `mayShare`), as two scripts may want different versions of a tool.
    * When no new VM can be made, such as when every AWS instance picked is in use, it shares one of them anyway. One that
-   * needs VMs of its own (see `ownVm`) never shares: it fails instead.
+   * needs VMs of its own (see `ownVm`) never shares: it fails instead. One for a single `thread` is always new.
    */
   private async addVm(
     project: ProjectRow,
     progress: (detail: string) => void,
-    target: { provider: ProviderId; size: VmSize; discardOnError?: boolean },
+    target: { provider: ProviderId; size: VmSize; thread?: boolean; discardOnError?: boolean },
     signal?: AbortSignal,
   ): Promise<string> {
     await this.refreshInitFile(project.url);
@@ -1744,6 +1768,8 @@ export class Fleet extends EventEmitter<FleetEvents> {
       .vms()
       .filter(
         (vm) =>
+          !target.thread &&
+          !vm.own?.thread &&
           vm.provider === target.provider &&
           // A VM on the user's own machine has no size to match: it is whatever the machine is.
           (definition.existingMachines || vm.size === target.size) &&
@@ -2110,7 +2136,7 @@ printf '%s' "$base"`,
     if (!box) throw new Error(`VM ${vmId} is not connected.`);
     const staging = `${root}/clone-${crypto.randomUUID()}`;
     const saved = takeCheckout(githubName(project.url)?.toLowerCase() ?? "", project.url, path, project.branch);
-    const command = `set -eu\n. ${root}/env\n${saved}\n${cloneProgram(project.url, path, project.branch, staging)}`;
+    const command = `set -eu\n. ${root}/env\n${saved}\n${cloneProgram(project.url, path, project.branch, staging)}\n: > ${clonedPath}`;
     try {
       const result = await box.run(command, { timeoutMs: 10 * 60_000, signal });
       signal?.throwIfAborted();

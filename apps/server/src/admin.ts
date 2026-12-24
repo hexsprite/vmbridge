@@ -453,6 +453,7 @@ export class Admin {
           size: rule.size,
           ...(script.trim() ? { setupScript: script } : {}),
           ...(separate ? { separate: { github: separate.github, agent: separate.agent } } : {}),
+          ...(rule.vmPerThread === true ? { vmPerThread: true } : {}),
         };
       });
       const before = settings.get("repoRules");

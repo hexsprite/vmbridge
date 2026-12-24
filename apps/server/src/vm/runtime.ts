@@ -19,6 +19,9 @@ export const vmPath = `${root}/node/bin:${root}/npm/bin:${root}/gh/bin:$PATH:$HO
 
 export const quote = (value: string) => `'${value.replaceAll("'", `'\\''`)}'`;
 
+/** Written as a repository's checkout is ready on a VM, so files made since can be told from what its setup left (see unsaved.ts). */
+export const clonedPath = `${root}/cloned`;
+
 /**
  * Each attempt has its own staging folder. Rename instead of moving into a directory a late attempt
  * may have created meanwhile. Exits 3 when `path` holds another repository.

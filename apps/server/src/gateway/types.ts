@@ -79,6 +79,13 @@ export function threadActivity(thread: Wire): SessionActivity {
   return { state: "idle", since: null };
 }
 
+/** Every thread is archived and there is one, not counting agents' subagents, which go with their thread, and nothing waits on a task. */
+export function isFinished(shell: Shell | undefined) {
+  const own = (rows: Row[] | undefined) => (rows ?? []).filter((row) => (row.lineage as Wire | undefined)?.relationshipToParent !== "subagent");
+  const waits = threadsOf(shell).some((thread) => Array.isArray(thread.pendingBackgroundTasks) && thread.pendingBackgroundTasks.length > 0);
+  return own(shell?.archivedThreads).length > 0 && !own(shell?.threads).length && !waits;
+}
+
 /** Working threads keep a VM awake. Open UIs do not. */
 export const hasLiveWork = (shell: Shell) => threadsOf(shell).some((thread) => {
   const state = (thread.handoff as Wire | undefined)?.state;

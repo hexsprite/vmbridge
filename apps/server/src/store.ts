@@ -10,6 +10,8 @@ export interface OwnVm {
   repo: string;
   /** The sign-ins the rule allowed then, for a repository kept separate. */
   separate?: SeparateRepo;
+  /** Made for one thread, so no other work is placed there, and it may go once that thread is done (see `Hub.deleteFinished`). */
+  thread?: true;
 }
 
 export interface VmRow {

@@ -56,6 +56,9 @@ test("a repository is kept separate with the sign-ins it is allowed, and nothing
   expect((await rules({ github: false, agent: "claude", token: "x" })).body).toEqual([
     { repo: "acme/api", provider: null, size: null, separate: { github: false, agent: "claude" } },
   ] as never);
+  const each = (vmPerThread: unknown) => put("/repo-rules", { rules: [{ repo: "acme/api", provider: null, size: null, vmPerThread }] });
+  expect((await each(true)).body).toEqual([{ repo: "acme/api", provider: null, size: null, vmPerThread: true }] as never);
+  expect((await each("yes")).body).toEqual([{ repo: "acme/api", provider: null, size: null }] as never);
   expect((await rules({ github: false, agent: "someone" })).status).toBe(400);
   expect((await rules({ agent: null })).status).toBe(400);
   expect((await rules(null)).status).toBe(400);

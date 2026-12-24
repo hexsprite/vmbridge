@@ -263,7 +263,7 @@ bun run compile        # dist/vmbridge
                 Latest, VM Bridge checks for a new T3 release every hour and rebuilds its base snapshots, while new VMs keep starting from the previous
                 ones. Running VMs update once their threads stop, and sleeping ones when they wake. When a new model needs a newer
                 Claude Code or Codex, VMs update that once their threads stop too. Under{" "}
-                <strong>Repositories</strong> you can send a repository to a given provider and VM size, give it a setup script or variables of its own, or keep it separate.
+                <strong>Repositories</strong> you can send a repository to a given provider and VM size, give it a setup script or variables of its own, give each of its threads a new VM, or keep it separate.
               </p>
             </Section>
 
@@ -323,7 +323,7 @@ bun run compile        # dist/vmbridge
                   <>
                     <strong>Running threads stay put.</strong> A thread&apos;s worktree, branch and unpushed changes live on its VM, so it never moves.
                     Branch lists show branches from all of a project&apos;s VMs, and a new thread from a branch only one VM has starts on that VM.
-                    Extra VMs sleep like any other and are never deleted on their own.
+                    Extra VMs sleep like any other. Only one made for a single thread is ever deleted on its own, as described below.
                   </>,
                 ]}
               />
@@ -347,6 +347,7 @@ bun run compile        # dist/vmbridge
                   "Give a repository another provider or size under Settings, and its new threads go to a VM like that. Older threads and automations stay on the VM they are on.",
                   "A repository with a setup script gets VMs of its own, and shares one only when no VM can be added.",
                   "Turn on Keep separate for a repository you do not trust. Its new threads get a new VM that no other repository ever joins, without your GitHub token or environment variables, and with one agent sign-in. You can allow the token or every sign-in. If no VM can be added, its threads fail instead of sharing one. Its VMs cannot be linked to others.",
+                  "Turn on New VM for each thread for a repository whose threads must not share ports, databases or tools. VM Bridge deletes a thread's VM, with its conversation, once the thread is archived and the VM itself confirms that every commit is pushed and no file is left uncommitted. In doubt it keeps the VM and its card says why. Files Git ignores do not count and go with the VM. OpenCode worktrees, automations and threads in the project's own folder share the repository's VM.",
                   "Give a repository environment variables of its own, and only its VMs get them, on top of the ones every VM gets. Its new threads then go to VMs no other repository uses.",
                   "Deleting a VM on the dashboard names every repository on it first.",
                 ]}

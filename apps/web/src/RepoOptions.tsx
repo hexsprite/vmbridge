@@ -8,7 +8,8 @@ import { agentNames } from "./Accounts.tsx";
 import { RepoVariables } from "./Environment.tsx";
 
 /** What a repository's row says about its options, in a few words each. */
-export const optionNotes = ({ separate, env }: RepoRule) => [
+export const optionNotes = ({ separate, env, vmPerThread }: RepoRule) => [
+  ...(vmPerThread ? ["New VM for each thread"] : []),
   ...(separate ? ["Kept separate"] : []),
   ...(env?.length ? [`${env.length} ${env.length === 1 ? "variable" : "variables"} of its own`] : []),
 ];
@@ -71,6 +72,17 @@ export function RepoOptionsDialog({
           <DialogTitle className="break-words">Options for {rule.repo}</DialogTitle>
         </DialogHeader>
         <div className="flex flex-col gap-4">
+          <Option
+            label="New VM for each thread"
+            description={
+              reused
+                ? `Not available on ${provider.label}, which reuses your own machines.`
+                : "Archive a thread and its VM is deleted, conversation included, once all its work is pushed."
+            }
+            checked={rule.vmPerThread === true}
+            disabled={busy || (reused && !rule.vmPerThread)}
+            onChange={(on) => onChange({ vmPerThread: on || undefined })}
+          />
           <Option
             label="Keep separate"
             description={

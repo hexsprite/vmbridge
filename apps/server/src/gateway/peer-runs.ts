@@ -62,7 +62,9 @@ export async function preparePeerRun(
   if (!target) {
     if (!provider) throw new Error("Prepare a machine for this run first.");
     const candidates = store.vms().filter((vm) => vm.id !== source && vm.provider === provider && (!run.vmId || vm.id === run.vmId) &&
-      (vm.state === "ready" || vm.state === "sleeping") && vm.sandboxId && !fleet.leased(vm.id) && hub.mayHold(held, vm.id));
+      (vm.state === "ready" || vm.state === "sleeping") && vm.sandboxId && !fleet.leased(vm.id) && hub.mayHold(held, vm.id) &&
+      // One made for a thread goes with it.
+      (!vm.own?.thread || vm.id === run.vmId));
     const ranked = (id: string) => Number(project?.vms.some((row) => row.vmId === id) ?? false) * 2 + Number(!!fleet.backend(id));
     candidates.sort((a, b) => ranked(b.id) - ranked(a.id) || a.id.localeCompare(b.id));
     target = candidates[0]?.id;

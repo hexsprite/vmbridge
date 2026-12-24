@@ -14,6 +14,8 @@ export const maxMemoryUsed = 0.8;
 export const minDiskFree = 3 * 1024 ** 3;
 /** A project gets at most this many VMs, so a miscount can never create VMs without end. */
 export const maxVmsPerProject = 4;
+/** The same for VMs made for one thread each. Only their threads being archived makes room again. */
+export const maxThreadVms = 20;
 /** After a failed attempt to add a VM (quota, billing), new threads stop trying for this long. */
 export const overflowRetryMs = 10 * 60_000;
 

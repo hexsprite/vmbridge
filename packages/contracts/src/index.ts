@@ -125,6 +125,11 @@ export interface RepoRule {
    * on a VM starts with the same ones. Set through `/repo-env`: the values never leave VM Bridge's server.
    */
   env?: string[];
+  /**
+   * Each new thread gets a new VM, which VM Bridge deletes once the thread is archived and nothing on it would be lost.
+   * Missing: threads share VMs.
+   */
+  vmPerThread?: true;
 }
 
 /** The sign-ins the VMs of a repository kept separate get. They never get the environment variables of every VM. */
