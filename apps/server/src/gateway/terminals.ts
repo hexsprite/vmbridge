@@ -1,7 +1,9 @@
-import { message } from "../fleet.ts";
+import { shellThreadPrefix } from "@vmbridge/contracts";
+import { message, NotTrusted } from "../fleet.ts";
 import type { Backend, Frame } from "../vm/backend.ts";
 import type { Hub } from "./hub.ts";
 import type { RpcClient } from "./rpc.ts";
+import { agentIn, isAgentReport, quitsAgent } from "./terminal-launch.ts";
 import { str, type Wire } from "./types.ts";
 
 /** One terminal request from one client, as `Rpc` hands it over. */
@@ -49,6 +51,8 @@ interface Grid {
 interface Viewer {
   terminals: Map<string, { streams: number; grid?: Grid }>;
   connection?: { main: Backend; ready: Promise<Backend>; socket?: Backend };
+  /** Aborts once the client is gone and did not come back. */
+  leaving: AbortController;
 }
 
 function grid(payload: Wire): Grid | undefined {
@@ -63,6 +67,7 @@ function failureFrame(error: unknown): Frame {
   return { _tag: "Exit", exit: { _tag: "Failure", cause: [{ _tag: "Die", defect: message(error) }] } };
 }
 
+const isShell = (terminal: Wire) => String(terminal.threadId).startsWith(shellThreadPrefix);
 const key = (terminal: Wire | DraftOwner) => JSON.stringify([terminal.threadId, terminal.terminalId]);
 
 /**
@@ -71,7 +76,8 @@ const key = (terminal: Wire | DraftOwner) => JSON.stringify([terminal.threadId, 
  * again once it is back from where the client is, so the client keeps its output and gets only what it missed.
  *
  * Input is never held or sent again: a write to a VM that is not connected fails. Opening or closing a terminal wakes
- * its VM, as does attaching one the client did not have attached before. Re-attaching (`resume`) and observing do not.
+ * its VM, as does attaching one the client did not have attached before. Re-attaching (`resume`) and observing do not,
+ * and neither does quitting an agent that `vb` started in one.
  *
  * VM Bridge keeps one metadata stream open to every awake VM, merged into one for clients. While a command runs in a
  * terminal, its VM holds a lease, so it does not sleep or restart under it.
@@ -95,6 +101,8 @@ export class Terminals {
   private readonly vms = new Map<string, VmTerminals>();
   private readonly watchers = new Set<(event: Wire) => void>();
   private readonly touched = new Map<string, number>();
+  /** The shells a `vb shell` shows now. Nothing else can show them, so any other is closed (see `closeShell`). */
+  private readonly shells = new Set<string>();
 
   constructor(private readonly hub: Hub) {
     const owners = hub.settings.get("terminalOwners");
@@ -199,7 +207,9 @@ export class Terminals {
     const { client, payload } = call;
     const id = String(call.id);
     const launch = call.tag === "terminal.open" ? this.placement(payload) : undefined;
-    const hosts = launch ? [launch.vmId] : [...this.closeHosts(payload)];
+    // `vb` closes an agent's terminal as it quits. On a sleeping VM it stays, and opening its worktree shows it again.
+    const quitting = !launch && agentIn(payload) !== undefined;
+    const hosts = launch ? [launch.vmId] : [...this.closeHosts(payload)].filter((vmId) => !quitting || this.hub.fleet.backend(vmId));
     if (!hosts.length) {
       client.send({ _tag: "Exit", requestId: call.id, exit: { _tag: "Success", value: null } });
       return;
@@ -263,10 +273,12 @@ export class Terminals {
     let backend = main;
     if (terminal && call.tag !== "terminal.clear") backend = connection?.main === main ? connection?.socket : undefined;
     if (!backend?.open) {
-      if (!main && call.tag === "terminal.write") this.hub.prewake(vmId, "terminal input");
+      if (!main && call.tag === "terminal.write" && !isAgentReport(payload) && !quitsAgent(payload)) {
+        this.hub.prewake(vmId, "terminal input", agentIn(payload) ? viewer?.leaving.signal : undefined);
+      }
       throw new Error("This terminal's VM is not connected, so nothing was sent. Try again once the terminal is back.");
     }
-    if (call.tag === "terminal.write") this.touch(vmId);
+    if (call.tag === "terminal.write" && !isAgentReport(payload)) this.touch(vmId);
     if (call.tag !== "terminal.clear") call.forwarded = true;
     const id = String(call.id);
     let done = false;
@@ -292,7 +304,7 @@ export class Terminals {
   private retain(client: RpcClient, vmId: string, payload: Wire) {
     const hosts = this.viewers.get(client.cancels) ?? new Map<string, Viewer>();
     this.viewers.set(client.cancels, hosts);
-    const viewer: Viewer = hosts.get(vmId) ?? { terminals: new Map() };
+    const viewer: Viewer = hosts.get(vmId) ?? { terminals: new Map(), leaving: new AbortController() };
     hosts.set(vmId, viewer);
     const id = key(payload);
     const terminal = viewer.terminals.get(id) ?? { streams: 0 };
@@ -321,6 +333,7 @@ export class Terminals {
         if (--terminal.streams === 0) viewer.terminals.delete(id);
         if (viewer.terminals.size) return;
         hosts.delete(vmId);
+        setTimeout(() => viewer.leaving.abort(), this.hub.fleet.leaveMs);
         void viewer.connection?.socket?.close();
       },
     };
@@ -340,12 +353,17 @@ export class Terminals {
     const vmId = placement?.vmId ?? this.owner(payload);
     if (!vmId) throw new Error("This terminal has no VM.");
     const viewer = attaching ? this.retain(client, vmId, payload) : undefined;
+    const shell = attaching && isShell(payload);
+    if (shell) this.shells.add(key(payload));
     const firstAttach = attaching && payload.resume !== true;
     let release = firstAttach ? this.hub.fleet.lease(vmId) : undefined;
     const initialized = () => {
       release?.();
       release = undefined;
     };
+    // An agent draws all it does here, what the person types too, which `input` leaves out of the log.
+    const agent = attaching ? agentIn(payload) : undefined;
+    const passed = agent && this.hub.traffic.session({ operation: `${agent.label} session`, clientId: client.clientId, vmId });
     let closed = false;
     let upstream: { main: Backend; stop?: () => void } | undefined;
     // Where the client's copy is, from what this stream passed on. T3 sends what came after while its session lives.
@@ -389,6 +407,7 @@ export class Terminals {
       this.hub.off("awake", onAwake);
       this.hub.off("offline", onOffline);
       client.cancels.delete(id);
+      if (shell && this.shells.delete(key(payload))) this.closeShell(vmId, payload);
     };
 
     const attach = async () => {
@@ -406,6 +425,7 @@ export class Terminals {
           if (closed || upstream !== stream) return;
           if (frame._tag === "Chunk") {
             initialized();
+            passed?.();
             const events = (frame.values ?? []) as Wire[];
             for (const event of events) track(event);
             replied = true;
@@ -452,6 +472,11 @@ export class Terminals {
     const onOffline = (offline: string) => {
       if (offline !== vmId || closed) return;
       const vm = this.hub.store.vm(vmId);
+      if (vm && vm.distrustedAt !== null) {
+        cancel();
+        client.send({ ...failureFrame(new NotTrusted(vm.name)), requestId: call.id });
+        return;
+      }
       if (vm && vm.state !== "gone") {
         upstream?.stop?.();
         upstream = undefined;
@@ -465,8 +490,8 @@ export class Terminals {
     this.hub.on("awake", onAwake);
     this.hub.on("offline", onOffline);
     client.cancels.set(id, cancel);
-    const state = this.hub.store.vmState(vmId);
-    if (!state || state === "gone") return onOffline(vmId);
+    const vm = this.hub.store.vm(vmId);
+    if (!vm || vm.state === "gone" || vm.distrustedAt !== null) return onOffline(vmId);
     if (this.hub.fleet.backend(vmId)) return attach();
     // Re-attaching and observing wait for the VM. A first attach means someone opened the terminal, so it wakes the VM.
     if (!firstAttach) return;
@@ -536,6 +561,16 @@ export class Terminals {
     }
   }
 
+  /**
+   * Ends a shell once its `vb shell` is gone, as after a dropped connection. What runs in it would hold the VM awake with
+   * nobody to see it. One on a VM that is not connected is closed when the VM lists it again (see `receive`).
+   */
+  private closeShell(vmId: string, { threadId, terminalId }: Wire) {
+    this.hub.fleet.backend(vmId)?.request("terminal.close", { threadId, terminalId, deleteHistory: true }, (frame) => {
+      if (frame._tag === "Exit" && (frame.exit as Wire)._tag === "Success") this.forget(vmId, { threadId, terminalId });
+    });
+  }
+
   /** A VM can confirm an existing reservation, but cannot claim another VM's terminal. */
   private receive(vmId: string, vm: VmTerminals, event: Wire) {
     let changed = false;
@@ -564,6 +599,7 @@ export class Terminals {
       }
       if (changed) this.saveDrafts();
       this.broadcast(this.snapshot());
+      for (const terminal of (event.terminals ?? []) as Wire[]) if (isShell(terminal) && !this.shells.has(key(terminal))) this.closeShell(vmId, terminal);
     } else if (event.type === "upsert" && event.terminal && owned(event.terminal as Wire)) {
       const terminal = this.hub.out(event.terminal, vmId) as Wire;
       vm.terminals.set(key(terminal), terminal);
@@ -585,10 +621,13 @@ export class Terminals {
   /**
    * Holds the VM awake while a command runs in one of its terminals, such as a build or a dev server, as an agent's
    * work does: the idle sweep skips a leased VM, so this pushes back the provider's own auto-stop timer instead. Once
-   * none runs, the VM is idle from then.
+   * none runs, the VM is idle from then. The terminals of agents that `vb` started do not count, as an agent stays open
+   * between turns: the idle sweep asks the VM whether they work (see `programsBusy`).
    */
   private hold(vmId: string, vm: VmTerminals) {
-    const busy = [...vm.terminals.values()].some((terminal) => terminal.status === "running" && terminal.hasRunningSubprocess === true);
+    const busy = [...vm.terminals.values()].some(
+      (terminal) => terminal.status === "running" && terminal.hasRunningSubprocess === true && !agentIn(terminal),
+    );
     if (busy === Boolean(vm.release)) return;
     if (busy) {
       const release = this.hub.fleet.lease(vmId);

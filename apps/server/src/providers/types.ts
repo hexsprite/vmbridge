@@ -1,5 +1,5 @@
 import { SandboxError, type Preview, type SandboxBase } from "@opencoredev/sandbox-sdk";
-import type { SandboxInfo } from "@opencoredev/sandbox-sdk/provider";
+import type { Provider, SandboxInfo } from "@opencoredev/sandbox-sdk/provider";
 import type { ProviderFeatures, ProviderField, ProviderId, SelectOption, SpotCapacity, VmShape, VmSize } from "@vmbridge/contracts";
 
 /** The provider-neutral sandbox handle: commands, files, background processes, previews. */
@@ -15,11 +15,11 @@ const noCapacityHint = "VM Bridge keeps trying and tells you when it is up.";
 const takenBackHint = "VM Bridge connects to it once it starts again, and tells you when it is up.";
 
 /**
- * The provider has no machine for the VM right now, but should later: AWS with no spot capacity to start it, or
- * `takenBack`, a spot instance AWS stopped to take its capacity back, which only AWS can start again. The fleet keeps
+ * The provider has no machine for the VM right now, but should later: AWS with no spot capacity to start it, Cubicle
+ * with no host that has room, or `takenBack`, a spot instance AWS stopped to take its capacity back, which only AWS can start again. The fleet keeps
  * trying (see `Fleet.retryWaiting`) instead of giving up on the VM.
  */
-export const noCapacity = (message: string, provider: string, sandboxId: string, takenBack = false) =>
+export const noCapacity = (message: string, provider: string, sandboxId?: string, takenBack = false) =>
   new SandboxError(message, { code: "unavailable", provider, sandboxId, retryable: true, hint: takenBack ? takenBackHint : noCapacityHint });
 
 export const isNoCapacity = (error: unknown): error is SandboxError =>
@@ -27,6 +27,28 @@ export const isNoCapacity = (error: unknown): error is SandboxError =>
 
 /** A `noCapacity` error for a machine the provider took back. */
 export const isTakenBack = (error: unknown) => error instanceof SandboxError && error.hint === takenBackHint;
+
+/**
+ * What the user can do about a failure of each kind. A provider's 429 can mean too many VMs or too many requests, and
+ * its 503 no room or an outage, so these say "may".
+ */
+const advice: Partial<Record<SandboxError["code"], (label: string) => string>> = {
+  auth: (label) => `Check your ${label} key in Accounts.`,
+  quota: (label) => `Your ${label} plan may be at its limit. Delete a VM you no longer need or upgrade the plan, then try again.`,
+  unavailable: (label) => `${label} may be full or down. Try again in a few minutes.`,
+};
+/** Messages VM Bridge worded itself already end with what to do. */
+const advises = /\b(?:Accounts|Delete|Pick|Try|upgrade|free again|https:)/;
+
+/** Why a provider could not create or wake a VM, for the dashboard, with what to do about it when that is known. */
+export function failureText(error: unknown, label: string) {
+  const text = error instanceof Error ? error.message : String(error);
+  const next = error instanceof SandboxError && !advises.test(text) ? advice[error.code]?.(label) : undefined;
+  return next ? `${text} ${next}` : text;
+}
+
+/** Every address, as providers name it in the rule that blocks what an allow list leaves out. */
+export const everywhere = "0.0.0.0/0";
 
 export interface CreateVm {
   /** Stop before starting another attempt. A submitted create must return its handle for cleanup. */
@@ -37,6 +59,18 @@ export interface CreateVm {
   labels: Record<string, string>;
   /** Ports VM Bridge needs reachable: T3's and OpenCode's. */
   ports: number[];
+  /** The only hosts the VM may reach. Only for providers with `limitsInternet`: others would leave it open. */
+  hosts?: string[];
+  /** For a router (ComputeSDK), the provider behind it to use, one of `Market.providers`. Absent: the router picks. */
+  at?: string;
+}
+
+/** What a router (ComputeSDK) can offer a new VM now. */
+export interface Market {
+  /** The providers behind it that its settings allow, with their prices in US dollars an hour. */
+  providers: { id: string; name: string; hourly: Partial<Record<VmSize, number>> }[];
+  /** Its newest build test, in seconds, as `buildSeconds` in benchmarks.ts. */
+  builds: Record<string, number | null>;
 }
 
 export interface SleepResult {
@@ -49,20 +83,13 @@ export interface WakeVm extends CreateVm {
   checkpoint: string | null;
 }
 
-/** A live, view-only stream of a VM's screen: a WebSocket carrying RFB (VNC), opened with these subprotocols. */
-export interface ScreenStream {
-  url: URL;
-  /** They hold the stream's one-use credential, so they never leave VM Bridge. */
-  protocols: string[];
-}
-
-/** The machine a VM runs on, for providers whose VMs each run on their own (AWS). */
+/** The machine a VM runs on, for providers that price each VM (AWS, Vast.ai) or some of them (Agent37). */
 export interface MachineInfo {
   /** The machine's own name, such as an EC2 instance's Name tag. Null: it has none, and the VM keeps its name. */
   name: string | null;
-  /** Such as "t3.large, spot". */
-  machine: string;
-  /** USD per hour awake, or null when the price could not be read. */
+  /** Such as "t3.large, spot". Null: an ordinary one, shown by its size. */
+  machine: string | null;
+  /** USD per hour awake. Null when the price could not be read, or is the published one. */
   runningHourly: number | null;
   /** USD per hour asleep, for the disk kept. */
   asleepHourly: number | null;
@@ -74,10 +101,16 @@ export interface Driver {
   /** Expose a bridge-side peer relay on the VM's loopback interface over SSH. */
   reverse?(id: string, remote: number, local: number): Promise<() => void>;
   readonly id: ProviderId;
+  /** The sandbox SDK's provider under this driver, which `scripts/live.ts --checks` runs the SDK's own checks on. */
+  readonly sdk?: Provider;
   /** Throws a readable error when the credentials are missing or rejected. */
   verify(): Promise<void>;
   /** Choices for a `select` field, such as Boat environments. */
   options(field: string): Promise<SelectOption[]>;
+  /** For a router: what new VMs can choose from. */
+  market?(): Promise<Market>;
+  /** Whether a VM it puts to sleep now can wake at another size. Absent: a VM keeps its size. */
+  resizes?(): boolean;
   /** With `from`, starts from a base snapshot `snapshot` made, which fixes the machine size. */
   create(input: CreateVm, from?: string): Promise<Box>;
   /** Saves a VM's disk as a base snapshot new VMs can start from. Absent when the provider cannot. */
@@ -90,21 +123,36 @@ export interface Driver {
   list(labels: Record<string, string>): Promise<SandboxInfo[]>;
   /** Provider state of every sandbox carrying `labels`. Absent IDs no longer exist. */
   states(labels: Record<string, string>): Promise<Map<string, ProviderState>>;
-  sleep(box: Box): Promise<SleepResult>;
+  /**
+   * Puts an awake VM to sleep. A driver that then takes a while to delete the sandbox tells `saved` its checkpoint first,
+   * so that the files are not lost if VM Bridge stops meanwhile. One whose checkpoint takes a while to save tells
+   * `saving` its ID as the save starts, and leaves deleting one that fails to the caller.
+   */
+  sleep(box: Box, saved?: (checkpoint: string) => void, saving?: (checkpoint: string) => void): Promise<SleepResult>;
   /** Wakes a sleeping VM. The returned box can have a new ID when the provider restores from a checkpoint. */
   wake(vm: WakeVm): Promise<Box>;
   /** Extends provider-side auto-stop timers while agents work. */
   keepAlive(box: Box): Promise<void>;
+  /**
+   * Whether the provider soon deletes this awake VM for having run as long as it may, and nothing can extend that. Putting
+   * it to sleep and waking it gives it a new machine with a new limit. Absent: VMs run as long as they like.
+   */
+  ending?(box: Box): Promise<boolean>;
+  /**
+   * Whether programs may still run after a wake from this checkpoint, or from none, where that depends on how the VM
+   * went to sleep (ComputeSDK). Absent: the definition's `features.keepsMemory`.
+   */
+  keepsMemory?(checkpoint: string | null): boolean;
   destroy(sandboxId: string): Promise<void>;
   /** Deletes a checkpoint `sleep` made, or a base snapshot `snapshot` made, once nothing needs it. One already gone is fine. */
   deleteCheckpoint(checkpoint: string): Promise<void>;
-  /** A stream of the VM's screen, or null while it is not running. Never wakes it. Present when the definition's `screen` is. */
-  screen?(sandboxId: string): Promise<ScreenStream | null>;
   /**
    * A preview of a port other than T3's. Absent: `box.preview(port)`, which suits providers that give each port its own
    * preview. boxd's preview points the machine's one default route at the port, which would take it from T3.
    */
   preview?(box: Box, port: number): Promise<Preview>;
+  /** The only hosts the provider lets a VM reach, as it says now. Null: any. Present when the provider `limitsInternet`. */
+  reachableHosts?(sandboxId: string): Promise<string[] | null>;
   /** This VM's own machine and prices. Absent: the provider's published prices by size (pricing.ts). */
   machine?(sandboxId: string): Promise<MachineInfo>;
   /**
@@ -126,6 +174,16 @@ export function bySize<T extends { size: VmShape }>(entries: T[], size: VmShape)
   return entry;
 }
 
+/** Where a provider starts new VMs. Its key is what `Admin` watches to build base snapshots again (see `Bases.move`). */
+export const regionField = (options: SelectOption[], prices = ""): ProviderField => ({
+  key: "region",
+  label: "Region",
+  kind: "select",
+  required: false,
+  options,
+  help: `For new VMs. VMs you already have stay where they are.${prices}`,
+});
+
 export interface ProviderDefinition {
   id: ProviderId;
   label: string;
@@ -139,21 +197,29 @@ export interface ProviderDefinition {
   sizes: VmShape[];
   /** The size new VMs get unless a setting or repository rule picks one: the closest to 2 vCPU and 8 GB. */
   defaultSize: VmSize;
-  /** Its VMs have a desktop VM Bridge can stream to a watch link (see watch/). */
-  screen?: boolean;
   /**
-   * Its VMs run on machines the user already has (AWS): a new VM starts one instead of creating it, and deleting the VM
-   * stops the machine and frees it instead of deleting it. Sizes mean nothing, so none is asked for.
+   * Minutes its VMs sit idle before they sleep, unless Settings has a number for it. Set where a wake is slow and time
+   * awake cheap. Missing: 5.
+   */
+  idleMinutes?: number;
+  /**
+   * Its VMs run on machines the user already has (AWS, SSH): a new VM starts one instead of creating it, and deleting the
+   * VM frees the machine instead of deleting it. Sizes mean nothing, so none is asked for.
    */
   existingMachines?: boolean;
+  /**
+   * With `existingMachines`: the user has the machine for more than its VM (SSH). Sleep leaves it on, so one that runs
+   * says nothing about its VM being awake, and VM Bridge keeps to its own folder there.
+   */
+  staysOn?: boolean;
   /** With `existingMachines`: how many VMs its settings allow at once, one for each machine picked. */
   machineCount?(values: Record<string, string>): number;
+  /** The address of a VM's own page at the provider, from its ID and the provider's options. Absent: not known. */
+  page?(sandboxId: string, options: Record<string, string>): string;
   /** Hidden in Accounts unless enabled when VM Bridge starts (see `providerEnabled`) or already added. */
   experimental?: boolean;
   /** It can be connected by signing in, instead of its key field (Boat, see boat-sign-in.ts). */
   signIn?: boolean;
-  /** Why a new value for a secret field cannot be saved, or null when it can. Absent: any value can. */
-  check?(field: string, value: string): Promise<string | null>;
   open(config: ProviderConfig): Driver;
 }
 

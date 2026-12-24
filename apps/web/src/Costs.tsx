@@ -1,15 +1,21 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { Coins01Icon } from "@hugeicons/core-free-icons";
-import type { Estimate, ExchangeRate, Overview, ProviderPricing, UsageReport } from "@vmbridge/contracts";
+import type { Estimate, Overview, ProviderPricing, UsageReport, VmCost } from "@vmbridge/contracts";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import { FieldError } from "@/components/ui/field";
+import { useAction } from "@/hooks/use-action";
 import { cn } from "@/lib/utils";
-import { api, useTick } from "./api.ts";
+import { hoursPerMonth, isAwake, removeLabel, unusedVms, vmTitle } from "@/lib/vm-status";
+import { ago, api, useTick } from "./api.ts";
 import { ProviderLogo } from "./brand.tsx";
 import { BudgetSection } from "./Budget.tsx";
+import { Rolling } from "./motion.tsx";
 import { Section } from "./Page.tsx";
+import { rate, unitPrice } from "./price.tsx";
+import { Confirm } from "./Vms.tsx";
 
 export const ranges = [
   { id: "month", label: "This month" },
@@ -48,20 +54,80 @@ export function Costs({ overview, range }: { overview: Overview; range: Range })
     <>
       <BudgetSection budget={overview.budget} />
       {error && <FieldError>{error}</FieldError>}
+      <UnusedVms overview={overview} />
       {report && <Report report={report} added={added} />}
     </>
   );
 }
 
+/** VMs nobody used for 14 days, with a way to delete each. Their prices are the VM list's. */
+function UnusedVms({ overview }: { overview: Overview }) {
+  const [asking, setAsking] = useState<{ id: string | null; open: boolean }>({ id: null, open: false });
+  const opener = useRef<HTMLElement | null>(null);
+  const remove = useAction();
+  const unused = unusedVms(overview.vms);
+  if (unused.length === 0) return null;
+  return (
+    <Section title="Unused for 14 days">
+      <div className="flex flex-col rounded-xl border text-sm">
+        {unused.map((vm) => {
+          const title = vmTitle(vm, overview.projects);
+          return (
+            <div key={vm.id} className="flex items-center gap-3 border-b px-4 py-3 last:border-b-0">
+              <ProviderLogo id={vm.provider} className="size-5" />
+              <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                <span className="truncate font-medium">{title}</span>
+                <span className="text-xs text-muted-foreground">
+                  {title !== vm.name && `${vm.name}, `}used {ago(vm.lastActivityAt ?? vm.createdAt)}
+                  {isAwake(vm) && ", still awake"}
+                </span>
+                <span className="tabular-nums sm:hidden">{monthlyPrice(vm.cost)}</span>
+              </div>
+              <span className="hidden shrink-0 text-right tabular-nums sm:inline">{monthlyPrice(vm.cost)}</span>
+              <Button
+                variant="destructive"
+                size="sm"
+                disabled={remove.busy}
+                aria-label={`${removeLabel([vm])} ${vm.name}`}
+                onClick={(event) => {
+                  opener.current = event.currentTarget;
+                  setAsking({ id: vm.id, open: true });
+                }}
+              >
+                {removeLabel([vm])}
+              </Button>
+            </div>
+          );
+        })}
+      </div>
+      {remove.error && <FieldError>{remove.error}</FieldError>}
+      <Confirm
+        action="delete"
+        open={asking.open}
+        vms={unused.filter((vm) => vm.id === asking.id)}
+        projects={overview.projects}
+        onClose={() => setAsking((current) => ({ ...current, open: false }))}
+        onClosed={() => opener.current?.focus({ preventScroll: true })}
+        onConfirm={(_, [vm]) => vm && void remove.run(() => api(`/vms/${vm.id}`, { method: "DELETE" }))}
+      />
+    </Section>
+  );
+}
+
+function monthlyPrice({ hourly, diskOnly }: VmCost) {
+  if (hourly === null) return "Price unknown";
+  if (hourly === 0) return diskOnly ? "Disk only" : "Free";
+  return `${money({ amount: hourly * hoursPerMonth, partial: false })} a month`;
+}
+
 function Report({ report, added }: { report: UsageReport; added: string[] }) {
   const awake = report.providers.reduce((total, provider) => total + provider.awakeMs, 0);
   const asleep = report.providers.reduce((total, provider) => total + provider.asleepMs, 0);
-  const asOf = report.prices[0]?.asOf;
   // Providers in use first, then the rest. One that prices each VM on its own (AWS) has nothing to show until added.
   const prices = [...report.prices]
     .filter((price) => added.includes(price.provider) || price.sizes.some((size) => size.runningHourly !== null))
     .sort((a, b) => Number(added.includes(b.provider)) - Number(added.includes(a.provider)));
-  const label = (id: string) => report.prices.find((price) => price.provider === id)?.label ?? id;
+  const label = (id: string) => report.prices.find((price) => price.provider === id)?.label ?? nameFromId(id);
 
   return (
     <>
@@ -74,14 +140,22 @@ function Report({ report, added }: { report: UsageReport; added: string[] }) {
           <Tile label="Asleep">{hours(asleep)}</Tile>
         </div>
         <p className="text-xs text-muted-foreground">
-          Estimate from each provider's published prices{asOf && ` as of ${day(asOf)}`}, at full use of each VM's size
-          {report.vms.some((vm) => vm.machine) && ", or from each instance's own price at AWS"}. Storage billed per GiB is not included
+          Estimate from each provider's published prices, at full use of each VM's size
+          {report.vms.some((vm) => vm.machine && ["aws", "vast", "agent37", "computesdk"].includes(vm.provider)) && ", or from the VM's own price where it has one"}. Storage billed per GiB is not included
           {report.total.partial && ", and + marks time without a known price"}.
-          {report.prices.some((price) => price.currency === "EUR") && ` Euro prices convert at €1 = ${usd(report.eurUsd.rate)}, the European Central Bank rate of ${day(report.eurUsd.asOf)}.`}
+          {report.repos.length > 0 && " A VM's cost is split over its repositories and threads by the turns they ran."}
         </p>
+        {report.elsewhere && (
+          <p className="text-sm">
+            {report.elsewhere.vms < report.vms.length && `For ${report.elsewhere.vms} of ${report.vms.length} VMs, `}
+            {report.elsewhere.vms < report.vms.length ? "the" : "The"} same hours on {label(report.elsewhere.provider)} would cost about{" "}
+            <strong className="font-semibold tabular-nums">{money({ amount: report.elsewhere.there, partial: false })}</strong> instead of{" "}
+            <span className="tabular-nums">{money(report.elsewhere.current)}</span>. An estimate for the same vCPUs and memory, without plan fees.
+          </p>
+        )}
       </div>
 
-      <div className="grid items-start gap-10 xl:grid-cols-2">
+      <div className="grid grid-cols-1 items-start gap-10 xl:grid-cols-2">
         {report.vms.length === 0 ? (
           <Empty className="border border-dashed xl:col-span-2">
             <EmptyHeader>
@@ -134,11 +208,27 @@ function Report({ report, added }: { report: UsageReport; added: string[] }) {
               <Section title="Repositories">
                 <Bars
                   rows={report.repos.map((repo) => ({
-                    key: repo.repo,
-                    title: <span className="truncate font-mono text-xs">{repo.repo}</span>,
+                    key: repo.repo ?? "",
+                    title: repo.repo ? <span className="truncate font-mono text-xs">{repo.repo}</span> : "No repository",
                     detail: repo.vms === 1 ? "1 VM" : `${repo.vms} VMs`,
-                    value: repo.awakeMs,
+                    value: repo.estimate.amount,
                     figure: `${hours(repo.awakeMs)} awake`,
+                    extra: money(repo.estimate),
+                  }))}
+                />
+              </Section>
+            )}
+
+            {report.threads.length > 0 && (
+              <Section title="Most expensive threads">
+                <Bars
+                  rows={report.threads.map((thread) => ({
+                    key: thread.threadId,
+                    title: <span className="truncate">{thread.title ?? "Deleted thread"}</span>,
+                    detail: thread.repo ?? "No repository",
+                    value: thread.estimate.amount,
+                    figure: thread.turns === 1 ? "1 turn" : `${thread.turns} turns`,
+                    extra: money(thread.estimate),
                   }))}
                 />
               </Section>
@@ -170,7 +260,7 @@ function Report({ report, added }: { report: UsageReport; added: string[] }) {
       <Section title="Prices">
         <div className="grid items-start gap-4 xl:grid-cols-2">
           {prices.map((price) => (
-            <PriceCard key={price.provider} price={price} eurUsd={report.eurUsd} />
+            <PriceCard key={price.provider} price={price} />
           ))}
         </div>
       </Section>
@@ -178,11 +268,13 @@ function Report({ report, added }: { report: UsageReport; added: string[] }) {
   );
 }
 
-export function Tile({ label, className, children }: { label: string; className?: string; children: React.ReactNode }) {
+export function Tile({ label, className, children }: { label: string; className?: string; children: string | number }) {
   return (
     <div className={cn("flex flex-col gap-1 rounded-xl border p-4", className)}>
       <span className="text-xs text-muted-foreground">{label}</span>
-      <span className="text-xl font-semibold tabular-nums">{children}</span>
+      <span className="text-xl font-semibold">
+        <Rolling>{children}</Rolling>
+      </span>
     </div>
   );
 }
@@ -218,14 +310,14 @@ export function Bars({ rows }: { rows: { key: string; title: React.ReactNode; de
   const max = Math.max(1, ...rows.map((row) => row.value));
   return (
     <div className="flex flex-col gap-4">
-      {rows.map((row) => (
+      {rows.map((row, index) => (
         <div key={row.key} className="flex flex-col gap-1.5">
           <div className="flex items-baseline justify-between gap-3 text-sm">
             <span className="flex min-w-0 items-center gap-2 font-medium">{row.title}</span>
             <span className="shrink-0 tabular-nums">{row.extra ?? row.figure}</span>
           </div>
           <div className="h-1.5 overflow-hidden rounded-full bg-muted">
-            <div className="h-full rounded-full bg-primary" style={{ width: `${(row.value / max) * 100}%` }} />
+            <div className="fill h-full rounded-full bg-primary" style={{ transform: `translateX(${(row.value / max) * 100 - 100}%)`, animationDelay: `${Math.min(index, 8) * 45}ms` }} />
           </div>
           <div className="flex justify-between gap-3 text-xs text-muted-foreground">
             <span className="truncate">{row.detail}</span>
@@ -237,21 +329,7 @@ export function Bars({ rows }: { rows: { key: string; title: React.ReactNode; de
   );
 }
 
-function PriceCard({ price, eurUsd }: { price: ProviderPricing; eurUsd: ExchangeRate }) {
-  const toUsd = price.currency === "EUR" ? eurUsd.rate : 1;
-  // Prices in another currency keep the published figure, with the US dollar one beside it.
-  const inUsd = (amount: number) => (toUsd === 1 ? null : `about ${perHour(amount * toUsd, "USD")}`);
-  const rate = (amount: number | null) => {
-    if (amount === null) return "Unknown";
-    if (amount === 0) return "Free";
-    const converted = inUsd(amount);
-    return (
-      <>
-        {perHour(amount, price.currency)}/h
-        {converted && <span className="block text-xs text-muted-foreground">{converted}</span>}
-      </>
-    );
-  };
+function PriceCard({ price }: { price: ProviderPricing }) {
   return (
     <div className="flex flex-col gap-4 rounded-xl border p-4">
       <div className="flex items-center justify-between gap-3">
@@ -283,7 +361,7 @@ function PriceCard({ price, eurUsd }: { price: ProviderPricing; eurUsd: Exchange
         <dd>
           {price.storageGibMonth === null
             ? "Included or not published"
-            : [`${perHour(price.storageGibMonth, price.currency)} per GiB-month`, inUsd(price.storageGibMonth)].filter(Boolean).join(", ")}
+            : `${unitPrice(price.storageGibMonth)} per GiB-month`}
         </dd>
         <dt className="text-muted-foreground">Asleep</dt>
         <dd>{price.sleeping}</dd>
@@ -314,17 +392,13 @@ export function days(ms: number) {
   return value < 1 ? hours(ms) : `${value.toFixed(1)} d`;
 }
 
-const usd = (amount: number) => new Intl.NumberFormat(undefined, { style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: 3 }).format(amount);
+/** For a provider VM Bridge no longer supports, whose usage history stays. */
+export const nameFromId = (id: string) => id[0]!.toUpperCase() + id.slice(1);
 
 export function money({ amount, partial }: Estimate) {
   const format = new Intl.NumberFormat(undefined, { style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: 2 });
   const text = amount > 0 && amount < 0.01 ? `<${format.format(0.01)}` : format.format(amount);
   return partial ? `${text} +` : text;
-}
-
-/** Small unit prices keep enough digits to tell providers apart. */
-function perHour(amount: number, currency: ProviderPricing["currency"]) {
-  return new Intl.NumberFormat(undefined, { style: "currency", currency, minimumFractionDigits: 2, maximumSignificantDigits: 3 }).format(amount);
 }
 
 const day = (date: string) => new Date(`${date}T00:00:00`).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });

@@ -62,7 +62,7 @@ function setup(backends: Record<string, Backend | undefined>, db = openDatabase(
   const store = new Store(db, testEncryption);
   const traffic = new Traffic(db);
   for (const vmId of ["vm1", "vm2"]) {
-    if (!store.vm(vmId)) store.insertVm({ id: vmId, provider: "kubi", name: vmId, size: "4x8", state: "ready", createdAt: 0 });
+    if (!store.vm(vmId)) store.insertVm({ id: vmId, provider: "instabox", name: vmId, size: "4x8", state: "ready", createdAt: 0 });
   }
   const fleet = Object.assign(new EventEmitter(), {
     backend: (id: string) => backends[id],
@@ -70,7 +70,7 @@ function setup(backends: Record<string, Backend | undefined>, db = openDatabase(
     any: async () => {},
   }) as unknown as Fleet;
   const settings = new Settings(store.db);
-  settings.set("defaultProvider", "kubi");
+  settings.set("defaultProvider", "instabox");
   const hub = new Hub(store, settings, fleet, traffic, unmeasured);
   const rpc = new Rpc(hub, {} as never, {} as never, traffic, () => false);
   const sent: Wire[] = [];

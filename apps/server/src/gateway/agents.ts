@@ -60,8 +60,9 @@ export function presentAgent(provider: ProviderEntry, preference: ProviderPrefer
   if (enabled) for (const field of forwarded) if (provider[field] !== undefined) report[field] = provider[field];
   if (preference?.enabled === false) report.message = "Switched off for new sessions in VM Bridge.";
   else if (!enabled) report.message = "This agent is not available on the VM.";
-  else if (!authenticated) report.message = "Add this agent's sign-in in the VM Bridge dashboard.";
-  else if (report.status !== "ready") report.message = "The VM reported a problem with this agent.";
+  // Only when T3 says so: an agent that cannot start has an unknown sign-in, and T3's message says what is wrong.
+  else if (auth.status === "unauthenticated") report.message = "Add this agent's sign-in in the VM Bridge dashboard.";
+  else if (report.status !== "ready") report.message = provider.message ?? "The VM reported a problem with this agent.";
   return report;
 }
 
@@ -73,6 +74,7 @@ export const pendingAgent = (driver: string): ProviderEntry => ({
   installed: false,
   status: "warning",
   auth: { status: "unknown" },
+  message: "No VM has checked this agent yet.",
   models: [],
   version: null,
   checkedAt: new Date().toISOString(),

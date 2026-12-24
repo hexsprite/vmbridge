@@ -45,6 +45,11 @@ export class ThreadHandoffs {
         await this.hub.afterHeld(source, payload);
         if (!connected()) return;
       }
+      if (tag === "threadHandoff.start") {
+        const route = this.hub.settings.get("peerRoutes").find((row) => row.source === source && row.environmentId === payload.environmentId && row.bearerHash);
+        const project = this.hub.store.project(str(this.hub.vmThreads(source).find((row) => row.id === threadId)?.projectId) ?? "");
+        if (route && route.target !== "local" && !this.hub.mayHold(project, route.target)) return failure(call, "This thread's repository may not go on that VM.");
+      }
       if (!current()) return failure(call, "The thread changed VMs. Reopen it and try again.");
       if (!offersHandoff(this.hub.nativeConfig(source))) return failure(call, "This VM does not support linked environments.");
       if (destination) {

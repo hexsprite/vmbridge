@@ -15,4 +15,10 @@ export interface Sql {
   exec(sql: string): void;
   /** Runs `fn` atomically and returns its result. A throw rolls everything back. */
   transaction<T>(fn: () => T): T;
+  /**
+   * Runs `fn`, whose writes need not reach the disk before it returns. A crash of VM Bridge loses none of them, but a
+   * power cut can undo the latest. Only for frequent writes that VMs report again, never for the only record of something,
+   * such as a VM's ID or a sign-in. The next write outside of this takes the earlier ones to the disk with it.
+   */
+  unsynced<T>(fn: () => T): T;
 }

@@ -1,35 +1,53 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState, type ComponentProps } from "react";
 import { parseAsStringLiteral, useQueryState } from "nuqs";
 import { toast } from "sonner";
 import { HugeiconsIcon } from "@hugeicons/react";
-import { GithubIcon, LinkSquare02Icon, Plug01Icon, Robot01Icon } from "@hugeicons/core-free-icons";
-import { agentKinds, boatOutcomes, type AgentAuthMethod, type AgentKind, type AgentProfile, type ClaudeLogin, type CodexLogin, type GitHubAccount, type Overview, type ProviderField, type ProviderId, type ProviderInfo, type SelectOption } from "@vmbridge/contracts";
+import { GithubIcon, LinkSquare02Icon, Plug01Icon, Robot01Icon, Settings01Icon } from "@hugeicons/core-free-icons";
+import { type AgentAuthMethod, type AgentKind, agentKinds, type AgentProfile, boatOutcomes, type ClaudeLogin, type CodexLogin, type GitHubAccount, type Overview, type ProviderField, type ProviderId, type ProviderInfo, type ProviderListing, releaseWarning, type SelectOption } from "@vmbridge/contracts";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+  AlertDialogTrigger,
+} from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Field, FieldContent, FieldDescription, FieldError, FieldGroup, FieldLabel, FieldLegend, FieldSet, FieldTitle } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
-import { Item, ItemActions, ItemContent, ItemDescription, ItemMedia, ItemTitle } from "@/components/ui/item";
+import { Item, ItemActions, ItemContent, ItemDescription, ItemFooter, ItemMedia, ItemTitle } from "@/components/ui/item";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { useAction } from "@/hooks/use-action";
+import { githubTokenRisks } from "@/lib/github-token";
 import { cn } from "@/lib/utils";
+import { interrupts } from "@/lib/vm-status";
 import { ago, api, elapsed, useTick } from "./api.ts";
 import { AgentLogo, ProviderLogo } from "./brand.tsx";
 import { CopyButton } from "./CopyButton.tsx";
+import { GitHubApps } from "./GitHubApps.tsx";
+import { Row, useList } from "./motion.tsx";
 import { Page, Section, type Tab } from "./Page.tsx";
+import { sizePrice } from "./price.tsx";
 import { Private } from "./Private.tsx";
+import { sendEach } from "./Vms.tsx";
 
 type AccountsTab = "provider" | "github" | "agents";
 
 const sleepModes = { pause: "Pauses: memory and disk kept", stop: "Stops: disk kept", checkpoint: "Checkpoints: disk kept, new sandbox on wake" };
 
 /**
- * Listed first, in this order, each with a badge and a link through VM Bridge's referral. "Cheapest" is by hourly price
- * at each size, so check it against apps/server/src/pricing.ts when prices there change.
+ * Listed first, in this order, each with a badge and a link through VM Bridge's referral. "Cheapest cloud" is by hourly
+ * price at each size, so check it against apps/server/src/pricing.ts when prices there change. VMs on the user's own
+ * computer are free, so they are not ranked.
  */
-const featuredProviders: { id: ProviderId; badge: string; link: string; url: string }[] = [
-  { id: "instabox", badge: "Recommended", link: "Sign up for Instabox", url: "https://go.instabox.sh/vmbridge" },
-  { id: "agent37", badge: "Cheapest", link: "See Agent37 pricing", url: "https://www.agent37.com/pricing?ref=vmbridge" },
+const featuredProviders: { id: ProviderId; badge: string; note?: string; link: string; url: string }[] = [
+  { id: "instabox", badge: "Recommended", note: "Sponsors VM Bridge", link: "Sign up for Instabox", url: "https://go.instabox.sh/vmbridge" },
+  { id: "agent37", badge: "Cheapest cloud", link: "See Agent37 pricing", url: "https://www.agent37.com/pricing?ref=vmbridge" },
 ];
 const featuredProvider = (id: ProviderId) => featuredProviders.find((entry) => entry.id === id);
 const listRank = (id: ProviderId) => {
@@ -37,19 +55,62 @@ const listRank = (id: ProviderId) => {
   return index === -1 ? featuredProviders.length : index;
 };
 
+/**
+ * The repositories whose VMs get a saved GitHub token, the one for `owner` or the default (null), once an app gives the
+ * others theirs. Null: every VM gets it.
+ */
+function savedTokenRepos({ githubApps, githubAccess, githubOwners }: Overview, owner: string | null) {
+  if (!githubApps.some((app) => app.installed)) return null;
+  const tokenOwner = (repo: string) => githubOwners.find((item) => item.owner === repo.split("/")[0]?.toLowerCase())?.owner ?? null;
+  return githubAccess.filter(({ repo, access }) => access === "token" && tokenOwner(repo) === owner).map((entry) => entry.repo);
+}
+
+const savedTokens = ({ github, githubOwners }: Overview) => [...(github ? [{ owner: null, account: github }] : []), ...githubOwners];
+
 export function Accounts({ overview }: { overview: Overview }) {
+  const risky = savedTokens(overview).some(({ owner, account }) => savedTokenRepos(overview, owner)?.length !== 0 && githubTokenRisks(account).length > 0);
   const tabs: Tab<AccountsTab>[] = [
     { id: "provider", label: "Providers", icon: Plug01Icon, attention: !overview.setup.provider },
-    { id: "github", label: "GitHub", icon: GithubIcon, attention: !overview.setup.github },
+    { id: "github", label: "GitHub", icon: GithubIcon, attention: !overview.setup.github || risky },
     { id: "agents", label: "Agent sign-in", icon: Robot01Icon, attention: !overview.setup.agents },
   ];
   const [tab, setTab] = useQueryState("tab", parseAsStringLiteral(tabs.map((entry) => entry.id)).withDefault(overview.setup.provider ? "agents" : "provider"));
   return (
     <Page title="Accounts" tabs={tabs} tab={tab} onTab={setTab}>
       {tab === "provider" && <Providers overview={overview} />}
-      {tab === "github" && <GitHub account={overview.github} />}
+      {tab === "github" && (
+        <>
+          <GitHubApps overview={overview} />
+          <GitHub overview={overview} />
+        </>
+      )}
       {tab === "agents" && <Agents profiles={overview.agents} />}
     </Page>
+  );
+}
+
+/** A button that asks before it takes something away. `children` say what that changes. */
+export function ConfirmButton({ label, title, onConfirm, children, ...props }: Omit<ComponentProps<typeof Button>, "title"> & { label: string; title: string; onConfirm: () => void }) {
+  return (
+    <AlertDialog>
+      <AlertDialogTrigger asChild>
+        <Button type="button" variant="ghost" size="sm" {...props} className={cn("text-destructive", props.className)}>
+          {label}
+        </Button>
+      </AlertDialogTrigger>
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <AlertDialogTitle className="min-w-0 break-words">{title}</AlertDialogTitle>
+          <AlertDialogDescription>{children}</AlertDialogDescription>
+        </AlertDialogHeader>
+        <AlertDialogFooter>
+          <AlertDialogCancel>Cancel</AlertDialogCancel>
+          <AlertDialogAction variant="destructive" onClick={onConfirm}>
+            {label}
+          </AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
   );
 }
 
@@ -61,7 +122,29 @@ export function ProviderStatus({ provider }: { provider: ProviderInfo }) {
   if (provider.problem) return <span className="text-destructive">Needs attention</span>;
   if (provider.isDefault) return "Default";
   if (provider.added) return "Added";
-  return provider.configured ? "Ready" : "Not set up";
+  // Docker has nothing to fill in, and whether it runs is only known once it is added.
+  return provider.configured && (provider.fields.length > 0 || provider.signIn) ? "Ready" : "Not set up";
+}
+
+/** The size cards compare: the same on every provider that has it. */
+const comparedSize = "4x8";
+
+/** What a VM costs and how it has done there, to choose a provider by. */
+function ProviderFacts({ provider }: { provider: ProviderListing }) {
+  const size = provider.sizes.find((entry) => entry.id === comparedSize) ?? provider.sizes.find((entry) => entry.id === provider.defaultSize);
+  const price = size && sizePrice(size, provider);
+  const wake = provider.wake && `wakes in about ${Math.round(provider.wake.ms / 1000)} s`;
+  return (
+    <div className="mt-1 flex flex-col gap-1 text-xs font-normal">
+      {price && <span>{price}</span>}
+      {(price || wake) && (
+        <span className="text-muted-foreground" title={provider.wake ? (provider.wake.own ? "The median of your last wakes there." : "From VM Bridge's own test runs.") : undefined}>
+          {[price && size.label, wake].filter(Boolean).join(", ")}
+        </span>
+      )}
+      {provider.failures > 0 && <span className="text-warning">{provider.failures === 1 ? "1 failure" : `${provider.failures} failures`} in the last 7 days</span>}
+    </div>
+  );
 }
 
 /** Ticks once a second while shown. */
@@ -123,14 +206,14 @@ function ProviderSetup({ provider, busy, onRetry }: { provider: ProviderInfo; bu
 
 /** Every provider, and the chosen one's settings. `bare` is for onboarding: no list heading, and the recommended ones in a group above the rest. */
 export function Providers({ overview, bare }: { overview: Overview; bare?: boolean }) {
-  const [list, setList] = useState<ProviderInfo[]>([]);
+  const [list, setList] = useState<ProviderListing[]>([]);
   const [chosen, setChosen] = useState<ProviderId | null>(overview.defaultProvider);
   const load = useAction();
   // Adding, removing or changing the default on one provider changes the others' status too.
   const added = overview.providers.map((provider) => provider.id).join();
   useEffect(() => {
     void load.run(async () => {
-      const providers = (await api<ProviderInfo[]>("/providers")).sort((a, b) => listRank(a.id) - listRank(b.id));
+      const providers = (await api<ProviderListing[]>("/providers")).sort((a, b) => listRank(a.id) - listRank(b.id));
       setList(providers);
       setChosen((current) => current ?? providers[0]?.id ?? null);
     });
@@ -153,10 +236,10 @@ export function Providers({ overview, bare }: { overview: Overview; bare?: boole
     else if (Object.hasOwn(boatOutcomes, outcome)) toast.error(boatOutcomes[outcome as keyof typeof boatOutcomes]);
   }, []);
   const provider = live.find((entry) => entry.id === chosen);
-  const replace = (next: ProviderInfo) => setList((current) => current.map((entry) => (entry.id === next.id ? next : entry)));
+  const replace = (next: ProviderInfo) => setList((current) => current.map((entry) => (entry.id === next.id ? { ...entry, ...next } : entry)));
 
-  const card = (entry: ProviderInfo) => {
-    const badge = featuredProvider(entry.id)?.badge;
+  const card = (entry: ProviderListing) => {
+    const { badge, note } = featuredProvider(entry.id) ?? {};
     return (
       <FieldLabel key={entry.id} htmlFor={`provider-${entry.id}`}>
         <Field orientation="horizontal" className="items-center">
@@ -166,10 +249,12 @@ export function Providers({ overview, bare }: { overview: Overview; bare?: boole
               {entry.label}
               {/* Onboarding's Recommended heading already says it. */}
               {badge && !(bare && badge === "Recommended") && <Badge variant="secondary">{badge}</Badge>}
+              {note && <span className="text-xs font-normal text-muted-foreground">{note}</span>}
             </FieldTitle>
             <FieldDescription>
               <ProviderStatus provider={entry} />
             </FieldDescription>
+            <ProviderFacts provider={entry} />
           </FieldContent>
           <RadioGroupItem value={entry.id} id={`provider-${entry.id}`} />
         </Field>
@@ -203,7 +288,7 @@ export function Providers({ overview, bare }: { overview: Overview; bare?: boole
   return (
     <>
       {bare ? <div className="flex flex-col gap-5">{picker}</div> : <Section title="Providers">{picker}</Section>}
-      {provider && <ProviderForm key={provider.id} provider={provider} onSaved={replace} />}
+      {provider && <ProviderForm key={provider.id} provider={provider} overview={overview} onSaved={replace} />}
     </>
   );
 }
@@ -296,9 +381,146 @@ function ChoiceCard({ choice, checked, onChange }: { choice: SelectOption; check
   );
 }
 
-function ProviderForm({ provider, onSaved }: { provider: ProviderInfo; onSaved: (provider: ProviderInfo) => void }) {
+/** One choice of a multiple select with nothing more to show than its name and price. */
+function ChoiceRow({ choice, checked, onChange }: { choice: Pick<SelectOption, "label" | "detail">; checked: boolean; onChange: (checked: boolean) => void }) {
+  return (
+    <label className={cn("flex cursor-pointer items-center gap-3 rounded-lg border px-3 py-2.5 text-sm transition-colors", checked ? "border-primary bg-primary/5" : "hover:bg-muted/40")}>
+      <input type="checkbox" className="size-4 shrink-0 accent-primary" checked={checked} onChange={(event) => onChange(event.target.checked)} />
+      <span className="min-w-0 flex-1 truncate font-medium">{choice.label}</span>
+      {choice.detail && <span className="shrink-0 text-xs tabular-nums text-muted-foreground">{choice.detail}</span>}
+    </label>
+  );
+}
+
+/** What stays after removing a provider that holds `vms` VMs. */
+function removalWarning(provider: ProviderInfo, vms: number) {
+  if (vms === 0) return "You can add it again later.";
+  const free = provider.sizes.every((size) => size.runningHourly === 0 && size.asleepHourly === 0);
+  const stay = `${vms === 1 ? "1 VM stays" : `${vms} VMs stay`} on ${provider.label}${free ? "" : " and may still cost money"}.`;
+  // Without a key of its own, VM Bridge reaches them only through the sign-in, which ends with the provider.
+  if (!provider.signIn?.connected || provider.secretsSet.length > 0) return stay;
+  return `${stay} VM Bridge signs out of ${provider.label}, so it can no longer put ${vms === 1 ? "it" : "them"} to sleep or delete ${vms === 1 ? "it" : "them"}.`;
+}
+
+/** Removes a provider. Deleting its VMs too is a second step, which names them and the work on them. */
+function RemoveProvider({ provider, overview, disabled, onRemoved }: { provider: ProviderInfo; overview: Overview; disabled: boolean; onRemoved: (provider: ProviderInfo) => void }) {
+  const [open, setOpen] = useState(false);
+  const [withVms, setWithVms] = useState(false);
+  const action = useAction();
+  const on = (from: Overview) => from.vms.filter((vm) => vm.provider === provider.id);
+  // Read on each render, so it names a VM or work that started while the dialog was open.
+  const vms = on(overview);
+  const drop = provider.existingMachines ? "release" : "delete";
+
+  const remove = async (message: string) => {
+    const next = await api<ProviderInfo>(`/providers/${provider.id}`, { method: "DELETE" });
+    toast.success(message);
+    setOpen(false);
+    onRemoved(next);
+  };
+
+  const removeOnly = () =>
+    action.run(() => remove(vms.length === 0 ? `${provider.label} removed.` : `${provider.label} removed. ${vms.length === 1 ? "1 VM stays" : `${vms.length} VMs stay`} on it.`));
+
+  // The VMs go first: removing the provider can end the sign-in that deletes them. It stays until all of them are gone.
+  const removeWithVms = () =>
+    action.run(async () => {
+      const failed = await sendEach("delete", vms);
+      // Asked again, as the live list can be a moment behind, and a new VM may have started there meanwhile.
+      const left = on(await api<Overview>("/overview"));
+      if (left.length > 0) {
+        const lines = left.map((vm) => `${vm.name}: ${failed.find((entry) => entry.vm.id === vm.id)?.reason ?? "started just now."}`);
+        throw new Error([`${provider.label} was not removed, as ${left.length === 1 ? "1 VM is" : `${left.length} VMs are`} still on it.`, ...lines].join("\n"));
+      }
+      await remove(`${provider.label} and its VMs removed.`);
+    });
+
+  return (
+    <AlertDialog
+      open={open}
+      onOpenChange={(next) => {
+        if (action.busy) return;
+        setOpen(next);
+        if (!next) return;
+        setWithVms(false);
+        action.setError(null);
+      }}
+    >
+      <AlertDialogTrigger asChild>
+        <Button type="button" variant="ghost" size="lg" className="h-9 px-4 text-destructive" disabled={disabled}>
+          Remove
+        </Button>
+      </AlertDialogTrigger>
+      <AlertDialogContent className="grid-cols-1 data-[size=default]:sm:max-w-md">
+        <AlertDialogHeader>
+          <AlertDialogTitle>{withVms ? `Remove ${provider.label} and ${drop} its VMs?` : `Remove ${provider.label}?`}</AlertDialogTitle>
+          <AlertDialogDescription>
+            {!withVms
+              ? removalWarning(provider, vms.length)
+              : provider.existingMachines
+                ? releaseWarning(provider.id, true)
+                : "Their disks and any work that is not pushed are lost."}
+          </AlertDialogDescription>
+        </AlertDialogHeader>
+        {withVms && vms.length > 0 && (
+          <ul className="flex max-h-56 flex-col gap-2.5 overflow-y-auto text-sm">
+            {vms.map((vm) => (
+              <li key={vm.id} className="flex flex-col gap-0.5 break-words">
+                <span>
+                  {vm.name}
+                  {vm.projects.length > 0 && (
+                    <span className="text-muted-foreground">
+                      {" "}
+                      with{" "}
+                      {overview.projects
+                        .filter((project) => vm.projects.includes(project.id))
+                        .map((project) => project.title)
+                        .join(", ")}
+                    </span>
+                  )}
+                </span>
+                {interrupts(vm, vm.name).map((line, index) => (
+                  <span key={index} className="text-warning">
+                    {line}
+                  </span>
+                ))}
+              </li>
+            ))}
+          </ul>
+        )}
+        {action.error && <FieldError className="max-h-40 overflow-y-auto break-words whitespace-pre-line">{action.error}</FieldError>}
+        <AlertDialogFooter>
+          <AlertDialogCancel disabled={action.busy}>Cancel</AlertDialogCancel>
+          {!withVms && vms.length > 0 && (
+            <Button
+              type="button"
+              variant="outline"
+              disabled={action.busy}
+              onClick={() => {
+                setWithVms(true);
+                action.setError(null);
+              }}
+            >
+              Remove and {drop} its VMs
+            </Button>
+          )}
+          {/*
+            Not the dialog's own action, which would close it before the VMs are gone or a failure shows. A double click on
+            the button above opens the second step and can land here, so only a click of its own counts.
+          */}
+          <Button type="button" variant="destructive" disabled={action.busy} onClick={(event) => event.detail < 2 && void (withVms ? removeWithVms() : removeOnly())}>
+            {!withVms ? "Remove" : action.busy ? "Removing" : `Remove and ${drop} ${vms.length === 1 ? "1 VM" : `${vms.length} VMs`}`}
+          </Button>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
+  );
+}
+
+function ProviderForm({ provider, overview, onSaved }: { provider: ProviderInfo; overview: Overview; onSaved: (provider: ProviderInfo) => void }) {
   const [values, setValues] = useState<Record<string, string>>(provider.values);
   const [options, setOptions] = useState<Record<string, SelectOption[]>>({});
+  const [showAdvanced, setShowAdvanced] = useState(false);
   const save = useAction();
 
   const changes = () => Object.fromEntries(provider.fields.flatMap((field) => (values[field.key] === undefined ? [] : [[field.key, values[field.key]!]])));
@@ -352,19 +574,115 @@ function ProviderForm({ provider, onSaved }: { provider: ProviderInfo; onSaved: 
   // Signed in, the key's fields are not needed. Saved values stay, and are used again after a disconnect.
   const connected = provider.signIn?.connected === true;
   const fields = provider.fields.filter((field) => !(connected && field.keyOnly));
+  const advanced = fields.filter((field) => field.advanced);
+
+  const toggleAdvanced = () => {
+    setShowAdvanced(!showAdvanced);
+    if (showAdvanced || save.busy) return;
+    // Without its key the provider lists nothing, so the Load button stays.
+    if (fields.some((field) => field.required && !values[field.key] && !provider.secretsSet.includes(field.key))) return;
+    const empty = advanced.find((field) => field.kind === "select" && !field.options && !options[field.key]);
+    if (empty) void loadOptions(empty.key);
+  };
 
   const retry = () =>
     save.run(async () => {
       onSaved(await api<ProviderInfo>(`/providers/${provider.id}/setup`, { body: {} }));
     });
 
-  const remove = () =>
-    save.run(async () => {
-      onSaved(await api<ProviderInfo>(`/providers/${provider.id}`, { method: "DELETE" }));
-      toast.success(`${provider.label} removed. Its VMs keep running.`);
-    });
-
   const featured = featuredProvider(provider.id);
+
+  const control = (field: ProviderField) => {
+    const id = `field-${provider.id}-${field.key}`;
+    if (field.kind === "select" && field.multiple) {
+      // Saved comma separated. Picked values not loaded yet still show, so they can be unpicked.
+      const picked = (values[field.key] ?? "").split(",").filter(Boolean);
+      const loaded = options[field.key] ?? [];
+      const choices = [...loaded, ...picked.filter((value) => !loaded.some((choice) => choice.value === value)).map((value): SelectOption => ({ value, label: value }))];
+      const toggle = (value: string, on: boolean) =>
+        setValues({ ...values, [field.key]: (on ? [...picked, value] : picked.filter((entry) => entry !== value)).join(",") });
+      return (
+        <Field key={field.key}>
+          <div className="flex items-center justify-between gap-2">
+            <FieldLabel>{field.label}</FieldLabel>
+            {!(field.advanced && loaded.length > 0) && (
+              <Button type="button" variant="outline" size="lg" className="h-9 px-4" disabled={save.busy} onClick={() => void loadOptions(field.key)}>
+                Load
+              </Button>
+            )}
+          </div>
+          {field.noneLabel && <ChoiceRow choice={{ label: field.noneLabel }} checked={picked.length === 0} onChange={() => setValues({ ...values, [field.key]: "" })} />}
+          {choices.length > 0 && (
+            <div className={cn("grid", choices.some((choice) => choice.instance) ? "gap-3 lg:grid-cols-2" : "gap-2 sm:grid-cols-2")}>
+              {choices.map((choice) => {
+                const Choice = choice.instance ? ChoiceCard : ChoiceRow;
+                return <Choice key={choice.value} choice={choice} checked={picked.includes(choice.value)} onChange={(on) => toggle(choice.value, on)} />;
+              })}
+            </div>
+          )}
+          {field.help && <FieldDescription>{field.help}</FieldDescription>}
+        </Field>
+      );
+    }
+    if (field.kind === "select") {
+      // Fixed choices need no Load, and the first stands for an unset value. The select shows nothing for an empty
+      // one, so that goes in as `defaultOption`.
+      const fixed = field.options;
+      const choices = fixed ?? options[field.key] ?? [];
+      const current = values[field.key] || fixed?.[0]?.value || defaultOption;
+      return (
+        <Field key={field.key}>
+          <FieldLabel htmlFor={id}>{field.label}</FieldLabel>
+          <div className="flex gap-2">
+            <Select value={current} onValueChange={(value) => setValues({ ...values, [field.key]: value === defaultOption ? "" : value })}>
+              <SelectTrigger id={id} className="flex-1 data-[size=default]:h-9">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {!fixed && <SelectItem value={defaultOption}>{field.required ? "Choose one" : "Default"}</SelectItem>}
+                {current !== defaultOption && !choices.some((choice) => choice.value === current) && <SelectItem value={current}>{current}</SelectItem>}
+                {choices.map((choice) => (
+                  <SelectItem key={choice.value} value={choice.value || defaultOption}>
+                    {choice.label}
+                    {choice.detail && <span className="text-muted-foreground">({choice.detail})</span>}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            {!fixed && (
+              <Button type="button" variant="outline" size="lg" className="px-4" disabled={save.busy} onClick={() => void loadOptions(field.key)}>
+                Load
+              </Button>
+            )}
+          </div>
+          {field.help && <FieldDescription>{field.help}</FieldDescription>}
+        </Field>
+      );
+    }
+    const isSet = provider.secretsSet.includes(field.key);
+    return (
+      <Field key={field.key}>
+        <FieldLabel htmlFor={id}>{field.label}</FieldLabel>
+        <div className="flex gap-2">
+          <Input
+            id={id}
+            className="h-9 flex-1"
+            type={field.kind === "secret" ? "password" : "text"}
+            autoComplete="off"
+            placeholder={field.kind === "secret" && isSet ? "Saved. Type to replace it." : field.placeholder}
+            value={values[field.key] ?? ""}
+            onChange={(event) => setValues({ ...values, [field.key]: event.target.value })}
+          />
+          {field.kind === "secret" && isSet && !field.required && (
+            <Button type="button" variant="outline" size="lg" className="px-4" disabled={save.busy} onClick={() => void clear(field)}>
+              Remove
+            </Button>
+          )}
+        </div>
+        {field.help && <FieldDescription>{field.help}</FieldDescription>}
+      </Field>
+    );
+  };
 
   return (
     <Section title={`${provider.label} settings`}>
@@ -376,7 +694,7 @@ function ProviderForm({ provider, onSaved }: { provider: ProviderInfo; onSaved: 
         }}
       >
         <div className="flex flex-wrap gap-1.5">
-          <Badge variant="secondary">{sleepModes[provider.features.sleep]}</Badge>
+          <Badge variant="secondary">{provider.id === "ssh" ? "Stops T3 and OpenCode: the machine stays on" : provider.features.keepsDisk ? sleepModes[provider.features.sleep] : "Saves files, new sandbox on wake"}</Badge>
         </div>
         {featured && !provider.added && (
           <Button asChild variant="outline" size="lg" className="h-10 self-start px-4">
@@ -388,7 +706,7 @@ function ProviderForm({ provider, onSaved }: { provider: ProviderInfo; onSaved: 
         )}
         {provider.added && <ProviderSetup provider={provider} busy={save.busy} onRetry={() => void retry()} />}
         {provider.problem && <p className="break-words text-sm text-destructive">{provider.problem}</p>}
-        <FieldGroup>
+        <FieldGroup className={cn(!fields.length && !provider.signIn && "hidden")}>
           {provider.signIn && (
             <Field>
               <FieldLabel>Account</FieldLabel>
@@ -406,94 +724,21 @@ function ProviderForm({ provider, onSaved }: { provider: ProviderInfo; onSaved: 
               )}
             </Field>
           )}
-          {fields.map((field) => {
-            const id = `field-${provider.id}-${field.key}`;
-            if (field.kind === "select" && field.multiple) {
-              // Saved comma separated. Picked values not loaded yet still show, so they can be unpicked.
-              const picked = (values[field.key] ?? "").split(",").filter(Boolean);
-              const loaded = options[field.key] ?? [];
-              const choices = [...loaded, ...picked.filter((value) => !loaded.some((choice) => choice.value === value)).map((value): SelectOption => ({ value, label: value }))];
-              const toggle = (value: string, on: boolean) =>
-                setValues({ ...values, [field.key]: (on ? [...picked, value] : picked.filter((entry) => entry !== value)).join(",") });
-              return (
-                <Field key={field.key}>
-                  <div className="flex items-center justify-between gap-2">
-                    <FieldLabel>{field.label}</FieldLabel>
-                    <Button type="button" variant="outline" size="lg" className="h-9 px-4" disabled={save.busy} onClick={() => void loadOptions(field.key)}>
-                      Load
-                    </Button>
-                  </div>
-                  {choices.length > 0 && (
-                    <div className="grid gap-3 lg:grid-cols-2">
-                      {choices.map((choice) => (
-                        <ChoiceCard key={choice.value} choice={choice} checked={picked.includes(choice.value)} onChange={(on) => toggle(choice.value, on)} />
-                      ))}
-                    </div>
-                  )}
-                  {field.help && <FieldDescription>{field.help}</FieldDescription>}
-                </Field>
-              );
-            }
-            if (field.kind === "select") {
-              // Fixed choices need no Load, and the first stands for an unset value.
-              const fixed = field.options;
-              const choices = fixed ?? options[field.key] ?? [];
-              const current = values[field.key] || (fixed?.[0]?.value ?? defaultOption);
-              return (
-                <Field key={field.key}>
-                  <FieldLabel htmlFor={id}>{field.label}</FieldLabel>
-                  <div className="flex gap-2">
-                    <Select value={current} onValueChange={(value) => setValues({ ...values, [field.key]: value === defaultOption ? "" : value })}>
-                      <SelectTrigger id={id} className="flex-1 data-[size=default]:h-9">
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        {!fixed && <SelectItem value={defaultOption}>{field.required ? "Choose one" : "Default"}</SelectItem>}
-                        {current !== defaultOption && !choices.some((choice) => choice.value === current) && <SelectItem value={current}>{current}</SelectItem>}
-                        {choices.map((choice) => (
-                          <SelectItem key={choice.value} value={choice.value}>
-                            {choice.label}
-                            {choice.detail && <span className="text-muted-foreground">({choice.detail})</span>}
-                          </SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
-                    {!fixed && (
-                      <Button type="button" variant="outline" size="lg" className="px-4" disabled={save.busy} onClick={() => void loadOptions(field.key)}>
-                        Load
-                      </Button>
-                    )}
-                  </div>
-                  {field.help && <FieldDescription>{field.help}</FieldDescription>}
-                </Field>
-              );
-            }
-            const isSet = provider.secretsSet.includes(field.key);
-            return (
-              <Field key={field.key}>
-                <FieldLabel htmlFor={id}>{field.label}</FieldLabel>
-                <div className="flex gap-2">
-                  <Input
-                    id={id}
-                    className="h-9 flex-1"
-                    type={field.kind === "secret" ? "password" : "text"}
-                    autoComplete="off"
-                    placeholder={field.kind === "secret" && isSet ? "Saved. Type to replace it." : field.placeholder}
-                    value={values[field.key] ?? ""}
-                    onChange={(event) => setValues({ ...values, [field.key]: event.target.value })}
-                  />
-                  {field.kind === "secret" && isSet && !field.required && (
-                    <Button type="button" variant="outline" size="lg" className="px-4" disabled={save.busy} onClick={() => void clear(field)}>
-                      Remove
-                    </Button>
-                  )}
-                </div>
-                {field.help && <FieldDescription>{field.help}</FieldDescription>}
-              </Field>
-            );
-          })}
+          {fields.filter((field) => !field.advanced).map(control)}
+          {advanced.length > 0 && (
+            <Button type="button" variant="outline" size="lg" className="h-9 self-start px-4" aria-expanded={showAdvanced} onClick={toggleAdvanced}>
+              <HugeiconsIcon icon={Settings01Icon} data-icon="inline-start" strokeWidth={1.75} />
+              {provider.label} options
+            </Button>
+          )}
+          {showAdvanced && (
+            <>
+              {advanced.filter((field) => field.multiple).map(control)}
+              <div className="grid gap-5 sm:grid-cols-2">{advanced.filter((field) => !field.multiple).map(control)}</div>
+            </>
+          )}
         </FieldGroup>
-        {save.error && <FieldError>{save.error}</FieldError>}
+        {save.error && <FieldError className="break-words">{save.error}</FieldError>}
         <div className="flex flex-wrap items-center gap-2">
           <Button type="submit" size="lg" className="h-9 px-4" disabled={save.busy}>
             {provider.added ? "Save" : `Add ${provider.label}`}
@@ -509,9 +754,7 @@ function ProviderForm({ provider, onSaved }: { provider: ProviderInfo; onSaved: 
             </Button>
           )}
           {provider.added && (
-            <Button type="button" variant="ghost" size="lg" className="h-9 px-4 text-destructive" disabled={save.busy} onClick={() => void remove()}>
-              Remove
-            </Button>
+            <RemoveProvider provider={provider} overview={overview} disabled={save.busy} onRemoved={onSaved} />
           )}
           <Button asChild variant="link" className="ml-auto text-muted-foreground">
             <a href={provider.website} target="_blank" rel="noreferrer">
@@ -524,86 +767,305 @@ function ProviderForm({ provider, onSaved }: { provider: ProviderInfo; onSaved: 
   );
 }
 
-function GitHub({ account }: { account: GitHubAccount | null }) {
-  const [token, setToken] = useState("");
+type GitHubFormMode = { kind: "add" } | { kind: "replace"; owner: string | null };
+
+function GitHub({ overview }: { overview: Overview }) {
+  const appsInstalled = overview.githubApps.some((app) => app.installed);
+  const [form, setForm] = useState<GitHubFormMode | null>(null);
   const action = useAction();
+  const rows = savedTokens(overview);
+  const open =
+    form?.kind === "replace" && !rows.some((row) => row.owner === form.owner)
+      ? rows.length === 0
+        ? ({ kind: "add" } as const)
+        : null
+      : (form ?? (rows.length === 0 ? ({ kind: "add" } as const) : null));
   const now = Date.now();
-  const expiresSoon = account?.expiresAt != null && account.expiresAt - now < 7 * 24 * 60 * 60_000;
+  const close = () => {
+    action.setError(null);
+    setForm(null);
+  };
   return (
-    <Section title="GitHub">
-      {account && (
-        <>
-          <Item variant="outline">
+    <Section
+      title="Saved tokens"
+      actions={
+        !open && (
+          <Button
+            variant="outline"
+            size="lg"
+            className="h-9"
+            disabled={action.busy}
+            onClick={() => {
+              action.setError(null);
+              setForm({ kind: "add" });
+            }}
+          >
+            Add
+          </Button>
+        )
+      }
+    >
+      <p className="text-sm text-muted-foreground">
+        Git and gh use an owner’s token for its repositories and the default for other owners. {appsInstalled ? "Only VMs with a repository no app reaches get one." : "Every VM gets all of them."}
+      </p>
+      {open?.kind === "add" && (
+        <GitHubTokenForm
+          key={`add-${Boolean(overview.github)}`}
+          mode={open}
+          overview={overview}
+          action={action}
+          focusOnMount={form !== null}
+          onDone={close}
+          onCancel={rows.length > 0 ? close : undefined}
+        />
+      )}
+      {rows.map(({ owner, account }, index) => {
+        const isDefault = owner === null;
+        const commitsAs = isDefault || (!overview.github && index === 0);
+        const endpoint = isDefault ? "/github" : "/github/owner";
+        const query = isDefault ? "" : `?owner=${encodeURIComponent(owner)}`;
+        const expiresSoon = account.expiresAt != null && account.expiresAt - now < 7 * 24 * 60 * 60_000;
+        const tokenLabel = account.scopes === null ? "Fine-grained" : `Classic${account.scopes.length ? `: ${account.scopes.join(", ")}` : ", no scopes"}`;
+        const repos = savedTokenRepos(overview, owner);
+        const replacingThis = open?.kind === "replace" && open.owner === owner;
+        return (
+          <Item key={owner ?? ":default"} variant="outline">
             <ItemMedia>
               <img src={account.avatarUrl} alt="" referrerPolicy="no-referrer" className="size-10 rounded-full" />
             </ItemMedia>
             <ItemContent>
-              <ItemTitle>{account.name ?? account.login}</ItemTitle>
-              <ItemDescription>@{account.login}</ItemDescription>
+              <ItemTitle className="flex flex-wrap items-center gap-2">
+                <span>{isDefault ? (account.name ?? account.login) : owner}</span>
+                <Badge variant="secondary">{isDefault ? "Default" : `@${account.login}`}</Badge>
+              </ItemTitle>
+              <ItemDescription className="flex flex-col gap-1">
+                <span>
+                  {commitsAs ? (
+                    <>
+                      Commits as {account.name ?? account.login} &lt;<Private>{account.email}</Private>&gt;
+                    </>
+                  ) : (
+                    <>Token holder @{account.login}</>
+                  )}
+                  {" · "}
+                  {tokenLabel}
+                  {" · "}
+                  <span className={expiresSoon ? "text-warning" : undefined}>
+                    {account.expiresAt ? `Expires ${dateFormat.format(account.expiresAt)}` : "Never expires"}
+                  </span>
+                  {" · "}
+                  Checked {ago(account.checkedAt, now)}
+                </span>
+                {account.warning && <span className="text-warning">{account.warning}</span>}
+              </ItemDescription>
             </ItemContent>
             <ItemActions>
-              <Button variant="outline" size="sm" disabled={action.busy} onClick={() => void action.run(() => api("/github/check", { body: {} }))}>
-                Check again
-              </Button>
               <Button
-                variant="ghost"
+                variant="outline"
                 size="sm"
-                className="text-destructive"
                 disabled={action.busy}
                 onClick={() =>
-                  void action
-                    .run(() => api("/github", { method: "DELETE" }))
-                    .then((ok) => ok && toast.success("GitHub disconnected. Sleeping VMs drop the token when they wake. Revoke it on GitHub too."))
+                  void action.run(async () => {
+                    const checked = await api<GitHubAccount>(`${endpoint}/check${query}`, { body: {} });
+                    if (checked.warning) toast.warning(checked.warning);
+                  })
                 }
               >
-                Disconnect
+                Check
               </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={action.busy}
+                onClick={() => {
+                  action.setError(null);
+                  setForm({ kind: "replace", owner });
+                }}
+              >
+                Replace
+              </Button>
+              <ConfirmButton
+                label="Disconnect"
+                title={isDefault ? "Disconnect the default token?" : `Disconnect the token for ${owner}?`}
+                disabled={action.busy}
+                onConfirm={() =>
+                  void action
+                    .run(() => api(`${endpoint}${query}`, { method: "DELETE" }))
+                    .then((ok) => {
+                      if (!ok) return;
+                      if (form?.kind === "replace" && form.owner === owner) setForm(null);
+                      toast.success("Token disconnected. Sleeping VMs drop it when they wake. Revoke it on GitHub too.");
+                    })
+                }
+              >
+                {repos?.length === 0
+                  ? "No VM gets this token, so nothing changes for them."
+                  : !isDefault && overview.github
+                    ? `VMs use the default token for ${owner} instead.`
+                    : repos === null
+                      ? `VMs can no longer push, open pull requests or clone private repositories${isDefault ? "" : ` of ${owner}`}.`
+                      : `VMs can no longer push to ${new Intl.ListFormat("en").format(repos)}, or open pull requests there.`}{" "}
+                To connect again, you need a token.
+              </ConfirmButton>
             </ItemActions>
+            {repos?.length === 0 ? (
+              <ItemFooter>
+                <p className="w-full rounded-lg border p-3 text-sm">No VM gets this token any more. Disconnect it, then revoke it on GitHub.</p>
+              </ItemFooter>
+            ) : (
+              githubTokenRisks(account).length > 0 && (
+                <ItemFooter>
+                  <GitHubTokenRisks account={account} repos={repos} />
+                </ItemFooter>
+              )
+            )}
+            {replacingThis && (
+              <ItemFooter className="border-t pt-3">
+                <GitHubTokenForm
+                  key={`replace-${owner ?? ":default"}`}
+                  mode={open}
+                  overview={overview}
+                  action={action}
+                  inline
+                  focusOnMount
+                  onDone={close}
+                  onCancel={close}
+                />
+              </ItemFooter>
+            )}
           </Item>
-          <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-6 gap-y-2 text-sm">
-            <dt className="text-muted-foreground">Commits as</dt>
-            <dd className="truncate font-mono text-xs leading-5">
-              {account.name ?? account.login} &lt;<Private>{account.email}</Private>&gt;
-            </dd>
-            <dt className="text-muted-foreground">Token</dt>
-            <dd>{account.scopes === null ? "Fine-grained" : `Classic${account.scopes.length ? `: ${account.scopes.join(", ")}` : ", no scopes"}`}</dd>
-            <dt className="text-muted-foreground">Expires</dt>
-            <dd className={expiresSoon ? "text-warning" : undefined}>{account.expiresAt ? dateFormat.format(account.expiresAt) : "Never"}</dd>
-            <dt className="text-muted-foreground">Checked</dt>
-            <dd>{ago(account.checkedAt, now)}</dd>
-          </dl>
-        </>
-      )}
-      <form
-        className="flex flex-col gap-6"
-        onSubmit={(event) => {
-          event.preventDefault();
-          void action.run(() => api("/github", { method: "PUT", body: { token } })).then((ok) => {
-            if (!ok) return;
-            setToken("");
-            toast.success("GitHub connected. VMs get it as soon as nothing is running on them.");
-          });
-        }}
-      >
-        <Field data-invalid={Boolean(action.error)}>
-          <FieldLabel htmlFor="github-token">{account ? "Replace token" : "Personal access token"}</FieldLabel>
-          <Input id="github-token" className="h-9" type="password" autoComplete="off" value={token} onChange={(event) => setToken(event.target.value)} placeholder="github_pat_..." />
-          <FieldDescription>{githubTokenHint}</FieldDescription>
-          {action.error && <FieldError>{action.error}</FieldError>}
-        </Field>
-        <div className="flex flex-wrap gap-2">
-          <Button type="submit" size="lg" className="h-9 px-4" disabled={action.busy || !token.trim()}>
-            {account ? "Replace" : "Connect"}
-          </Button>
-          <Button asChild variant="outline" size="lg" className="h-9 px-4">
-            <a href={githubTokenUrl} target="_blank" rel="noreferrer">
-              Create a token on GitHub
-              <HugeiconsIcon icon={LinkSquare02Icon} data-icon="inline-end" strokeWidth={1.75} />
-            </a>
-          </Button>
-        </div>
-      </form>
+        );
+      })}
+      {!open && action.error && <FieldError>{action.error}</FieldError>}
     </Section>
+  );
+}
+
+function GitHubTokenForm({ mode, overview, action, inline, focusOnMount, onDone, onCancel }: {
+  mode: GitHubFormMode;
+  overview: Overview;
+  action: ReturnType<typeof useAction>;
+  inline?: boolean;
+  focusOnMount?: boolean;
+  onDone: () => void;
+  onCancel?: () => void;
+}) {
+  const canAddDefault = mode.kind === "add" && !overview.github;
+  const [scope, setScope] = useState<"default" | "owner">(
+    mode.kind === "replace" ? (mode.owner === null ? "default" : "owner") : canAddDefault ? "default" : "owner",
+  );
+  const [name, setName] = useState(mode.kind === "replace" && mode.owner ? mode.owner : "");
+  const [token, setToken] = useState("");
+  const formRef = useRef<HTMLFormElement>(null);
+  const ownerInputRef = useRef<HTMLInputElement>(null);
+  const tokenInputRef = useRef<HTMLInputElement>(null);
+  const isDefault = scope === "default";
+  const addingOwner = mode.kind === "add" && !isDefault;
+  const owner = isDefault ? "" : mode.kind === "replace" ? (mode.owner ?? "") : name.trim().toLowerCase();
+  const duplicate = addingOwner && overview.githubOwners.some((item) => item.owner === owner);
+  const endpoint = isDefault ? "/github" : "/github/owner";
+  const query = isDefault ? "" : `?owner=${encodeURIComponent(owner)}`;
+  const replacing = mode.kind === "replace";
+  useEffect(() => {
+    if (!focusOnMount) return;
+    formRef.current?.scrollIntoView({ block: "nearest" });
+    (ownerInputRef.current ?? tokenInputRef.current)?.focus();
+  }, [focusOnMount]);
+  return (
+    <form
+      ref={formRef}
+      className={inline ? "flex w-full flex-col gap-4" : "flex flex-col gap-6 rounded-xl border p-4 sm:p-5"}
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (duplicate) return;
+        void action.run(async () => {
+          const saved = await api<GitHubAccount>(`${endpoint}${query}`, { method: "PUT", body: { token } });
+          setToken("");
+          if (saved.warning) toast.warning(saved.warning);
+          else toast.success("GitHub connected. VMs get it as soon as nothing is running on them.");
+          onDone();
+        });
+      }}
+    >
+      {canAddDefault && (
+        <RadioGroup value={scope} onValueChange={(value) => setScope(value as "default" | "owner")} className="grid gap-2 sm:grid-cols-2">
+          <FieldLabel htmlFor="github-scope-default">
+            <Field orientation="horizontal">
+              <FieldContent>
+                <FieldTitle>Default token</FieldTitle>
+                <FieldDescription>Used for any repository owner without its own token</FieldDescription>
+              </FieldContent>
+              <RadioGroupItem value="default" id="github-scope-default" />
+            </Field>
+          </FieldLabel>
+          <FieldLabel htmlFor="github-scope-owner">
+            <Field orientation="horizontal">
+              <FieldContent>
+                <FieldTitle>Organization or user</FieldTitle>
+                <FieldDescription>Overrides the default for one repository owner</FieldDescription>
+              </FieldContent>
+              <RadioGroupItem value="owner" id="github-scope-owner" />
+            </Field>
+          </FieldLabel>
+        </RadioGroup>
+      )}
+      {addingOwner && (
+        <Field>
+          <FieldLabel htmlFor="github-owner">Organization or username</FieldLabel>
+          <Input ref={ownerInputRef} id="github-owner" disabled={action.busy} placeholder="octo-org" required maxLength={39} value={name} onChange={(event) => setName(event.target.value)} />
+          {duplicate ? (
+            <FieldError>This owner is already connected. Use Replace on its row to update the token.</FieldError>
+          ) : (
+            <FieldDescription>
+              Use the owner in owner/repository and select the same resource owner on GitHub.
+            </FieldDescription>
+          )}
+        </Field>
+      )}
+      <Field data-invalid={Boolean(action.error)}>
+        <FieldLabel htmlFor="github-token">
+          {replacing ? `Replace token for ${isDefault ? "Default" : owner}` : "Personal access token"}
+        </FieldLabel>
+        <Input ref={tokenInputRef} id="github-token" disabled={action.busy} className="h-9" type="password" autoComplete="off" value={token} onChange={(event) => setToken(event.target.value)} placeholder="github_pat_..." />
+        <FieldDescription>
+          {isDefault ? githubTokenHint : "Grant Contents access to the repositories you need. Private repositories may require organization approval."}
+        </FieldDescription>
+        {action.error && <FieldError>{action.error}</FieldError>}
+      </Field>
+      <div className="flex flex-wrap gap-2">
+        <Button type="submit" size="lg" className="h-9 px-4" disabled={action.busy || !token.trim() || duplicate || (addingOwner && !owner)}>
+          {replacing ? "Replace" : "Connect"}
+        </Button>
+        <Button asChild variant="outline" size="lg" className="h-9 px-4">
+          <a href={isDefault || !owner ? githubTokenUrl : `${githubTokenUrl}&target_name=${encodeURIComponent(owner)}`} target="_blank" rel="noreferrer">
+            Create a token on GitHub
+            <HugeiconsIcon icon={LinkSquare02Icon} data-icon="inline-end" strokeWidth={1.75} />
+          </a>
+        </Button>
+        {onCancel && (
+          <Button type="button" variant="ghost" size="lg" className="h-9" disabled={action.busy} onClick={onCancel}>
+            Cancel
+          </Button>
+        )}
+      </div>
+    </form>
+  );
+}
+
+/** Why the saved token is worth replacing. Nothing when it is not. With `repos`, only VMs holding one of those get it. */
+export function GitHubTokenRisks({ account, repos }: { account: GitHubAccount; repos?: string[] | null }) {
+  const risks = githubTokenRisks(account);
+  if (risks.length === 0) return null;
+  return (
+    <div className="flex w-full flex-col gap-2 rounded-lg border border-warning/40 bg-warning/10 p-3 text-sm">
+      <p className="font-medium break-words">{repos ? `VMs with ${new Intl.ListFormat("en").format(repos)} get this token` : "Every VM gets this token"}</p>
+      <ul className="flex list-disc flex-col gap-1 pl-4.5">
+        {risks.map((risk) => (
+          <li key={risk}>{risk}</li>
+        ))}
+      </ul>
+      <p>Replace it with one that expires and covers only the repositories you select.</p>
+    </div>
   );
 }
 
@@ -612,7 +1074,7 @@ function GitHub({ account }: { account: GitHubAccount | null }) {
  * `gh pr create`. GitHub cannot preselect repository access, so the hint asks for it.
  */
 export const githubTokenUrl = `https://github.com/settings/personal-access-tokens/new?${new URLSearchParams({ name: "VM Bridge", contents: "write", pull_requests: "write" })}`;
-export const githubTokenHint = "Choose All repositories. Contents and pull requests come set to read and write.";
+export const githubTokenHint = "Choose Only select repositories, then the ones your VMs work on. Contents and pull requests come set to read and write.";
 
 const dateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "medium" });
 
@@ -633,6 +1095,7 @@ function Agents({ profiles }: { profiles: AgentProfile[] }) {
 export function AgentSection({ agent, profiles, collapsed }: { agent: AgentKind; profiles: AgentProfile[]; collapsed?: boolean }) {
   const [adding, setAdding] = useState(false);
   const action = useAction();
+  const rows = useList(profiles, (profile) => profile.id);
   const open = adding || (!collapsed && profiles.length === 0);
   const done = () => setAdding(false);
   const cancel = collapsed || profiles.length ? done : undefined;
@@ -648,50 +1111,55 @@ export function AgentSection({ agent, profiles, collapsed }: { agent: AgentKind;
         )
       }
     >
-      {profiles.map((profile) => (
-        <Item key={profile.id} variant="outline">
-          <ItemContent>
-            <ItemTitle>{profile.name}</ItemTitle>
-            <ItemDescription className={profile.error ? "text-destructive" : undefined}>
-              {profile.error ?? (
-                <>
-                  {methodNames[profile.method]}
-                  {profile.detail && (
+      {rows.map((row) => {
+        const profile = row.item;
+        return (
+          <Row key={row.id} row={row}>
+            <Item variant="outline">
+              <ItemContent>
+                <ItemTitle>{profile.name}</ItemTitle>
+                <ItemDescription className={profile.error ? "text-destructive" : undefined}>
+                  {profile.error ?? (
                     <>
-                      , <Private>{profile.detail}</Private>
+                      {methodNames[profile.method]}
+                      {profile.detail && (
+                        <>
+                          , <Private>{profile.detail}</Private>
+                        </>
+                      )}
                     </>
                   )}
-                </>
-              )}
-            </ItemDescription>
-          </ItemContent>
-          <ItemActions>
-            {profile.inUse ? (
-              <Badge variant="secondary">In use</Badge>
-            ) : (
-              <Button variant="outline" size="sm" disabled={action.busy} onClick={() => void action.run(() => api(`/agents/${profile.id}/use`, { body: {} }))}>
-                Use
-              </Button>
-            )}
-            <Button
-              variant="ghost"
-              size="sm"
-              className="text-destructive"
-              disabled={action.busy}
-              onClick={() =>
-                void action
-                  .run(() => api(`/agents/${profile.id}`, { method: "DELETE" }))
-                  .then((ok) => ok && toast.success(`${profile.name} removed. Sleeping VMs drop it when they wake. Revoke it at its source too.`))
-              }
-            >
-              Remove
-            </Button>
-          </ItemActions>
-        </Item>
-      ))}
+                </ItemDescription>
+              </ItemContent>
+              <ItemActions>
+                {profile.inUse ? (
+                  <Badge variant="secondary">In use</Badge>
+                ) : (
+                  <Button variant="outline" size="sm" disabled={action.busy} onClick={() => void action.run(() => api(`/agents/${profile.id}/use`, { body: {} }))}>
+                    Use
+                  </Button>
+                )}
+                <ConfirmButton
+                  label="Remove"
+                  title={`Remove ${profile.name}?`}
+                  disabled={action.busy}
+                  onConfirm={() =>
+                    void action
+                      .run(() => api(`/agents/${profile.id}`, { method: "DELETE" }))
+                      .then((ok) => ok && toast.success(`${profile.name} removed. Sleeping VMs drop it when they wake. Revoke it at its source too.`))
+                  }
+                >
+                  {profile.inUse && (profiles.length > 1 ? `VMs switch to another ${agentNames[agent]} sign-in. ` : `VMs can no longer use ${agentNames[agent]}. `)}
+                  To use it again, sign in again.
+                </ConfirmButton>
+              </ItemActions>
+            </Item>
+          </Row>
+        );
+      })}
       {action.error && <FieldError>{action.error}</FieldError>}
       {open && (
-        <div className="animate-in duration-300 fade-in slide-in-from-top-1 motion-reduce:animate-none">
+        <div className="rise">
           {agent === "codex" && <CodexForm onDone={done} onCancel={cancel} />}
           {agent === "claude" && <ClaudeForm onDone={done} onCancel={cancel} />}
           {agent === "opencode" && <OpenCodeForm onDone={done} onCancel={cancel} />}
@@ -704,6 +1172,8 @@ export function AgentSection({ agent, profiles, collapsed }: { agent: AgentKind;
 interface FormProps {
   onDone: () => void;
   onCancel?: () => void;
+  /** The saved sign-in the new one takes the place of, keeping its name and method. */
+  replaces?: string;
 }
 
 function NameField({ id, value, onChange }: { id: string; value: string; onChange: (value: string) => void }) {
@@ -730,7 +1200,7 @@ function FormButtons({ busy, disabled, label, onCancel }: { busy: boolean; disab
   );
 }
 
-function CodexForm({ onDone, onCancel }: FormProps) {
+export function CodexForm({ onDone, onCancel, replaces }: FormProps) {
   const [name, setName] = useState("");
   const [login, setLogin] = useState<CodexLogin | null>(null);
   const action = useAction();
@@ -795,17 +1265,17 @@ function CodexForm({ onDone, onCancel }: FormProps) {
       className="flex flex-col gap-6"
       onSubmit={(event) => {
         event.preventDefault();
-        void action.run(async () => setLogin(await api<CodexLogin>("/codex-login", { body: { name: name.trim() } })));
+        void action.run(async () => setLogin(await api<CodexLogin>("/codex-login", { body: { name: name.trim(), replaces } })));
       }}
     >
-      <NameField id="codex-name" value={name} onChange={setName} />
+      {!replaces && <NameField id="codex-name" value={name} onChange={setName} />}
       {action.error && <FieldError>{action.error}</FieldError>}
       <FormButtons busy={action.busy} label="Sign in with ChatGPT" onCancel={onCancel} />
     </form>
   );
 }
 
-function ClaudeForm({ onDone, onCancel }: FormProps) {
+export function ClaudeForm({ onDone, onCancel, replaces }: FormProps) {
   const [method, setMethod] = useState<"sign-in" | "auth-token">("sign-in");
   const [name, setName] = useState("");
   const [token, setToken] = useState("");
@@ -832,7 +1302,7 @@ function ClaudeForm({ onDone, onCancel }: FormProps) {
           void action
             .run(async () => {
               try {
-                await api(`/claude-login/${login.id}`, { body: { code: code.trim(), name: name.trim() } });
+                await api(`/claude-login/${login.id}`, { body: { code: code.trim(), name: name.trim(), replaces } });
               } catch (error) {
                 // The server ends a sign-in once Claude sees its code, so the next try starts fresh.
                 setLogin(null);
@@ -890,34 +1360,38 @@ function ClaudeForm({ onDone, onCancel }: FormProps) {
         void action.run(() => api("/agents", { body })).then(saved);
       }}
     >
-      <RadioGroup value={method} onValueChange={(value) => setMethod(value as typeof method)} className="grid gap-2 sm:grid-cols-2">
-        {methods.map((entry) => (
-          <FieldLabel key={entry.id} htmlFor={`claude-${entry.id}`}>
-            <Field orientation="horizontal">
-              <FieldContent>
-                <FieldTitle>{entry.title}</FieldTitle>
-                <FieldDescription>{entry.description}</FieldDescription>
-              </FieldContent>
-              <RadioGroupItem value={entry.id} id={`claude-${entry.id}`} />
-            </Field>
-          </FieldLabel>
-        ))}
-      </RadioGroup>
-      <FieldGroup>
-        <NameField id="claude-name" value={name} onChange={setName} />
-        {method === "auth-token" && (
-          <>
-            <Field data-invalid={Boolean(action.error)}>
-              <FieldLabel htmlFor="claude-token">ANTHROPIC_AUTH_TOKEN</FieldLabel>
-              <Input id="claude-token" className="h-9" type="password" autoComplete="off" value={token} onChange={(event) => setToken(event.target.value)} />
-            </Field>
-            <Field>
-              <FieldLabel htmlFor="claude-base-url">ANTHROPIC_BASE_URL</FieldLabel>
-              <Input id="claude-base-url" className="h-9" value={baseUrl} onChange={(event) => setBaseUrl(event.target.value)} placeholder="https://api.anthropic.com" autoComplete="off" />
-            </Field>
-          </>
-        )}
-      </FieldGroup>
+      {!replaces && (
+        <>
+          <RadioGroup value={method} onValueChange={(value) => setMethod(value as typeof method)} className="grid gap-2 sm:grid-cols-2">
+            {methods.map((entry) => (
+              <FieldLabel key={entry.id} htmlFor={`claude-${entry.id}`}>
+                <Field orientation="horizontal">
+                  <FieldContent>
+                    <FieldTitle>{entry.title}</FieldTitle>
+                    <FieldDescription>{entry.description}</FieldDescription>
+                  </FieldContent>
+                  <RadioGroupItem value={entry.id} id={`claude-${entry.id}`} />
+                </Field>
+              </FieldLabel>
+            ))}
+          </RadioGroup>
+          <FieldGroup>
+            <NameField id="claude-name" value={name} onChange={setName} />
+            {method === "auth-token" && (
+              <>
+                <Field data-invalid={Boolean(action.error)}>
+                  <FieldLabel htmlFor="claude-token">ANTHROPIC_AUTH_TOKEN</FieldLabel>
+                  <Input id="claude-token" className="h-9" type="password" autoComplete="off" value={token} onChange={(event) => setToken(event.target.value)} />
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor="claude-base-url">ANTHROPIC_BASE_URL</FieldLabel>
+                  <Input id="claude-base-url" className="h-9" value={baseUrl} onChange={(event) => setBaseUrl(event.target.value)} placeholder="https://api.anthropic.com" autoComplete="off" />
+                </Field>
+              </>
+            )}
+          </FieldGroup>
+        </>
+      )}
       {action.error && <FieldError>{action.error}</FieldError>}
       <FormButtons
         busy={action.busy}

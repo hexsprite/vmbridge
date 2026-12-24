@@ -5,7 +5,8 @@ import { Encryption } from "./encryption.ts";
 import { Instructions } from "./instructions.ts";
 import { Settings, type Plaintext } from "./settings.ts";
 import { skillHash, skillsFingerprint, type SkillFile, type SkillsState } from "./vm/skills.ts";
-import { screenSkill } from "./watch/skill.ts";
+import { memorySkill } from "./vm/memory-skill.ts";
+import { vmSkill } from "./vm/vm-skill.ts";
 
 export class SkillError extends Error {}
 
@@ -35,12 +36,12 @@ interface SkillRow {
   ref: string;
   description: string | null;
   hash: string;
-  files: string;
   installedAt: number;
   updatedAt: number;
 }
 
-const columns = "name, source, ref, description, hash, files, installed_at AS installedAt, updated_at AS updatedAt";
+/** Without `files`, which can be many megabytes over all skills and is only wanted when a VM gets one. */
+const columns = "name, source, ref, description, hash, installed_at AS installedAt, updated_at AS updatedAt";
 const skillsSh = "https://skills.sh";
 const validRepo = /^[\w.-]+\/[\w.-]+$/;
 const base64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
@@ -130,19 +131,22 @@ export class Skills extends EventEmitter<{ changed: [] }> {
   }
 
   /**
-   * What a VM should have. One with a screen also gets the skill that shows it (see watch/skill.ts), unless an
-   * installed skill has its name: like on the VM, the user's skill wins.
+   * What a VM should have: the installed skills, the one about the VM itself (see vm/vm-skill.ts) and, where a VM can have
+   * more memory, the one that asks for it. An installed skill of the same name wins, like on the VM.
    */
-  state(screen = false): SkillsState {
+  state({ memory = false } = {}): SkillsState {
     const skills = this.db.all<{ name: string; hash: string }>("SELECT name, hash FROM skills ORDER BY name");
-    if (screen && !skills.some((skill) => skill.name === screenSkill.name)) skills.push({ name: screenSkill.name, hash: screenSkill.hash });
+    for (const { name, hash } of memory ? [vmSkill, memorySkill] : [vmSkill]) {
+      if (!skills.some((skill) => skill.name === name)) skills.push({ name, hash });
+    }
     const instructions = this.instructions.state();
     return { fingerprint: skillsFingerprint(skills, instructions), skills, instructions };
   }
 
   files(name: string): SkillFile[] {
-    const row = this.row(name);
-    if (!row && name === screenSkill.name) return screenSkill.files;
+    const row = this.db.one<{ files: string }>("SELECT files FROM skills WHERE name = ?", name);
+    const own = [vmSkill, memorySkill].find((skill) => skill.name === name);
+    if (!row && own) return own.files;
     if (!row) throw new Error(`The skill ${name} is no longer installed.`);
     return JSON.parse(this.encryption.open(row.files, `skill:${name}`)) as SkillFile[];
   }

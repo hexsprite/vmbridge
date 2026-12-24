@@ -1,4 +1,4 @@
-export type ProviderId = "boxd" | "instabox" | "daytona" | "boat" | "railway" | "e2b" | "freestyle" | "superserve" | "kubi" | "vast" | "agent37" | "microsandbox" | "cubicle" | "bead";
+export type ProviderId = "boxd" | "instabox" | "daytona" | "boat" | "railway" | "e2b" | "freestyle" | "superserve" | "vast" | "agent37" | "microsandbox" | "cubicle" | "bead" | "computesdk";
 
 export interface Provider {
   id: ProviderId;
@@ -15,10 +15,12 @@ export interface Provider {
   sizes: string[];
   /** Used for new VMs unless Settings picks another. One of `sizes`. */
   defaultSize: string;
+  /** Minutes idle before its VMs sleep. Missing: 5. */
+  idleMinutes?: number;
   reach: string;
   safetyNet: string;
   /** Measured on fresh VMs in live runs. Missing when not measured yet. */
-  measured?: { ready: string; wakeSeconds: [number, number]; browseMs: number };
+  measured?: { ready: string; wakeSeconds: [number, number]; browseMs?: number };
 }
 
 /** Instabox is the recommended provider: listed first, with a sign-up link through VM Bridge's referral. */
@@ -64,8 +66,8 @@ export const providers: Provider[] = [
     tile: "#000",
     inset: "24%",
     color: "#f4f4f5",
-    sleep: "Pause, memory kept",
-    wake: "Resume",
+    sleep: "Hibernate, memory kept",
+    wake: "Wake",
     sizes: ["1 vCPU, 4 GB", "2 vCPU, 8 GB", "4 vCPU, 16 GB", "8 vCPU, 32 GB"],
     defaultSize: "2 vCPU, 8 GB",
     reach: "Public proxy",
@@ -98,6 +100,7 @@ export const providers: Provider[] = [
     wake: "Resume",
     sizes: ["2 vCPU, 4 GB", "4 vCPU, 8 GB", "8 vCPU, 16 GB", "16 vCPU, 32 GB"],
     defaultSize: "2 vCPU, 4 GB",
+    idleMinutes: 30,
     reach: "Preview host with a cookie",
     safetyNet: "Stops 12 h after start",
   },
@@ -162,20 +165,6 @@ export const providers: Provider[] = [
     measured: { ready: "55 s", wakeSeconds: [16, 16], browseMs: 320 },
   },
   {
-    id: "kubi",
-    name: "Kubi",
-    logo: "/providers/kubi.svg",
-    tile: "#000",
-    inset: "18%",
-    color: "#4ca464",
-    sleep: "Stop, disk kept",
-    wake: "Start (a reboot)",
-    sizes: ["4 vCPU, 8 GB"],
-    defaultSize: "4 vCPU, 8 GB",
-    reach: "Private port with a token header",
-    safetyNet: "None",
-  },
-  {
     id: "vast",
     name: "Vast.ai",
     logo: "/providers/vast.svg",
@@ -186,6 +175,7 @@ export const providers: Provider[] = [
     wake: "Start (a reboot)",
     sizes: ["1 GPU, 4+ vCPU, 8+ GB", "1 GPU, 8+ vCPU, 16+ GB", "1 GPU, 16+ vCPU, 32+ GB", "1 GPU, 32+ vCPU, 64+ GB", "1 GPU, 64+ vCPU, 128+ GB"],
     defaultSize: "1 GPU, 4+ vCPU, 8+ GB",
+    idleMinutes: 30,
     reach: "SSH tunnel",
     safetyNet: "None",
   },
@@ -200,6 +190,7 @@ export const providers: Provider[] = [
     wake: "Start",
     sizes: ["2 vCPU, 4 GB", "4 vCPU, 8 GB", "8 vCPU, 16 GB", "16 vCPU, 16 GB", "32 vCPU, 32 GB"],
     defaultSize: "4 vCPU, 8 GB",
+    idleMinutes: 30,
     reach: "Public Service URL",
     safetyNet: "Stops after 60 min idle",
     measured: { ready: "24 s", wakeSeconds: [35, 35], browseMs: 113 },
@@ -232,6 +223,21 @@ export const providers: Provider[] = [
     reach: "Private preview with a token header",
     safetyNet: "Pauses 60 min after start, pushed back while agents work",
   },
+  {
+    id: "computesdk",
+    name: "ComputeSDK",
+    logo: "/providers/computesdk.svg",
+    tile: "#000",
+    inset: "0%",
+    color: "#94a3b8",
+    sleep: "Files saved, or pause",
+    wake: "New VM from the saved files, or resume",
+    sizes: ["1 vCPU, 2 GB", "2 vCPU, 4 GB", "4 vCPU, 8 GB", "8 vCPU, 16 GB", "16 vCPU, 32 GB", "32 vCPU, 64 GB"],
+    defaultSize: "4 vCPU, 8 GB",
+    reach: "Public preview URL",
+    safetyNet: "Deleted after the longest run you set, 12 hours by default",
+    measured: { ready: "19 to 22 s", wakeSeconds: [22, 26] },
+  },
 ];
 
 export const github = "https://github.com/vkpdeveloper/vmbridge";
@@ -243,11 +249,14 @@ export const install = `curl -fsSL https://raw.githubusercontent.com/vkpdevelope
 
 export const commands = [
   { command: "vmbridge", args: "[run] [--host <address>] [--port 3774]", does: "Start in this terminal" },
+  { command: "vmbridge start", args: "", does: "Start the background service again after a stop" },
   { command: "vmbridge stop", args: "", does: "Stop, including the background service" },
   { command: "vmbridge service install", args: "[--host] [--port]", does: "Run in the background at login (launchd or systemd)" },
   { command: "vmbridge service uninstall", args: "", does: "Remove the background service" },
+  { command: "vmbridge menubar", args: "", does: "Add VM Bridge to the menu bar (macOS)" },
   { command: "vmbridge password", args: "", does: "Set a new dashboard password" },
   { command: "vmbridge update", args: "[--check]", does: "Install the latest release and restart the background service" },
+  { command: "vmbridge backup", args: "[<file>]", does: "Save the database and its encryption key in one private file" },
   { command: "vmbridge opencode", args: "[--branch <name>]", does: "Open OpenCode here, working in a new worktree on a VM" },
   { command: "vmbridge opencode resume", args: "[<id>]", does: "Open a worktree again, in its last session" },
   { command: "vmbridge login", args: "<pairing link>", does: "Sign in to VM Bridge on another computer" },
@@ -262,7 +271,7 @@ export type Agent = (typeof agents)[number];
 
 /** Real terminal output beside each step, index-matched to copy.steps.items. */
 export const stepLogs: string[][] = [
-  ["$ vmbridge", "VM Bridge 1.1.54 is running.", "  This machine         http://127.0.0.1:3774/dashboard"],
+  ["$ vmbridge", "VM Bridge 1.1.56 is running.", "  This machine         http://127.0.0.1:3774/dashboard"],
   ["Provider boxd connected", "Size: 2 vCPU, 8 GB", "Sleep after 5 idle minutes"],
   ['Pairing link "MacBook" created', "MacBook paired", "iPhone paired"],
   ["Using vm-df9bca", "Cloning the repository", "Registering the project with T3"],
@@ -270,13 +279,13 @@ export const stepLogs: string[][] = [
 
 /**
  * What each command in `commands` really prints, index-matched. Every output line is copied from
- * apps/cli/src (index.ts, service.ts, update.ts, opencode.ts and the launch and worktree views), on macOS
+ * apps/cli/src (index.ts, service.ts, menubar.ts, update.ts, opencode.ts and the launch and worktree views), on macOS
  * with home /Users/you. `vmbridge opencode` prints its last line once OpenCode closes.
  */
 export const cliScripts: string[][] = [
   [
     "$ vmbridge",
-    "VM Bridge 1.1.54 is running.",
+    "VM Bridge 1.1.56 is running.",
     "",
     "  This machine         http://127.0.0.1:3774/dashboard",
     "  Tailscale IP         http://100.101.102.103:3774/dashboard",
@@ -288,34 +297,46 @@ export const cliScripts: string[][] = [
     "",
     "Open the dashboard to set up providers and pair devices. Press Ctrl+C to stop.",
   ],
+  ["$ vmbridge start", "VM Bridge now runs in the background (process 48213). Logs: /Users/you/.vmbridge/vmbridge.log"],
   [
     "$ vmbridge stop",
     "VM Bridge stopped.",
-    "The background service starts again at next login, or now with `vmbridge service install`.",
+    "The background service starts again at next login, or now with `vmbridge start`.",
   ],
   ["$ vmbridge service install", "VM Bridge now runs in the background on port 3774. Logs: /Users/you/.vmbridge/vmbridge.log"],
   ["$ vmbridge service uninstall", "Background service removed."],
+  [
+    "$ vmbridge menubar",
+    "Downloading the menu bar app...",
+    "VM Bridge is in your menu bar. `vmbridge update` keeps it up to date.",
+  ],
   [
     "$ vmbridge password",
     "Choose a dashboard password (at least 8 characters): ********",
     "Type it again: ********",
     "Password saved.",
   ],
-  ["$ vmbridge update", "VM Bridge 1.1.54 is up to date."],
+  ["$ vmbridge update", "VM Bridge 1.1.56 is up to date."],
+  [
+    "$ vmbridge backup",
+    "Saved to /Users/you/vmbridge-backup-20261224-0830.tar.gz (12 MB): VM Bridge's database, and the encryption key that opens it.",
+    "Anyone with this file can use your provider keys and sign-ins, so keep it somewhere private.",
+    "Don't start VM Bridge from it while you have newer VMs: VM Bridge deletes VMs it does not know.",
+  ],
   [
     "$ vmbridge opencode",
     "  ✓ Ready in 1.5s   opencode/18eb61dc from main on vm-df9bca",
     "    Finding a VM for my-app 0.0s · Making a worktree 1.5s",
     "    Starting OpenCode 0.0s",
     "",
-    "Cleaning up opencode/18eb61dc in the background. If it has work, `vb opencode resume 18eb61dc` opens it again.",
+    "Open this session again with `vb resume 18eb61dc`. If you never used it, it is removed.",
   ],
   [
-    "$ vmbridge opencode resume",
-    "Worktrees of my-app, last used first:",
-    "  18eb61dc  opencode/18eb61dc  #42 open  vm-df9bca ● running  5m ago  Add rate limiting to the login route",
-    "  7c21a9e4  opencode/7c21a9e4  vm-a83e1f ○ asleep  2d ago  Why is the orders query slow?",
-    "Open one with: vb opencode resume <id>",
+    "$ vmbridge resume",
+    "Sessions in my-app, last used first:",
+    "  18eb61dc  OpenCode  opencode/18eb61dc  #42 open  vm-df9bca ● working  5m ago  Add rate limiting to the login route",
+    "  7c21a9e4  Claude Code  claude/7c21a9e4  vm-a83e1f ○ asleep  2d ago  Why is the orders query slow?",
+    "Open one with: vb resume <id>",
   ],
   ["$ vmbridge login", "Usage: vmbridge login <pairing link>. Make the link in the dashboard, under Devices."],
 ];
@@ -326,7 +347,7 @@ export const heroScript = cliScripts[0];
 /** Bridge-side calls answer in about a millisecond. */
 export const bridgeLatency = "1 ms";
 
-const measuredMs = providers.flatMap((p) => (p.measured ? [p.measured.browseMs] : []));
+const measuredMs = providers.flatMap((p) => p.measured?.browseMs ?? []);
 
 /** Round trip bounds across the measured providers: "156 to 229 ms". */
 export const vmLatency = `${Math.min(...measuredMs)} to ${Math.max(...measuredMs)} ms`;
@@ -365,12 +386,12 @@ export const faq = [
   {
     question: "Does VM Bridge work with OpenCode?",
     answer:
-      "Yes. Run `vb opencode` in a repository and OpenCode opens in your terminal while the agent works in a new worktree on a VM. Close it and the worktree goes unless it holds work you have not pushed, and `vb opencode resume` opens one again. You can also connect any OpenCode app to a repository from the dashboard.",
+      "Yes. Run `vb opencode` in a repository and OpenCode opens in your terminal while the agent works in a new worktree on a VM. Close it and the session stays, and `vb resume` opens it again. You can also connect any OpenCode app to a repository from the dashboard.",
   },
   {
     question: "Which cloud providers does VM Bridge support?",
     answer:
-      "VM Bridge supports Instabox (recommended), Agent37 (cheapest), boxd, Daytona, Boat, Railway, E2B, Freestyle, Superserve, Kubi, Vast.ai, microsandbox, Cubicle and bead. You can add several at once, pick a default for new VMs, and send a repository to a given provider.",
+      "VM Bridge supports Instabox (recommended), Agent37 (cheapest), boxd, Daytona, Boat, Railway, E2B, Freestyle, Superserve, Vast.ai, microsandbox, Cubicle, bead and ComputeSDK. You can add several at once, pick a default for new VMs, and send a repository to a given provider.",
   },
   {
     question: "Which coding agents can I use?",
@@ -410,7 +431,7 @@ export const faq = [
   {
     question: "How do sleep and wake work?",
     answer:
-      "A VM goes to sleep after it has been idle for a set time, 5 minutes by default, with no agent turn or OpenCode agent running. When you send a message in one of its threads, or a prompt from OpenCode, VM Bridge wakes the VM and then delivers it. Waking takes about 6 to 16 seconds on most providers and about 45 seconds on Railway.",
+      "A VM goes to sleep after it has been idle for a set time, 5 minutes by default (30 on Boat, microsandbox and Vast.ai), with no agent turn or OpenCode agent running. When you send a message in one of its threads, or a prompt from OpenCode, VM Bridge wakes the VM and then delivers it. Waking takes about 6 to 16 seconds on most providers and about 45 seconds on Railway.",
   },
   {
     question: "Where are my data and keys stored?",

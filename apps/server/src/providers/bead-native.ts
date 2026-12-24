@@ -5,6 +5,7 @@ import {
 } from "@beadrun/sdk/sandbox";
 import { SandboxError } from "@opencoredev/sandbox-sdk";
 import type { ExecInput, ExecResult, FileInfo, Provider, SandboxInfo } from "@opencoredev/sandbox-sdk/provider";
+import { quote } from "../vm/runtime.ts";
 
 const timeoutMs = 60 * 60_000;
 type BeadBox = InstanceType<typeof BeadSandbox>;
@@ -24,7 +25,9 @@ function mapError(cause: unknown, sandboxId?: string): SandboxError {
     cause instanceof InvalidArgumentError ? "invalid_argument" :
     cause instanceof TimeoutError ? "timeout" :
     cause instanceof Error && cause.name === "AbortError" ? "aborted" : "provider";
-  return new SandboxError(`bead request failed: ${cause instanceof Error ? cause.message : "unknown error"}`, {
+  // What bead says about a key it refused may repeat the key.
+  const reason = code === "auth" ? "the API key was refused. Check it in Accounts." : cause instanceof Error ? cause.message : "unknown error";
+  return new SandboxError(`bead request failed: ${reason}`, {
     code,
     provider: "bead",
     sandboxId,
@@ -53,7 +56,6 @@ async function execute(box: BeadBox, input: ExecInput): Promise<ExecResult> {
 
   // Read the new session leader before forwarding stdout. setsid may fork, so
   // the SDK command handle's PID need not be the guest process group ID.
-  const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
   const script = 'printf "%s\\n" "$$"; exec bash -c "$1"';
   let header = "";
   let group = "";
@@ -194,9 +196,8 @@ export function beadNative(apiKey: () => string) {
     list,
     async destroy(id) {
       boxes.delete(id);
-      await call(id, async () => {
-        if (!(await bead.kill(id, options()))) throw new SandboxError(`bead sandbox ${id} was not found.`, { code: "not_found", provider: "bead", sandboxId: id });
-      });
+      // One already gone is fine, as with the SDK's own providers.
+      await call(id, () => bead.kill(id, options()));
     },
     exec: async (id, input) => execute(await connected(id), input),
     files: {

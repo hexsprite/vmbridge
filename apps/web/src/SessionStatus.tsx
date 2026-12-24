@@ -40,8 +40,8 @@ const doneShownMs = 10_000;
 /** What a session is doing, such as "Working 3m", "Done just now" or, once "Done" has shown for a moment, "5m ago". */
 export function SessionStatus({ activity }: { activity: SessionActivity }) {
   const { state, since } = activity;
-  // A turn still going is timed, like T3's "Working 3m". One that ended says how long ago.
-  const ongoing = state === "working" || state === "starting" || state === "waiting";
+  // A turn still going, or stopped on the user, is timed, like T3's "Working 3m". One that ended says how long ago.
+  const ongoing = state !== "failed" && state !== "done" && state !== "idle";
   const justDone = state === "done" && since !== null && Date.now() - since < doneShownMs;
   // Each second while a turn runs, for its timer, or while "Done" shows, to drop it on time.
   const now = useTick((ongoing && since) || justDone ? 1000 : 30_000);

@@ -9,6 +9,7 @@ import { useAction } from "@/hooks/use-action";
 import { cn } from "@/lib/utils";
 import { api } from "./api.ts";
 import { money } from "./Costs.tsx";
+import { Rolling } from "./motion.tsx";
 import { Section } from "./Page.tsx";
 
 const share = (budget: BudgetStatus) => (budget.monthlyUsd ? budget.spent.amount / budget.monthlyUsd : 0);
@@ -59,14 +60,14 @@ export function BudgetSection({ budget: live }: { budget: BudgetStatus }) {
             {budget.monthlyUsd !== null && <span className="text-xs text-muted-foreground tabular-nums">{Math.floor(share(budget) * 100)}%</span>}
           </div>
           <span className="text-xl font-semibold tabular-nums">
-            {money(budget.spent)}
+            <Rolling>{money(budget.spent)}</Rolling>
             {budget.monthlyUsd !== null && <span className="text-base font-normal text-muted-foreground"> of {money({ amount: budget.monthlyUsd, partial: false })}</span>}
           </span>
           {budget.monthlyUsd !== null && (
             <div className="h-1.5 overflow-hidden rounded-full bg-muted">
               <div
-                className={cn("h-full rounded-full", budget.level === "over" ? "bg-destructive" : budget.level === "warning" ? "bg-warning" : "bg-primary")}
-                style={{ width: `${percent}%` }}
+                className={cn("fill h-full rounded-full", budget.level === "over" ? "bg-destructive" : budget.level === "warning" ? "bg-warning" : "bg-primary")}
+                style={{ transform: `translateX(${percent - 100}%)` }}
               />
             </div>
           )}

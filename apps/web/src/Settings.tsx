@@ -2,12 +2,13 @@ import { useEffect, useRef, useState } from "react";
 import { parseAsStringLiteral, useQueryState } from "nuqs";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { toast } from "sonner";
-import { Add01Icon, Cancel01Icon, CommandLineIcon, ComputerIcon, Delete02Icon, GitBranchIcon, GithubIcon, GlobalIcon, Key01Icon, LaptopIcon, Tick02Icon, UnfoldMoreIcon } from "@hugeicons/core-free-icons";
-import { agentFeedbackModes, machineNameMaxLength, type AddressTest, type AgentFeedbackMode, type BridgeNetworkInfo, type BridgeSettings, type CloudflareInfo, type Overview, type ProviderId, type RepoRule, type TrafficEvent } from "@vmbridge/contracts";
+import { Add01Icon, Cancel01Icon, CommandLineIcon, ComputerIcon, Delete02Icon, GitBranchIcon, GithubIcon, GlobalIcon, Key01Icon, LaptopIcon, Notification01Icon, SlidersHorizontalIcon, Tick02Icon, UnfoldMoreIcon } from "@hugeicons/core-free-icons";
+import { agentFeedbackModes, machineNameMaxLength, type AddressTest, type AgentFeedbackMode, type BridgeNetworkInfo, type BridgeSettings, type CloudflareInfo, type Overview, type ProviderId, type ProviderInfo, type RepoRule, type TrafficEvent } from "@vmbridge/contracts";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
-import { Field, FieldDescription, FieldError, FieldGroup, FieldLabel } from "@/components/ui/field";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Field, FieldContent, FieldDescription, FieldError, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Item, ItemActions, ItemContent, ItemDescription, ItemGroup, ItemTitle } from "@/components/ui/item";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
@@ -21,16 +22,21 @@ import { ProviderLogo } from "./brand.tsx";
 import { CopyButton } from "./CopyButton.tsx";
 import { Devices } from "./Devices.tsx";
 import { Environment } from "./Environment.tsx";
+import { Notifications } from "./Notifications.tsx";
 import { Page, Section, type Tab } from "./Page.tsx";
+import { PeakUse } from "./PeakUse.tsx";
+import { SizeOption } from "./price.tsx";
+import { optionNotes, RepoOptionsDialog } from "./RepoOptions.tsx";
 import { SetupScriptDialog, SetupStatus } from "./RepoSetup.tsx";
 
-export type SettingsTab = "vms" | "repos" | "env" | "devices" | "addresses" | "password";
+export type SettingsTab = "vms" | "repos" | "env" | "devices" | "notifications" | "addresses" | "password";
 
 const tabs: Tab<SettingsTab>[] = [
   { id: "vms", label: "VMs", icon: ComputerIcon },
   { id: "repos", label: "Repositories", icon: GitBranchIcon },
   { id: "env", label: "Environment", icon: CommandLineIcon },
   { id: "devices", label: "Devices", icon: LaptopIcon },
+  { id: "notifications", label: "Notifications", icon: Notification01Icon },
   { id: "addresses", label: "Addresses", icon: GlobalIcon },
   { id: "password", label: "Password", icon: Key01Icon },
 ];
@@ -38,42 +44,21 @@ const tabs: Tab<SettingsTab>[] = [
 export function Settings({ overview, traffic, onLoggedOut }: { overview: Overview; traffic: TrafficEvent[]; onLoggedOut: () => void }) {
   const [tab, setTab] = useQueryState("tab", parseAsStringLiteral(tabs.map((entry) => entry.id)).withDefault("vms"));
   return (
-    <Page title="Settings" tabs={tabs} tab={tab} onTab={setTab}>
+    <Page title="Settings" tabs={tabs.map((entry) => (entry.id === "password" ? { ...entry, attention: overview.password.short } : entry))} tab={tab} onTab={setTab}>
       {tab === "vms" && <VmSettings overview={overview} />}
       {tab === "repos" && <RepoRules overview={overview} />}
       {tab === "env" && <Environment overview={overview} />}
       {tab === "devices" && <Devices overview={overview} traffic={traffic} />}
+      {tab === "notifications" && <Notifications address={overview.notifications} />}
       {tab === "addresses" && <Addresses />}
-      {tab === "password" && <Password source={overview.passwordSource} onLoggedOut={onLoggedOut} />}
+      {tab === "password" && <Password source={overview.passwordSource} rules={overview.password} onLoggedOut={onLoggedOut} />}
     </Page>
-  );
-}
-
-/** Asks this browser to show notifications, such as when a VM that could not start is up. Hidden where it cannot. */
-function Notifications() {
-  const [permission, setPermission] = useState(() => (typeof Notification === "undefined" ? null : Notification.permission));
-  if (!permission) return null;
-  return (
-    <Field>
-      <FieldLabel>Notifications</FieldLabel>
-      {permission === "default" ? (
-        <div>
-          <Button type="button" variant="outline" className="h-9" onClick={() => void Notification.requestPermission().then(setPermission)}>
-            Turn on
-          </Button>
-        </div>
-      ) : (
-        <p className="text-sm">{permission === "granted" ? "On" : "Blocked. Allow them in this site's browser settings."}</p>
-      )}
-      <FieldDescription>Tells you when a VM that could not start is up, while this page is open.</FieldDescription>
-    </Field>
   );
 }
 
 function VmSettings({ overview }: { overview: Overview }) {
   const [form, setForm] = useState<BridgeSettings>(overview.settings);
   const action = useAction();
-  const sized = sizedProviders(overview);
   return (
     <Section title="VMs">
       <form
@@ -95,50 +80,69 @@ function VmSettings({ overview }: { overview: Overview }) {
               onChange={(event) => setForm({ ...form, machineName: event.target.value })}
             />
           </Field>
-          {sized.length > 0 && (
+          <Field orientation="horizontal">
+            <Switch id="pick-vms" checked={form.pickVms} onCheckedChange={(pickVms) => setForm({ ...form, pickVms })} />
+            <FieldContent>
+              <FieldLabel htmlFor="pick-vms">Pick the VM for me</FieldLabel>
+              <FieldDescription>New VMs go to the provider with the best mix of price and speed, not your default one. Projects that need more memory get a bigger VM, which costs more. Repository rules still win.</FieldDescription>
+            </FieldContent>
+          </Field>
+          {overview.providers.length > 0 && (
             <Field>
-              <FieldLabel>Size for new VMs</FieldLabel>
-              {sized.map((provider) => (
-                <div key={provider.id} className="grid grid-cols-[8rem_minmax(0,1fr)] items-center gap-3">
-                  <span className="flex min-w-0 items-center gap-2 text-sm">
+              <div className={cn(providerRow, "items-end")}>
+                <FieldLabel className="sm:col-start-2">Size for new VMs</FieldLabel>
+                <FieldLabel>Sleep after idle (min)</FieldLabel>
+              </div>
+              {overview.providers.map((provider) => (
+                <div key={provider.id} className={providerRow}>
+                  <span className="col-span-2 flex min-w-0 items-center gap-2 text-sm sm:col-span-1">
                     <ProviderLogo id={provider.id} className="size-4 shrink-0 rounded" />
                     <span className="truncate">{provider.label}</span>
                   </span>
-                  <Select
-                    value={form.vmSizes[provider.id] ?? provider.defaultSize}
-                    onValueChange={(value) => setForm({ ...form, vmSizes: { ...form.vmSizes, [provider.id]: value } })}
-                  >
-                    <SelectTrigger aria-label={`${provider.label} size`} className="w-full data-[size=default]:h-9">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {provider.sizes.map((size) => (
-                        <SelectItem key={size.id} value={size.id}>
-                          {size.label}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
+                  {hasSizes(provider) ? (
+                    <Select
+                      value={form.vmSizes[provider.id] ?? provider.defaultSize}
+                      onValueChange={(value) => setForm({ ...form, vmSizes: { ...form.vmSizes, [provider.id]: value } })}
+                    >
+                      <SelectTrigger aria-label={`${provider.label} size`} className="w-full data-[size=default]:h-9">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {provider.sizes.map((size) => (
+                          <SelectItem key={size.id} value={size.id}>
+                            <SizeOption size={size} provider={provider} />
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  ) : (
+                    <span className="truncate text-sm text-muted-foreground">{provider.sizes[0]?.label}</span>
+                  )}
+                  <Input
+                    aria-label={`${provider.label} idle minutes before sleep`}
+                    className="h-9"
+                    type="number"
+                    min={1}
+                    max={240}
+                    placeholder={String(provider.defaultIdleMinutes)}
+                    value={form.providerIdleMinutes[provider.id] ?? ""}
+                    onChange={(event) =>
+                      setForm({
+                        ...form,
+                        // Empty is left out of the save, which goes back to the provider's default.
+                        providerIdleMinutes: { ...form.providerIdleMinutes, [provider.id]: event.target.value ? Number(event.target.value) : undefined },
+                      })
+                    }
+                  />
                 </div>
               ))}
+              <PeakUse vms={overview.vms.filter((vm) => overview.providers.some((provider) => provider.id === vm.provider && hasSizes(provider)))} projects={overview.projects} />
             </Field>
           )}
           <Field>
-            <FieldLabel htmlFor="idle-minutes">Sleep after idle (minutes)</FieldLabel>
-            <Input
-              id="idle-minutes"
-              className="h-9"
-              type="number"
-              min={1}
-              max={240}
-              value={form.idleMinutes}
-              onChange={(event) => setForm({ ...form, idleMinutes: Number(event.target.value) })}
-            />
-          </Field>
-          <Field>
             <FieldLabel htmlFor="t3-version">T3 version</FieldLabel>
-            <Input id="t3-version" className="h-9" value={form.t3Version ?? ""} placeholder="Latest" onChange={(event) => setForm({ ...form, t3Version: event.target.value || null })} />
-            <FieldDescription>Latest is checked every hour. Running VMs update once their threads stop.</FieldDescription>
+            <Input id="t3-version" className="h-9" value={form.t3Version ?? ""} placeholder="Automatic" onChange={(event) => setForm({ ...form, t3Version: event.target.value || null })} />
+            <FieldDescription>Left empty, VMs take a release once it is 3 days old. Enter a version to skip that wait. VMs update just before they sleep.</FieldDescription>
           </Field>
           <Field>
             <FieldLabel htmlFor="agent-feedback">Feedback cards</FieldLabel>
@@ -156,7 +160,6 @@ function VmSettings({ overview }: { overview: Overview }) {
             </Select>
             <FieldDescription>{feedbackDescriptions[form.agentFeedback]}</FieldDescription>
           </Field>
-          <Notifications />
         </FieldGroup>
         {action.error && <FieldError>{action.error}</FieldError>}
         <div>
@@ -171,8 +174,11 @@ function VmSettings({ overview }: { overview: Overview }) {
 
 const fallback = "default";
 
-/** Added providers with sizes to pick from. AWS VMs are the user's own machines, and some providers have one size. */
-const sizedProviders = (overview: Overview) => overview.providers.filter((entry) => entry.added && !entry.existingMachines && entry.sizes.length > 1);
+/** A provider's name, size and idle minutes, with the name on its own line on phones. */
+const providerRow = "grid grid-cols-[minmax(0,1fr)_6rem] items-center gap-x-3 gap-y-1.5 sm:grid-cols-[8rem_minmax(0,1fr)_9rem]";
+
+/** Whether there are sizes to pick from. AWS VMs are the user's own machines, and some providers have one size. */
+const hasSizes = (provider: ProviderInfo) => !provider.existingMachines && provider.sizes.length > 1;
 
 /** T3's own names for its agent feedback modes. */
 const feedbackLabels: Record<AgentFeedbackMode, string> = { off: "Off", "on-request": "When I ask", auto: "Automatic" };
@@ -190,7 +196,7 @@ const feedbackDescriptions: Record<AgentFeedbackMode, string> = {
  */
 function RuleChoices({ overview, rule, onChange }: { overview: Overview; rule: RepoRule; onChange: (change: Partial<RepoRule>) => void }) {
   const provider = overview.providers.find((entry) => entry.id === (rule.provider ?? overview.defaultProvider));
-  const sized = provider && !provider.existingMachines && provider.sizes.length > 1;
+  const sized = provider && hasSizes(provider);
   const size = provider?.sizes.some((entry) => entry.id === rule.size) ? rule.size : null;
   return (
     <>
@@ -221,7 +227,7 @@ function RuleChoices({ overview, rule, onChange }: { overview: Overview; rule: R
             <SelectItem value={fallback}>Default size</SelectItem>
             {provider.sizes.map((entry) => (
               <SelectItem key={entry.id} value={entry.id}>
-                {entry.label}
+                <SizeOption size={entry} provider={provider} />
               </SelectItem>
             ))}
           </SelectContent>
@@ -289,6 +295,7 @@ function RepoRules({ overview }: { overview: Overview }) {
   const [repos, setRepos] = useState<string[]>([]);
   const [draft, setDraft] = useState<RepoRule>({ repo: "", provider: null, size: null });
   const [editing, setEditing] = useState<string | null>(null);
+  const [choosing, setChoosing] = useState<string | null>(null);
   const action = useAction();
   useEffect(() => void api<string[]>("/github/repos").then(setRepos, () => {}), []);
   // Each save sends the whole list, so saves run one at a time, each applied to what the last one saved.
@@ -304,6 +311,15 @@ function RepoRules({ overview }: { overview: Overview }) {
     );
     return queue.current;
   };
+  const show = (next: RepoRule[]) => {
+    saved.current = next;
+    setRules(next);
+  };
+  // Rules changed elsewhere, such as in another tab, or a save from here would undo them.
+  const live = JSON.stringify(overview.repoRules);
+  useEffect(() => {
+    if (!action.busy) show(overview.repoRules);
+  }, [live]);
   const same = (one: string, other: string) => one.toLowerCase() === other.toLowerCase();
   const listed = new Set(rules.map((rule) => rule.repo.toLowerCase()));
   // A repository with a vb-init.sh is listed too. Its first change here makes it a rule.
@@ -314,6 +330,7 @@ function RepoRules({ overview }: { overview: Overview }) {
         ? list.map((entry) => (same(entry.repo, repo) ? { ...entry, ...update } : entry))
         : [...list, { repo, provider: null, size: null, ...update }],
     );
+  const chosen = rows.find((rule) => choosing !== null && same(rule.repo, choosing));
   return (
     <Section title="Repositories">
       <div className="flex flex-col gap-3">
@@ -321,6 +338,7 @@ function RepoRules({ overview }: { overview: Overview }) {
           {rows.map((rule) => {
             const [owner, name] = rule.repo.split("/");
             const setup = overview.repoSetups.find((entry) => same(entry.repo, rule.repo));
+            const notes = optionNotes(rule);
             return (
               <div key={rule.repo} className="flex flex-col gap-2 p-3">
                 <div className="flex flex-wrap items-center gap-3 sm:flex-nowrap">
@@ -335,6 +353,14 @@ function RepoRules({ overview }: { overview: Overview }) {
                     <RuleChoices overview={overview} rule={rule} onChange={(update) => void change(rule.repo, update)} />
                   </div>
                   <div className="flex shrink-0">
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <Button variant="ghost" size="icon-sm" aria-label={`Options for ${rule.repo}`} className="text-muted-foreground" onClick={() => setChoosing(rule.repo)}>
+                          <HugeiconsIcon icon={SlidersHorizontalIcon} strokeWidth={1.75} />
+                        </Button>
+                      </TooltipTrigger>
+                      <TooltipContent>Options</TooltipContent>
+                    </Tooltip>
                     <Tooltip>
                       <TooltipTrigger asChild>
                         <Button variant="ghost" size="icon-sm" aria-label={`Setup script for ${rule.repo}`} className="text-muted-foreground" onClick={() => setEditing(rule.repo)}>
@@ -361,9 +387,10 @@ function RepoRules({ overview }: { overview: Overview }) {
                     </Tooltip>
                   </div>
                 </div>
-                {setup && (
-                  <div className="sm:pl-12">
-                    <SetupStatus setup={setup} />
+                {(setup || notes.length > 0) && (
+                  <div className="flex flex-col gap-1 sm:pl-12">
+                    {notes.length > 0 && <p className="text-[13px] text-muted-foreground first-letter:uppercase">{notes.join(", ")}</p>}
+                    {setup && <SetupStatus setup={setup} />}
                   </div>
                 )}
               </div>
@@ -387,8 +414,19 @@ function RepoRules({ overview }: { overview: Overview }) {
           </form>
         </div>
         {action.error && <FieldError>{action.error}</FieldError>}
-        <p className="text-[13px] text-muted-foreground">New VMs for a repository use its provider{sizedProviders(overview).length ? " and size" : ""}. When it is busy, its extra VMs match its first one. A repository with a setup script gets VMs of its own.</p>
+        <p className="text-[13px] text-muted-foreground">New threads use this provider{overview.providers.some(hasSizes) ? " and size" : ""}. Older threads and automations stay on their VM. A repository with a setup script gets VMs of its own.</p>
       </div>
+      {chosen && (
+        <RepoOptionsDialog
+          overview={overview}
+          rule={chosen}
+          busy={action.busy}
+          error={action.error}
+          onChange={(update) => void change(chosen.repo, update)}
+          onRules={show}
+          onClose={() => setChoosing(null)}
+        />
+      )}
       {editing && (
         <SetupScriptDialog
           repo={editing}
@@ -584,12 +622,17 @@ function TunnelBadge({ state }: { state: CloudflareInfo["state"] }) {
 function CloudflareTunnel({ info, onChange }: { info: CloudflareInfo; onChange: (network: BridgeNetworkInfo) => void }) {
   const [hostname, setHostname] = useState(info.hostname ?? "");
   const [token, setToken] = useState("");
+  const [password, setPassword] = useState("");
+  const [asking, setAsking] = useState(false);
   const action = useAction();
-  const save = (body: { enabled?: boolean; hostname?: string; token?: string | null }) =>
-    void action.run(async () => {
-      onChange(await api<BridgeNetworkInfo>("/network/cloudflare", { body }));
-      setToken("");
-    });
+  const confirm = useAction();
+  const send = async (body: { enabled?: boolean; password?: string; hostname?: string; token?: string | null }) => onChange(await api<BridgeNetworkInfo>("/network/cloudflare", { body }));
+  const save = (body: { enabled?: boolean; hostname?: string; token?: string | null }) => void action.run(() => send(body).then(() => setToken("")));
+  const ask = (open: boolean) => {
+    setAsking(open);
+    setPassword("");
+    confirm.setError(null);
+  };
 
   if (!info.installed) {
     return (
@@ -613,9 +656,35 @@ function CloudflareTunnel({ info, onChange }: { info: CloudflareInfo; onChange: 
           {info.url && info.mode === "quick" && <ItemDescription>Changes every time VM Bridge restarts. Use your own domain to keep it.</ItemDescription>}
         </ItemContent>
         <ItemActions>
-          <Switch id="cloudflare-tunnel" checked={info.enabled} disabled={action.busy} onCheckedChange={(enabled) => save({ enabled })} />
+          <Switch id="cloudflare-tunnel" checked={info.enabled} disabled={action.busy} onCheckedChange={(enabled) => (enabled ? ask(true) : save({ enabled }))} />
         </ItemActions>
       </Item>
+      <Dialog open={asking} onOpenChange={ask}>
+        <DialogContent>
+          <form
+            className="flex flex-col gap-4"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void confirm.run(() => send({ enabled: true, password })).then((ok) => ok && ask(false));
+            }}
+          >
+            <DialogHeader>
+              <DialogTitle>Open VM Bridge to the internet?</DialogTitle>
+              <DialogDescription>Anyone can then try your password.</DialogDescription>
+            </DialogHeader>
+            <Field data-invalid={Boolean(confirm.error)}>
+              <FieldLabel htmlFor="tunnel-password">Current password</FieldLabel>
+              <Input id="tunnel-password" className="h-9" type="password" autoFocus autoComplete="current-password" value={password} onChange={(event) => setPassword(event.target.value)} />
+              {confirm.error && <FieldError>{confirm.error}</FieldError>}
+            </Field>
+            <DialogFooter>
+              <Button type="submit" disabled={confirm.busy || !password}>
+                Turn on
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
       {info.enabled && info.error && <FieldError>{info.error}</FieldError>}
       <form
         className="flex flex-col gap-4"
@@ -662,7 +731,7 @@ function CloudflareTunnel({ info, onChange }: { info: CloudflareInfo; onChange: 
   );
 }
 
-function Password({ source, onLoggedOut }: { source: string | null; onLoggedOut: () => void }) {
+function Password({ source, rules, onLoggedOut }: { source: string | null; rules: Overview["password"]; onLoggedOut: () => void }) {
   const [current, setCurrent] = useState("");
   const [password, setPassword] = useState("");
   const action = useAction();
@@ -683,6 +752,11 @@ function Password({ source, onLoggedOut }: { source: string | null; onLoggedOut:
   }
   return (
     <Section title="Password">
+      {rules.short && (
+        <p role="status" className="rounded-xl border border-warning/40 bg-warning/10 px-3 py-2 text-sm">
+          VM Bridge is on the internet, and your password has fewer than {rules.minLength} characters. Choose a longer one.
+        </p>
+      )}
       <form
         className="flex flex-col gap-4"
         onSubmit={(event) => {
@@ -696,12 +770,12 @@ function Password({ source, onLoggedOut }: { source: string | null; onLoggedOut:
         </Field>
         <Field data-invalid={Boolean(action.error)}>
           <FieldLabel htmlFor="new-password">New password</FieldLabel>
-          <Input id="new-password" className="h-9" type="password" autoComplete="new-password" minLength={8} value={password} onChange={(event) => setPassword(event.target.value)} />
-          <FieldDescription>At least 8 characters. Changing it logs out every browser.</FieldDescription>
+          <Input id="new-password" className="h-9" type="password" autoComplete="new-password" minLength={rules.minLength} value={password} onChange={(event) => setPassword(event.target.value)} />
+          <FieldDescription>At least {rules.minLength} characters. Changing it logs out every browser.</FieldDescription>
           {action.error && <FieldError>{action.error}</FieldError>}
         </Field>
         <div className="flex gap-2">
-          <Button type="submit" size="lg" className="px-4" disabled={action.busy || !current || password.length < 8}>
+          <Button type="submit" size="lg" className="px-4" disabled={action.busy || !current || password.length < rules.minLength}>
             Change password
           </Button>
           <Button type="button" variant="outline" size="lg" className="px-4" onClick={logOut}>

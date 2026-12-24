@@ -1,5 +1,7 @@
-// How `vmbridge opencode` shows a launch: a live step list in a terminal, one plain line per step anywhere else.
+// How `vmbridge opencode` and its like show a launch: a live step list in a terminal, with the prompt to write meanwhile
+// where the agent takes one, and one plain line per step anywhere else.
 import type { OpenCodeLaunchEvent } from "@vmbridge/contracts";
+import { Composer, type Draft } from "./composer.ts";
 
 export type Ready = Extract<OpenCodeLaunchEvent, { ready: unknown }>["ready"];
 export type Update = Extract<OpenCodeLaunchEvent, { step: string } | { detail: string } | { notice: string }>;
@@ -95,16 +97,34 @@ export function painter(depth: number) {
 
 export type Paint = ReturnType<typeof painter>;
 
+/** Text that came from a VM, such as a prompt or an error, may hold control characters, which would act on this terminal. */
+export const oneLine = (text: string) => text.replace(/\p{Cc}/gu, " ");
+
+const graphemes = new Intl.Segmenter();
+
+/** Text cut to `width` columns with an ellipsis. Emoji and many Asian letters take two. */
+export function cut(text: string, width: number) {
+  if (Bun.stringWidth(text) <= width) return text;
+  let room = width - 1;
+  let out = "";
+  for (const { segment } of graphemes.segment(text)) {
+    room -= Bun.stringWidth(segment);
+    if (room < 0) break;
+    out += segment;
+  }
+  return width > 0 ? `${out}…` : "";
+}
+
 /** Joins segments into one line no wider than `width`, cutting the text, never the colours, with an ellipsis. */
 export function line(segments: Segment[], width: number, paint: Paint) {
   let room = width;
   let out = "";
-  for (const [tone, text] of segments) {
+  for (const [tone, given] of segments) {
     if (room <= 0) break;
-    const chars = [...text];
-    const fits = chars.length <= room;
-    out += paint(tone, fits ? text : `${chars.slice(0, Math.max(0, room - 1)).join("")}…`);
-    room -= fits ? chars.length : room;
+    const text = oneLine(given);
+    const shown = cut(text, room);
+    out += paint(tone, shown);
+    room = shown === text ? room - Bun.stringWidth(text) : 0;
   }
   return out;
 }
@@ -190,21 +210,39 @@ export function summary(launch: Launch, ready: Ready, now: number, width: number
 export interface Output {
   isTTY?: boolean;
   columns?: number;
+  rows?: number;
   write(text: string): unknown;
   getColorDepth?(): number;
 }
 
+/** Where the prompt is typed. `process.stdin` in use; tests pass their own. */
+export type Input = Pick<NodeJS.ReadStream, "isTTY" | "setRawMode" | "resume" | "pause"> & {
+  on(event: "data", listener: (bytes: Buffer) => void): unknown;
+  off(event: "data", listener: (bytes: Buffer) => void): unknown;
+};
+
 export interface LaunchView {
   update(event: Update): void;
-  /** The launch failed. The caller prints why. */
+  /** The launch failed, or ended before the agent took the terminal. The caller prints why. Does nothing after `close`. */
   fail(): void;
   ready(ready: Ready): void;
+  /** Resolves once the agent can open with what the user wrote: a draft it cannot take is finished here first. */
+  written(): Promise<void>;
+  /** Gives the terminal to the agent, and answers what the user wrote. */
+  close(): Draft;
+  /** Resolves when the user leaves with Ctrl+C after `ready`. Before that, it ends this process. */
+  cancelled: Promise<void>;
 }
 
+/** Whether a prompt can be written while the agent gets ready: not at all, only a finished one, or a draft too. */
+export type Prompt = "none" | "finished" | "draft";
+
 /** A live view on a terminal, else plain lines as a log or CI keeps them. */
-export function launchView(out: Output, waiting: string[], now = () => Date.now()): LaunchView {
-  return out.isTTY ? liveView(out, waiting, now) : plainView(out, now);
+export function launchView(out: Output, waiting: string[], now = () => Date.now(), prompt: Prompt = "none", input: Input = process.stdin): LaunchView {
+  return out.isTTY ? liveView(out, waiting, now, input.isTTY ? prompt : "none", input) : plainView(out, now);
 }
+
+const noDraft: Draft = { text: "", cursor: 0, send: false, rest: "" };
 
 /** One line per step with whole seconds since the start, and no escape codes. Details are left out. */
 function plainView(out: Output, now: () => number): LaunchView {
@@ -212,14 +250,47 @@ function plainView(out: Output, now: () => number): LaunchView {
   const at = () => `${Math.round((now() - started) / 1000)}s`.padStart(4);
   return {
     update(event) {
-      if ("step" in event) out.write(`${at()}  ${event.step}\n`);
-      else if ("notice" in event) out.write(`${at()}  Note: ${event.notice}\n`);
+      if ("step" in event) out.write(`${at()}  ${oneLine(event.step)}\n`);
+      else if ("notice" in event) out.write(`${at()}  Note: ${oneLine(event.notice)}\n`);
     },
     fail() {},
     ready({ branch, base, vm }) {
-      out.write(`${at()}  Ready: ${branch}${base ? ` from ${base}` : ""} on ${vm}\n\n`);
+      out.write(`${at()}  Ready: ${oneLine(`${branch}${base ? ` from ${base}` : ""} on ${vm}`)}\n\n`);
     },
+    written: () => Promise.resolve(),
+    close: () => noDraft,
+    cancelled: new Promise(() => {}),
   };
+}
+
+/** The prompt's lines under the launch: what was typed, between two rules, and what Enter does. */
+export function promptFrame(composer: Composer, ready: boolean, width: number, paint: Paint) {
+  const inner = width - 1;
+  const { text, send } = composer.draft;
+  const { lines, cursor } = composer.lines(inner - 4);
+  const rule = paint("faint", "─".repeat(inner));
+  const rows = lines.map((shown, y) => {
+    const mark = y === 0 ? paint("primary", "❯ ") : "  ";
+    if (y !== cursor.y) return mark + shown;
+    if (!text) return `${mark}\x1b[7m \x1b[27m${paint("faint", "Write your prompt")}`;
+    const chars = [...new Intl.Segmenter().segment(shown)].map(({ segment }) => segment);
+    let x = 0;
+    const at = chars.findIndex((char) => (x += Bun.stringWidth(char)) > cursor.x);
+    const [before, on, after] = at < 0 ? [shown, " ", ""] : [chars.slice(0, at).join(""), chars[at], chars.slice(at + 1).join("")];
+    return `${mark}${before}\x1b[7m${on}\x1b[27m${after}`;
+  });
+  const hint = send
+    ? ready
+      ? "Sending"
+      : "Sends when ready. Type to change it."
+    : !text
+      ? ""
+      : !composer.takesDrafts && text.startsWith("/")
+        ? "Commands work once it opens. Ctrl+C clears this."
+        : ready
+          ? "Ready. Enter opens it and sends."
+          : "Enter sends it when ready.";
+  return ["", rule, ...rows, rule, line([[send ? "success" : "faint", `  ${hint}`]], inner, paint)];
 }
 
 const hideCursor = "\x1b[?25l";
@@ -228,38 +299,67 @@ const showCursor = "\x1b[?25h";
 const syncStart = "\x1b[?2026h";
 const syncEnd = "\x1b[?2026l";
 
+/** A paste comes as one, with its lines, rather than as keys. */
+const pasteOn = "\x1b[?2004h";
+const pasteOff = "\x1b[?2004l";
+
 /**
- * Redraws the launch in place ten times a second while a step runs. Each frame is written at once, over the last, and
- * no line is wider than the terminal, so a line never wraps and the count of lines to go back up stays right. The
- * cursor is hidden meanwhile and shown again however the launch ends, Ctrl+C included.
+ * Redraws the launch in place ten times a second while a step runs, and at once when the user types. Each frame is
+ * written at once, over the last, and no line is wider than the terminal, so a line never wraps and the count of lines
+ * to go back up stays right. The cursor is hidden meanwhile and shown again however the launch ends, Ctrl+C included.
  */
-function liveView(out: Output, waiting: string[], now: () => number): LaunchView {
+function liveView(out: Output, waiting: string[], now: () => number, prompt: Prompt, input: Input): LaunchView {
   const launch = new Launch(now(), waiting);
   const paint = painter(out.getColorDepth?.() ?? 1);
   const width = () => out.columns || 80;
   let drawn = 0;
+  /** What stays on screen, once the agent is ready. */
+  let result: string[] | null = null;
+  const written = Promise.withResolvers<void>();
+  const cancelled = Promise.withResolvers<void>();
 
   const draw = (lines: string[]) => {
     const up = drawn ? `\x1b[${drawn}F` : "";
     out.write(`${syncStart}${up}${lines.map((text) => `\x1b[2K${text}\n`).join("")}\x1b[J${syncEnd}`);
     drawn = lines.length;
   };
-  const tick = () => draw(frame(launch, now(), width(), paint));
-  const restore = () => out.write(showCursor);
+  const tick = () => {
+    draw([...(result ?? frame(launch, now(), width(), paint)), ...(composer ? promptFrame(composer, result !== null, width(), paint) : [])]);
+    if (result && (!composer || composer.settled)) written.resolve();
+  };
+  const restore = () => out.write(composer ? pasteOff + showCursor : showCursor);
   const interrupt = () => {
+    if (result) return cancelled.resolve();
+    draw(frame(launch, now(), width(), paint, true));
     stop();
     process.exit(130);
   };
+  const composer = prompt === "none" ? null : new Composer(prompt === "draft", { change: tick, cancel: interrupt });
+  const read = (bytes: Buffer) => composer?.read(bytes);
   const timer = setInterval(tick, 100);
+  let open = true;
   const stop = () => {
+    if (!open) return;
+    open = false;
     clearInterval(timer);
+    if (composer) {
+      input.off("data", read);
+      input.setRawMode(false);
+      input.pause();
+    }
     restore();
     process.off("exit", restore);
     process.off("SIGINT", interrupt);
   };
-  out.write(hideCursor);
+  out.write(composer ? hideCursor + pasteOn : hideCursor);
   process.on("exit", restore);
   process.on("SIGINT", interrupt);
+  if (composer) {
+    input.setRawMode(true);
+    input.on("data", read);
+    input.resume();
+  }
+  tick();
 
   return {
     update(event) {
@@ -267,15 +367,26 @@ function liveView(out: Output, waiting: string[], now: () => number): LaunchView
       tick();
     },
     fail() {
+      if (!open) return;
       launch.end(now(), true);
-      draw(frame(launch, now(), width(), paint, true));
+      const unsent = composer?.draft.text.trim();
+      // Written for nothing, unless it can be copied from here.
+      draw([...(result ?? frame(launch, now(), width(), paint, true)), ...(unsent ? ["", paint("muted", "  Your prompt was not sent:")] : [])]);
+      if (unsent) out.write(`${unsent}\n\n`);
       stop();
     },
     ready(ready) {
       launch.end(now());
-      // Clears the list so OpenCode's terminal app starts on a clean screen, leaving only the summary.
-      draw(summary(launch, ready, now(), width(), paint));
-      stop();
+      // Clears the list so the agent's app starts on a clean screen, leaving only the summary.
+      result = summary(launch, ready, now(), width(), paint);
+      tick();
     },
+    written: () => written.promise,
+    close() {
+      if (open) draw(result ?? []);
+      stop();
+      return composer?.draft ?? noDraft;
+    },
+    cancelled: cancelled.promise,
   };
 }

@@ -2,6 +2,7 @@ import type { ExecResult as BoxdExecResult, Machine, MachineCreateParams, Proxy,
 import { BoxdError, MachineFileNotFoundError } from "@boxd-sh/sdk/web";
 import { SandboxError, type ErrorCode } from "@opencoredev/sandbox-sdk";
 import type { CreateInput, ExecInput, ExecResult, FileInfo, Provider, SandboxInfo } from "@opencoredev/sandbox-sdk/provider";
+import { killTagged, quote } from "../vm/runtime.ts";
 import type { ProviderState } from "./types.ts";
 
 /**
@@ -29,8 +30,8 @@ export interface BoxdWebClient {
     delete(id: string): Promise<void>;
     waitUntilReady(id: string, params: { timeout: number }): Promise<MachineSummary>;
     exec(id: string, params: { command: string; timeout: number }): Promise<Pick<BoxdExecResult, "stdout" | "stderr" | "exitCode">>;
-    pause(id: string): Promise<unknown>;
-    resume(id: string): Promise<unknown>;
+    hibernate(id: string): Promise<void>;
+    wake(id: string): Promise<void>;
     setBotProtection(id: string, mode: "off"): Promise<void>;
     files: {
       upload(id: string, path: string, data: Uint8Array): Promise<number>;
@@ -57,7 +58,7 @@ export interface BoxdWebOptions {
   readyTimeoutMs?: number;
 }
 
-export type BoxdWebProvider = Provider<{ client: BoxdWebClient }, "pause" | "size" | "snapshot" | "snapshot-delete"> & {
+export type BoxdWebProvider = Provider<{ client: BoxdWebClient }, "size" | "snapshot" | "snapshot-delete"> & {
   /** Sleeping SDK machines, which `list` leaves out because reading their labels would wake them. */
   listSleeping(): Promise<{ id: string; state: ProviderState }[]>;
 };
@@ -79,8 +80,6 @@ const grpcCodes = new Map<number, ErrorCode>([
   [14, "unavailable"],
   [16, "auth"],
 ]);
-
-const quote = (value: string) => `'${value.replaceAll("'", `'\\''`)}'`;
 
 const fail = (message: string, code: ErrorCode, sandboxId?: string) => new SandboxError(message, { code, provider: "boxd", sandboxId });
 
@@ -259,10 +258,7 @@ export function boxdWeb(client: BoxdWebClient, options: BoxdWebOptions): BoxdWeb
       });
       const outcome = await Promise.race([running, aborted]);
       if (outcome === "aborted") {
-        // `[v]` keeps the pattern from matching this kill command itself. `timeout` leads the group, so the negative
-        // PID kills the command's children too. No `--`: dash, the usual Linux `sh`, takes it for a PID and kills nothing.
-        const pattern = quote(`[v]${tag.slice(1)}`);
-        await raw(id, `for p in $(pgrep -f ${pattern}); do kill -9 -"$p" 2>/dev/null; kill -9 "$p" 2>/dev/null; done; true`);
+        await raw(id, killTagged(tag));
         return { exitCode: null, timedOut: true };
       }
       ran = true;
@@ -297,7 +293,7 @@ export function boxdWeb(client: BoxdWebClient, options: BoxdWebOptions): BoxdWeb
   const provider: BoxdWebProvider = {
     name: "boxd",
     keyMode: "best-effort",
-    capabilities: new Set(["pause", "size", "snapshot", "snapshot-delete"] as const),
+    capabilities: new Set(["size", "snapshot", "snapshot-delete"] as const),
 
     create: (input) =>
       call(undefined, async () => {
@@ -385,9 +381,6 @@ export function boxdWeb(client: BoxdWebClient, options: BoxdWebOptions): BoxdWeb
       }),
 
     native: () => ({ client }),
-
-    pause: (id) => call(id, async () => void (await client.machines.pause(id))),
-    resume: (id) => call(id, async () => void (await client.machines.resume(id))),
 
     snapshot: (id, snapshotOptions) =>
       call(id, async () => {

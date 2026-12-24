@@ -25,3 +25,9 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+## Menu bar app
+
+The macOS menu bar app (`apps/menubar`) is built with Rune (https://github.com/anomalyco/rune, MIT, Copyright (c)
+Anomaly) and draws icons from Hugeicons (https://github.com/hugeicons/hugeicons-react, MIT). It bundles Mona Sans and
+Fragment Mono under the SIL Open Font License 1.1, whose texts are in `apps/menubar/assets/fonts`.

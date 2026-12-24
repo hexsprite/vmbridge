@@ -131,6 +131,8 @@ test("Daytona to an Authorization preview keeps provider, administrator and link
   for (const id of providerIds) expect(t.routes.supported(id)).toBeTrue();
   const access = "approval-required";
   const { url, ticket } = await t.routes.prepare("daytona", "superserve", environmentId, "real-code", access);
+  // From 32768 up, a connection in the VM may already use the port, and the link then cannot open.
+  expect(Number(new URL(url).port)).toBeLessThan(32_768);
   const post = (path: string, body: string, headers = {}) => fetch(url + path, { method: "POST", body, headers });
   expect((await post("/api/auth/pairing-token", "")).status).toBe(403);
   expect((await post("/mcp", "")).status).toBe(403);

@@ -17,13 +17,17 @@ export type SleepStyle = "pause" | "checkpoint";
 export interface SdkDriverOptions {
   id: ProviderId;
   provider: Provider;
-  /** A provider instance for one size, when the size is fixed per instance (Railway) or per template (E2B). */
-  sized?: (size: VmShape) => Provider | Promise<Provider>;
+  /** A provider instance for one size, when the size is fixed per instance (Railway) or per template (E2B). `from`: see `Driver.create`. */
+  sized?: (size: VmShape, from?: string) => Provider | Promise<Provider>;
   sleep: SleepStyle;
+  /** A snapshot holds files only, so a VM started from one still needs its size (ComputeSDK). */
+  sizeOnRestore?: boolean;
   /** Extra create options, such as a provider idle timeout used as a safety net. */
   create?: Partial<CreateOptions>;
   /** Lists sleeping sandboxes the SDK listing leaves out (boxd). */
   listSleeping?: () => Promise<{ id: string; state: ProviderState }[]>;
+  /** See `Driver.reachableHosts`. */
+  reachableHosts?: (sandboxId: string) => Promise<string[] | null>;
   /** Deletes a checkpoint or base snapshot where the SDK has no delete for this provider. */
   deleteCheckpoint?: (checkpoint: string) => Promise<void>;
 }
@@ -59,7 +63,7 @@ export function sdkDriver(options: SdkDriverOptions): Driver {
     connectSandbox(provider, sandboxId, { recoverSecrets: false });
 
   const create = async (input: CreateVm, from?: string): Promise<Box> => {
-    const sized = await options.sized?.(input.size);
+    const sized = await options.sized?.(input.size, from);
     input.signal?.throwIfAborted();
     return createSandbox(sized ?? provider, {
       ...options.create,
@@ -67,17 +71,20 @@ export function sdkDriver(options: SdkDriverOptions): Driver {
       key: from ? `${input.key}-${Date.now().toString(36)}` : input.key,
       // Providers whose image fixes the machine (Freestyle, Superserve) refuse any size, and a snapshot fixes it too.
       size:
-        from || sized || !provider.capabilities.has("size")
+        (from && !options.sizeOnRestore) || sized || !provider.capabilities.has("size")
           ? undefined
           : { cpu: input.size.vcpus, memoryMb: input.size.memoryGb * 1024, diskGb: input.size.diskGb },
       labels: input.labels,
       ports: input.ports,
+      // The SDK refuses this where it cannot be enforced, and deletes the VM when the provider does not confirm it.
+      network: input.hosts && { allow: input.hosts },
       from,
     });
   };
 
   return {
     id: options.id,
+    sdk: provider,
 
     async verify() {
       await listSandboxes(provider, { labels: { vmbridge: "verify" } });
@@ -89,6 +96,7 @@ export function sdkDriver(options: SdkDriverOptions): Driver {
 
     create,
     connect,
+    reachableHosts: options.reachableHosts,
 
     snapshot: provider.capabilities.has("snapshot")
       ? async (box) => {

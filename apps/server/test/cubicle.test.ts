@@ -4,6 +4,7 @@ import type { ExecInput, OutputChunk } from "@opencoredev/sandbox-sdk/provider";
 import { boxName, cubicleNative } from "../src/providers/cubicle-native.ts";
 import { providers } from "../src/providers/index.ts";
 import { sdkDriver } from "../src/providers/sdk.ts";
+import { isNoCapacity, isTakenBack } from "../src/providers/types.ts";
 
 interface Call {
   method: string;
@@ -14,7 +15,7 @@ interface Call {
 }
 
 /** `bytes` is a finished output stream. `open` is one that never ends, as a running command's does not. `after` holds the answer. */
-type Answer = { status?: number; json?: unknown; bytes?: string; open?: true; after?: Promise<void> };
+type Answer = { status?: number; headers?: Record<string, string>; json?: unknown; bytes?: string; open?: true; after?: Promise<void> };
 
 /** A fake Cubicle API: `route` answers each call, and every call is recorded. */
 function fakeCubicle(route: (call: Call) => Answer, key = () => "cbk_secret", idleMs?: number) {
@@ -32,7 +33,7 @@ function fakeCubicle(route: (call: Call) => Answer, key = () => "cbk_secret", id
     }
     if (answer.bytes !== undefined) return new Response(answer.bytes, { status: 200, headers: { "content-type": "application/octet-stream" } });
     if (answer.status === 204) return new Response(null, { status: 204 });
-    return Response.json(answer.json ?? {}, { status: answer.status ?? 200 });
+    return Response.json(answer.json ?? {}, { status: answer.status ?? 200, headers: answer.headers });
   };
   return { calls, provider: cubicleNative(key, fetch, idleMs) };
 }
@@ -109,6 +110,20 @@ describe("Cubicle Boxes", () => {
     const states = ["running", "starting", "paused", "pausing", "unknown", "failed"];
     const { provider } = fakeCubicle(() => ({ json: { items: states.map((state, index) => ({ ...box(state), id: `box-${index}` })), next: null } }));
     expect((await provider.list({})).map((info) => info.state)).toEqual(["running", "paused", "paused", "paused", "paused", "stopped"]);
+  });
+
+  test("no room to start a paused Box, or to make a new one, is no capacity, which VM Bridge keeps trying", async () => {
+    // Longer than the SDK sleeps between its own tries, so it hands the refusal on at once.
+    const full = { ...refused(503, "capacity"), headers: { "retry-after": "120" } };
+    const { provider } = fakeCubicle((call) => (call.method === "POST" ? full : { json: call.path === "/boxes" ? { items: [], next: null } : box("paused") }));
+    const driver = sdkDriver({ id: "cubicle", provider, sleep: "pause" });
+    const vm = { key: "vm-1", size: providers.cubicle.sizes[1]!, labels: { vmbridge: "b1" }, ports: [3773] };
+    for (const refusal of [driver.wake({ ...vm, sandboxId: "box-1", checkpoint: null }), driver.create(vm)]) {
+      const error = await refusal.catch((cause: unknown) => cause);
+      expect(isNoCapacity(error)).toBe(true);
+      expect(isTakenBack(error)).toBe(false);
+      expect((error as SandboxError).message).toContain("Cubicle has no room for this VM right now.");
+    }
   });
 
   test("a Box that is being deleted is gone", async () => {

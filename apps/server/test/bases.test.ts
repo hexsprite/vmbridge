@@ -5,6 +5,7 @@ import { openSocket } from "../src/bun/socket.ts";
 import { openDatabase } from "../src/bun/sqlite.ts";
 import { Fleet, SettingUp } from "../src/fleet.ts";
 import type { Box, Driver } from "../src/providers/index.ts";
+import type { CreateVm } from "../src/providers/types.ts";
 import { Secrets, Settings } from "../src/settings.ts";
 import { Skills } from "../src/skills.ts";
 import { Store } from "../src/store.ts";
@@ -51,7 +52,7 @@ function fakeBox(id: string) {
   const ok = (stdout = "") => ({ ok: true, exitCode: 0, stdout, stderr: "", output: stdout });
   return {
     id,
-    run: async (command: string) => (command.includes("well-known") ? ok(JSON.stringify({ orchestrationProtocolVersion: 2 })) : ok()),
+    run: async (command: string) => (command.includes("well-known") ? ok(`t3 ${btoa(JSON.stringify({ orchestrationProtocolVersion: 2 }))}`) : ok()),
     files: { write: async () => {}, read: async (path: string) => (path.includes("/t3-session-") ? "token" : Promise.reject(new Error("No such file."))) },
     process: () => ({ stop: async () => {} }),
   } as unknown as Box;
@@ -461,6 +462,47 @@ describe("setting up a provider", () => {
     expect(fleet.setup("boxd")).toEqual({ state: "ready", updatingSince: null });
   });
 
+  test("a new region replaces the snapshot of every size, and no VM starts from the old region's meanwhile", async () => {
+    const { fleet, store, events } = setup();
+    store.saveBase("boxd", "2x8", { snapshot: "old", stamp, createdAt: Date.now() });
+    store.saveBase("boxd", "4x16", { snapshot: "old-large", stamp, createdAt: Date.now() });
+    fleet.bases.move("boxd");
+    fleet.prepareBase("boxd", true);
+    expect(fleet.setup("boxd").state).toBe("building");
+    await expect(fleet.create()).rejects.toThrow(SettingUp);
+    await fleet.bases.settled();
+    expect(events).toEqual(expect.arrayContaining(["delete old", "delete old-large"]));
+
+    events.length = 0;
+    await fleet.create();
+    expect(events).toEqual([expect.stringMatching(/^create sb\d+ from snap1$/)]);
+    // Another size has none until a VM needs it.
+    expect(store.base("boxd", "4x16")?.snapshot).toBeNull();
+  });
+
+  test("a build under way in the old region is never used, however late it ends", async () => {
+    const { fleet, store, driver, events } = setup();
+    let release = () => {};
+    const held = new Promise<void>((resolve) => (release = resolve));
+    const snapshot = driver.snapshot;
+    driver.snapshot = async (box) => (await held, snapshot(box));
+    fleet.prepareBase("boxd");
+    await until(() => Boolean(store.base("boxd", "2x8")?.builder));
+    const builder = store.base("boxd", "2x8")!.builder!;
+
+    driver.snapshot = snapshot;
+    fleet.bases.move("boxd");
+    fleet.prepareBase("boxd", true);
+    await fleet.bases.settled();
+    expect(events).toContain(`destroy ${builder}`);
+    expect(store.base("boxd", "2x8")).toMatchObject({ snapshot: "snap1", builder: null });
+
+    release();
+    await until(() => store.retiredSnapshots("boxd").includes("snap2"));
+    expect(store.base("boxd", "2x8")?.snapshot).toBe("snap1");
+    expect(fleet.setup("boxd")).toEqual({ state: "ready", updatingSince: null });
+  });
+
   test("removing a provider does not wait for a build that was given up", async () => {
     const { fleet, store, settings, driver } = setup();
     driver.snapshot = () => new Promise<string>(() => {});
@@ -563,6 +605,38 @@ describe("a repository's own snapshot", () => {
     expect(seen.flatMap((program, index) => (program.includes("ghp_secret") ? [index] : []))).toEqual([clone]);
     expect(seen.findIndex((program) => program.includes("echo started"))).toBeLessThan(clone);
     expect(own(context.store)?.snapshot).toBe("snap1");
+  });
+
+  test("of a repository kept separate without the GitHub token is made without it, and never from one made with it", async () => {
+    const context = opened();
+    const { fleet, store, settings, secrets, events } = context;
+    const seen = programs(context);
+    secrets.set("github.token", "ghp_secret");
+    context.setScript("install meteor");
+    await context.prepare();
+    expect(own(store)?.snapshot).toBe("snap1");
+
+    const separate = (github: boolean) => settings.set("repoRules", [{ ...rule("install meteor")[0]!, separate: { github, agent: null } }]);
+    separate(false);
+    seen.length = 0;
+    events.length = 0;
+    // Until its own is ready, it starts from the one that holds nothing of anyone.
+    await fleet.create({ init: fleet.initScript(url)!, url });
+    expect(events[0]).toBe("create sb2 from plain");
+    await context.prepare();
+    expect(seen.some((program) => program.includes("clone --quiet"))).toBe(true);
+    expect(seen.join()).not.toContain("ghp_secret");
+    // The one made with it is deleted.
+    await until(() => own(store) === null);
+    events.length = 0;
+    await fleet.create({ init: fleet.initScript(url)!, url });
+    expect(events).toEqual(["create sb4 from snap2"]);
+
+    // Allowed the token, it is as any other again.
+    separate(true);
+    seen.length = 0;
+    await context.prepare();
+    expect(seen.join()).toContain("ghp_secret");
   });
 
   test("still holds the tools when the repository cannot be cloned, and the logs say why", async () => {
@@ -670,6 +744,25 @@ describe("a repository's own snapshot", () => {
     expect(events.filter((event) => event.startsWith("snapshot"))).toEqual(["snapshot sb2 as snap1"]);
     expect(events).toContain("destroy sb1");
     expect(fleet.repoSetups()[0]?.snapshot).toEqual({ state: "ready", updatingSince: null });
+  });
+
+  test("with limited internet access, the VM it is built on is limited too, and one that cannot be makes none", async () => {
+    const { fleet, store, settings, driver, prepare } = opened();
+    const asked: (string[] | undefined)[] = [];
+    const create = driver.create;
+    driver.create = async (input, from) => (asked.push((input as CreateVm).hosts), create(input, from));
+    const limited = { ...rule("install meteor")[0]!, limitInternet: { hosts: ["api.example.com"] } };
+    settings.set("repoRules", [limited]);
+    await prepare();
+    expect(asked).toHaveLength(1);
+    expect(asked[0]).toContain("api.example.com");
+    expect(own(store)?.snapshot).toBe("snap1");
+
+    settings.set("providers", ["boxd", "daytona"]);
+    settings.set("repoRules", [{ ...limited, provider: "daytona" }]);
+    await prepare();
+    expect(asked).toHaveLength(1);
+    expect(fleet.repoSetups()[0]?.snapshot).toEqual({ state: "failed", reason: "Daytona cannot limit internet access." });
   });
 
   test("a script saved before the repository is opened gets its snapshot too, and keeps it", async () => {

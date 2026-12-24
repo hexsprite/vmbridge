@@ -71,5 +71,14 @@ jobs:
           healthy
           test -n "$(login ci-changed-password)"
           test "$(api login -o /dev/null -w '%{http_code}' --data '{"key":"ci-dashboard-password"}')" = 401
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: package.json
+      - run: bun install --frozen-lockfile
+      # Docker is a VM provider too: makes, uses, sleeps, wakes and deletes real containers.
+      - name: Run VMs in Docker
+        run: bun test --timeout 300000 ./apps/server/test/docker-live.test.ts
+        env:
+          VMBRIDGE_TEST_DOCKER: 1
       - if: always()
         run: docker logs vmbridge

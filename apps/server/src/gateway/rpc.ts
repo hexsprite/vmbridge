@@ -1,3 +1,4 @@
+import type { DeviceAccess } from "@vmbridge/contracts";
 import type { Traffic } from "../traffic.ts";
 import { message, NoProvider } from "../fleet.ts";
 import { primaryVm } from "../store.ts";
@@ -9,9 +10,11 @@ import { AgentTools } from "./agent-tools.ts";
 import { heldAssetUrl, relayedAssetUrl } from "./attachments.ts";
 import { refusal } from "./capabilities.ts";
 import type { Clones } from "./clones.ts";
+import { DeviceFence, isLimited, NotAllowed } from "./device-access.ts";
 import type { FileTrees } from "./files.ts";
 import { threadStamp } from "./saved.ts";
 import { SavedThreadSearch, type SavedThread } from "./search.ts";
+import { shellChanges } from "./shell-changes.ts";
 import { SavedThreadFind } from "./find.ts";
 import { isHeldCommand } from "./held.ts";
 import type { Terminals } from "./terminals.ts";
@@ -24,11 +27,13 @@ import { projectForPath, projectRoot, vmForPath } from "./paths.ts";
 import { PreviewTabs, type Visit } from "./preview-tabs.ts";
 import { tunnelScope } from "./preview.ts";
 import { githubName, githubRepository, type RemoteBranches } from "./repos.ts";
-import { str, threadsOf, type Projection, type Row, type Wire } from "./types.ts";
+import { str, threadsOf, type Projection, type Row, type Shell, type Wire } from "./types.ts";
 
 /** One connected T3 client socket. */
 export interface RpcClient {
   readonly clientId: string;
+  /** What the device may do. Everything when absent. */
+  readonly access?: DeviceAccess;
   send(frame: Wire): void;
   /** False once the socket closed or the device lost its access. */
   open(): boolean;
@@ -63,6 +68,9 @@ const tagged = (requestId: RequestId, error: Wire) => ({
 /** Stream values that go to many clients alike, with their text once a first client was sent one. See `frameText`. */
 const sharedValues = new WeakMap<object, string | undefined>();
 
+/** The least time between two sends of the merged shell, as on the dashboard: working agents change it many times a second. */
+export const shellEveryMs = 500;
+
 /** The shell stream's snapshot of each merged shell, one value for every client following it. */
 const shellSnapshots = new WeakMap<object, Wire>();
 
@@ -82,7 +90,30 @@ export function frameText(frame: Wire): string {
   return `{"_tag":"Chunk","requestId":${JSON.stringify(frame.requestId)},"values":[${text}]}`;
 }
 
-type StreamEvent = "shell" | "config" | "scheduledTasks" | "clones";
+/** T3's error for a request its session lacks the scope for. */
+const notAllowed = (error: NotAllowed, access?: DeviceAccess) => {
+  const scope = access?.level === "view" ? "orchestration:operate" : "orchestration:read";
+  return { _tag: "EnvironmentAuthorizationError", message: error.message, requiredScope: scope, requiredPermission: scope };
+};
+
+/** A client whose answers go through `answer`. A stream's value it gives nothing for is not sent. */
+function narrowed(client: RpcClient, answer: (value: unknown) => unknown): RpcClient {
+  return {
+    clientId: client.clientId,
+    access: client.access,
+    cancels: client.cancels,
+    open: () => client.open(),
+    send(frame) {
+      const exit = frame.exit as Wire | undefined;
+      if (frame._tag === "Exit" && exit?._tag === "Success") return client.send({ ...frame, exit: { ...exit, value: answer(exit.value) } });
+      if (frame._tag !== "Chunk") return client.send(frame);
+      const values = ((frame.values ?? []) as unknown[]).map(answer).filter((value) => value !== undefined);
+      if (values.length) client.send({ ...frame, values });
+    },
+  };
+}
+
+type StreamEvent = "config" | "scheduledTasks" | "clones";
 
 type SearchMatch = Wire & { threadId: string; source?: string; quality?: number; messageCreatedAt?: string | null };
 
@@ -95,11 +126,20 @@ interface PullRequestList {
   nextCursors: Record<string, string>;
 }
 
+interface IssueList {
+  viewers: Record<string, string>;
+  trackers: (Wire & { host: string; projectCount: number; configured: boolean; detail: string | null })[];
+  entries: (Wire & { projectId: string; createdAt: string; updatedAt: string })[];
+  errors: Wire[];
+  nextCursors: Record<string, string>;
+  scopes?: Wire[];
+}
+
 /**
  * Requests T3 clients may forward to a VM. Anything else is refused rather than guessed at.
  */
 const forwardable =
-  /^(orchestration\.|projects\.|vcs\.|sourceControl\.|git\.|review\.|filesystem\.|pullRequests\.|server\.(getProvider|refreshProvider)|threads\.moveWorkspace$|workspace\.(listFolders|scanFolders|taskFolder|addTaskFolderRepository|layoutCommands|approveLayoutCommands)$)/;
+  /^(orchestration\.|projects\.|vcs\.|sourceControl\.|git\.|review\.|filesystem\.|pullRequests\.|issues\.|server\.(getProvider|refreshProvider)|threads\.moveWorkspace$|workspace\.(listFolders|scanFolders|taskFolder|addTaskFolderRepository|layoutCommands|approveLayoutCommands)$)/;
 /**
  * Reads for one pull request's page. Opening it is as deliberate as opening a thread, so these wake the project's
  * VM, which reads the host for them, instead of failing while it sleeps.
@@ -114,9 +154,24 @@ export const pullRequestPage = new Set([
   "pullRequests.threadComments",
   "pullRequests.diffFileContents",
 ]);
+/**
+ * Whether an issue read wakes its project's VM: older comments and a new issue's templates, which T3 only reads as
+ * someone asks for them, and an issue they refresh. T3 also reads `issues.detail` for every thread with a linked issue
+ * its sidebar shows, so on its own that must not wake a VM.
+ */
+const wakesForIssue = (tag: string, payload: Wire) =>
+  tag === "issues.comments" || tag === "issues.templates" || (tag === "issues.detail" && payload.refresh === true);
 const mutation =
   /\.(create|write|mutate|switch|remove|stop|forceStop|pull$|runStackedAction$|preparePullRequestThread$|publishRepository$|ensureScratch$|moveWorkspace$|addTaskFolderRepository$|approveLayoutCommands$)/i;
-const scheduleMutations = new Set(["scheduledTasks.upsert", "scheduledTasks.setEnabled", "scheduledTasks.delete", "scheduledTasks.runNow"]);
+const scheduleMutations = new Set([
+  "scheduledTasks.upsert",
+  "scheduledTasks.setEnabled",
+  "scheduledTasks.delete",
+  "scheduledTasks.runNow",
+  "scheduledTasks.rotateWebhookToken",
+]);
+/** A webhook automation's recent requests, which only its VM's T3 has. Someone opened them, so these wake the VM too. */
+const webhookLog = new Set(["scheduledTasks.listWebhookDeliveries", "scheduledTasks.getWebhookDelivery"]);
 /**
  * Changes a user makes on purpose to what a VM already holds, such as a review on a pull request or a new repository
  * in a checkout. They wake the VM and hold it awake until answered, as other changes do, but never place a project.
@@ -134,17 +189,31 @@ const intentionalWrites = new Set([
   "pullRequests.requestReviewers",
   "pullRequests.setLabels",
   "pullRequests.generateReviewGuide",
+  "issues.create",
+  "issues.comment",
+  "issues.updateComment",
+  "issues.deleteComment",
+  "issues.update",
+  "issues.setState",
+  "issues.react",
   "vcs.init",
 ]);
 /** The most of a finished command's output T3 sends, from the end, as `CommandOutputHub` does. */
 const commandOutputChars = 256 * 1024;
 
-/** The pull requests a thread links that T3 counts as linked: none for a side chat, and none dismissed from a stack. */
-const visibleLinks = (thread: Wire) =>
-  (thread.lineage as Wire | undefined)?.sideChat === true || !Array.isArray(thread.pullRequests)
+/** The pull requests or issues a thread links that T3 counts as linked: none for a side chat, and none dismissed from a stack. */
+const visibleLinks = (thread: Wire, kind: "pullRequests" | "issues") =>
+  (thread.lineage as Wire | undefined)?.sideChat === true || !Array.isArray(thread[kind])
     ? []
-    : (thread.pullRequests as Wire[]).filter((link) => link.source !== "stack-dismissed");
+    : (thread[kind] as Wire[]).filter((link) => link.source !== "stack-dismissed");
+/** Text as T3 compares it in a link: its letter case and the spaces around it do not count. */
+const folded = (value: unknown) => str(value)?.trim().toLowerCase();
 const settled = (thread: Wire) => thread.settledAt != null || thread.settledOverride === "settled";
+
+/** A project a list leaves out, and why. */
+const unlisted = (project: Row, message: string) => ({ projectId: project.id, projectTitle: str(project.title) || "Project", message });
+const notAwake = ({ project, vmId }: { project: Row; vmId: string | null }) =>
+  unlisted(project, vmId ? "Its VM is asleep. Sending a message in one of its threads wakes it." : "This project is not on a VM yet.");
 
 interface Card {
   /** T3's tagged error for the answer. VM Bridge sends it with `not_found`, and with `agent_stopped` when not `wakes`. */
@@ -171,6 +240,7 @@ export class Rpc {
   /** Servers listening on awake VMs, which preview tabs and the desktop app's loopback tunnel reach. */
   readonly localServers: LocalServers;
   readonly previews: PreviewTabs;
+  readonly fence: DeviceFence;
   /**
    * The thread each device session (`clientId`) last sent a `thread.visit` for, which its uploads most likely go to.
    * By session, not socket: the gateway gives every frame its own `RpcClient`.
@@ -181,6 +251,14 @@ export class Rpc {
   /** Message search and find in threads saved from VMs that are not connected. */
   private readonly savedSearch: SavedThreadSearch;
   private readonly savedFind = new SavedThreadFind();
+  /** Sends the merged shell to each client following it. */
+  private readonly shellFollowers = new Set<() => void>();
+  /** Runs from a send of the merged shell until the next may go out. */
+  private shellPause?: ReturnType<typeof setTimeout>;
+  /** The merged shell changed during the pause. */
+  private shellDue = false;
+  /** What changed since a merged shell clients were sent, up to `to`. Worked out once for all that hold the same one. */
+  private readonly shellSteps = new WeakMap<Shell, { to: Shell; changes: Wire[] | undefined }>();
 
   constructor(
     private readonly hub: Hub,
@@ -194,6 +272,7 @@ export class Rpc {
     terminals?: Terminals,
     peers?: PeerRoutes,
   ) {
+    this.fence = new DeviceFence(hub);
     this.savedSearch = new SavedThreadSearch((threadId, vmId) => hub.store.projection<Projection>(threadId, vmId));
     const handoffs = new ThreadHandoffs(hub);
     const mcp = new McpGateway(hub);
@@ -228,7 +307,7 @@ export class Rpc {
       "server.refreshProviders": async (call) => this.reply(call, { providers: await hub.refreshAgents(call.payload) }),
       "server.updateProvider": async (call) => this.reply(call, { providers: await hub.updateAgent(call.payload) }),
       subscribeServerConfig: (call) => this.serverConfig(call),
-      "orchestration.subscribeShell": (call) => this.stream(call, "shell", () => this.shellSnapshot()),
+      "orchestration.subscribeShell": (call) => this.followShell(call),
       "scheduledTasks.subscribe": (call) => this.stream(call, "scheduledTasks", () => hub.scheduledTasks()),
       subscribeProjectClones: (call) => this.stream(call, "clones", () => clones.list()),
       "projectClone.start": (call) => {
@@ -265,7 +344,17 @@ export class Rpc {
       },
       "pullRequests.subscribeRefreshes": (call) => this.refreshes(call),
       "pullRequests.subscribeLinkedThreadRefreshes": (call) => this.linkedThreadRefreshes(call),
-      "pullRequests.linkedThreads": (call) => this.linkedThreads(call),
+      "pullRequests.linkedThreads": (call) => {
+        const { host, repository, number } = call.payload;
+        return this.linkedThreads(call, "pullRequests", (link) =>
+          link.number === number && folded(link.repository) === folded(repository) && (host === undefined || folded(link.host) === folded(host)),
+        );
+      },
+      "issues.list": (call) => this.issueList(call),
+      "issues.linkedThreads": (call) =>
+        this.linkedThreads(call, "issues", (link) => ["tracker", "host", "scope", "key"].every((part) => folded(link[part]) === folded(call.payload[part]))),
+      // Trackers with a sign-in of their own, such as Linear, connect to one T3 server, which VM Bridge does not pass on.
+      "issueTrackers.list": (call) => this.reply(call, { trackers: [], bindings: {} }),
       "pullRequests.listStats": (call) => this.pullRequestStats(call),
       "pullRequests.filterOptions": (call) => this.filterOptions(call),
       "pullRequests.routingIdentity": (call) => this.routingIdentity(call),
@@ -374,10 +463,15 @@ export class Rpc {
     if (frame._tag !== "Request" || !["string", "number"].includes(typeof frame.id) || typeof frame.tag !== "string") {
       throw new Error("Invalid RPC frame.");
     }
-    const call: Call = { id: frame.id as RequestId, tag: frame.tag, payload: (frame.payload ?? {}) as Wire, client };
+    let call: Call = { id: frame.id as RequestId, tag: frame.tag, payload: (frame.payload ?? {}) as Wire, client };
     const started = performance.now();
     const local = this.local[call.tag];
     try {
+      if (client.access && isLimited(client.access)) {
+        const admitted = await this.admit(call, client.access);
+        if (!admitted) return;
+        call = admitted;
+      }
       if (!local) return await this.forward(call);
       const read = call.tag === "preview.list" || call.tag === "subscribePreviewEvents" || call.tag === "subscribeDiscoveredLocalServers";
       if (call.tag.startsWith("preview.") || read) {
@@ -407,7 +501,30 @@ export class Rpc {
       if (call.tag === "orchestration.launchThread" && typeof call.payload.threadId === "string") {
         this.hub.reportSetup(call.payload.threadId, message(error), "failed");
       }
+      if (error instanceof NotAllowed) return client.send(tagged(call.id, notAllowed(error, client.access)));
       this.fail(call, error);
+    }
+  }
+
+  /**
+   * A limited device's request as it may go on, its answers narrowed to what the device may see. Throws `NotAllowed`
+   * for one it may not make, and gives null when it left or took the request back meanwhile.
+   */
+  private async admit(call: Call, access: DeviceAccess): Promise<Call | null> {
+    const { client } = call;
+    const id = String(call.id);
+    const waiting = new AbortController();
+    const interrupt = () => waiting.abort();
+    client.cancels.set(id, interrupt);
+    try {
+      const { payload, answer } = await this.fence.admit({ clientId: client.clientId, access }, call.tag, call.payload, waiting.signal);
+      if (waiting.signal.aborted || !client.open()) return null;
+      return { ...call, payload, client: answer ? narrowed(client, answer) : client };
+    } catch (error) {
+      if (waiting.signal.aborted) return null;
+      throw error;
+    } finally {
+      if (client.cancels.get(id) === interrupt) client.cancels.delete(id);
     }
   }
 
@@ -430,6 +547,8 @@ export class Rpc {
       client.send(tagged(id, { _tag: "ScheduledTaskError", message: text, ...(typeof payload.id === "string" ? { taskId: payload.id } : {}) }));
     } else if (tag.startsWith("pullRequests.")) {
       client.send(tagged(id, { _tag: "PullRequestOperationError", operation: tag.slice("pullRequests.".length), detail: text }));
+    } else if (tag.startsWith("issues.")) {
+      client.send(tagged(id, { _tag: "IssueOperationError", operation: tag.slice("issues.".length), detail: text }));
     } else if (tag === "orchestration.subscribeCommandOutput" && typeof payload.threadId === "string") {
       client.send(tagged(id, { _tag: "OrchestrationV2CommandOutputError", threadId: payload.threadId, message: text }));
     } else if (tag === "orchestration.forceStopThread" && typeof payload.threadId === "string") {
@@ -452,6 +571,66 @@ export class Rpc {
       sharedValues.set(value, undefined);
     }
     return value;
+  }
+
+  /**
+   * Sends the merged shell to every client following it: at once, or with what else changes until the pause after the
+   * last send is over. All in one go, so it is built and made text once for them all.
+   */
+  private readonly sendShell = () => {
+    if (this.shellPause) {
+      this.shellDue = true;
+      return;
+    }
+    if (!this.shellFollowers.size) return;
+    for (const send of this.shellFollowers) send();
+    this.shellPause = setTimeout(() => {
+      this.shellPause = undefined;
+      if (!this.shellDue) return;
+      this.shellDue = false;
+      this.sendShell();
+    }, shellEveryMs);
+  };
+
+  private changesSince(from: Shell) {
+    const to = this.hub.shell();
+    let step = this.shellSteps.get(from);
+    if (step?.to !== to) {
+      step = { to, changes: shellChanges(from, to) };
+      this.shellSteps.set(from, step);
+    }
+    return step;
+  }
+
+  /** Sends the merged shell now, then what changes in it (see `sendShell`), until the client interrupts. */
+  private followShell(call: Call) {
+    const id = String(call.id);
+    const first = this.shellSnapshot();
+    let sent = this.hub.shell();
+    // One thread's change can be that it left the device's projects, and a change it may not see still moves the sequence.
+    const whole = Boolean(call.client.access?.projects);
+    const stop = () => {
+      this.shellFollowers.delete(send);
+      if (!this.shellFollowers.size) this.hub.off("shell", this.sendShell);
+    };
+    const send = () => {
+      try {
+        const { to, changes } = this.changesSince(sent);
+        sent = to;
+        if (!changes || whole || (changes[0]?.kind === "cursor" && call.payload.acceptShellDeltas !== true)) this.chunk(call, this.shellSnapshot());
+        else if (changes.length) call.client.send({ _tag: "Chunk", requestId: call.id, values: changes });
+      } catch (error) {
+        // End this stream, not the send to the other clients.
+        stop();
+        call.client.cancels.delete(id);
+        this.fail(call, error);
+      }
+    };
+    if (!this.shellFollowers.size) this.hub.on("shell", this.sendShell);
+    this.shellFollowers.add(send);
+    call.client.cancels.set(id, stop);
+    this.chunk(call, first);
+    if (call.payload.requestCompletionMarker) this.chunk(call, { kind: "synchronized" });
   }
 
   /** Sends `value()` now and again on every `event`, until the client interrupts. */
@@ -623,7 +802,9 @@ export class Rpc {
     const project = projectForPath(cwd, this.hub.projects());
     if (project) {
       const primary = primaryVm(project);
-      if (primary?.checkoutPath && this.hub.fleet.backend(primary.vmId)) return undefined;
+      // While its other branches are still being fetched, only the remote can list them.
+      const listing = call.tag === "vcs.listRefs" && primary?.checkoutPath && this.hub.fleet.partialClone(primary.vmId, primary.checkoutPath);
+      if (primary?.checkoutPath && this.hub.fleet.backend(primary.vmId) && !listing) return undefined;
       return { project, cwd, branch: project.branch };
     }
     const vmId = vmForPath(cwd);
@@ -886,8 +1067,8 @@ export class Rpc {
   }
 
   /**
-   * Changes to `pullRequests.linkedThreads` answers on every VM, as one count: each awake VM's own signals, and any
-   * change in the merged shell to which threads link which pull requests, or to their titles, projects, archiving and
+   * Changes to `linkedThreads` answers on every VM, as one count: each awake VM's own signals, and any change in the
+   * merged shell to which threads link which pull requests or issues, or to their titles, projects, archiving and
    * settling. The shell covers sleeping VMs, whose threads `linkedThreads` reads there, and VMs whose T3 sends none.
    */
   private linkedThreadRefreshes(call: Call) {
@@ -896,7 +1077,7 @@ export class Rpc {
     const links = () =>
       JSON.stringify(
         threadsOf(this.hub.shell()).flatMap((thread) => {
-          const linked = visibleLinks(thread);
+          const linked = [...visibleLinks(thread, "pullRequests"), ...visibleLinks(thread, "issues")];
           return linked.length ? [[thread.id, linked, thread.title, thread.projectId, thread.archivedAt ?? null, settled(thread)]] : [];
         }),
       );
@@ -918,11 +1099,11 @@ export class Rpc {
   }
 
   /**
-   * The threads on every VM that link a pull request, as T3 orders them: the most recently updated first. Each awake
-   * VM answers for its own threads, as T3 matches links. A sleeping VM's, or one whose T3 failed, come from its shell,
-   * matched by host (when the client names one), repository and number.
+   * The threads on every VM that link a pull request or issue, as T3 orders them: the most recently updated first. Each
+   * awake VM answers for its own threads, as T3 matches links. A sleeping VM's, or one whose T3 failed, come from its
+   * shell, for the links that `matches`.
    */
-  private async linkedThreads(call: Call) {
+  private async linkedThreads(call: Call, kind: "pullRequests" | "issues", matches: (link: Wire) => boolean) {
     const answers = await this.awakeAnswers<{ threads?: Row[] }>(call.tag, () => call.payload);
     const answered = new Set<string>();
     const threads: Row[] = [];
@@ -931,19 +1112,11 @@ export class Rpc {
       answered.add(vmId);
       threads.push(...(value.threads ?? []).filter((thread) => this.hub.store.threadVm(thread.id) === vmId));
     }
-    const host = str(call.payload.host)?.toLowerCase();
-    const repository = str(call.payload.repository)?.toLowerCase();
     const rows = threadsOf(this.hub.shell());
     for (const row of rows) {
       const vmId = this.hub.store.threadVm(row.id);
       if (!vmId || answered.has(vmId)) continue;
-      const matches = visibleLinks(row).some(
-        (link) =>
-          link.number === call.payload.number &&
-          str(link.repository)?.toLowerCase() === repository &&
-          (host === undefined || str(link.host)?.toLowerCase() === host),
-      );
-      if (matches) threads.push({ id: row.id, projectId: row.projectId, title: row.title, archivedAt: row.archivedAt ?? null, settled: settled(row) });
+      if (visibleLinks(row, kind).some(matches)) threads.push({ id: row.id, projectId: row.projectId, title: row.title, archivedAt: row.archivedAt ?? null, settled: settled(row) });
     }
     const updatedAt = new Map(rows.map((row) => [row.id, str(row.updatedAt) ?? ""]));
     threads.sort((left, right) => (updatedAt.get(right.id) ?? "").localeCompare(updatedAt.get(left.id) ?? "") || left.id.localeCompare(right.id));
@@ -1056,15 +1229,16 @@ export class Rpc {
   private async answerCard(call: Call, card: Card) {
     const { client } = call;
     const vmId = this.hub.store.threadVm(String(call.payload.threadId));
-    const state = vmId ? this.hub.store.vm(vmId)?.state : undefined;
-    if (!vmId || !state || state === "gone") return client.send(tagged(call.id, { _tag: card.error, reason: "not_found" }));
+    const vm = vmId ? this.hub.store.vm(vmId) : undefined;
+    const state = vm?.state;
+    if (!vmId || !vm || state === "gone") return client.send(tagged(call.id, { _tag: card.error, reason: "not_found" }));
     let backend = this.hub.fleet.backend(vmId);
     if (!backend && !card.wakes) {
       if (state === "ready" || state === "busy") throw new Error("This thread's VM is reconnecting. Try again in a moment.");
       return client.send(tagged(call.id, { _tag: card.error, reason: "agent_stopped" }));
     }
     // Not while wakes are refused, such as for a spent budget: the answer then fails with the reason.
-    const early = !backend && (state === "sleeping" || state === "starting") && this.hub.fleet.refusal() === null;
+    const early = !backend && (state === "sleeping" || state === "starting") && this.hub.fleet.refusal(vm.provider) === null;
     if (early) {
       call.forwarded = true;
       this.reply(call, null);
@@ -1137,7 +1311,8 @@ export class Rpc {
         if (tag === "preview.close" || tag === "preview.reportStatus") return this.reply(call, null);
         throw new Error("This VM is asleep. Sending a message wakes it.");
       }
-      if (tag === "preview.open" && typeof payload.url === "string" && payload.runtime === "server") {
+      // Another VM's server is not one a device for some projects can be shown to be allowed.
+      if (tag === "preview.open" && typeof payload.url === "string" && payload.runtime === "server" && !client.access?.projects) {
         const remote = await this.previews.open(target.vmId, payload, signal);
         if (signal.aborted || !client.open()) return;
         if (!this.previews.active(target) || (remote && !this.previews.active(remote))) throw new Error("The preview moved.");
@@ -1356,20 +1531,15 @@ export class Rpc {
    */
   private async pullRequestList(call: Call) {
     const { projectId: _, projectIds: __, ...rest } = call.payload;
-    const { byVm, unread } = this.pullRequestOwners(call.payload);
-    const merged: PullRequestList = { viewers: {}, providers: [], entries: [], errors: [], truncated: false, nextCursors: {} };
-    const unlisted = (project: Row, message: string) =>
-      merged.errors.push({ projectId: project.id, projectTitle: str(project.title) || "Project", message });
-    for (const { project, vmId } of unread) {
-      unlisted(project, vmId ? "Its VM is asleep. Sending a message in one of its threads wakes it." : "This project is not on a VM yet.");
-    }
+    const { byVm, unread } = this.projectReaders(call.payload);
+    const merged: PullRequestList = { viewers: {}, providers: [], entries: [], errors: unread.map(notAwake), truncated: false, nextCursors: {} };
     const answers = await this.awakeAnswers<PullRequestList>(call.tag, (vmId) => {
       const rows = byVm.get(vmId);
       return rows ? { ...rest, projectIds: rows.map((project) => project.id) } : null;
     });
     for (const { vmId, value } of answers) {
       if (!value) {
-        for (const project of byVm.get(vmId) ?? []) unlisted(project, "Its pull requests could not be read.");
+        merged.errors.push(...(byVm.get(vmId) ?? []).map((project) => unlisted(project, "Its pull requests could not be read.")));
         continue;
       }
       merged.viewers = { ...merged.viewers, ...value.viewers };
@@ -1400,12 +1570,68 @@ export class Rpc {
   }
 
   /**
-   * The projects a pull request read asks about (`projectId`, `projectIds`, or every project), by the awake primary VM
-   * that reads each, and those no VM can read now, with the VM they are on, if any.
+   * Issues, read by each project's primary VM and merged as T3 merges its own projects', with the projects no VM reads
+   * now as errors, as in the pull request list.
    */
-  private pullRequestOwners(payload: Wire) {
-    const { projectId, projectIds } = payload;
-    const projects = this.hub.shell().projects ?? [];
+  private async issueList(call: Call) {
+    const { payload } = call;
+    // One scope read through a project's sign-in, whatever else the request names.
+    const from = payload.from as Wire | undefined;
+    const { byVm, unread } = this.projectReaders(from ? { projectId: str(from.projectId) ?? "" } : payload);
+    const projectIds = (this.hub.shell().projects ?? []).map((project) => project.id);
+    const answers = await this.awakeAnswers<IssueList>(call.tag, (vmId) => {
+      const read = byVm.get(vmId)?.map((project) => project.id);
+      if (!read || from || typeof payload.projectId === "string") return read ? payload : null;
+      // T3 takes the projects to leave out, not the ones to read. A project on two VMs is read on its primary only.
+      return { ...payload, excludeProjectIds: projectIds.filter((id) => !read.includes(id)) };
+    });
+    const merged: IssueList = { viewers: {}, trackers: [], entries: [], errors: unread.map(notAwake), nextCursors: {} };
+    // A fork and its source list the same issues, and can be on different VMs.
+    const entries = new Map<string, IssueList["entries"][number]>();
+    const scopes = new Map<string, Wire>();
+    for (const { vmId, value } of answers) {
+      const projects = byVm.get(vmId) ?? [];
+      if (!value) {
+        merged.errors.push(...projects.map((project) => unlisted(project, "Its issues could not be read.")));
+        continue;
+      }
+      merged.viewers = { ...merged.viewers, ...value.viewers };
+      merged.nextCursors = { ...merged.nextCursors, ...value.nextCursors };
+      merged.errors.push(...value.errors);
+      for (const entry of value.entries) {
+        const key = JSON.stringify([entry.tracker, entry.host, entry.scope, entry.key]);
+        if (!entries.has(key) && projects.some((project) => project.id === entry.projectId)) entries.set(key, entry);
+      }
+      for (const scope of value.scopes ?? []) {
+        const key = JSON.stringify([scope.tracker, scope.host, scope.scope]);
+        if (!scopes.has(key)) scopes.set(key, scope);
+      }
+      for (const tracker of value.trackers) {
+        const index = merged.trackers.findIndex((seen) => seen.host === tracker.host);
+        const seen = merged.trackers[index];
+        if (!seen) {
+          merged.trackers.push(tracker);
+          continue;
+        }
+        // As T3 judges a host read with several accounts: usable when any of them works. The rest are project errors.
+        merged.trackers[index] = { ...(seen.configured ? seen : tracker), projectCount: seen.projectCount + tracker.projectCount };
+      }
+    }
+    const newest = payload.sort === "created" ? "createdAt" : "updatedAt";
+    merged.entries = [...entries.values()].sort((left, right) => right[newest].localeCompare(left[newest]));
+    // Absent from a T3 before it, which clients then take as not known.
+    if (answers.every(({ value }) => !value || value.scopes)) merged.scopes = [...scopes.values()];
+    this.reply(call, merged);
+  }
+
+  /**
+   * The projects a pull request or issue read asks about (`projectId`, `projectIds`, or every project but
+   * `excludeProjectIds`), by the awake primary VM that reads each, and those no VM can read now, with the VM they are
+   * on, if any.
+   */
+  private projectReaders(payload: Wire) {
+    const { projectId, projectIds, excludeProjectIds } = payload;
+    const projects = (this.hub.shell().projects ?? []).filter((project) => !Array.isArray(excludeProjectIds) || !excludeProjectIds.includes(project.id));
     const named = Array.isArray(projectIds) ? projects.filter((project) => projectIds.includes(project.id)) : projects;
     const asked = typeof projectId === "string" ? named.filter((project) => project.id === projectId) : named;
     const byVm = new Map<string, Row[]>();
@@ -1442,7 +1668,7 @@ export class Rpc {
    */
   private async filterOptions(call: Call) {
     const { projectId: _, projectIds: __, ...rest } = call.payload;
-    const { byVm, unread } = this.pullRequestOwners(call.payload);
+    const { byVm, unread } = this.projectReaders(call.payload);
     const answers = await this.awakeAnswers<{ labels: Wire[]; authors: Wire[]; references: Wire[]; truncated: boolean }>(call.tag, (vmId) => {
       const rows = byVm.get(vmId);
       return rows ? { ...rest, projectIds: rows.map((project) => project.id) } : null;
@@ -1524,7 +1750,7 @@ export class Rpc {
   /** Routes a request to its VM, waking the VM only for requests that change something. */
   private async forward(call: Call) {
     const { tag, payload, client } = call;
-    const scheduled = scheduleMutations.has(tag);
+    const scheduled = scheduleMutations.has(tag) || webhookLog.has(tag);
     if (
       !scheduled &&
       !forwardable.test(tag) &&
@@ -1533,9 +1759,6 @@ export class Rpc {
       tag !== "sourceControl.lookupRepository"
     ) {
       throw new Error(`VM Bridge does not support '${tag}'.`);
-    }
-    if (scheduled && (payload.schedule as Wire | undefined)?.type === "webhook") {
-      throw new Error("Webhook automations need a directly reachable T3 server.");
     }
     if (tag === "orchestration.launchThread" || (tag === "orchestration.dispatchCommand" && payload.type === "thread.create")) {
       const projectId = str(payload.projectId);
@@ -1595,9 +1818,9 @@ export class Rpc {
       signal.throwIfAborted();
       if (!client.open()) throw new Error("Client disconnected.");
     };
-    const scheduled = scheduleMutations.has(tag);
+    const scheduled = scheduleMutations.has(tag) || webhookLog.has(tag);
     const intentional = intentionalWrites.has(tag);
-    const mutating = scheduled || tag === "orchestration.launchThread" || tag === "orchestration.dispatchCommand" || mutation.test(tag) || intentional;
+    const mutating = scheduleMutations.has(tag) || tag === "orchestration.launchThread" || tag === "orchestration.dispatchCommand" || mutation.test(tag) || intentional;
     const launching = tag === "orchestration.launchThread" ? str(payload.threadId) : undefined;
     const progress = (detail: string) => launching && !signal.aborted && this.hub.reportSetup(launching, detail);
     check();
@@ -1612,13 +1835,15 @@ export class Rpc {
     const awake = Boolean(this.hub.fleet.backend(vmId));
     if (!mutating && !awake) {
       // The composer's @ file search: a message to this VM is likely next.
-      if (tag === "projects.searchEntries") this.hub.prewake(vmId, "@ file search");
+      if (tag === "projects.searchEntries" && client.access?.level !== "view") this.hub.prewake(vmId, "@ file search");
       const cached = tag === "orchestration.getThreadProjection" ? this.hub.store.projection(String(payload.threadId), vmId) : null;
       if (cached) return this.reply(call, this.hub.out(cached, vmId));
       const found = tag === "projects.searchEntries" ? await this.searchAsleep(payload, vmId) : undefined;
       check();
       if (found) return this.reply(call, found);
-      if (!pullRequestPage.has(tag)) throw new Error("This VM is asleep. Sending a message wakes it.");
+      // Waking one costs money, so a device that views only never does.
+      const wakes = client.access?.level !== "view" && (pullRequestPage.has(tag) || webhookLog.has(tag) || wakesForIssue(tag, payload));
+      if (!wakes) throw new Error("This VM is asleep. Sending a message wakes it.");
     }
 
     const release = mutating ? this.hub.fleet.lease(vmId) : () => {};
@@ -1635,6 +1860,8 @@ export class Rpc {
       progress("Preparing the workspace");
       let outgoing = routed.payload;
       if (mutating) {
+        await this.hub.fetchBase(vmId, tag, payload);
+        check();
         outgoing = await this.hub.attachments.handOver(routed.payload, vmId, backend, signal);
         check();
         await this.hub.afterHeld(vmId, payload, signal);
