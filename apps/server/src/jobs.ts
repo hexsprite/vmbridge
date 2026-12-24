@@ -1,6 +1,6 @@
 import type { Budget } from "./budget.ts";
 import type { BoatSignIn } from "./providers/boat-sign-in.ts";
-import type { Fleet } from "./fleet.ts";
+import { watchRunningMs, type Fleet } from "./fleet.ts";
 import type { Hub } from "./gateway/hub.ts";
 import type { Traffic } from "./traffic.ts";
 import { heartbeatMs, type Usage } from "./usage.ts";
@@ -39,6 +39,7 @@ export function bridgeJobs(deps: { hub: Hub; fleet: Fleet; boat: BoatSignIn; sta
           traffic.record({ kind: "system", operation: "watch machines", status: "error", reason: error instanceof Error ? error.message : String(error) });
         }),
     },
+    { name: "watch running VMs", everyMs: watchRunningMs, run: () => fleet.watchRunning() },
     // AWS warns two minutes before it takes a spot instance back. Looking every 15 seconds leaves most of that to save in.
     {
       name: "watch reclaims",

@@ -4,7 +4,7 @@ import { createHttpClient, type ExecInput, type ExecResult, type Fetch, type Fil
 import type { SelectOption } from "@vmbridge/contracts";
 import { sleep } from "../runtime.ts";
 import { notFound, sdkDriver } from "./sdk.ts";
-import { bySize, required, shape, type Box, type Credentials, type ProviderConfig, type ProviderDefinition, type ProviderState } from "./types.ts";
+import { bySize, required, shape, type Box, type Credentials, type ProviderConfig, type ProviderDefinition } from "./types.ts";
 
 /**
  * Boat (boat.dev) over its HTTP API (https://boat.dev/api/v1), as a sandbox-sdk provider, so the SDK builds the same
@@ -731,17 +731,6 @@ export const boatProvider: ProviderDefinition = {
       },
 
       deleteCheckpoint: deleteSaved,
-
-      async states(labels) {
-        const states = await base.states(labels);
-        // Boat's transitional states list as stopped. Keep them apart so a waking VM is not slept again.
-        for (const [id, state] of states) {
-          if (state !== "stopped") continue;
-          const { state: native } = await get(id);
-          if (running.has(native) || settling.has(native)) states.set(id, "running" satisfies ProviderState);
-        }
-        return states;
-      },
 
       async sleep(box) {
         await client.request({ method: "POST", path: "/sandboxes/{sandboxId}/stop", params: { sandboxId: box.id }, sandboxId: box.id, body: {} });

@@ -9,13 +9,14 @@ import { BudgetReached } from "../src/budget.ts";
 import { bunMachine } from "../src/bun/machine.ts";
 import { openSocket } from "../src/bun/socket.ts";
 import { openDatabase } from "../src/bun/sqlite.ts";
-import { Fleet } from "../src/fleet.ts";
+import { Fleet, watchRunningMs } from "../src/fleet.ts";
 import { Clones } from "../src/gateway/clones.ts";
 import { FileTrees } from "../src/gateway/files.ts";
 import { Hub } from "../src/gateway/hub.ts";
 import { Rpc, type RpcClient } from "../src/gateway/rpc.ts";
 import { threadStamp } from "../src/gateway/saved.ts";
 import type { Projection, Shell, Wire } from "../src/gateway/types.ts";
+import { SandboxError } from "@opencoredev/sandbox-sdk";
 import type { SandboxInfo } from "@opencoredev/sandbox-sdk/provider";
 import { providers, type Box, type Driver } from "../src/providers/index.ts";
 import { noCapacity } from "../src/providers/types.ts";
@@ -1247,6 +1248,263 @@ describe("machines that stop and start without VM Bridge", () => {
     await until(() => Boolean(fleet.backend(vm.id)));
     expect(events).toEqual(["wake"]);
     expect(back).toEqual([vm.id]);
+  });
+});
+
+describe("VMs that run without a connection", () => {
+  const days = () => Date.now() + 3 * 24 * 60 * 60_000;
+  /** Past the wait after a create or sleep. */
+  const soon = () => Date.now() + watchRunningMs + 1_000;
+
+  /** A fleet whose provider says what `machine` says of its one VM, and counts how often it is asked. */
+  function watched() {
+    const context = idleFleet();
+    const provider = { machine: "running" as string | null, asked: 0 };
+    Object.assign(context.driver, {
+      states: async () => (provider.asked++, new Map(provider.machine === null ? [] : [["sb1", provider.machine]])),
+    });
+    context.store.insertProject({ id: "p1", url: "https://github.com/acme/app.git", branch: null, title: "app", createdAt: 0 });
+    return { ...context, provider };
+  }
+
+  /** A VM that slept, then one wake of it that timed out although the machine started. */
+  async function timedOutWake() {
+    const context = watched();
+    const { fleet, store, driver } = context;
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    store.addProjectVm("p1", vm.id);
+    await Bun.sleep(2);
+    await fleet.sleep(vm.id);
+    const wake = driver.wake;
+    driver.wake = async () => {
+      throw new SandboxError("The VM did not start in time.", { code: "timeout" });
+    };
+    await expect(fleet.ensure(vm.id)).rejects.toThrow("in time");
+    driver.wake = wake;
+    context.events.length = 0;
+    return { ...context, vm };
+  }
+
+  const lost: Record<string, () => Promise<ReturnType<typeof watched> & { vmId: string }>> = {
+    "a wake timed out after the machine started": async () => {
+      const context = await timedOutWake();
+      return { ...context, vmId: context.vm.id };
+    },
+    "the first setup failed, then the sleep after it": async () => {
+      const context = watched();
+      const { fleet, driver } = context;
+      const { sleep } = driver;
+      fleet.onConnect = async () => {
+        throw new Error("Setup failed.");
+      };
+      driver.sleep = async () => {
+        throw new Error("HTTP 500");
+      };
+      const vm = await fleet.create();
+      await expect(fleet.ensure(vm.id)).rejects.toThrow("Setup failed.");
+      // As when it never got as far as T3.
+      context.store.updateVm(vm.id, { lastConnectedAt: null });
+      fleet.onConnect = async () => {};
+      driver.sleep = sleep;
+      return { ...context, vmId: vm.id };
+    },
+    "a delete got a 500": async () => {
+      const context = watched();
+      const { fleet, driver } = context;
+      const { destroy } = driver;
+      const vm = await fleet.create();
+      await fleet.ensure(vm.id);
+      driver.destroy = async () => {
+        throw new Error("HTTP 500");
+      };
+      await expect(fleet.destroy(vm.id)).rejects.toThrow("HTTP 500");
+      driver.destroy = destroy;
+      return { ...context, vmId: vm.id };
+    },
+    "VM Bridge restarted during a sleep": async () => {
+      const context = watched();
+      const { fleet, driver, store, settings, traffic, newFleet } = context;
+      const { sleep } = driver;
+      const vm = await fleet.create();
+      await fleet.ensure(vm.id);
+      driver.sleep = () => new Promise(() => {});
+      void fleet.sleep(vm.id);
+      await until(() => store.vm(vm.id)?.state === "sleeping");
+      fleet.close();
+      driver.sleep = sleep;
+      const restarted = newFleet();
+      const hub = new Hub(store, settings, restarted, traffic, unmeasured);
+      restarted.onConnect = async () => {};
+      return { ...context, fleet: restarted, hub, vmId: vm.id };
+    },
+  };
+  for (const [what, arrange] of Object.entries(lost)) {
+    test(`${what}: it is connected to, and the idle sweep puts it to sleep`, async () => {
+      const { fleet, hub, store, events, vmId } = await arrange();
+      events.length = 0;
+      // Nothing else ever stopped it.
+      await hub.sweep(days());
+      expect(events).toEqual([]);
+
+      await fleet.watchRunning(soon());
+      await until(() => Boolean(fleet.backend(vmId)));
+      expect(store.vm(vmId)).toMatchObject({ state: "ready", error: null });
+      expect(events).toEqual(["wake"]);
+      await hub.sweep();
+      expect(events).toEqual(["wake"]);
+      await hub.sweep(days());
+      expect(events).toEqual(["wake", "sleep"]);
+    });
+  }
+
+  test("an agent at work there goes on: T3 is not restarted for new sign-ins, and the VM stays awake", async () => {
+    const { fleet, hub, t3, events, server, signIns, vm } = await timedOutWake();
+    t3.state.shell = { threads: [{ id: "t1", status: "running" }], archivedThreads: [], projects: [] } as Shell;
+    signIns.claudeOAuthToken = "new";
+    await fleet.watchRunning(soon());
+    await until(() => Boolean(fleet.backend(vm.id)));
+    await hub.sweep(days());
+    expect(server.restarts).toBe(0);
+    expect(events).toEqual(["wake"]);
+  });
+
+  test("a VM used before that cannot be connected to shows why and is left running, as an agent may be at work there", async () => {
+    const { fleet, hub, box, store, events, vm } = await timedOutWake();
+    box.run = (async () => {
+      throw new Error("The VM did not answer.");
+    }) as unknown as Box["run"];
+    await fleet.watchRunning(soon());
+    await until(() => store.vm(vm.id)?.error === "The VM did not answer.");
+    await hub.sweep(days());
+    expect(events).toEqual(["wake"]);
+  });
+
+  test("one lost while awake that cannot be connected to has a whole idle period before the idle sweep stops it", async () => {
+    const { fleet, hub, box, store, events, vmId } = await lost["a delete got a 500"]!();
+    store.updateVm(vmId, { lastActivityAt: 0 });
+    box.run = (async () => {
+      throw new Error("The VM did not answer.");
+    }) as unknown as Box["run"];
+    events.length = 0;
+    await fleet.watchRunning(soon());
+    await until(() => store.vm(vmId)?.error === "The VM did not answer.");
+    await hub.sweep();
+    expect(events).toEqual(["wake"]);
+    await hub.sweep(days());
+    expect(events).toEqual(["wake", "sleep"]);
+  });
+
+  test("a VM no agent ever ran on is put to sleep when its setup fails again", async () => {
+    const { fleet, box, store, events, vmId } = await lost["the first setup failed, then the sleep after it"]!();
+    box.run = (async () => {
+      throw new Error("Setup failed again.");
+    }) as unknown as Box["run"];
+    events.length = 0;
+    await fleet.watchRunning(soon());
+    await until(() => events.includes("sleep"));
+    expect(events).toEqual(["wake", "sleep"]);
+    await until(() => store.vm(vmId)?.error === "Setup failed again.");
+  });
+
+  test("a VM left out of the answer, not running, or a provider that does not answer changes nothing", async () => {
+    const { fleet, store, driver, provider, events, vm } = await timedOutWake();
+    const before = store.vm(vm.id);
+    for (const machine of [null, "paused", "stopped"]) {
+      provider.machine = machine;
+      await fleet.watchRunning(soon());
+    }
+    Object.assign(driver, {
+      states: async () => {
+        throw new SandboxError("No such sandbox.", { code: "not_found" });
+      },
+    });
+    await fleet.watchRunning(soon());
+    expect(events).toEqual([]);
+    expect(store.vm(vm.id)).toEqual(before);
+    expect(store.project("p1")?.vms).toHaveLength(1);
+  });
+
+  test("a \"not found\" while connecting leaves the VM and its project as they were", async () => {
+    const { fleet, store, driver, events, vm } = await timedOutWake();
+    const before = store.vm(vm.id);
+    driver.wake = async () => {
+      events.push("wake");
+      throw new SandboxError("No such sandbox.", { code: "not_found" });
+    };
+    const reasons: string[] = [];
+    fleet.on("wakeFailed", (_, reason) => reasons.push(reason));
+    await fleet.watchRunning(soon());
+    await until(() => reasons.length === 1);
+    expect(events).toEqual(["wake"]);
+    expect(store.vm(vm.id)).toMatchObject({ state: before!.state, error: before!.error });
+    expect(store.project("p1")?.vms).toHaveLength(1);
+  });
+
+  test("a provider is asked once for all its VMs, and not at all while they are connected, new or just put to sleep", async () => {
+    const { fleet, store, provider, events } = watched();
+    const vm = await fleet.create();
+    await fleet.watchRunning();
+    expect(provider.asked).toBe(0);
+    await fleet.ensure(vm.id);
+    await fleet.watchRunning(soon());
+    expect(provider.asked).toBe(0);
+    await fleet.sleep(vm.id);
+    await fleet.watchRunning();
+    expect(provider.asked).toBe(0);
+    provider.machine = "paused";
+    store.insertVm({ id: "bbbbbbbbbbbb", provider: "boxd", name: "vm-bbbbbb", size: "2x8", state: "sleeping", createdAt: 0 });
+    store.updateVm("bbbbbbbbbbbb", { sandboxId: "sb2", lastSleptAt: 1 });
+    events.length = 0;
+    await fleet.watchRunning(soon());
+    expect(provider.asked).toBe(1);
+    expect(events).toEqual([]);
+  });
+
+  test("a VM being woken, or put to sleep while its provider answers, is left alone", async () => {
+    const { fleet, store, driver, provider, box, events, vm } = await timedOutWake();
+    const waking = gate();
+    driver.wake = async () => (events.push("wake"), await waking.promise, box);
+    const wake = fleet.ensure(vm.id);
+    await until(() => events.includes("wake"));
+    await fleet.watchRunning(soon());
+    expect(provider.asked).toBe(0);
+    waking.release();
+    await wake;
+
+    const answering = gate();
+    store.updateVm(vm.id, { state: "ready" });
+    await fleet.sleep(vm.id);
+    Object.assign(driver, { states: async () => (await answering.promise, new Map([["sb1", "running"]])) });
+    store.updateVm(vm.id, { state: "error", lastSleptAt: Date.now() - 2 * watchRunningMs });
+    events.length = 0;
+    const looking = fleet.watchRunning();
+    const sleeping = fleet.sleep(vm.id);
+    answering.release();
+    await Promise.all([looking, sleeping]);
+    await Bun.sleep(5);
+    expect(events).toEqual(["sleep"]);
+    expect(store.vm(vm.id)?.state).toBe("sleeping");
+  });
+
+  test("a dropped connection is left to the reconnect, which would put a VM connected meanwhile to sleep", async () => {
+    const { fleet, store, provider, t3 } = watched();
+    fleet.reconnectPausesMs = [50];
+    const vm = await fleet.create();
+    await fleet.ensure(vm.id);
+    for (const socket of t3.sockets) socket.close();
+    await until(() => !fleet.backend(vm.id));
+    await fleet.watchRunning(soon());
+    expect(provider.asked).toBe(0);
+    await until(() => store.vm(vm.id)?.state === "ready");
+  });
+
+  test("a spent budget does not leave it running unseen", async () => {
+    const { fleet, events, vm } = await timedOutWake();
+    fleet.refusal = () => "VM Bridge reached this month's budget of $1.00.";
+    await fleet.watchRunning(soon());
+    await until(() => Boolean(fleet.backend(vm.id)));
+    expect(events).toEqual(["wake"]);
   });
 });
 

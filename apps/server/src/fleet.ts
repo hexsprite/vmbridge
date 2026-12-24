@@ -110,6 +110,9 @@ export const mayBeAwake = (vm: VmRow) => Boolean(vm.sandboxId) && (vm.lastConnec
 
 const shortId = () =>crypto.randomUUID().replaceAll("-", "").slice(0, 12);
 
+/** How often `Fleet.watchRunning` asks the providers which VMs run. */
+export const watchRunningMs = 5 * 60_000;
+
 /** How often to look for untracked VMs before a create, after the check on start. */
 export const reconcileEveryMs = 10 * 60_000;
 
@@ -225,6 +228,10 @@ export class Fleet extends EventEmitter<FleetEvents> {
   private readonly reclaimed = new Set<string>();
   /** VMs being created, woken or connected to, with their steps so far (see `step`) and how long it usually takes. */
   private readonly underway = new Map<string, { usualMs: number | null; steps: { name: string; part: StartPart; startedAt: number }[] }>();
+  /** VMs `reconnect` is trying to connect to again. It puts them to sleep if it cannot. */
+  private readonly reconnecting = new Map<string, Promise<void>>();
+  /** VMs `watchRunning` found running and is connecting to. */
+  private readonly foundRunning = new Set<string>();
   private closed = false;
   readonly bases: Bases;
 
@@ -688,8 +695,10 @@ export class Fleet extends EventEmitter<FleetEvents> {
     if (vm.state === "gone") throw new Error("This VM was removed from the provider. Start a new thread to get a new VM.");
     if (!vm.sandboxId) throw new Error(`VM ${vmId} was never created at the provider.`);
     // Asleep (or never started) until now, so nothing runs there that restarting T3, or putting it back to sleep, could interrupt.
-    const wasAsleep = (vm.lastSleptAt ?? 0) >= (vm.lastConnectedAt ?? 0);
-    return { vm, sandboxId: vm.sandboxId, wasAsleep };
+    // Not one found running: an agent may be at work there, whatever is on record.
+    const found = this.foundRunning.has(vmId);
+    const wasAsleep = !found && (vm.lastSleptAt ?? 0) >= (vm.lastConnectedAt ?? 0);
+    return { vm, sandboxId: vm.sandboxId, found, wasAsleep };
   }
 
   private async open(vmId: string, wake: Wake): Promise<Backend> {
@@ -700,7 +709,7 @@ export class Fleet extends EventEmitter<FleetEvents> {
       if (box) wake.prepared.resolve(box);
       return ready;
     }
-    const { vm, sandboxId, wasAsleep } = this.wakeable(vmId);
+    const { vm, sandboxId, found, wasAsleep } = this.wakeable(vmId);
     // A reconnect or a previously queued capacity retry has its own reason to finish.
     if (!wasAsleep || this.waiting.has(vmId) || this.reclaimed.has(vmId)) wake.controller = undefined;
     const signal = wake.controller?.signal;
@@ -807,12 +816,17 @@ export class Fleet extends EventEmitter<FleetEvents> {
       // it has been idle as long as any failed VM.
       const usedByOpenCode = this.prepared.has(vmId) && (this.leased(vmId) || this.opencodes.has(vmId));
       if (!usedByOpenCode) this.prepared.delete(vmId);
-      if (error instanceof SandboxError && error.code === "not_found") this.markGone(vmId);
-      else {
+      // No agent ever ran on a VM whose first setup never finished.
+      const unused = vm.lastConnectedAt === null && !vm.opencodePassword;
+      if (error instanceof SandboxError && error.code === "not_found") {
+        // The provider listed it as running a moment ago, so one "not found" does not give it up.
+        if (found) this.setState(vmId, vm.state, vm.error);
+        else this.markGone(vmId);
+      } else {
         // It may have failed before T3 answered, which is what else marks a VM as up for the idle sweep.
         if (wasAsleep && usedByOpenCode) this.store.updateVm(vmId, { lastConnectedAt: Date.now() });
         // Woken but unusable: put it back to sleep so it does not run, and bill, outside the idle sweep.
-        if (box && wasAsleep && !usedByOpenCode) await this.sleepBox(vmId, this.driver(vm.provider), box).catch((sleepError) => this.failed("sleep VM", sleepError, { vmId, provider: vm.provider }));
+        if (box && (wasAsleep || unused) && !usedByOpenCode) await this.sleepBox(vmId, this.driver(vm.provider), box).catch((sleepError) => this.failed("sleep VM", sleepError, { vmId, provider: vm.provider }));
         this.setState(vmId, "error", reason);
       }
       this.emit("wakeFailed", vmId, reason);
@@ -1083,7 +1097,12 @@ export class Fleet extends EventEmitter<FleetEvents> {
     // Before the socket's streams end, so they wait for the VM to come back rather than end.
     if (state === "ready" || state === "busy") this.setState(vmId, "starting");
     this.emit("offline", vmId);
-    if (state === "ready" || state === "busy") void this.reconnect(vmId);
+    if (state === "ready" || state === "busy") {
+      const flight = this.reconnect(vmId).finally(() => {
+        if (this.reconnecting.get(vmId) === flight) this.reconnecting.delete(vmId);
+      });
+      this.reconnecting.set(vmId, flight);
+    }
   }
 
   /**
@@ -1215,6 +1234,48 @@ export class Fleet extends EventEmitter<FleetEvents> {
       if (!waiting) this.traffic.record({ kind: "system", operation: "VM started outside VM Bridge, connecting", vmId: id, provider: vm.provider });
       this.retry(id, now, waiting?.tries ?? 0);
     }
+  }
+
+  /**
+   * Connects to VMs that run, and cost money, while VM Bridge thinks they do not or lost them: a wake timed out after the
+   * machine started, a sleep or delete failed, or VM Bridge restarted during a sleep. Connected, the idle sweep puts them
+   * to sleep once idle. Only a VM its provider says is running counts: one left out of the answer, or no answer at all,
+   * says nothing. Each provider is asked once, and only while it has a VM VM Bridge is not connected to.
+   */
+  async watchRunning(now = Date.now()) {
+    const unconnected = () => this.store.vms().filter((vm) => this.mayRunUnseen(vm, now));
+    const watch = async (provider: ProviderId) => {
+      const states = await this.driver(provider).states(this.labels());
+      // Read again: a wake, sleep or delete may have started or finished meanwhile.
+      for (const vm of unconnected()) {
+        if (vm.provider !== provider || !vm.sandboxId || states.get(vm.sandboxId) !== "running") continue;
+        this.traffic.record({ kind: "system", operation: "VM runs without a connection, connecting", vmId: vm.id, provider });
+        // Should connecting fail, the idle sweep gives it a whole idle period from now, but only once.
+        if (vm.state !== "error" || !mayBeAwake(vm)) this.touch(vm.id);
+        this.foundRunning.add(vm.id);
+        void this.ensure(vm.id)
+          .catch(() => {})
+          .finally(() => this.foundRunning.delete(vm.id));
+      }
+    };
+    await Promise.all(
+      [...new Set(unconnected().map((vm) => vm.provider))].map((provider) =>
+        watch(provider).catch((error: unknown) =>
+          this.traffic.record({ kind: "system", operation: "look for running VMs", provider, status: "error", reason: message(error) }),
+        ),
+      ),
+    );
+  }
+
+  /** Whether a VM could be running with no connection and nothing else about to connect to it or put it to sleep. */
+  private mayRunUnseen(vm: VmRow, now: number) {
+    // A checkpoint means its sandbox is gone.
+    if (this.closed || !vm.sandboxId || vm.checkpoint || vm.state === "gone") return false;
+    if (this.backend(vm.id) || this.locks.has(vm.id) || this.connecting.has(vm.id) || this.reconnecting.has(vm.id)) return false;
+    // `retryWaiting` and `watchMachines` look after these.
+    if (this.waiting.has(vm.id) || (vm.state === "sleeping" && providers[vm.provider].existingMachines)) return false;
+    // Left for the next look when only just created, so about to be woken, or put to sleep, so perhaps still stopping.
+    return Math.max(vm.createdAt, vm.lastSleptAt ?? 0) < now - watchRunningMs;
   }
 
   private retry(id: string, now: number, tries: number) {
