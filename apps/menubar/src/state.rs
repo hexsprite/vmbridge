@@ -413,6 +413,7 @@ impl State {
     }
 
     pub fn show_vm(&mut self, id: String) {
+        self.awaited = None;
         // A fresh reading of its memory, CPU and disk. VM Bridge never wakes a VM for it.
         if self.overview().and_then(|overview| overview.vm(&id)).is_some_and(|vm| vm.state.awake()) {
             self.quietly(Call { method: Method::GET, path: format!("/vms/{id}/stats"), body: None, done: None });
@@ -698,7 +699,8 @@ mod tests {
     fn a_notification_opens_its_vm_once_the_server_has_answered() {
         let mut panel = Runtime::new(State::new(None), ui::view, ui::SIZE, Env::new(true, 2.0));
         let overview = || {
-            let overview = json!({ "vms": [{ "id": "vm1", "name": "fern", "state": "ready" }] });
+            let vm = |id: &str| json!({ "id": id, "name": id, "state": "ready" });
+            let overview = json!({ "vms": [vm("vm1"), vm("vm2")] });
             Event::Overview(Box::new(serde_json::from_value(overview).unwrap()))
         };
         panel.update(|state, _| state.show_notice(LOCAL, "vm1"));
@@ -707,13 +709,17 @@ mod tests {
         assert_eq!(panel.state.vm.as_deref(), Some("vm1"));
 
         // Someone who has moved on since stays where they are.
-        panel.update(|state, _| {
-            state.servers[0].overview = None;
-            state.show_notice(LOCAL, "vm1");
-            state.show_tab(Tab::Settings);
-        });
-        panel.update(move |state, tx| state.receive(state.servers[0].id, overview(), tx));
-        assert_eq!(panel.state.vm, None);
+        let mut after = |moves_on: fn(&mut State)| {
+            panel.update(move |state, _| {
+                state.servers[0].overview = None;
+                state.show_notice(LOCAL, "vm1");
+                moves_on(state);
+            });
+            panel.update(move |state, tx| state.receive(state.servers[0].id, overview(), tx));
+            panel.state.vm.clone()
+        };
+        assert_eq!(after(|state| state.show_tab(Tab::Settings)), None);
+        assert_eq!(after(|state| state.show_vm("vm2".into())).as_deref(), Some("vm2"));
     }
 
     #[test]
