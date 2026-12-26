@@ -63,6 +63,8 @@ export interface CreateVm {
   hosts?: string[];
   /** For a router (ComputeSDK), the provider behind it to use, one of `Market.providers`. Absent: the router picks. */
   at?: string;
+  /** What runs first works in the home folder, as a repository's setup script does, so that has to be ready too. */
+  usesHome?: boolean;
 }
 
 /** What a router (ComputeSDK) can offer a new VM now. */
