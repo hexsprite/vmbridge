@@ -73,13 +73,20 @@ const reconnectMs = 60_000;
 const plainEnv = new Set(["CI", "PAGER", "GIT_TERMINAL_PROMPT", "DEBIAN_FRONTEND", "TERM", "NO_COLOR", "SANDBOX_SDK_RUN", "GIT_INDEX_FILE"]);
 
 /**
- * Prints "own" once /workspace is on the VM's own disk, or "waiting" after about 45 seconds on Boat's temporary one. A
- * VM from a snapshot, or one that was stopped, starts on the temporary disk (FUSE), and Boat swaps in its own disk 30
- * seconds to 3 minutes later, under whatever runs. T3 then finds its database replaced: one that is starting never
- * answers. The home folder follows up to a minute later. Nothing waits for that one, as T3 keeps nothing there. A plain
- * stop can lose what was written to a file held open across a swap, so `sleep` asks for an exact one.
+ * Prints "own" once the VM is on its own disk, or "waiting" after about 45 seconds on Boat's temporary one. A VM from a
+ * snapshot, or one that was stopped, starts on the temporary disk (FUSE), and Boat swaps in its own disk 30 seconds to 3
+ * minutes later, under whatever runs. T3 then finds its database replaced: one that is starting never answers.
+ *
+ * /workspace changes first, and the home folder up to a minute later. With `home` it waits for that one too, and so it
+ * does when T3's own OpenCode keeps its database there: two processes on either side of a swap no longer share its locks.
  */
-const awaitOwnDisk = `i=0; while findmnt -n -o FSTYPE -T /workspace 2>/dev/null | grep -q fuse; do [ "$i" -lt 45 ] || { echo waiting; exit 0; }; i=$((i + 1)); sleep 1; done; echo own`;
+const awaitOwnDisk = (home: boolean) =>
+  `i=0; disks() { findmnt -n -o FSTYPE -T /workspace; ${home ? "" : `[ ! -d "$HOME/.local/share/opencode" ] || `}findmnt -n -o FSTYPE -T "$HOME"; }; while disks 2>/dev/null | grep -q fuse; do [ "$i" -lt 45 ] || { echo waiting; exit 0; }; i=$((i + 1)); sleep 1; done; echo own`;
+/**
+ * Makes every stop of the VM an exact one, Boat's own auto-stop included. A plain stop can lose what was written to a file
+ * held open across a swap, and leave a live database corrupt: https://docs.boat.dev/snapshots/stop#exact-stop
+ */
+const stopExactly = "sudo -n touch /etc/boat-exact-stop";
 /** How long to wait for it. After that the VM is used as it is, which often works. */
 const ownDiskLimitMs = 10 * 60_000;
 
@@ -660,14 +667,17 @@ export const boatProvider: ProviderDefinition = {
       throw new Error(`Boat VM ${sandboxId} did not start within 5 minutes.`);
     }
 
-    async function ownDisk(sandboxId: string) {
+    async function ownDisk(sandboxId: string, home = false) {
       const deadline = Date.now() + ownDiskLimitMs;
       for (let failures = 0; Date.now() < deadline; ) {
         try {
-          const request = { method: "POST" as const, path: "/sandboxes/{sandboxId}/commands", params: { sandboxId }, sandboxId, body: { command: awaitOwnDisk, timeoutSeconds: 60 } };
+          const request = { method: "POST" as const, path: "/sandboxes/{sandboxId}/commands", params: { sandboxId }, sandboxId, body: { command: awaitOwnDisk(home), timeoutSeconds: 60 } };
           const { stdout } = (await client.json(request)) as unknown as { stdout?: string };
           if (stdout?.trim() === "own") return;
-          if (stdout?.trim() === "waiting") continue;
+          if (stdout?.trim() === "waiting") {
+            failures = 0;
+            continue;
+          }
         } catch (error) {
           if (failures >= 4) throw error;
         }
@@ -675,6 +685,13 @@ export const boatProvider: ProviderDefinition = {
         failures++;
         await sleep(1000);
       }
+    }
+
+    /** Best effort: `sleep` asks for an exact stop too. After the swap, as /etc is swapped as well. */
+    async function setExactStop(sandboxId: string) {
+      await client
+        .request({ method: "POST", path: "/sandboxes/{sandboxId}/commands", params: { sandboxId }, sandboxId, body: { command: stopExactly, timeoutSeconds: 30 } })
+        .catch(() => undefined);
     }
 
     const connect = (sandboxId: string): Promise<Box> => connectSandbox(provider, sandboxId, { recoverSecrets: false });
@@ -729,7 +746,8 @@ export const boatProvider: ProviderDefinition = {
             body: { name: sdkName(input.key, input.labels) },
           });
           await waitRunning(sandbox.id);
-          if (from) await ownDisk(sandbox.id);
+          if (from) await ownDisk(sandbox.id, input.usesHome);
+          await setExactStop(sandbox.id);
           return await connect(sandbox.id);
         } catch (error) {
           await provider.destroy(sandbox.id).catch(() => undefined);
@@ -789,6 +807,7 @@ export const boatProvider: ProviderDefinition = {
         }
         await waitRunning(vm.sandboxId);
         await ownDisk(vm.sandboxId);
+        await setExactStop(vm.sandboxId);
         return connect(vm.sandboxId);
       },
 

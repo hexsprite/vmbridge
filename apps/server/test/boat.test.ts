@@ -1,5 +1,5 @@
 import { describe, expect, setSystemTime, spyOn, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDatabase } from "../src/bun/sqlite.ts";
@@ -339,7 +339,7 @@ describe("Boat's temporary disk", () => {
           log.push("check");
           return json({ stdout: ["own\n", "", "waiting\n"][Math.min(checks--, 2)], stderr: "", exitCode: 0 });
         }
-        log.push("command");
+        log.push(command.includes("boat-exact-stop") ? "exact stop" : "command");
         return json({ stdout: "", stderr: "", exitCode: 0 });
       }
       if (init?.method === "POST") vm = { ...vm, state: "ready" };
@@ -356,49 +356,56 @@ describe("Boat's temporary disk", () => {
   test("a VM from a snapshot, and one that wakes, is handed over only once it has its own disk", async () => {
     await withDriver(2, async (driver, log) => {
       await driver.create(input, "vmbridge-base-1");
-      expect(log).toEqual(["check", "check", "check"]);
+      expect(log).toEqual(["check", "check", "check", "exact stop"]);
     });
     await withDriver(1, async (driver, log) => {
       await driver.create(input);
       log.length = 0;
       await driver.wake({ sandboxId: "bx_1" } as unknown as WakeVm);
-      expect(log[0]).toBe("check");
+      expect(log.slice(0, 2)).toEqual(["check", "check"]);
+      expect(log).toContain("exact stop");
     });
   });
 
-  // Run for real, with a stand-in for findmnt: a VM was handed over about a minute late while the home folder, which T3
-  // does not use, was still on the temporary disk.
-  test("only the disk of /workspace is waited for, not the home folder's", async () => {
+  // Run for real, with a stand-in for findmnt. A VM used to be handed over up to a minute late, for the home folder's disk.
+  test("the home folder's disk is waited for only when something uses it at once", async () => {
     const dir = mkdtempSync(join(tmpdir(), "vmbridge-boat-disk-"));
-    const realFetch = globalThis.fetch;
-    let command = "";
-    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
-      if (init?.method === "POST" && String(input).endsWith("/commands")) {
-        const body = JSON.parse(String(init.body)) as { command: string };
-        if (body.command.includes("fuse")) command = body.command;
-        return json({ stdout: "own\n", stderr: "", exitCode: 0 });
+    const answer = async (create: CreateVm, workspace: string, home: string) => {
+      const realFetch = globalThis.fetch;
+      let command = "";
+      globalThis.fetch = (async (_: string | URL | Request, init?: RequestInit) => {
+        const body = init?.method === "POST" ? (JSON.parse(String(init.body)) as { command?: string }) : {};
+        if (body.command?.includes("fuse")) command = body.command;
+        if (body.command) return json({ stdout: "own\n", stderr: "", exitCode: 0 });
+        return json({ sandbox: { id: "bx_1", state: "ready", name: "", createdAt: "2026-12-24T00:00:00Z" } });
+      }) as typeof fetch;
+      try {
+        await boatProvider.open({ values: { apiKey: "boat_key" } }).create(create, "vmbridge-base-1").catch(() => {});
+      } finally {
+        globalThis.fetch = realFetch;
       }
-      return json({ sandbox: { id: "bx_1", state: "ready", name: "", createdAt: "2026-12-24T00:00:00Z" } });
-    }) as typeof fetch;
-    try {
-      await boatProvider.open({ values: { apiKey: "boat_key" } }).create(input, "vmbridge-base-1").catch(() => {});
-    } finally {
-      globalThis.fetch = realFetch;
-    }
-    const run = (workspace: string) => {
-      writeFileSync(join(dir, "findmnt"), `#!/bin/sh\ncase "$*" in *" /workspace") echo ${workspace} ;; *) echo fuse ;; esac\n`, { mode: 0o755 });
+      writeFileSync(join(dir, "findmnt"), `#!/bin/sh\ncase "$*" in *" /workspace") echo ${workspace} ;; *) echo ${home} ;; esac\n`, { mode: 0o755 });
       writeFileSync(join(dir, "sleep"), "#!/bin/sh\n", { mode: 0o755 });
-      return Bun.spawnSync(["sh", "-c", command], { env: { ...process.env, PATH: `${dir}:${process.env.PATH}` } }).stdout.toString();
+      return Bun.spawnSync(["sh", "-c", command], { env: { ...process.env, HOME: dir, PATH: `${dir}:${process.env.PATH}` } }).stdout.toString();
     };
-    expect(run("ext4")).toBe("own\n");
-    expect(run("fuse")).toBe("waiting\n");
-    rmSync(dir, { recursive: true, force: true });
-  });
+    try {
+      expect(await answer(input, "ext4", "fuse")).toBe("own\n");
+      expect(await answer(input, "fuse", "ext4")).toBe("waiting\n");
+      // A snapshot build runs the repository's setup script in the home folder.
+      expect(await answer({ ...input, usesHome: true }, "ext4", "fuse")).toBe("waiting\n");
+      expect(await answer({ ...input, usesHome: true }, "ext4", "ext4")).toBe("own\n");
+      // T3's own OpenCode keeps its database there.
+      mkdirSync(join(dir, ".local/share/opencode"), { recursive: true });
+      expect(await answer(input, "ext4", "fuse")).toBe("waiting\n");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
 
-  test("a new VM without a snapshot has its own disk from the start, so nothing is asked", async () => {
+  test("a new VM without a snapshot has its own disk from the start, so only its stops are set", async () => {
     await withDriver(0, async (driver, log) => {
       await driver.create(input);
-      expect(log).toEqual([]);
+      expect(log).toEqual(["exact stop"]);
     });
   });
 });
