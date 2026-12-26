@@ -109,6 +109,17 @@ describe("base snapshots", () => {
     expect(events).toEqual([expect.stringMatching(/^create sb\d+ from snap1$/)]);
   });
 
+  // Boat replaces the home folder's disk a minute after a start. A setup script that ran meanwhile could spoil the snapshot.
+  test("only a build asks for a VM whose home folder is ready too, as its setup script runs there", async () => {
+    const { fleet, driver } = setup();
+    const create = driver.create;
+    const asked: unknown[] = [];
+    driver.create = async (input, from) => (asked.push((input as { usesHome?: boolean }).usesHome), create(input, from));
+    await fleet.create();
+    await fleet.bases.settled();
+    expect(asked).toEqual([undefined, true]);
+  });
+
   test("the build waits for the new VM, so it cannot take the last VM the provider allows", async () => {
     const { fleet, driver, events } = setup();
     const create = driver.create;
