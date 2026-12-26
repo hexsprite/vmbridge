@@ -73,14 +73,15 @@ const reconnectMs = 60_000;
 const plainEnv = new Set(["CI", "PAGER", "GIT_TERMINAL_PROMPT", "DEBIAN_FRONTEND", "TERM", "NO_COLOR", "SANDBOX_SDK_RUN", "GIT_INDEX_FILE"]);
 
 /**
- * Prints "own" once the VM runs on its own disk, or "waiting" after about 45 seconds on Boat's temporary one. A VM from a snapshot, or one
- * that was stopped, starts on it (FUSE) and gets its own disk 30 seconds to 3 minutes later. Boat swaps them under
- * whatever runs: T3 then finds its database replaced and exits, and commands under way are cut off. /workspace changes
- * first and the home folder about 30 seconds later.
+ * Prints "own" once /workspace is on the VM's own disk, or "waiting" after about 45 seconds on Boat's temporary one. A
+ * VM from a snapshot, or one that was stopped, starts on the temporary disk (FUSE), and Boat swaps in its own disk 30
+ * seconds to 3 minutes later, under whatever runs. T3 then finds its database replaced: one that is starting never
+ * answers. The home folder follows up to a minute later. Nothing waits for that one, as T3 keeps nothing there. A plain
+ * stop can lose what was written to a file held open across a swap, so `sleep` asks for an exact one.
  */
-const awaitOwnDisk = `i=0; while { findmnt -n -o FSTYPE -T /workspace; findmnt -n -o FSTYPE -T "$HOME"; } 2>/dev/null | grep -q fuse; do [ "$i" -lt 45 ] || { echo waiting; exit 0; }; i=$((i + 1)); sleep 1; done; echo own`;
+const awaitOwnDisk = `i=0; while findmnt -n -o FSTYPE -T /workspace 2>/dev/null | grep -q fuse; do [ "$i" -lt 45 ] || { echo waiting; exit 0; }; i=$((i + 1)); sleep 1; done; echo own`;
 /** How long to wait for it. After that the VM is used as it is, which often works. */
-const ownDiskLimitMs = 6 * 60_000;
+const ownDiskLimitMs = 10 * 60_000;
 
 /** Runs once per VM: the SDK runs commands in /workspace, which the VM's user cannot create alone. */
 const prepareWorkspace = `flock -x /tmp/.sandbox-sdk-workspace-ready.lock sh -c 'if [ ! -f /tmp/.sandbox-sdk/prepared-workspace ]; then sudo mkdir -p /workspace && sudo chown "$(id -u):$(id -g)" /workspace && mkdir -p /tmp/.sandbox-sdk && touch /tmp/.sandbox-sdk/prepared-workspace || exit 1; fi'`;
@@ -763,7 +764,9 @@ export const boatProvider: ProviderDefinition = {
       deleteCheckpoint: deleteSaved,
 
       async sleep(box) {
-        await client.request({ method: "POST", path: "/sandboxes/{sandboxId}/stop", params: { sandboxId: box.id }, sandboxId: box.id, body: {} });
+        // A plain stop saves only files whose size or time changed, so a live database can come back corrupt:
+        // https://docs.boat.dev/snapshots/stop#exact-stop
+        await client.request({ method: "POST", path: "/sandboxes/{sandboxId}/stop", params: { sandboxId: box.id }, sandboxId: box.id, body: { exact: true } });
         return {};
       },
 

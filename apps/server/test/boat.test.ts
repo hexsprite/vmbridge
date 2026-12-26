@@ -1,5 +1,5 @@
 import { describe, expect, setSystemTime, spyOn, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDatabase } from "../src/bun/sqlite.ts";
@@ -366,11 +366,59 @@ describe("Boat's temporary disk", () => {
     });
   });
 
+  // Run for real, with a stand-in for findmnt: a VM was handed over about a minute late while the home folder, which T3
+  // does not use, was still on the temporary disk.
+  test("only the disk of /workspace is waited for, not the home folder's", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "vmbridge-boat-disk-"));
+    const realFetch = globalThis.fetch;
+    let command = "";
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      if (init?.method === "POST" && String(input).endsWith("/commands")) {
+        const body = JSON.parse(String(init.body)) as { command: string };
+        if (body.command.includes("fuse")) command = body.command;
+        return json({ stdout: "own\n", stderr: "", exitCode: 0 });
+      }
+      return json({ sandbox: { id: "bx_1", state: "ready", name: "", createdAt: "2026-12-24T00:00:00Z" } });
+    }) as typeof fetch;
+    try {
+      await boatProvider.open({ values: { apiKey: "boat_key" } }).create(input, "vmbridge-base-1").catch(() => {});
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+    const run = (workspace: string) => {
+      writeFileSync(join(dir, "findmnt"), `#!/bin/sh\ncase "$*" in *" /workspace") echo ${workspace} ;; *) echo fuse ;; esac\n`, { mode: 0o755 });
+      writeFileSync(join(dir, "sleep"), "#!/bin/sh\n", { mode: 0o755 });
+      return Bun.spawnSync(["sh", "-c", command], { env: { ...process.env, PATH: `${dir}:${process.env.PATH}` } }).stdout.toString();
+    };
+    expect(run("ext4")).toBe("own\n");
+    expect(run("fuse")).toBe("waiting\n");
+    rmSync(dir, { recursive: true, force: true });
+  });
+
   test("a new VM without a snapshot has its own disk from the start, so nothing is asked", async () => {
     await withDriver(0, async (driver, log) => {
       await driver.create(input);
       expect(log).toEqual([]);
     });
+  });
+});
+
+describe("Boat sleep", () => {
+  test("a sleep asks Boat for an exact stop, so a live database is saved whole", async () => {
+    const realFetch = globalThis.fetch;
+    const calls: { route: string; body: unknown }[] = [];
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      calls.push({ route: `${init?.method} ${new URL(String(input)).pathname}`, body: init?.body ? JSON.parse(String(init.body)) : undefined });
+      return json({ operation: { id: "stop_1", status: "pending" } }, 202);
+    }) as typeof fetch;
+    try {
+      const signIn = { connected: () => true, token: async () => "boat_access_1", refresh: async () => {}, secretValues: () => ["boat_access_1"] };
+      const driver = boatProvider.open({ values: {}, signIn });
+      await driver.sleep({ id: "bx_1" } as Parameters<typeof driver.sleep>[0]);
+      expect(calls).toEqual([{ route: "POST /api/v1/sandboxes/bx_1/stop", body: { exact: true } }]);
+    } finally {
+      globalThis.fetch = realFetch;
+    }
   });
 });
 
